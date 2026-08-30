@@ -15,6 +15,7 @@
 
 #include "libdesktop/ui.h"
 
+#include <optional>
 #include <span>
 
 namespace ui
@@ -23,6 +24,7 @@ namespace ui
 	class elements;
 	class element_host;
 	class element_host_base;
+	class scroll_map;
 	struct hit_test_context;
 	struct hover_bubble;
 
@@ -223,11 +225,7 @@ namespace ui
 
 	class controller
 	{
-	public:
-		controller(element_host_ptr host, const core::recti bounds) : _host(std::move(host)), _bounds(bounds) {}
-
-		virtual ~controller() = default;
-
+	protected:
 		element_host_ptr _host;
 		// The controller's own region: what it paints over, and what a release has to land in for the
 		// gesture to count. Never the region the host caches it for -- that is hit_test_context's job,
@@ -237,32 +235,34 @@ namespace ui
 		core::pointi _start_loc;
 		float _alpha = 1.0f;
 
+	public:
+		controller(element_host_ptr host, const core::recti bounds) : _host(std::move(host)), _bounds(bounds) {}
+
+		virtual ~controller() = default;
+
+		const element_host_ptr& host() const { return _host; }
 		const core::recti bounds() const { return _bounds; }
 
 		virtual void draw(render::draw_context& /*rc*/) {}
 
 		virtual platform::cursor cursor() const { return platform::cursor::normal; }
 
-		virtual void on_mouse_left_button_down(const core::pointi loc, const platform::key_state /*keys*/)
+		// The pointer as its host hears it, in the host's client pixels: every button reaches each, so a controller
+		// that answers one checks which. A left press records where the gesture started.
+		virtual void on_pointer_down(const platform::pointer_event& e)
 		{
-			_last_loc = _start_loc = loc;
+			if (e.button == platform::pointer_button::left) _last_loc = _start_loc = e.loc;
 		}
 
-		virtual void on_mouse_move(const core::pointi /*loc*/) {}
+		virtual void on_pointer_move(const platform::pointer_event& /*e*/) {}
 
-		virtual void on_mouse_left_button_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
+		virtual void on_pointer_up(const platform::pointer_event& /*e*/) {}
 
-		virtual void on_mouse_middle_button_down(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
-
-		virtual void on_mouse_middle_button_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
-
-		virtual void on_mouse_left_button_double_click(const core::pointi /*loc*/, const platform::key_state /*keys*/)
-		{
-		}
+		virtual void on_double_click(const platform::pointer_event& /*e*/) {}
 
 		virtual bool key_down(const char32_t /*key*/, const platform::key_state /*keys*/) { return false; }
 
-		virtual void on_mouse_leave() {}
+		virtual void on_pointer_leave(const platform::pointer_event& /*e*/) {}
 
 		// True only when something in progress was actually cancelled. Escape is shared with the view
 		// and the app, so a controller that merely sits under the pointer must not consume it.
@@ -286,7 +286,7 @@ namespace ui
 	// keeps that controller for as long as the hit test says it remains the answer.
 	class element_host : public ui::frame_host, public element_host_base
 	{
-	public:
+	protected:
 		core::sizei _extent;
 
 		controller_ptr _active_controller;
@@ -300,10 +300,22 @@ namespace ui
 
 		platform::cursor _cursor = platform::cursor::normal;
 
-		// The application's command ids: the type is the UI's, its values the application's, as
-		// icon_index's are, and a value-initialized id is none.
-		virtual void invoke(commands cmd) = 0;
-		virtual bool is_command_checked(commands cmd) = 0;
+	public:
+		core::sizei extent() const { return _extent; }
+		// The controller the pointer is over, or holds; null over nothing that takes it.
+		const controller_ptr& active_controller() const { return _active_controller; }
+		// How far the pointer may move before it is hit tested again: the controller's own bounds, less what the
+		// test passed over.
+		core::recti controller_bounds() const { return _controller_bounds; }
+		// Forgets the controller, so the pointer's next move tests again.
+		void reset_controller()
+		{
+			_active_controller.reset();
+			_controller_invalid = true;
+		}
+		// A tooltip shown stays while the pointer is within bounds, and goes once it leaves.
+		void tooltip_bounds(const core::recti bounds) { _tooltip_bounds = bounds; }
+
 		virtual void track_menu(core::recti bounds, const std::vector<ui::command_ptr>& commands) = 0;
 		virtual void controller_changed() = 0;
 		// Never null: a host with no window yet, or none any more, answers ui::no_frame(). Everything
@@ -343,7 +355,7 @@ namespace ui
 
 				if (_active_controller)
 				{
-					_active_controller->on_mouse_move(loc);
+					_active_controller->on_pointer_move({.loc = loc});
 					cursor = _active_controller->cursor();
 				}
 
@@ -360,59 +372,32 @@ namespace ui
 			}
 		}
 
-		void on_mouse_left_button_down(const core::pointi loc, const platform::key_state keys) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			update_controller(loc);
-			update_tracking(loc, true);
-
-			const auto c = _active_controller;
-
-			if (c)
-			{
-				c->on_mouse_left_button_down(loc, keys);
-			}
-
+			update_controller(e.loc);
+			if (e.button == platform::pointer_button::left) update_tracking(e.loc, true);
+			if (const auto c = _active_controller) c->on_pointer_down(e);
 			update_cursor();
 		}
 
-		void on_mouse_left_button_up(const core::pointi loc, const platform::key_state keys) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
-			update_tracking(loc, false);
+			const auto left = e.button == platform::pointer_button::left;
+			if (left) update_tracking(e.loc, false);
 
 			// The copy keeps the controller alive for the duration of its own handler, and is released
 			// before the controller is re-tested: a copy still held there would destroy the outgoing
 			// controller after its replacement was built, so the replacement's hover state was undone.
-			if (const auto c = _active_controller)
-			{
-				c->on_mouse_left_button_up(loc, keys);
-			}
+			if (const auto c = _active_controller) c->on_pointer_up(e);
 
-			// on_mouse_left_button_up sometimes shows a dialog
-			// it is best to fetch the current cursor location
-			update_controller(frame()->cursor_location());
+			// A release sometimes shows a dialog, so the pointer is tested again where it is now.
+			if (left) update_controller(frame()->cursor_location());
 		}
 
-		void on_mouse_middle_button_down(const core::pointi loc, const platform::key_state keys) override
+		void on_double_click(const platform::pointer_event& e) override
 		{
-			update_controller(loc);
-			if (_active_controller) _active_controller->on_mouse_middle_button_down(loc, keys);
-			update_cursor();
-		}
-
-		void on_mouse_middle_button_up(const core::pointi loc, const platform::key_state keys) override
-		{
-			if (_active_controller) _active_controller->on_mouse_middle_button_up(loc, keys);
-		}
-
-		void on_mouse_left_button_double_click(const core::pointi loc, const platform::key_state keys) override
-		{
-			update_controller(loc);
-			const auto c = _active_controller;
-
-			if (c)
-			{
-				c->on_mouse_left_button_double_click(loc, keys);
-			}
+			update_controller(e.loc);
+			if (const auto c = _active_controller) c->on_double_click(e);
 		}
 
 		void update_tracking(const core::pointi loc, const bool is_tracking)
@@ -444,22 +429,15 @@ namespace ui
 			return _tracking && _active_controller && _active_controller->key_down(key, keys);
 		}
 
-		void on_mouse_move(const core::pointi loc, const bool is_tracking) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
-			update_tracking(loc, is_tracking);
-			update_controller(loc);
-
-			const auto c = _active_controller;
-
-			if (c)
-			{
-				c->on_mouse_move(loc);
-			}
-
+			update_tracking(e.loc, e.captured);
+			update_controller(e.loc);
+			if (const auto c = _active_controller) c->on_pointer_move(e);
 			update_cursor();
 		}
 
-		void on_mouse_leave(const core::pointi /*loc*/) override
+		void on_pointer_leave(const platform::pointer_event& /*e*/) override
 		{
 			update_controller({-1, -1});
 			_hover = false;
@@ -517,28 +495,35 @@ namespace ui
 	// the thing it marks, at a centre in the content's own coordinates along the scroll, is in the middle of the view,
 	// so it is under the thumb just while that thing shows. The lane is the track along the scroll and what a mark
 	// spans across it; the centres come in order, and marks that would touch are drawn as one.
+	[[nodiscard]] inline core::recti scroll_mark_bound(const core::recti lane, const int thumb_length,
+	                                                  const int view_extent, const int content_extent,
+	                                                  const int centre, const int thickness, const bool horizontal)
+	{
+		if (lane.is_empty() || content_extent <= view_extent || view_extent <= 0) return {};
+		const auto start = horizontal ? lane.left : lane.top;
+		const auto length = horizontal ? lane.width() : lane.height();
+		const auto thick = std::clamp(thickness, 1, length);
+		const auto thumb = std::clamp(thumb_length, 0, length);
+		const auto maximum = content_extent - view_extent;
+		const auto offset = centre - view_extent / 2;
+		const auto mark = start + std::clamp(thumb / 2 + core::mul_div(offset, length - thumb, maximum) - thick / 2,
+		                                     0, length - thick);
+		return horizontal ? core::recti(mark, lane.top, mark + thick, lane.bottom)
+		                  : core::recti(lane.left, mark, lane.right, mark + thick);
+	}
+
 	[[nodiscard]] inline std::vector<core::recti> scroll_mark_bounds(const core::recti lane, const int thumb_length,
 	                                                                 const int view_extent, const int content_extent,
 	                                                                 const std::span<const int> centres,
 	                                                                 const int thickness, const bool horizontal)
 	{
 		std::vector<core::recti> marks;
-		if (content_extent <= view_extent || view_extent <= 0) return marks;
-
-		const auto start = horizontal ? lane.left : lane.top;
-		const auto end = horizontal ? lane.right : lane.bottom;
-		const auto thick = std::max(1, thickness);
-		const auto thumb = std::clamp(thumb_length, 0, end - start);
-		const auto travel = std::max(0, end - start - thumb);
-		const auto max_scroll = content_extent - view_extent;
+		if (lane.is_empty() || content_extent <= view_extent || view_extent <= 0) return marks;
 
 		for (const auto centre : centres)
 		{
-			const auto scrolled = centre - view_extent / 2;
-			const auto at = std::clamp(start + thumb / 2 + core::mul_div(scrolled, travel, max_scroll),
-			                           start + thick / 2, std::max(start + thick / 2, end - thick + thick / 2));
-			const auto mark = horizontal ? core::recti(at - thick / 2, lane.top, at - thick / 2 + thick, lane.bottom)
-			                             : core::recti(lane.left, at - thick / 2, lane.right, at - thick / 2 + thick);
+			const auto mark = scroll_mark_bound(lane, thumb_length, view_extent, content_extent, centre, thickness,
+			                                    horizontal);
 
 			if (!marks.empty() && (horizontal ? mark.left <= marks.back().right : mark.top <= marks.back().bottom))
 			{
@@ -557,36 +542,76 @@ namespace ui
 
 	class scroller
 	{
-	public:
+		friend class scroll_controller;
+
 		core::pointi _offset;
 		core::sizei _scroll_extent;
 		core::recti _client_bounds;
 		core::recti _scroll_bounds;
 		std::vector<scroller_section> _sections;
+		// Where each run of the list after the first starts in the content, in order, from sections_from_runs: a
+		// minimap draws a divider at each.
+		std::vector<int> _run_starts;
 		// Where marked things lie in the content, by their centres along the scroll, in order, and the colour the
 		// scroll bar marks them in.
 		std::vector<int> _mark_centres;
 		core::color32 _mark_color = 0;
-		std::function<void(hover_bubble&, core::pointi)> popup_func;
-		std::function<void()> changed_func;
-
 		bool _active = false;
 		bool _tracking = false;
+
+		void draw_minimap(render::draw_context& dc, const scroll_map& map) const;
+		void draw_marks(render::draw_context& dc, int left, int right) const;
+		void draw_window(render::draw_context& dc) const;
+
+	public:
+		std::function<void(hover_bubble&, core::pointi)> popup_func;
+		std::function<void()> changed_func;
 		// The scrolled content holds controls or frames, which its host places again after a scroll.
-		bool _scroll_child_controls = false;
+		bool scroll_child_controls = false;
 		// Its client bounds are where its frame shows it, so a scroll moves the pixels there and draws only
 		// what it uncovers; false for a scroller drawn among other elements, at an offset only its host
 		// knows, whose scroll draws the frame again.
-		bool _moves_pixels = true;
+		bool moves_pixels = true;
+		// The bar is a minimap of the list, drawn from a scroll_map of it at one scale: its track is no longer than the
+		// list drawn to the bar's width, so an entry is no taller for its width on the map than it is in the list, and
+		// a short list's map ends short of the bar's foot. draw_scroll draws the map whole as the bar.
+		bool minimap = false;
+
+		// How wide a minimap bar is beside a list that wide, whose thumbnails are each about entry_width across with
+		// the space beside them: a twentieth of the list, so the bar grows and shrinks with it, from least - room for a
+		// band's name - to 48 points; and wider, to twice that, where so many thumbnails sit abreast that the map would
+		// give each fewer than the two pixels it needs, one inked and one between it and the next.
+		[[nodiscard]] static int minimap_width(int list_width, int entry_width, int least, double scale_factor);
 
 		const core::recti scroll_bounds() const { return _scroll_bounds; }
+		core::sizei scroll_extent() const { return _scroll_extent; }
+		const std::vector<scroller_section>& sections() const { return _sections; }
+		const std::vector<int>& run_starts() const { return _run_starts; }
+		const std::vector<int>& mark_centres() const { return _mark_centres; }
+		core::color32 mark_color() const { return _mark_color; }
+		// The pointer is over the scroll bar, or holds its thumb.
+		bool is_active() const { return _active; }
+		bool is_tracking() const { return _tracking; }
+		// For a host that drives the scroll bar itself, with no scroll_controller: what one would say of the pointer.
+		void pointer_state(const bool active, const bool tracking)
+		{
+			_active = active;
+			_tracking = tracking;
+		}
 
 		// The painted track. Every mapping between list position and scrollbar position goes through
-		// it, so the thumb, the section bands and the hit tests cannot disagree.
+		// it, so the thumb, the section bands and the hit tests cannot disagree. A minimap's ends where the list does,
+		// drawn to the bar's width, when that is short of the bar's foot.
 		core::recti track_bounds() const
 		{
 			constexpr auto inset = 2;
-			return _scroll_bounds.height() > inset * 2 ? _scroll_bounds.inflate(0, -inset) : _scroll_bounds;
+			auto track = _scroll_bounds.height() > inset * 2 ? _scroll_bounds.inflate(0, -inset) : _scroll_bounds;
+			if (minimap && _scroll_extent.cx > 0)
+			{
+				track.bottom = std::min(track.bottom,
+				                        track.top + core::mul_div(_scroll_extent.cy, track.width(), _scroll_extent.cx));
+			}
+			return track;
 		}
 
 		// Shared so anything drawn in line with the track sits in the same column as it.
@@ -598,6 +623,8 @@ namespace ui
 		// The shortest band drawn: shorter it cannot be read or aimed at, and drawn against the band above it, it reads
 		// as a second band overlapping it.
 		static constexpr int min_band_height = 8;
+		// The space between one band and the next.
+		static constexpr int band_gap = 2;
 
 		// Section bands in track-relative coordinates, in paint order.
 		template <class F> void for_each_band(F&& f) const
@@ -610,8 +637,6 @@ namespace ui
 				f(0, track_height, static_cast<const scroller_section*>(nullptr));
 				return;
 			}
-
-			constexpr auto band_gap = 2;
 
 			const auto count = _sections.size();
 			auto top = 0;
@@ -676,15 +701,15 @@ namespace ui
 
 				if (delta != 0)
 				{
-					if (_moves_pixels) host->frame()->scroll(0, delta, _client_bounds);
+					if (moves_pixels) host->frame()->scroll(0, delta, _client_bounds);
 					else host->frame()->invalidate();
 
 					// What is drawn in the scrolled region moved with its pixels; the controls and frames
 					// in it are told where they are now.
-					if (_scroll_child_controls) host->scroll_controls();
+					if (scroll_child_controls) host->scroll_controls();
 				}
 
-				host->frame()->invalidate(_moves_pixels ? _scroll_bounds : core::recti{});
+				host->frame()->invalidate(moves_pixels ? _scroll_bounds : core::recti{});
 
 				if (changed_func)
 				{
@@ -706,7 +731,11 @@ namespace ui
 			_offset.y = cy > 0 ? std::clamp(_offset.y, 0, cy) : 0;
 		}
 
-		void sections(std::vector<scroller_section> section_offsets) { _sections = std::move(section_offsets); }
+		void sections(std::vector<scroller_section> section_offsets)
+		{
+			_sections = std::move(section_offsets);
+			_run_starts.clear();
+		}
 
 		// Names the bands after the runs of the list scrolled, which ends at bottom: a run as long as a band can be is
 		// a band of its own, and runs too short to see or aim at fold into the band that follows, which the run filling
@@ -715,6 +744,7 @@ namespace ui
 		void sections_from_runs(const std::span<const scroller_run> runs, const int bottom)
 		{
 			_sections.clear();
+			_run_starts.clear();
 			if (runs.empty()) return;
 
 			auto run_text = runs.front().text;
@@ -737,6 +767,7 @@ namespace ui
 
 			for (const auto& run : runs)
 			{
+				if (&run != &runs.front()) _run_starts.push_back(run.top);
 				if (core::icmp(run_text, run.text) == 0 && run_icon == run.icon) continue;
 
 				close_run(run.top);
@@ -770,6 +801,9 @@ namespace ui
 		}
 
 		const core::pointi scroll_offset() const { return _offset; }
+
+		// Moves the offset alone, with no host to tell: what is drawn, and the controls found, follow at the next paint.
+		void scroll_offset(const core::pointi offset) { _offset = offset; }
 
 		const core::recti client_bounds() const { return _client_bounds; }
 
@@ -814,7 +848,7 @@ namespace ui
 			scroll_offset(host, _offset.x + x, _offset.y + y);
 		}
 
-		void draw_scroll(render::draw_context& dc) const;
+		void draw_scroll(render::draw_context& dc, const scroll_map* map = nullptr) const;
 
 		void scroll_popup(hover_bubble& hover, const core::pointi loc) const
 		{
@@ -833,6 +867,7 @@ namespace ui
 			_client_bounds.clear();
 			_scroll_bounds.clear();
 			_sections.clear();
+			_run_starts.clear();
 			_mark_centres.clear();
 			popup_func = {};
 		}
@@ -851,7 +886,6 @@ namespace ui
 
 	class scroll_controller final : public controller
 	{
-	public:
 		scroller& _parent;
 		// An element can leave the tree while its captured scroller still receives the release.
 		element_ptr _owner;
@@ -861,6 +895,11 @@ namespace ui
 		core::pointi _start;
 		// Where in the thumb the drag took hold, so the list does not jump under the pointer.
 		int _grab_offset = 0;
+
+	public:
+		// The scroller it drives, and where that scroller's coordinates sit in the frame.
+		const scroller& target() const { return _parent; }
+		core::pointi origin() const { return _origin; }
 
 		scroll_controller(const element_host_ptr& host, scroller& parent, const core::recti bounds,
 		                  const core::pointi origin = {}, element_ptr owner = {}) :
@@ -887,15 +926,16 @@ namespace ui
 
 		void update_pos(const int y) const { _parent.scrollbar_thumb_to(_host, y - _origin.y - _grab_offset); }
 
-		void on_mouse_left_button_down(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			_last_loc = loc;
+			if (e.button != platform::pointer_button::left) return;
+			_last_loc = e.loc;
 			_parent._tracking = true;
 			_start = _parent.scroll_offset();
 
 			// Only a press on bare track jumps. A press on the thumb drags it from where it was held.
 			const auto thumb = _parent.thumb_bounds();
-			const auto y = loc.y - _origin.y;
+			const auto y = e.loc.y - _origin.y;
 
 			if (thumb.is_empty() || y < thumb.top || y >= thumb.bottom)
 			{
@@ -906,25 +946,26 @@ namespace ui
 			_host->frame()->invalidate();
 		}
 
-		void on_mouse_move(const core::pointi loc) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
-			_last_loc = loc;
+			_last_loc = e.loc;
 
 			if (_parent._tracking)
 			{
-				update_pos(loc.y);
+				update_pos(e.loc.y);
 			}
 		}
 
-		void on_mouse_left_button_up(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
-			const auto moved = loc != _last_loc;
-			_last_loc = loc;
+			if (e.button != platform::pointer_button::left) return;
+			const auto moved = e.loc != _last_loc;
+			_last_loc = e.loc;
 
 			// Escape may already have ended the drag and restored the position; do not re-apply it.
 			if (_parent._tracking)
 			{
-				if (moved) update_pos(loc.y);
+				if (moved) update_pos(e.loc.y);
 				_parent._tracking = false;
 			}
 
@@ -1248,7 +1289,9 @@ namespace ui
 		// padding is logical and only becomes device pixels once the scale factor is known.
 		mutable uint8_t invalidate_slack = unknown_invalidate_slack;
 
-		core::color _bg_color;
+		// The colour the background shows now: what the style asks for, reached through a fade where the element
+		// changed under a host.
+		core::color background_color;
 
 		element() noexcept = default;
 
@@ -1267,8 +1310,8 @@ namespace ui
 
 		core::color calc_background_color(const render::draw_context& dc) const
 		{
-			auto c = _bg_color;
-			c.a = _bg_color.a * dc.colors.alpha;
+			auto c = background_color;
+			c.a = background_color.a * dc.colors.alpha;
 			return c;
 		}
 
@@ -1368,6 +1411,10 @@ namespace ui
 
 			return taken;
 		}
+
+		// A key the control with the keyboard did not take, offered to each element holding that control, innermost
+		// first: one that answers keys for everything it holds - a tab view's Ctrl+Tab - takes it and answers true.
+		virtual bool key_from_within(const char32_t /*key*/, const platform::key_state /*keys*/) { return false; }
 
 		// Draws the visible elements visit_children names.
 		void render_children(render::draw_context& dc, core::pointi element_offset) const;
@@ -1640,11 +1687,13 @@ namespace ui
 		elements_ptr elements;
 		core::recti window_bounds;
 		core::recti active_bounds;
-		uint32_t active_delay = 0;
+		// How long the pointer rests before the host shows the bubble.
+		std::chrono::milliseconds active_delay{};
 		int x_focus = -1;
 		int preferred_size = default_preferred_size;
 		bool horizontal = false;
-		commands id = {};
+		// The command the hover describes, whose name, keys and why it is dimmed the bubble shows.
+		command_ptr command;
 
 		hover_bubble() = default;
 
@@ -1658,7 +1707,7 @@ namespace ui
 			x_focus = -1;
 			preferred_size = default_preferred_size;
 			horizontal = false;
-			id = {};
+			command.reset();
 		}
 	};
 
@@ -1706,12 +1755,13 @@ namespace ui
 			update_highlight();
 		}
 
-		void on_mouse_left_button_down(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			_last_loc = loc;
-			_hover = _bounds.contains(loc);
+			if (e.button != platform::pointer_button::left) return;
+			_last_loc = e.loc;
+			_hover = _bounds.contains(e.loc);
 			_tracking = true;
-			interaction_context ic{loc, _element_offset, _tracking};
+			interaction_context ic{e.loc, _element_offset, _tracking};
 			update_highlight();
 			_element->hover(ic);
 
@@ -1721,11 +1771,11 @@ namespace ui
 			}
 		}
 
-		void on_mouse_move(const core::pointi loc) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
-			_last_loc = loc;
-			_hover = _bounds.contains(loc);
-			interaction_context ic{loc, _element_offset, _tracking};
+			_last_loc = e.loc;
+			_hover = _bounds.contains(e.loc);
+			interaction_context ic{e.loc, _element_offset, _tracking};
 			update_highlight();
 			_element->hover(ic);
 
@@ -1735,13 +1785,14 @@ namespace ui
 			}
 		}
 
-		void on_mouse_left_button_up(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
-			_last_loc = loc;
-			_hover = _bounds.contains(loc);
+			if (e.button != platform::pointer_button::left) return;
+			_last_loc = e.loc;
+			_hover = _bounds.contains(e.loc);
 			const auto can_invoke = _tracking && _hover && _can_click;
 			_tracking = false;
-			interaction_context ic{loc, _element_offset, _tracking};
+			interaction_context ic{e.loc, _element_offset, _tracking};
 			update_highlight();
 			_element->hover(ic);
 
@@ -1760,8 +1811,9 @@ namespace ui
 			}
 		}
 
-		void on_mouse_left_button_double_click(const core::pointi /*loc*/, const platform::key_state /*keys*/) override
+		void on_double_click(const platform::pointer_event& pointer) override
 		{
+			if (pointer.button != platform::pointer_button::left) return;
 			if (_can_click)
 			{
 				const element_event e{element_event_type::double_click, _host};
@@ -1951,16 +2003,17 @@ namespace ui
 
 	class link_element final : public std::enable_shared_from_this<link_element>, public text_element_base
 	{
-		commands _cmd = {};
+		command_ptr _command;
 		std::function<void()> _invoke;
 		std::function<void(hover_bubble&)> _tooltip;
 		bool _full_background = false;
 
 	public:
-		link_element(const std::string_view text, const commands cmd, const render::font_face font,
+		// A link that runs a command, checked as it is, and whose hover describes it.
+		link_element(const std::string_view text, command_ptr command, const render::font_face font,
 		             const render::text_style text_style, const element_options& options = {},
 		             const bool full_background = false) noexcept :
-			text_element_base(text, options), _cmd(cmd), _full_background(full_background)
+			text_element_base(text, options), _command(std::move(command)), _full_background(full_background)
 		{
 			_font = font;
 			_text_style = text_style;
@@ -1987,7 +2040,8 @@ namespace ui
 			update_style();
 		}
 
-		link_element(const std::string_view text, const commands cmd) noexcept : text_element_base(text), _cmd(cmd)
+		link_element(const std::string_view text, command_ptr command) noexcept :
+			text_element_base(text), _command(std::move(command))
 		{
 			update_style();
 		}
@@ -2003,8 +2057,8 @@ namespace ui
 		void update_style()
 		{
 			update_measure_behavior();
-			set_style_bit(element_style::has_tooltip, _cmd != commands{} || _tooltip);
-			set_style_bit(element_style::can_invoke, _cmd != commands{} || _invoke);
+			set_style_bit(element_style::has_tooltip, _command || _tooltip);
+			set_style_bit(element_style::can_invoke, _command || _invoke);
 
 			_foreground_clr = link_foreground_color();
 		}
@@ -2047,9 +2101,9 @@ namespace ui
 		                                      render::text_style::single_line_center, options);
 	}
 
-	inline element_ptr make_icon_link_element(const icon_index i, commands cmd, const element_options& options)
+	inline element_ptr make_icon_link_element(const icon_index i, command_ptr command, const element_options& options)
 	{
-		return std::make_shared<link_element>(icon_to_utf8(i), cmd, render::font_face::icons,
+		return std::make_shared<link_element>(icon_to_utf8(i), std::move(command), render::font_face::icons,
 		                                      render::text_style::single_line_center, options);
 	}
 
@@ -2061,10 +2115,15 @@ namespace ui
 		                                      render::text_style::single_line_center, element_style::none);
 	}
 
+	// Draws an icon mirrored left to right, as draw_icon does one marked mirrored.
+	void draw_mirrored_icon(render::draw_context& dc, icon_index i, core::recti bounds, core::color c,
+	                        render::font_face font);
+
 	inline void draw_icon(render::draw_context& dc, const icon_index i, const core::recti bounds, const core::color c,
 	                      const core::color bg, const render::font_face font = render::font_face::icons)
 	{
-		dc.draw_text(icon_to_utf8(i), bounds, font, render::text_style::single_line_center, c, bg);
+		if (is_mirrored(i)) draw_mirrored_icon(dc, i, bounds, c, font);
+		else dc.draw_text(icon_to_utf8(i), bounds, font, render::text_style::single_line_center, c, bg);
 	}
 
 	class divider_element final : public std::enable_shared_from_this<divider_element>, public element

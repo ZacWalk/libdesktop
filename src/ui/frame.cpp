@@ -7,13 +7,18 @@
 
 // Purpose: The portable frame layer. Native window events are translated into the same host, control,
 // menu and bubble behaviour for every platform; a child without a native surface is painted and hit-tested
-// as a region of its parent's surface.
+// as a region of its parent's surface. The first application window made installs the drawn file pickers and
+// form dialog that platform asks for where the system has none.
 
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/controls.h"
 #include "libdesktop/ui/elements.h"
 #include "libdesktop/platform/window.h"
 #include "libdesktop/render/device.h"
+#include "libdesktop/render/software.h"
+#include "file_picker.h"
+#include "modal_dialog.h"
+#include "question.h"
 
 namespace
 {
@@ -28,6 +33,11 @@ namespace
 	// The native window a press sent from outside went to, which the moves and the release after it go to wherever
 	// they are, as a window holding the pointer is given them.
 	std::weak_ptr<frame_impl> sent_press_window;
+	// The native window the last move sent from outside reached: when the pointer goes to another, it hears it leave,
+	// as the platform's tracking of a real pointer tells it.
+	std::weak_ptr<frame_impl> sent_hover_window;
+	// Every application window made: a picker is shown over the one the keyboard is in, or else the latest.
+	std::vector<std::weak_ptr<frame_impl>> app_frames;
 	// Timer ids are local to each native window. Keep them fixed so a frame timer or fade can
 	// never collide with the renderer's hidden-standby timer (0xD1FF).
 	constexpr uint32_t frame_timer_id = 0x100u;
@@ -47,8 +57,14 @@ namespace
 		}
 	}
 
+	// A popup and a presentation show beside the window the user works in, and leave it the keyboard.
+	bool takes_keyboard(const platform::window_kind kind)
+	{
+		return kind != platform::window_kind::popup && kind != platform::window_kind::presentation;
+	}
+
 	class frame_impl final :
-		public ui::frame,
+		public ui::dialog_frame,
 		public platform::window_events,
 		public ui::control_host,
 		public ui::menu_host,
@@ -144,7 +160,7 @@ namespace
 		void paint_region(render::draw_context& dc, core::pointi origin, core::recti visible);
 		void paint_native(render::draw_context_device& dc);
 		void stop_timer(uint32_t id);
-		void start_timer(uint32_t& slot, uint32_t id, uint32_t milliseconds);
+		void start_timer(uint32_t& slot, uint32_t id, std::chrono::milliseconds interval);
 		void fire_timer();
 		void tick_untimed_panes();
 		void fade_to(bool visible);
@@ -156,6 +172,7 @@ namespace
 		void initialise_region(const std::shared_ptr<frame_impl>& parent);
 		void add_child(const std::shared_ptr<frame_impl>& child);
 		void destroy_children();
+		void collect_shown_windows(std::vector<ui::shown_window>& result) const;
 		// Whether the platform would give it input now: its top-level window - the application's, a dialog's or a
 		// popup's - is enabled, which a dialog holding the application's window is not.
 		bool takes_input() const;
@@ -166,6 +183,8 @@ namespace
 		std::pair<std::shared_ptr<frame_impl>, core::pointi> native_window_at(core::pointi loc);
 		std::shared_ptr<frame_impl> top_level_window();
 		void activate_as_if_pressed();
+		// The frame whose native window this is, among this one and what it holds.
+		std::shared_ptr<frame_impl> find_window(const platform::window* window);
 
 	public:
 		frame_impl(const ui::frame_host_weak_ptr& host, const ui::weak_app_ptr& app, kind k,
@@ -173,24 +192,37 @@ namespace
 		~frame_impl() override;
 		platform::window* native_window() const;
 		ui::input_manager_ptr keyboard_controls() const;
+		// The frame a drawn dialog - a file or folder picker, the form dialog - is shown over: the one holding the
+		// window the prompt named, else the one holding the keyboard, else the application's latest window; null where
+		// there is none.
+		static ui::frame_ptr dialog_parent(platform::window* owner);
 		// A key let go of while a menu has the keyboard: the application hears it, as it heard the press, and nothing
 		// else does.
 		void offer_key_up(char32_t key, platform::key_state keys);
 		bool initialise_native(const platform::window_options& options);
 		// Input as its window's events give it, from an agent or a test (ui::send_pointer and the rest); false where
 		// the platform would not give it either.
-		bool deliver_pointer(ui::pointer_input input, platform::pointer_button button, core::pointi loc,
+		bool deliver_pointer(platform::pointer_action action, platform::pointer_button button, core::pointi loc,
 		                     platform::key_state keys);
 		bool deliver_wheel(core::pointi loc, int delta, platform::key_state keys);
 		bool deliver_context_menu(core::pointi loc);
 		bool deliver_key(char32_t key, platform::key_state keys);
+		bool deliver_key_down(char32_t key, platform::key_state keys);
+		bool deliver_key_up(char32_t key, platform::key_state keys);
 		bool deliver_text(std::string_view utf8);
+		// Input queued on the native window that draws this frame (ui::post_key and the rest): loc in this frame's
+		// client pixels.
+		bool post_key(char32_t key, bool down, bool repeat) const;
+		bool post_pointer(platform::pointer_action action, platform::pointer_button button, core::pointi loc) const;
+		bool post_focus(bool focused) const;
+		bool hidden_from_desktop() const;
+		platform::window* owner_window() const;
 
 		std::any handle() const override;
 		void destroy() override;
 		void enable(bool enable) override;
-		std::string window_text() const override;
-		void window_text(std::string_view value) override;
+		std::string title() const override;
+		void title(std::string_view value) override;
 		void focus() override;
 		bool is_visible() const override;
 		bool has_focus() const override;
@@ -207,6 +239,7 @@ namespace
 		void close(bool cancel = false) override;
 		bool is_enabled() const override;
 		bool is_maximized() const override;
+		bool is_minimized() const override;
 		bool is_occluded() const override;
 		void set_cursor(platform::cursor cursor) override;
 		void reset_graphics() override;
@@ -216,14 +249,16 @@ namespace
 		void full_screen(bool full) override;
 		void focus_first() override;
 		ui::control_ptr focused_control() const override;
-		ui::frame_ptr create_dlg(ui::frame_host_weak_ptr host) override;
+		ui::dialog_frame_ptr create_dlg(ui::frame_host_weak_ptr host) override;
 		ui::frame_ptr create_frame(const ui::frame_host_weak_ptr& host, const ui::frame_style& style, bool menu);
 		ui::frame_ptr create_frame(ui::frame_host_weak_ptr host, const ui::frame_style& style) override;
 		ui::bubble_window_ptr create_bubble() override;
-		ui::close_result wait_for_close(uint32_t timeout_ms) override;
+		std::vector<ui::shown_window> shown_windows() const override;
+		core::surface_ptr capture() const override;
+		ui::close_result wait_for_close(std::chrono::milliseconds timeout) override;
 		bool is_canceled() const override;
 		void position(core::recti bounds) override;
-		void save_window_position(platform::setting_file_ptr& store) override;
+		void save_placement(platform::setting_file_ptr& store) override;
 
 		void created(platform::window&) override;
 		void destroyed() override;
@@ -265,14 +300,19 @@ namespace
 		void take_keyboard_focus() override;
 		void capture_pointer(bool capture) override;
 		core::pointi client_to_screen(core::pointi loc) const override;
+		core::pointi screen_to_client(core::pointi loc) const override;
+		core::sizei client_extent() const override;
+		std::optional<platform::window_placement> placement() const override;
+		void dark_caption(bool dark) override;
 		ui::frame_ptr create_popup(const ui::frame_host_weak_ptr& content, const render::color_style& colors) override;
 		void menu_title_hovered() override;
 		std::shared_ptr<ui::frame_host> listener() const override;
 		void keyboard_to_frame() override;
 		void text_input(bool active, core::recti caret) override;
-		void caret_timer(bool on, uint32_t interval_ms) override;
+		void caret_timer(bool on, std::chrono::milliseconds interval) override;
 		bool is_dialog() const override;
 		bool presents_caption_button() const override;
+		void invalidate_layout() override;
 
 		render::measure_context* menu_measure() override;
 		ui::frame_ptr create_menu_popup(const ui::frame_host_weak_ptr& content, const ui::frame_ptr& parent) override;
@@ -730,11 +770,11 @@ namespace
 		owner->_timers.erase(id);
 	}
 
-	void frame_impl::start_timer(uint32_t& slot, const uint32_t id, const uint32_t milliseconds)
+	void frame_impl::start_timer(uint32_t& slot, const uint32_t id, const std::chrono::milliseconds interval)
 	{
 		if (slot) stop_timer(slot);
 		slot = 0;
-		if (milliseconds == 0 || id == 0) return;
+		if (interval <= std::chrono::milliseconds::zero() || id == 0) return;
 		const auto owner = native_owner();
 		if (!owner || !owner->_window) return;
 		// Region/pane timers share their native owner, so each needs its own id. The app/dialog
@@ -742,7 +782,7 @@ namespace
 		const auto timer_id = id == frame_timer_id && _kind == kind::pane ? allocate_pane_timer_id() : id;
 		slot = timer_id;
 		owner->_timers[slot] = weak_from_this();
-		owner->_window->start_timer(slot, milliseconds);
+		owner->_window->start_timer(slot, interval);
 	}
 
 	void frame_impl::fire_timer()
@@ -772,7 +812,7 @@ namespace
 	{
 		_alpha_target = visible ? 255 : 0;
 		if (visible && _window && !_window->is_visible()) _window->show(true);
-		if (!render::animations_enabled)
+		if (!render::animations_enabled())
 		{
 			if (_fade_timer_id) stop_timer(_fade_timer_id);
 			_fade_timer_id = 0;
@@ -783,7 +823,7 @@ namespace
 		}
 		else if (_alpha != _alpha_target && !_fade_timer_id)
 		{
-			start_timer(_fade_timer_id, fade_timer_id, 1000 / 30);
+			start_timer(_fade_timer_id, fade_timer_id, std::chrono::milliseconds{1000 / 30});
 		}
 	}
 
@@ -813,25 +853,21 @@ namespace
 	void frame_impl::leave_frame(const core::pointi native_loc)
 	{
 		const auto local = local_from_native(native_loc);
-		_controls->mouse_leave();
+		_controls->pointer_leave();
 		const auto was_over = _over_controls;
 		_over_controls = false;
 		if (!was_over)
-			if (const auto host = _host.lock()) host->on_mouse_leave(local);
+			if (const auto host = _host.lock()) host->on_pointer_leave({.loc = local});
 		set_cursor_direct(_cursor);
 	}
 
 	bool frame_impl::wheel_frame(const core::pointi local, const int delta, const platform::wheel_axis axis,
 	                             const platform::key_state keys)
 	{
-		if (axis == platform::wheel_axis::vertical && _controls->wheel(local, delta, keys)) return true;
-		bool handled = false;
-		if (const auto host = _host.lock())
-		{
-			if (axis == platform::wheel_axis::vertical) host->on_mouse_wheel(local, delta, keys, handled);
-			else host->on_mouse_hwheel(local, delta, keys, handled);
-		}
-		return handled;
+		const platform::wheel_event e{.loc = local, .delta = delta, .axis = axis, .keys = keys};
+		if (axis == platform::wheel_axis::vertical && _controls->wheel(e)) return true;
+		const auto host = _host.lock();
+		return host && host->on_wheel(e);
 	}
 
 	void frame_impl::cancel_pointer_capture()
@@ -874,7 +910,8 @@ namespace
 			}
 		}
 		if (!_text.empty()) _window->set_title(_text);
-		const auto interval = _kind == kind::pane ? _style.timer_milliseconds : 1000 / render::default_ticks_per_second;
+		const auto interval = _kind == kind::pane ? _style.timer
+		                                          : std::chrono::milliseconds{1000 / render::default_ticks_per_second};
 		start_timer(_timer_id, frame_timer_id, interval);
 		// The application's window is laid out as it is made, so the first paint after run shows it is of a
 		// laid out tree. A dialog or a pane is laid out once it is placed or asked to be: its host does not
@@ -889,7 +926,7 @@ namespace
 		_bounds = {};
 		_visible = false;
 		_focus_frame = weak_from_this();
-		start_timer(_timer_id, frame_timer_id, _style.timer_milliseconds);
+		start_timer(_timer_id, frame_timer_id, _style.timer);
 	}
 
 	void frame_impl::add_child(const std::shared_ptr<frame_impl>& child)
@@ -930,6 +967,37 @@ namespace
 	ui::input_manager_ptr frame_impl::keyboard_controls() const
 	{
 		return _controls;
+	}
+
+	std::shared_ptr<frame_impl> frame_impl::find_window(const platform::window* window)
+	{
+		if (_window.get() == window) return self();
+		for (const auto& weak : _children)
+			if (const auto child = weak.lock())
+				if (auto found = child->find_window(window)) return found;
+		return nullptr;
+	}
+
+	ui::frame_ptr frame_impl::dialog_parent(platform::window* owner)
+	{
+		std::erase_if(app_frames, [](const std::weak_ptr<frame_impl>& weak) { return weak.expired(); });
+
+		if (owner)
+		{
+			for (const auto& weak : app_frames)
+				if (const auto frame = weak.lock())
+					if (auto found = frame->find_window(owner)) return found;
+		}
+
+		// A menu or a completion list holds the keyboard for a moment; the window it is over is what a dialog is over.
+		auto holder = keyboard_frame.lock();
+		while (holder && holder->_window && holder->_window->kind() == platform::window_kind::popup)
+			holder = holder->_parent.lock();
+		if (holder && !holder->_destroyed) return holder;
+
+		for (auto i = app_frames.rbegin(); i != app_frames.rend(); ++i)
+			if (const auto frame = i->lock(); frame && !frame->_destroyed) return frame;
+		return nullptr;
 	}
 
 	std::any frame_impl::handle() const
@@ -983,12 +1051,12 @@ namespace
 		else if (!enable_value) release_input(true);
 	}
 
-	std::string frame_impl::window_text() const
+	std::string frame_impl::title() const
 	{
 		return _window ? _window->title() : _text;
 	}
 
-	void frame_impl::window_text(const std::string_view value)
+	void frame_impl::title(const std::string_view value)
 	{
 		_text = value;
 		if (_window) _window->set_title(value);
@@ -1163,6 +1231,11 @@ namespace
 		return _window && _window->is_maximized();
 	}
 
+	bool frame_impl::is_minimized() const
+	{
+		return _window && _window->is_minimized();
+	}
+
 	bool frame_impl::is_occluded() const
 	{
 		const auto owner = native_owner();
@@ -1243,10 +1316,9 @@ namespace
 		return _controls->has_keyboard_focus() ? _controls->focused() : nullptr;
 	}
 
-	ui::close_result frame_impl::wait_for_close(const uint32_t timeout_ms)
+	ui::close_result frame_impl::wait_for_close(const std::chrono::milliseconds timeout)
 	{
 		_close_signalled = false;
-		const auto timeout = timeout_ms == 0 ? UINT32_MAX : timeout_ms;
 		const auto reached = platform::run_modal_loop([this] { return _close_signalled; }, nullptr, timeout);
 		return reached ? _modal_result : ui::close_result::cancel;
 	}
@@ -1261,7 +1333,7 @@ namespace
 		window_bounds(bounds, true);
 	}
 
-	void frame_impl::save_window_position(platform::setting_file_ptr& store)
+	void frame_impl::save_placement(platform::setting_file_ptr& store)
 	{
 		if (_window && store) _window->save_placement(store, platform::placement_setting_name());
 	}
@@ -1327,7 +1399,7 @@ namespace
 		layout();
 	}
 
-	void frame_impl::pointer_move(const core::pointi loc, const platform::key_state)
+	void frame_impl::pointer_move(const core::pointi loc, const platform::key_state keys)
 	{
 		const auto owner = native_owner_shared();
 		const auto target = event_target(loc);
@@ -1343,7 +1415,7 @@ namespace
 		if (!owner->_tracking)
 		{
 			target->_updating_control_cursor = true;
-			over_control = target->_controls->mouse_move(local);
+			over_control = target->_controls->pointer_move({.loc = local, .keys = keys});
 			target->_updating_control_cursor = false;
 		}
 
@@ -1352,7 +1424,7 @@ namespace
 			if (!target->_over_controls)
 			{
 				target->_over_controls = true;
-				if (const auto host = target->_host.lock()) host->on_mouse_leave(local);
+				if (const auto host = target->_host.lock()) host->on_pointer_leave({.loc = local, .keys = keys});
 			}
 		}
 		else
@@ -1363,7 +1435,8 @@ namespace
 			}
 			target->set_cursor_direct(target->_cursor);
 			if (const auto host = target->_host.lock())
-				host->on_mouse_move(local, owner->_tracking_frame.lock().get() == target.get());
+				host->on_pointer_move(
+					{.loc = local, .keys = keys, .captured = owner->_tracking_frame.lock().get() == target.get()});
 		}
 	}
 
@@ -1384,27 +1457,20 @@ namespace
 		const auto local = target_loc(target, loc);
 		for (auto current = target; current; current = current->_parent.lock())
 			if (current->_controls) current->_controls->cancel_system_mode();
+		const platform::pointer_event e{.loc = local, .button = button, .keys = keys};
+		if (target->_controls->pointer_down(e)) return;
+		const auto host = target->_host.lock();
 		if (button == platform::pointer_button::left)
 		{
-			if (target->_controls->mouse_down(local, keys)) return;
 			target->_tracking = true;
 			owner->_tracking = true;
 			owner->_tracking_frame = target;
 			if (owner->_window) owner->_window->capture(true);
-			const auto host = target->_host.lock();
 			if (target->_kind == kind::pane && target->_style.can_focus && !target->_style.no_focus &&
 			    (!host || host->takes_keyboard_at(local)))
 				target->focus();
-			if (host) host->on_mouse_left_button_down(local, keys);
 		}
-		else if (button == platform::pointer_button::middle)
-		{
-			if (const auto host = target->_host.lock()) host->on_mouse_middle_button_down(local, keys);
-		}
-		else if (button == platform::pointer_button::right)
-		{
-			if (const auto host = target->_host.lock()) host->on_mouse_right_button_down(local, keys);
-		}
+		if (host) host->on_pointer_down(e);
 	}
 
 	void frame_impl::pointer_up(const platform::pointer_button button, const core::pointi loc,
@@ -1414,9 +1480,10 @@ namespace
 		const auto target = event_target(loc);
 		if (!owner || !target) return;
 		const auto local = target_loc(target, loc);
+		const platform::pointer_event e{.loc = local, .button = button, .keys = keys};
 		if (button == platform::pointer_button::left)
 		{
-			if (!owner->_tracking && target->_controls->mouse_up(local, keys)) return;
+			if (!owner->_tracking && target->_controls->pointer_up(e)) return;
 			if (owner->_tracking)
 			{
 				owner->_tracking = false;
@@ -1424,37 +1491,24 @@ namespace
 				target->_tracking = false;
 				if (owner->_window) owner->_window->capture(false);
 			}
-			// A frame receives the release even when no drag was started; this is the release
-			// paired with a double-click press on platforms that report it separately.
-			if (const auto host = target->_host.lock()) host->on_mouse_left_button_up(local, keys);
 		}
-		else if (button == platform::pointer_button::middle)
+		else if (target->_controls->pointer_up(e))
 		{
-			if (const auto host = target->_host.lock()) host->on_mouse_middle_button_up(local, keys);
+			return;
 		}
-		else if (button == platform::pointer_button::right)
-		{
-			if (const auto host = target->_host.lock()) host->on_mouse_right_button_up(local, keys);
-		}
-		else if (button == platform::pointer_button::x1 || button == platform::pointer_button::x2)
-		{
-			if (const auto host = target->_host.lock())
-				host->on_mouse_other_button_up(button == platform::pointer_button::x1
-				                                   ? platform::other_mouse_button::xb1
-				                                   : platform::other_mouse_button::xb2,
-				                               local, keys);
-		}
+		// A frame receives the release even when no drag was started; this is the release paired with a
+		// double-click press on platforms that report it separately.
+		if (const auto host = target->_host.lock()) host->on_pointer_up(e);
 	}
 
 	void frame_impl::double_click(const platform::pointer_button button, const core::pointi loc,
 	                              const platform::key_state keys)
 	{
-		if (button != platform::pointer_button::left) return;
 		const auto target = event_target(loc);
 		if (!target) return;
-		const auto local = target_loc(target, loc);
-		if (target->_controls->mouse_double_click(local, keys)) return;
-		if (const auto host = target->_host.lock()) host->on_mouse_left_button_double_click(local, keys);
+		const platform::pointer_event e{.loc = target_loc(target, loc), .button = button, .keys = keys};
+		if (target->_controls->double_click(e)) return;
+		if (const auto host = target->_host.lock()) host->on_double_click(e);
 	}
 
 	bool frame_impl::wheel(const core::pointi loc, const int delta, const platform::wheel_axis axis,
@@ -1480,9 +1534,8 @@ namespace
 	{
 		const auto target = event_target(loc);
 		if (!target) return false;
-		bool handled = false;
-		if (const auto host = target->_host.lock()) host->on_pinch(target_loc(target, loc), delta, begins, handled);
-		return handled;
+		const auto host = target->_host.lock();
+		return host && host->on_pinch(target_loc(target, loc), delta, begins);
 	}
 
 	void frame_impl::pan_start(const core::pointi loc)
@@ -1580,7 +1633,11 @@ namespace
 		// Escape, Return or navigation before the dialog's input manager sees them.
 		if (!app_offered && !in_dialog && app && app->key_down(key, keys)) return true;
 		if (controls && controls->key_down(key, keys)) return true;
-		if (const auto host = target->_host.lock(); host && host->key_down(key, keys)) return true;
+		// An application that hosts its window itself - a shell - has been offered the key as the application.
+		if (const auto host = target->_host.lock();
+		    host && (in_dialog || dynamic_cast<const void*>(host.get()) != dynamic_cast<const void*>(app.get())) &&
+		    host->key_down(key, keys))
+			return true;
 		if (in_dialog && key == platform::keys::ESCAPE && !keys.alt)
 		{
 			for (auto current = target->shared_from_this(); current;)
@@ -1889,6 +1946,61 @@ namespace
 		return owner && owner->_window ? owner->_window->client_to_screen(loc + origin_in_native()) : loc;
 	}
 
+	core::pointi frame_impl::screen_to_client(const core::pointi loc) const
+	{
+		const auto owner = native_owner();
+		return owner && owner->_window ? owner->_window->screen_to_client(loc) - origin_in_native() : loc;
+	}
+
+	core::sizei frame_impl::client_extent() const
+	{
+		return extent();
+	}
+
+	std::optional<platform::window_placement> frame_impl::placement() const
+	{
+		if (!_window || _destroyed) return std::nullopt;
+		return _window->placement();
+	}
+
+	void frame_impl::dark_caption(const bool dark)
+	{
+		if (_window && !_destroyed) _window->set_dark_caption(dark);
+	}
+
+	bool frame_impl::post_key(const char32_t key, const bool down, const bool repeat) const
+	{
+		const auto owner = native_owner();
+		return owner && owner->_window && !owner->_destroyed && owner->_window->post_key(key, down, repeat);
+	}
+
+	bool frame_impl::post_pointer(const platform::pointer_action action, const platform::pointer_button button,
+	                              const core::pointi loc) const
+	{
+		const auto owner = native_owner();
+		return owner && owner->_window && !owner->_destroyed &&
+		       owner->_window->post_pointer(action, button, loc + origin_in_native());
+	}
+
+	bool frame_impl::post_focus(const bool focused) const
+	{
+		const auto owner = native_owner();
+		return owner && owner->_window && !owner->_destroyed && owner->_window->post_focus(focused);
+	}
+
+	bool frame_impl::hidden_from_desktop() const
+	{
+		const auto owner = native_owner();
+		return owner && owner->_window && !owner->_destroyed && owner->_window->is_hidden_from_desktop();
+	}
+
+	// The window the frame draws in: its own, or for a composed pane its native owner's.
+	platform::window* frame_impl::owner_window() const
+	{
+		const auto owner = native_owner();
+		return owner && !owner->_destroyed ? owner->_window.get() : nullptr;
+	}
+
 	ui::frame_ptr frame_impl::create_popup(const ui::frame_host_weak_ptr& content, const render::color_style& colors)
 	{
 		ui::frame_style style;
@@ -1916,7 +2028,7 @@ namespace
 		update_text_input();
 	}
 
-	void frame_impl::caret_timer(const bool on, const uint32_t interval_ms)
+	void frame_impl::caret_timer(const bool on, const std::chrono::milliseconds interval)
 	{
 		const auto owner = native_owner();
 		if (!owner || !owner->_window) return;
@@ -1929,7 +2041,7 @@ namespace
 		if (!on) return;
 		owner->_caret_owner = weak_from_this();
 		owner->_timers[caret_timer_id] = weak_from_this();
-		owner->_window->start_timer(caret_timer_id, std::max(1u, interval_ms));
+		owner->_window->start_timer(caret_timer_id, std::max(interval, std::chrono::milliseconds{1}));
 	}
 
 	bool frame_impl::is_dialog() const
@@ -1950,6 +2062,12 @@ namespace
 		}
 		return owner && owner->_kind == kind::app && owner->_style.drawn_caption && owner->_window &&
 		       owner->_window->presents_caption_button();
+	}
+
+	void frame_impl::invalidate_layout()
+	{
+		layout();
+		invalidate();
 	}
 
 	render::measure_context* frame_impl::menu_measure()
@@ -2033,7 +2151,7 @@ namespace
 	// shown, do not count.
 	void count_user_action(const char32_t key = 0)
 	{
-		if (key != platform::keys::LEFT && key != platform::keys::RIGHT) platform::ticks_since_last_user_action = 0;
+		if (key != platform::keys::LEFT && key != platform::keys::RIGHT) platform::note_user_action();
 	}
 
 	bool frame_impl::takes_input() const
@@ -2050,15 +2168,15 @@ namespace
 		return false;
 	}
 
-	bool frame_impl::deliver_pointer(const ui::pointer_input input, const platform::pointer_button button,
+	bool frame_impl::deliver_pointer(const platform::pointer_action action, const platform::pointer_button button,
 	                                 const core::pointi loc, const platform::key_state keys)
 	{
 		if (!takes_input()) return false;
 		auto [window, native] = native_window_at(loc);
 		if (!window) return false;
-		if (input != ui::pointer_input::leave) count_user_action();
+		if (action != platform::pointer_action::leave) count_user_action();
 
-		if (input == ui::pointer_input::move || input == ui::pointer_input::up)
+		if (action == platform::pointer_action::move || action == platform::pointer_action::up)
 		{
 			// The window a press went to has the moves and the release after it, wherever they are.
 			if (const auto pressed = sent_press_window.lock();
@@ -2069,7 +2187,7 @@ namespace
 			}
 		}
 
-		if (input == ui::pointer_input::down || input == ui::pointer_input::double_click)
+		if (action == platform::pointer_action::down || action == platform::pointer_action::double_click)
 		{
 			// An open menu's loop has each press first, and takes one outside the menu to close it.
 			if (const auto filter = live_menu_filter();
@@ -2079,16 +2197,28 @@ namespace
 			sent_press_window = window;
 		}
 
-		switch (input)
+		if (action == platform::pointer_action::move)
 		{
-		case ui::pointer_input::move: window->pointer_move(native, keys); break;
-		case ui::pointer_input::down: window->pointer_down(button, native, keys); break;
-		case ui::pointer_input::up: window->pointer_up(button, native, keys); break;
-		case ui::pointer_input::double_click: window->double_click(button, native, keys); break;
-		case ui::pointer_input::leave: window->pointer_leave(); break;
+			if (const auto previous = sent_hover_window.lock();
+			    previous && previous != window && previous->_window && !previous->_destroyed)
+				previous->pointer_leave();
+			sent_hover_window = window;
+		}
+		else if (action == platform::pointer_action::leave)
+		{
+			sent_hover_window.reset();
 		}
 
-		if (input == ui::pointer_input::up) sent_press_window.reset();
+		switch (action)
+		{
+		case platform::pointer_action::move: window->pointer_move(native, keys); break;
+		case platform::pointer_action::down: window->pointer_down(button, native, keys); break;
+		case platform::pointer_action::up: window->pointer_up(button, native, keys); break;
+		case platform::pointer_action::double_click: window->double_click(button, native, keys); break;
+		case platform::pointer_action::leave: window->pointer_leave(); break;
+		}
+
+		if (action == platform::pointer_action::up) sent_press_window.reset();
 		return true;
 	}
 
@@ -2166,7 +2296,7 @@ namespace
 	void frame_impl::activate_as_if_pressed()
 	{
 		const auto top = top_level_window();
-		if (!top || !top->_window || top->_window->kind() == platform::window_kind::popup || top->_native_focus) return;
+		if (!top || !top->_window || top->_native_focus || !takes_keyboard(top->_window->kind())) return;
 
 		if (const auto holder = keyboard_frame.lock(); holder && !holder->_destroyed)
 		{
@@ -2201,6 +2331,38 @@ namespace
 		return true;
 	}
 
+	// A key held: deliver_key's press alone.
+	bool frame_impl::deliver_key_down(const char32_t key, const platform::key_state keys)
+	{
+		const auto target = keyboard_target();
+		const auto owner = target->native_owner_shared();
+		if (!owner || !owner->_window || !target->takes_input()) return false;
+		count_user_action(key);
+		const auto system = keys.alt || key == platform::keys::F10;
+
+		if (const auto filter = live_menu_filter())
+		{
+			if (!filter->key_down(key, keys)) owner->key_down(key, keys, system);
+			return true;
+		}
+
+		owner->take_keyboard_as_if_pressed();
+		owner->key_down(key, keys, system);
+		return true;
+	}
+
+	// A held key let go, which reaches the window holding the keyboard though a dialog holds it now, or an open menu's
+	// loop, which offers it to the application: what the press began always ends.
+	bool frame_impl::deliver_key_up(const char32_t key, const platform::key_state keys)
+	{
+		const auto owner = keyboard_target()->native_owner_shared();
+		if (!owner || !owner->_window) return false;
+
+		if (const auto filter = live_menu_filter()) filter->key_up(key, keys);
+		else owner->key_up(key, keys, keys.alt || key == platform::keys::F10);
+		return true;
+	}
+
 	// An open menu's loop lets no typed text through.
 	bool frame_impl::deliver_text(const std::string_view utf8)
 	{
@@ -2223,15 +2385,15 @@ namespace
 
 	// The window takes the keyboard as a press activating it gives it. The platform gives an offscreen window none -
 	// nobody sees it, and it must not take the keyboard from the window the user types in - so the frame takes it as
-	// its own then. A popup never takes the keyboard.
+	// its own then. A popup or a presentation never takes the keyboard.
 	void frame_impl::take_keyboard_as_if_pressed()
 	{
-		if (!_window || _native_focus || _window->kind() == platform::window_kind::popup) return;
+		if (!_window || _native_focus || !takes_keyboard(_window->kind())) return;
 		_window->focus();
 		if (!_native_focus) focus_changed(true);
 	}
 
-	ui::frame_ptr frame_impl::create_dlg(const ui::frame_host_weak_ptr host)
+	ui::dialog_frame_ptr frame_impl::create_dlg(const ui::frame_host_weak_ptr host)
 	{
 		const auto owner = native_owner_shared();
 		if (!owner || !owner->_window) return nullptr;
@@ -2265,25 +2427,33 @@ namespace
 	{
 		const auto owner = native_owner_shared();
 		if (!owner || !owner->_window) return nullptr;
-		if (style.child && !style.layered && (style.embedded || !platform::child_windows()))
+		if (style.child && !style.layered && !style.presentation && (style.embedded || !platform::child_windows()))
 		{
 			auto result = std::make_shared<frame_impl>(host, _app, kind::pane, style, _host);
 			result->initialise_region(self());
 			add_child(result);
-			layout();
+			// Placed as a native pane is, by its parent's next layout - asked for once the call that makes it has
+			// returned, so the parent's host never lays out while it is still making its panes.
+			platform::run_ui([weak = std::weak_ptr<frame_impl>(self())]
+			{
+				if (const auto parent = weak.lock(); parent && !parent->_destroyed) parent->layout();
+			});
 			return result;
 		}
 
-		// A popup - a menu, a bubble - of a window nobody sees is drawn where nobody sees it either.
-		const auto is_child = style.child && !style.layered;
+		// A popup - a menu, a bubble - of a window nobody sees is drawn where nobody sees it either, and so is a
+		// presentation.
+		const auto is_child = style.child && !style.layered && !style.presentation;
 		auto native_style = style;
 		if (!is_child) native_style.offscreen = style.offscreen || owner->_style.offscreen;
 
 		auto result = std::make_shared<frame_impl>(host, _app, kind::pane, native_style, _host);
 		platform::window_options options;
-		options.kind = is_child ? platform::window_kind::child : platform::window_kind::popup;
+		options.kind = style.presentation ? platform::window_kind::presentation
+		               : is_child         ? platform::window_kind::child
+		                                  : platform::window_kind::popup;
 		options.parent = owner->_window.get();
-		options.can_focus = !style.no_focus;
+		options.can_focus = !style.no_focus && !style.presentation;
 		options.menu = menu;
 		options.resizable = false;
 		options.layered = style.layered;
@@ -2293,8 +2463,8 @@ namespace
 		options.background = style.colors.background;
 		if (!result->initialise_native(options)) return nullptr;
 		result->_parent = self();
-		if (result->_device && (result->_window->kind() == platform::window_kind::child ||
-		                        result->_window->kind() == platform::window_kind::popup))
+		if (result->_device && result->_window->kind() != platform::window_kind::app &&
+		    result->_window->kind() != platform::window_kind::dialog)
 			result->_device->scale_changed(result->scale_factor());
 		result->sync_popup_scale();
 		add_child(result);
@@ -2311,7 +2481,7 @@ namespace
 		ui::frame_style style;
 		style.child = false;
 		// The platform chooses the native menu focus behaviour; the menu flag is portable.
-		style.timer_milliseconds = 50;
+		style.timer = std::chrono::milliseconds(50);
 		style.colors = {ui::style::colors.menu_background, ui::style::colors.menu_text,
 		                ui::style::colors.dialog_selected_background};
 		if (const auto popup = std::dynamic_pointer_cast<frame_impl>(parent))
@@ -2336,12 +2506,78 @@ namespace
 		return nullptr;
 	}
 
+	std::vector<ui::shown_window> frame_impl::shown_windows() const
+	{
+		std::vector<ui::shown_window> result;
+		collect_shown_windows(result);
+		return result;
+	}
+
+	void frame_impl::collect_shown_windows(std::vector<ui::shown_window>& result) const
+	{
+		for (const auto& weak : _children)
+		{
+			const auto child = weak.lock();
+			if (!child || child->_destroyed || child->_kind == kind::dialog) continue;
+
+			if (child->_window && child->_window->kind() != platform::window_kind::child && child->is_shown())
+			{
+				const auto type = child->_window->kind() == platform::window_kind::presentation
+				                      ? ui::shown_window::kind::presentation
+				                  : child->_style.layered ? ui::shown_window::kind::bubble
+				                                          : ui::shown_window::kind::popup;
+				result.push_back({child, type});
+			}
+
+			child->collect_shown_windows(result);
+		}
+	}
+
+	core::surface_ptr frame_impl::capture() const
+	{
+		if (!_window || _destroyed || _extent.cx < 1 || _extent.cy < 1) return {};
+
+		if (_style.layered)
+		{
+			// The platform's capture makes every pixel opaque, which turns a bubble's shadow and corners into a
+			// rectangle, so it is drawn again as the software renderer that presents it draws it, alpha and all.
+			const auto host = _host.lock();
+			if (!host) return {};
+			auto surface = std::make_shared<core::surface>();
+			const auto context = render::create_surface_context(surface);
+			if (!context) return {};
+			const auto scale = scale_factor();
+			context->begin_draw(_extent, core::round(scale * static_cast<double>(render::base_font_size())), {});
+			context->scale_metrics(scale * render::base_font_size() / static_cast<double>(render::default_font_size));
+			context->time_now = core::now();
+			context->colors = _style.colors;
+			context->clear(core::color(0.0f, 0.0f, 0.0f, 0.0f));
+			host->on_window_paint(*context);
+			if (context->render().failed) return {};
+			return surface;
+		}
+
+		auto captured = platform::capture_window_surface(_window->native_handle());
+		if (!captured) return {};
+
+		// Where the platform frames the window, its capture holds the frame as well: the client area is cut from it.
+		const auto size = captured->dimensions();
+		const auto bounds = window_bounds();
+		if (size == _extent || size != bounds.extent()) return captured;
+		const auto origin = client_to_screen({});
+		const core::recti client(core::pointi{origin.x - bounds.left, origin.y - bounds.top}, _extent);
+		if (client.left < 0 || client.top < 0 || client.right > size.cx || client.bottom > size.cy) return captured;
+		auto result = std::make_shared<core::surface>();
+		result->copy(*captured, client);
+		return result;
+	}
+
 }
 
 namespace
 {
-	ui::frame_ptr make_app_frame(const std::shared_ptr<ui::app>& app, const platform::setting_file_ptr& store,
-	                             const ui::frame_host_weak_ptr& host, const ui::frame_style& style)
+	ui::window_frame_ptr make_app_frame(const std::shared_ptr<ui::app>& app, const platform::setting_file_ptr& store,
+	                                    const ui::frame_host_weak_ptr& host, const ui::frame_style& style)
 	{
 		if (!app) return nullptr;
 		const auto use_gpu = app->wants_gpu() && !platform::crash_guard_suppressed(platform::crash_guard::gpu_render);
@@ -2374,13 +2610,28 @@ namespace
 			options.maximized = placement->maximized;
 		}
 		if (!result->initialise_native(options)) return nullptr;
-		result->window_text(core::app_name());
+		result->title(core::app_name());
+		app_frames.push_back(result);
+
+		// The platform asks for these where the system's own file pickers, form dialog or message boxes are missing or
+		// foreign; where it has its own, it never does.
+		static std::once_flag dialogs_installed;
+		std::call_once(dialogs_installed, []
+		{
+			const auto parent_of = [](platform::window* owner)
+			{
+				return frame_impl::dialog_parent(owner);
+			};
+			ui::install_file_pickers(parent_of);
+			ui::install_modal_dialog(parent_of);
+			ui::install_message_boxes(parent_of);
+		});
 		return result;
 	}
 }
 
-ui::frame_ptr ui::create_app_frame(const std::shared_ptr<ui::app>& app, const platform::setting_file_ptr& store,
-                                   const ui::frame_host_weak_ptr& host, const ui::frame_style& style)
+ui::window_frame_ptr ui::create_app_frame(const std::shared_ptr<ui::app>& app, const platform::setting_file_ptr& store,
+                                          const ui::frame_host_weak_ptr& host, const ui::frame_style& style)
 {
 	return make_app_frame(app, store, host, style);
 }
@@ -2402,11 +2653,11 @@ void ui::restore_focus(const ui::focus_snapshot& snapshot)
 	else if (const auto frame = snapshot.window.lock()) frame->focus();
 }
 
-bool ui::send_pointer(const frame_ptr& frame, const pointer_input input, const platform::pointer_button button,
-                      const core::pointi loc, const platform::key_state keys)
+bool ui::send_pointer(const frame_ptr& frame, const platform::pointer_action action,
+                      const platform::pointer_button button, const core::pointi loc, const platform::key_state keys)
 {
 	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
-	return f && f->deliver_pointer(input, button, loc, keys);
+	return f && f->deliver_pointer(action, button, loc, keys);
 }
 
 bool ui::send_wheel(const frame_ptr& frame, const core::pointi loc, const int delta, const platform::key_state keys)
@@ -2427,8 +2678,51 @@ bool ui::send_key(const frame_ptr& frame, const char32_t key, const platform::ke
 	return f && f->deliver_key(key, keys);
 }
 
+bool ui::send_key_down(const frame_ptr& frame, const char32_t key, const platform::key_state keys)
+{
+	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
+	return f && f->deliver_key_down(key, keys);
+}
+
+bool ui::send_key_up(const frame_ptr& frame, const char32_t key, const platform::key_state keys)
+{
+	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
+	return f && f->deliver_key_up(key, keys);
+}
+
 bool ui::send_text(const frame_ptr& frame, const std::string_view utf8)
 {
 	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
 	return f && f->deliver_text(utf8);
+}
+
+bool ui::post_key(const frame_ptr& frame, const char32_t key, const bool down, const bool repeat)
+{
+	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
+	return f && f->post_key(key, down, repeat);
+}
+
+bool ui::post_pointer(const frame_ptr& frame, const platform::pointer_action action,
+                      const platform::pointer_button button, const core::pointi loc)
+{
+	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
+	return f && f->post_pointer(action, button, loc);
+}
+
+bool ui::post_focus(const frame_ptr& frame, const bool focused)
+{
+	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
+	return f && f->post_focus(focused);
+}
+
+bool ui::is_hidden_from_desktop(const frame_ptr& frame)
+{
+	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
+	return f && f->hidden_from_desktop();
+}
+
+platform::window* ui::native_window(const frame_ptr& frame)
+{
+	const auto f = std::dynamic_pointer_cast<frame_impl>(frame);
+	return f ? f->owner_window() : nullptr;
 }

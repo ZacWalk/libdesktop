@@ -24,7 +24,7 @@ namespace
 	core::surface_ptr picture(const core::sizei extent, const uint32_t pixel)
 	{
 		auto result = std::make_shared<core::surface>();
-		if (!result->alloc(extent, core::texture_format::ARGB)) return {};
+		if (!result->alloc(extent, core::pixel_format::bgra8)) return {};
 		for (auto y = 0; y < extent.cy; ++y)
 			for (auto x = 0; x < extent.cx; ++x) result->set_pixel(x, y, pixel);
 		return result;
@@ -75,23 +75,78 @@ namespace
 
 	void should_step_at_a_fixed_rate()
 	{
-		ui::step_clock clock(50);
-		assert_near(0.02, clock.step_seconds(), 1e-12, "a step is a fiftieth of a second");
-		assert_equal(0, clock.advance(0.015), "short of a step, nothing is due");
-		assert_equal(1, clock.advance(0.010), "the rest of it makes one");
-		assert_equal(2, clock.advance(0.040), "two steps' time makes two");
-		assert_equal(1, clock.advance(0.020), "a step exactly is one, rounding aside");
-		assert_equal(5, clock.advance(10.0), "a stall makes no more than five");
-		assert_equal(0, clock.advance(0.0), "and what it held back is dropped");
+		ui::step_pacer pacer(50);
+		assert_near(0.02, pacer.step_seconds(), 1e-12, "a step is a fiftieth of a second");
+		assert_equal(0, pacer.due(0.015), "short of a step, nothing is due");
+		assert_equal(5, static_cast<int>(pacer.wait().count()), "until the rest of it passes");
+		assert_equal(1, pacer.due(0.010), "the rest of it makes one");
+		assert_equal(2, pacer.due(0.040), "two steps' time makes two");
+		assert_equal(1, pacer.due(0.020), "a step exactly is one, rounding aside");
+		assert_equal(5, pacer.due(10.0), "a stall makes no more than five");
+		assert_equal(0, pacer.due(0.0), "and what it held back is dropped");
 
-		assert_equal(0, clock.advance(0.015), "three quarters of a step waits");
-		clock.rate(100.0);
-		assert_near(0.01, clock.step_seconds(), 1e-12, "a new rate makes a hundredth of a second a step");
-		assert_equal(1, clock.advance(0.0), "and the time that waited counts towards it");
-		assert_equal(1, clock.advance(0.005), "with what is left over");
+		assert_equal(0, pacer.due(0.015), "three quarters of a step waits");
+		pacer.rate(100.0);
+		assert_near(0.01, pacer.step_seconds(), 1e-12, "a new rate makes a hundredth of a second a step");
+		assert_equal(1, pacer.due(0.0), "and the time that waited counts towards it");
+		assert_equal(1, pacer.due(0.005), "with what is left over");
 
-		const ui::step_clock fractional(12.5);
+		assert_equal(0, pacer.due(0.009), "nine tenths of a step waits");
+		pacer.restart();
+		assert_equal(0, pacer.due(0.002), "and is forgotten after a pause");
+
+		const ui::step_pacer fractional(12.5);
 		assert_near(0.08, fractional.step_seconds(), 1e-12, "a rate need not be whole");
+	}
+
+	// An audio stream with room for a number of blocks, which the test plays out by hand.
+	class block_stream final : public platform::audio_stream
+	{
+	public:
+		explicit block_stream(const int room) : _room(room) {}
+
+		int queued_blocks() const override { return _queued; }
+		bool can_write() const override { return _queued < _room; }
+		void wait_for_buffer(const core::thread_event&, std::chrono::milliseconds) override {}
+		bool write(const std::span<const int16_t> samples) override
+		{
+			if (!can_write() || samples.empty()) return false;
+			++_queued;
+			return true;
+		}
+		void set_volume(float) override {}
+		void stop() override { _queued = 0; }
+
+		void play_one() { _queued = std::max(0, _queued - 1); }
+
+	private:
+		int _room;
+		int _queued = 0;
+	};
+
+	// Steps paced by a stream keep the sound card's time: one whenever it has room for a block, whatever the clock
+	// says, and none while it is full.
+	void should_step_as_an_audio_stream_makes_room()
+	{
+		const auto stream = std::make_shared<block_stream>(2);
+		const std::vector<int16_t> block(441);
+		ui::step_pacer pacer(100);
+		pacer.pace_by(stream);
+
+		assert_equal(1, pacer.due(0.0), "a stream with room makes a step due at once");
+		stream->write(block);
+		assert_equal(1, pacer.due(1.0), "one at a time, however long it has been");
+		stream->write(block);
+		assert_equal(0, pacer.due(1.0), "none while it is full");
+		assert_equal(1, static_cast<int>(pacer.wait().count()), "so the loop asks again shortly");
+		stream->play_one();
+		assert_equal(1, pacer.due(0.0), "and one as soon as a block has played");
+
+		stream->write(block);
+		assert_equal(0, pacer.due(0.009), "the time a full stream waits");
+		pacer.pace_by(nullptr);
+		assert_equal(0, pacer.due(0.009), "is not caught up by the clock that paces again");
+		assert_equal(1, pacer.due(0.001), "which steps from when it took over");
 	}
 
 	void should_fit_a_picture_by_whole_multiples()
@@ -172,6 +227,59 @@ namespace
 		assert_equal(2, static_cast<int>(frame->invalidated.size()), "a new size is painted again");
 	}
 
+	// A picture placed - zoomed past the bounds - is drawn where it is put, clipped to the element, and a point maps onto
+	// it there; placed nowhere, it is fitted again.
+	void should_draw_a_picture_where_it_is_placed()
+	{
+		const auto element = std::make_shared<ui::surface_element>();
+		const auto frame = std::make_shared<recording_frame>();
+		ui::test::recording_draw_context dc;
+		element->layout(dc, {0, 0, 200, 100});
+		element->present(picture({100, 50}, 0xff112233u), frame);
+
+		element->place(core::recti{-100, -50, 300, 150});
+		element->render(dc, {});
+		assert_equal(true, dc.textures.back().bounds == core::recti(-100, -50, 300, 150), "drawn where it is placed");
+		assert_equal(true, element->picture_bounds() == core::recti(-100, -50, 300, 150), "which is where it is");
+		const auto mapped = element->picture_point({100, 50});
+		assert_equal(true, mapped && mapped->x == 50 && mapped->y == 25, "the middle of the bounds its middle");
+
+		element->place(std::nullopt);
+		element->render(dc, {});
+		assert_equal(true, dc.textures.back().bounds == core::recti(0, 0, 200, 100), "and fitted once placed nowhere");
+	}
+
+	// Pixels another holds - an emulator's frame - are copied into a surface the element keeps, written over in place
+	// for the next frame while nothing else holds it, and a view it cannot copy presents nothing new.
+	void should_present_pixels_another_holds()
+	{
+		const auto element = std::make_shared<ui::surface_element>();
+		const auto frame = std::make_shared<recording_frame>();
+		ui::test::recording_draw_context dc;
+		element->layout(dc, {0, 0, 200, 100});
+
+		std::vector<uint32_t> screen(4 * 2, 0x00112233);
+		assert_equal(true, element->present(core::packed_view(screen.data(), 4, 2), frame), "a frame is presented");
+		const auto* const first = element->picture().get();
+		assert_equal(true, first && first->dimensions() == core::sizei{4, 2}, "copied at its size");
+		assert_equal(0x00112233u, first ? first->get_pixel(3, 1) : 0u, "with its pixels");
+
+		screen[0] = 0x00445566;
+		assert_equal(true, element->present(core::packed_view(screen.data(), 4, 2), frame), "and the next");
+		assert_equal(true, element->picture().get() == first, "into the same surface, which nothing else held");
+		assert_equal(0x00445566u, element->picture()->get_pixel(0, 0), "written over in place");
+
+		const auto kept = element->picture();
+		screen[0] = 0x00778899;
+		assert_equal(true, element->present(core::packed_view(screen.data(), 4, 2), frame), "a frame after one kept");
+		assert_equal(true, element->picture() != kept && kept->get_pixel(0, 0) == 0x00445566u,
+		             "goes into another surface, leaving the one held as it was");
+
+		const auto shown = element->picture();
+		assert_equal(false, element->present(core::surface_view{}, frame), "a view of nothing is refused");
+		assert_equal(true, element->picture() == shown, "leaving the picture shown");
+	}
+
 	void should_capture_an_element_with_no_window()
 	{
 		const auto canvas = std::make_shared<ui::canvas_element>([](render::draw_context& dc, const core::recti bounds)
@@ -198,9 +306,56 @@ namespace
 
 		ui::element_ptr make_content() override { return {}; }
 		const ui::frame_ptr frame() const override { return recorder; }
+		bool hovered() const { return _hover; }
+
+		bool key(const char32_t key, platform::key_state) override
+		{
+			heard.push_back(key);
+			return true;
+		}
 
 		std::shared_ptr<recording_frame> recorder = std::make_shared<recording_frame>();
+		std::vector<char32_t> heard;
 	};
+
+	// A key pressed while the steps stood paused is held, not newly pressed, once they go on.
+	void should_hold_a_key_pressed_while_paused()
+	{
+		const auto shell = std::make_shared<pointer_shell>();
+		shell->pause(true);
+		assert_equal(true, shell->paused(), "the steps stand paused");
+		shell->keys().down('A');
+		shell->pause(false);
+		assert_equal(false, shell->paused(), "and go on");
+		assert_equal(true, shell->keys().held('A') && !shell->keys().pressed('A'), "with the key held, not pressed");
+	}
+
+	// Keys reach the application's key through the shell's own key_down, which no application can replace, after its
+	// menus' chords and accelerators; and losing the keyboard ends a chord begun.
+	void should_give_the_application_the_keys_its_menus_leave()
+	{
+		const auto shell = std::make_shared<pointer_shell>();
+		assert_equal(true, shell->key_down(U'A', {}), "a key the menus leave is the application's");
+		assert_equal(true, static_cast<ui::frame_host&>(*shell).key_down(U'B', {}), "however the frame asks");
+		assert_equal(true, shell->heard == std::vector<char32_t>{U'A', U'B'}, "each heard by its key");
+
+		std::vector<std::string> waits;
+		shell->commands().chords().waiting = [&waits](const std::string_view first)
+		{
+			waits.emplace_back(first);
+		};
+		const auto folder = std::make_shared<ui::command>();
+		folder->chord = {U'K', platform::keyboard_accelerator_t::control};
+		folder->accelerators.push_back({U'O', platform::keyboard_accelerator_t::control});
+		shell->commands().add(folder);
+		platform::key_state control;
+		control.control = true;
+		assert_equal(true, shell->key_down(U'K', control), "a chord begun");
+		assert_equal(true, shell->heard.size() == 2u, "which the application does not hear");
+		shell->activate(false);
+		assert_equal(true, !shell->commands().chords().pending() && waits.size() == 2 && waits.back().empty(),
+		             "ends when the window loses the keyboard");
+	}
 
 	void should_not_paint_again_for_a_pointer_over_nothing()
 	{
@@ -208,19 +363,19 @@ namespace
 		ui::test::fake_measure_context mc;
 		shell->on_window_layout(mc, {320, 200}, false);
 
-		shell->on_mouse_move({40, 50}, false);
-		shell->on_mouse_move({41, 52}, false);
+		shell->on_pointer_move({.loc = {40, 50}, .captured = false});
+		shell->on_pointer_move({.loc = {41, 52}, .captured = false});
 		assert_equal(0, static_cast<int>(shell->recorder->invalidated.size()),
 		             "moving over content with nothing to answer the pointer paints nothing again");
-		assert_equal(true, shell->_hover, "though the pointer is over the window");
+		assert_equal(true, shell->hovered(), "though the pointer is over the window");
 
-		shell->on_mouse_move({400, 50}, false);
-		assert_equal(false, shell->_hover, "and is not once it leaves the laid out window");
+		shell->on_pointer_move({.loc = {400, 50}, .captured = false});
+		assert_equal(false, shell->hovered(), "and is not once it leaves the laid out window");
 
-		shell->on_mouse_move({40, 50}, false);
-		shell->on_mouse_leave({40, 50});
+		shell->on_pointer_move({.loc = {40, 50}, .captured = false});
+		shell->on_pointer_leave({.loc = {40, 50}});
 		assert_equal(0, static_cast<int>(shell->recorder->invalidated.size()), "nor does it leaving the window");
-		assert_equal(false, shell->_hover, "which it is then not over");
+		assert_equal(false, shell->hovered(), "which it is then not over");
 	}
 }
 
@@ -230,10 +385,16 @@ void register_ui_shell_tests(test_registry& tests)
 	tests.add("Should keep a tap shorter than a step"s, should_keep_a_tap_shorter_than_a_step);
 	tests.add("Should let go of every key when the keyboard goes"s, should_let_go_of_every_key_when_the_keyboard_goes);
 	tests.add("Should step at a fixed rate"s, should_step_at_a_fixed_rate);
+	tests.add("Should step as an audio stream makes room"s, should_step_as_an_audio_stream_makes_room);
+	tests.add("Should hold a key pressed while paused"s, should_hold_a_key_pressed_while_paused);
 	tests.add("Should fit a picture by whole multiples"s, should_fit_a_picture_by_whole_multiples);
 	tests.add("Should draw a canvas clipped to its bounds"s, should_draw_a_canvas_clipped_to_its_bounds);
 	tests.add("Should present a new picture without painting again"s,
 	          should_present_a_new_picture_without_painting_again);
+	tests.add("Should present pixels another holds"s, should_present_pixels_another_holds);
+	tests.add("Should draw a picture where it is placed"s, should_draw_a_picture_where_it_is_placed);
 	tests.add("Should capture an element with no window"s, should_capture_an_element_with_no_window);
 	tests.add("Should not paint again for a pointer over nothing"s, should_not_paint_again_for_a_pointer_over_nothing);
+	tests.add("Should give the application the keys its menus leave"s,
+	          should_give_the_application_the_keys_its_menus_leave);
 }

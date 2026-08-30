@@ -46,7 +46,7 @@ namespace
 	void should_draw_into_an_existing_cpu_surface()
 	{
 		const auto surface = std::make_shared<core::surface>();
-		assert_equal(true, surface->alloc(16, 16, core::texture_format::ARGB) != nullptr, "surface allocated");
+		assert_equal(true, surface->alloc(16, 16, core::pixel_format::bgra8) != nullptr, "surface allocated");
 		const auto context = render::create_surface_context(surface);
 		assert_equal(true, context != nullptr, "existing surface context created");
 		if (!context) return;
@@ -61,7 +61,7 @@ namespace
 	void should_keep_existing_pixels_outside_what_a_surface_context_draws()
 	{
 		const auto surface = std::make_shared<core::surface>();
-		assert_equal(true, surface->alloc(32, 32, core::texture_format::ARGB) != nullptr, "surface allocated");
+		assert_equal(true, surface->alloc(32, 32, core::pixel_format::bgra8) != nullptr, "surface allocated");
 		for (auto y = 0; y < 32; ++y)
 			for (auto x = 0; x < 32; ++x) surface->set_pixel(x, y, 0xff3366ccu);
 
@@ -79,7 +79,7 @@ namespace
 	void should_upload_and_draw_a_cpu_surface()
 	{
 		const auto source = std::make_shared<core::surface>();
-		assert_equal(true, source->alloc(2, 2, core::texture_format::ARGB) != nullptr, "source allocated");
+		assert_equal(true, source->alloc(2, 2, core::pixel_format::bgra8) != nullptr, "source allocated");
 		for (auto y = 0; y < 2; ++y)
 			for (auto x = 0; x < 2; ++x) source->set_pixel(x, y, 0xff3366ccu);
 
@@ -137,7 +137,7 @@ namespace
 	void should_shade_only_a_shadows_band()
 	{
 		core::surface surface;
-		assert_equal(true, surface.alloc(100, 80, core::texture_format::ARGB) != nullptr, "surface allocated");
+		assert_equal(true, surface.alloc(100, 80, core::pixel_format::bgra8) != nullptr, "surface allocated");
 		const render::software_canvas canvas(surface);
 		canvas.fill_rect({0, 0, 100, 80}, core::color(1.0f, 1.0f, 1.0f, 1.0f));
 		canvas.fill_shadow({10, 10, 90, 70}, 16, 0.5f);
@@ -154,6 +154,30 @@ namespace
 		assert_equal(true, shade(14, 40) < shade(18, 40) && shade(18, 40) < shade(22, 40), "deepening inward");
 		assert_equal(shade(18, 40), shade(81, 40), "the same on every side");
 		assert_equal(true, shade(18, 18) < shade(18, 40) / 2, "and round at the corners");
+	}
+
+	// A layout squeezed past nothing hands over a rectangle whose sides have crossed. A rounded rectangle there is
+	// nothing, as a plain one is, rather than a radius clamped between a negative largest and a zero smallest.
+	void should_draw_nothing_for_an_inverted_rounded_rectangle()
+	{
+		core::surface surface;
+		assert_equal(true, surface.alloc(40, 40, core::pixel_format::bgra8) != nullptr, "surface allocated");
+		const render::software_canvas canvas(surface);
+		const core::color white(1.0f, 1.0f, 1.0f, 1.0f);
+		canvas.fill_rect({0, 0, 40, 40}, core::color(0.0f, 0.0f, 0.0f, 1.0f));
+
+		canvas.fill_rounded_rect({30, 10, 10, 30}, white, 4);
+		canvas.fill_rounded_rect({10, 30, 30, 10}, white, 4);
+		canvas.fill_rounded_rect({10, 10, 10, 30}, white, 4);
+
+		auto lit = 0;
+		for (auto y = 0; y < 40; ++y)
+			for (auto x = 0; x < 40; ++x)
+				if ((surface.get_pixel(x, y) & 0xffffff) != 0) ++lit;
+		assert_equal(0, lit, "nothing is drawn for a rectangle with no inside");
+
+		canvas.fill_rounded_rect({10, 10, 30, 30}, white, 4);
+		assert_equal(true, (surface.get_pixel(20, 20) & 0xffffff) != 0, "while one with an inside is filled");
 	}
 
 	// A surface context's text engine is its own, so a worker can draw a picture with text in it - as an
@@ -204,5 +228,7 @@ void register_render_primitives_tests(test_registry& tests)
 	tests.add("Should cache custom font descriptors"s, should_cache_custom_font_descriptors);
 	tests.add("Should measure the font baseline"s, should_measure_the_font_baseline);
 	tests.add("Should shade only a shadow's band"s, should_shade_only_a_shadows_band);
+	tests.add("Should draw nothing for an inverted rounded rectangle"s,
+	          should_draw_nothing_for_an_inverted_rounded_rectangle);
 	tests.add("Should draw text on a surface from a worker"s, should_draw_text_on_a_surface_from_a_worker);
 }

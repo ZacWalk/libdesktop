@@ -25,8 +25,15 @@ namespace ui
 
 		static constexpr int bytes_per_line = 16;
 
+		// Its columns scroll sideways when the view is narrower than them: by the scroll bar, a sideways wheel, or
+		// Shift with the wheel.
+		void recalc_horz_scrollbar() override;
+		bool on_wheel(const platform::wheel_event& e) override;
+
 	protected:
 		void draw_view(render::draw_context& draw) const override;
+		// Its columns: the offset, the bytes in hex and as text.
+		[[nodiscard]] int line_chars() const override;
 
 	private:
 		static constexpr int offset_chars = 10;

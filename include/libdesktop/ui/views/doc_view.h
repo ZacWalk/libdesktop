@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "libdesktop/ui/scroll_map.h"
 #include "libdesktop/ui/syntax.h"
 #include "libdesktop/ui/text/spell.h"
 #include "libdesktop/ui/text/text_buffer.h"
@@ -64,6 +65,15 @@ namespace ui
 		int _wrap_dirty_last = -1;
 		bool _wrap_dirty_all = true;
 
+		bool _show_minimap = false;
+		mutable scroll_map _minimap;
+		mutable std::vector<uint32_t> _map_cookies;
+		mutable int _map_rows = 0;
+		mutable int _map_tab_size = 0;
+		mutable core::color32 _map_ink = 0;
+		mutable int _map_dirty_first = -1;
+		mutable int _map_dirty_last = -1;
+
 		// Syntax highlighting — owned by the view, not the document.
 		highlight_fn _highlight;
 		mutable std::vector<uint32_t> _parse_cookies;
@@ -100,7 +110,12 @@ namespace ui
 		// highlighter itself because that depends on where the text came from.
 		virtual void set_buffer(const text_buffer_ptr& d, highlight_fn highlight);
 
-		void mark_wrap_dirty_all() { _wrap_dirty_all = true; }
+		void show_minimap(bool show);
+		void mark_wrap_dirty_all()
+		{
+			_wrap_dirty_all = true;
+			_map_rows = 0;
+		}
 		void mark_wrap_dirty(int start, int end);
 
 		// --- Text selection overrides (coordinate with the document) ---
@@ -124,13 +139,13 @@ namespace ui
 		void on_focus(bool focused, bool select_all) override;
 		bool on_key(char32_t key, platform::key_state keys) override;
 		bool on_text(std::string_view text) override;
-		void on_mouse_down(core::pointi point, platform::key_state keys) override;
-		void on_mouse_move(core::pointi point, bool captured) override;
-		void on_mouse_up(core::pointi point, platform::key_state keys) override;
-		void on_double_click(core::pointi point, platform::key_state keys) override;
-		void on_mouse_leave() override;
+		void on_pointer_down(const platform::pointer_event& /*e*/) override;
+		void on_pointer_move(const platform::pointer_event& /*e*/) override;
+		void on_pointer_up(const platform::pointer_event& /*e*/) override;
+		void on_double_click(const platform::pointer_event& /*e*/) override;
+		void on_pointer_leave(const platform::pointer_event& /*e*/) override;
 		void on_capture_lost() override;
-		bool on_wheel(core::pointi point, int delta, platform::key_state keys) override;
+		bool on_wheel(const platform::wheel_event& /*e*/) override;
 		std::vector<command_ptr> context_commands(core::pointi point) override;
 		platform::cursor cursor_at(core::pointi point) const override;
 		core::recti caret_bounds() const override;
@@ -138,6 +153,7 @@ namespace ui
 		void on_control_tick();
 		void scale_changed() override;
 		void on_placed(render::measure_context& measure) override;
+		void dispatch_event(const element_event& event) override;
 
 		// --- App-level interface ---
 		[[nodiscard]] bool word_wrap() const override { return _word_wrap; }
@@ -151,6 +167,11 @@ namespace ui
 		int visual_row_to_line_index(int visual_row) const;
 		int line_visual_rows(int line_index) const;
 		void ensure_visible(const text_location& point) override;
+		// Brings a place out of sight into the middle of the view, as a jump to it - a match found, a definition - wants:
+		// one in sight is left where it is
+		void reveal(const text_location& point);
+		// Puts the view back where scroll_offset said it was, as after its text was read again
+		void scroll_to_pixel(const int y) { set_scroll_pixel(y); }
 		void recalc_vert_scrollbar() override;
 		void recalc_horz_scrollbar() override;
 		void invalidate_lines(int start, int end) override;
@@ -170,6 +191,9 @@ namespace ui
 		[[nodiscard]] virtual int line_offset(int line_index) const;
 		[[nodiscard]] int line_offset_vrow(int visual_row) const;
 		[[nodiscard]] virtual int line_height(int line_index) const;
+		// How many characters wide the widest line is drawn, which the horizontal scroll bar spans: the document's
+		// widest line, or the columns a view that lays its lines out its own way draws.
+		[[nodiscard]] virtual int line_chars() const;
 		[[nodiscard]] bool line_fully_selected(int line_index, int length) const;
 		[[nodiscard]] int margin_width() const;
 		[[nodiscard]] int text_left() const;
@@ -213,6 +237,10 @@ namespace ui
 		[[nodiscard]] int focus_band_padding() const;
 		[[nodiscard]] core::recti full_width_band_rect(int top, int height) const;
 		void draw_message_bar(render::draw_context& draw) const;
+		void draw_vertical_scrollbar(render::draw_context& draw) const;
+		bool on_vertical_scrollbar(core::pointi point) const;
+		int minimap_width() const;
+		virtual std::span<const text_block> minimap_highlight(int line, std::string_view text) const;
 
 		void clear_wrap_dirty();
 		void splice_parse_cookies(int at, int delta) const;
@@ -229,5 +257,15 @@ namespace ui
 		void cancel_text_drag();
 		void invalidate_selection();
 		void update_cursor(core::pointi point) const;
+
+	private:
+		int minimap_row_count() const;
+		core::recti minimap_rail() const;
+		core::recti vertical_scroll_rect() const;
+		void draw_minimap(render::draw_context& draw, core::recti rail) const;
+		void update_minimap(core::sizei extent, int rows, core::color32 ink) const;
+		int update_minimap_cookies(int start, int end) const;
+		void mark_minimap_dirty(int start, int end);
+		void splice_minimap_cookies(int at, int delta);
 	};
 }

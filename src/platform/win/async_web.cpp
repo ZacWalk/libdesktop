@@ -5,7 +5,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: WinHTTP asynchronous GET sessions with cancellation and streaming callbacks.
+// Purpose: WinHTTP asynchronous GET sessions with cancellation and streaming callbacks, and data: URLs, which a
+// pool worker answers in the same callbacks without the network.
 
 #include "libdesktop/platform.h"
 
@@ -14,6 +15,8 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#include <atomic>
+#include <cstring>
 #include <format>
 #include <mutex>
 #include <string>
@@ -23,6 +26,42 @@
 
 namespace
 {
+	bool is_data_url(const std::string_view url)
+	{
+		constexpr std::string_view scheme = "data:";
+		return url.size() >= scheme.size() && core::icmp(url.substr(0, scheme.size()), scheme) == 0;
+	}
+
+	// A data: URL, answered on a pool worker as a server would answer it, without the network.
+	class win_data_request final : public platform::async_http_request
+	{
+		std::atomic<bool> _cancelled = false;
+
+	public:
+		void cancel() override { _cancelled = true; }
+
+		void answer(const std::string& url, const platform::async_http_callbacks& callbacks) const
+		{
+			const auto parsed = platform::parse_data_url(url);
+			if (_cancelled) return;
+
+			if (!parsed)
+			{
+				if (callbacks.on_error) callbacks.on_error("invalid data: url");
+				return;
+			}
+
+			if (callbacks.on_url) callbacks.on_url(url);
+			if (_cancelled) return;
+			if (callbacks.on_headers) callbacks.on_headers(200, parsed->media_type, parsed->data.size());
+			if (_cancelled) return;
+			if (!parsed->data.empty() && callbacks.on_data)
+				callbacks.on_data(reinterpret_cast<const uint8_t*>(parsed->data.data()), parsed->data.size());
+			if (_cancelled) return;
+			if (callbacks.on_complete) callbacks.on_complete();
+		}
+	};
+
 	class win_async_request final :
 		public platform::async_http_request,
 		public std::enable_shared_from_this<win_async_request>
@@ -32,6 +71,8 @@ namespace
 		HINTERNET _request = nullptr;
 		bool _cancelled = false;
 		platform::async_http_callbacks _callbacks;
+		// The URL asked for, reported where WinHTTP cannot say where its redirects led.
+		std::string _url;
 		std::vector<uint8_t> _read_buffer;
 		std::shared_ptr<win_async_request> _self_keep_alive;
 
@@ -88,6 +129,28 @@ namespace
 				if (_cancelled) return;
 				request = _request;
 				callbacks = _callbacks;
+			}
+
+			// Where the redirects led: WinHTTP follows them before it reports the headers.
+			if (callbacks.on_url)
+			{
+				std::string url = _url;
+				DWORD url_size = 0;
+				if (!WinHttpQueryOption(request, WINHTTP_OPTION_URL, nullptr, &url_size) &&
+				    GetLastError() == ERROR_INSUFFICIENT_BUFFER && url_size != 0)
+				{
+					std::wstring value(url_size / sizeof(wchar_t) + 1, L'\0');
+					url_size = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+					if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, value.data(), &url_size))
+					{
+						value.resize(wcsnlen(value.c_str(), value.size()));
+						url = core::utf16_to_utf8(value);
+					}
+				}
+
+				callbacks.on_url(std::move(url));
+				std::lock_guard lock(_mutex);
+				if (_cancelled) return;
 			}
 
 			DWORD status = 0;
@@ -257,6 +320,7 @@ namespace
 		bool start(const HINTERNET session, const std::string_view url, platform::async_http_callbacks callbacks)
 		{
 			_callbacks = std::move(callbacks);
+			_url = std::string(url);
 			URL_COMPONENTS components = {};
 			components.dwStructSize = sizeof(components);
 			components.dwSchemeLength = static_cast<DWORD>(-1);
@@ -329,7 +393,7 @@ namespace
 	{
 		HINTERNET _session = nullptr;
 		std::mutex _mutex;
-		std::vector<std::weak_ptr<win_async_request>> _requests;
+		std::vector<std::weak_ptr<platform::async_http_request>> _requests;
 
 	public:
 		explicit win_async_session(const std::wstring& user_agent)
@@ -362,6 +426,19 @@ namespace
 		platform::async_http_request_ptr get(const std::string_view url,
 		                                     platform::async_http_callbacks callbacks) override
 		{
+			if (is_data_url(url))
+			{
+				auto request = std::make_shared<win_data_request>();
+				{
+					std::lock_guard lock(_mutex);
+					std::erase_if(_requests, [](const auto& known) { return known.expired(); });
+					_requests.emplace_back(request);
+				}
+				platform::run_async([request, url = std::string(url), callbacks = std::move(callbacks)]
+				{ request->answer(url, callbacks); });
+				return request;
+			}
+
 			if (!_session)
 			{
 				if (callbacks.on_error) callbacks.on_error("no session");
@@ -370,6 +447,7 @@ namespace
 			auto request = std::make_shared<win_async_request>();
 			{
 				std::lock_guard lock(_mutex);
+				std::erase_if(_requests, [](const auto& known) { return known.expired(); });
 				_requests.emplace_back(request);
 			}
 			request->start(_session, url, std::move(callbacks));
@@ -378,7 +456,7 @@ namespace
 
 		void stop() override
 		{
-			std::vector<std::weak_ptr<win_async_request>> requests;
+			std::vector<std::weak_ptr<platform::async_http_request>> requests;
 			{
 				std::lock_guard lock(_mutex);
 				requests.swap(_requests);

@@ -10,6 +10,7 @@
 #include "libdesktop/render.h"
 #include "libdesktop/render/software.h"
 #include "polygon.h"
+#include "raster.h"
 
 #include <cstring>
 
@@ -442,6 +443,9 @@ void render::software_canvas::fill_contours(const std::span<const core::pointd> 
 	// An opaque colour over a whole pixel replaces it, as blend_over would.
 	const auto opaque_solid = fill.kind == paint_kind::solid && solid.a >= 1.0f;
 	const uint8_t solid_pixel[4] = {to_byte(solid.b), to_byte(solid.g), to_byte(solid.r), 255};
+	const auto kernel_blend = fill.kind == paint_kind::solid && _opaque;
+	const auto solid_lanes = raster::make_solid(solid.r, solid.g, solid.b, solid.a);
+	thread_local std::vector<uint16_t> alphas;
 
 	for (auto y = area.top; y < area.bottom; ++y)
 	{
@@ -528,6 +532,31 @@ void render::software_canvas::fill_contours(const std::span<const core::pointd> 
 
 		auto* p = pixel(touched_left, y);
 		auto crossed_whole = 0;
+
+		// A solid paint onto an opaque canvas: the row's coverage as alphas, blended by the kernels in one call.
+		if (kernel_blend)
+		{
+			const auto count = touched_right - touched_left;
+			if (static_cast<int>(alphas.size()) < count) alphas.resize(static_cast<size_t>(count));
+
+			for (auto x = touched_left; x < touched_right; ++x)
+			{
+				const auto i = x - area.left;
+				crossed_whole += whole_runs[i];
+				whole_runs[i] = 0;
+				auto& value = coverage[i];
+				const auto covered = std::min(value + static_cast<float>(crossed_whole) * weight, 1.0f);
+				value = 0.0f;
+				alphas[x - touched_left] = static_cast<uint16_t>(
+					covered < 1.0f / 512.0f
+						? 0
+						: (opaque_solid && covered >= 1.0f ? raster::alpha_one : raster::to_alpha(solid.a * covered)));
+			}
+
+			raster::best().blend_alpha(std::bit_cast<uint32_t*>(p), alphas.data(), count, solid_lanes);
+			whole_runs[touched_right - area.left] = 0;
+			continue;
+		}
 
 		for (auto x = touched_left; x < touched_right; ++x, p += 4)
 		{

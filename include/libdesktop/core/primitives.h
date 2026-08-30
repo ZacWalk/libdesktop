@@ -9,6 +9,13 @@
 
 #pragma once
 
+#include "libdesktop/core/util.h"
+
+#include <array>
+#include <atomic>
+#include <string>
+#include <string_view>
+
 namespace core
 {
 	class date_t;
@@ -145,10 +152,6 @@ namespace core
 		void set() const noexcept;
 	};
 
-	uint32_t tick_count();
-	// Monotonic uptime in milliseconds, including time spent suspended; unlike tick_count it does
-	// not wrap at 32 bits.
-	uint64_t tick_count64();
 	uint32_t current_thread_id();
 	// Append-only arena for the interned string records. One reservation of virtual address space is
 	// committed a block at a time, so every record keeps a stable offset from a base that never moves -

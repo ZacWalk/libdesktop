@@ -5,9 +5,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: URL, charset and UTF-8 conversion helpers.
+// Purpose: Text conversions: URLs, charsets and code pages to UTF-8, UTF-16 and the ANSI code page, and Unicode
+// normalisation.
 
 #pragma once
+
+#include "libdesktop/core.h"
 
 namespace platform
 {
@@ -25,4 +28,20 @@ namespace platform
 
 	// Percent-encodes bytes other than RFC 3986's unreserved characters.
 	std::string url_encode(std::string_view input);
+}
+
+namespace platform
+{
+	// The operating system's own UTF-16 conversion. Nothing in the app calls these: core::utf16_to_utf8
+	// and core::utf8_to_utf16 are the conversions it uses, and these exist so a test can check those
+	// against an implementation we did not write.
+	std::string utf16_to_utf8(std::wstring_view text);
+	std::wstring utf8_to_utf16(std::string_view text);
+
+	std::string utf8_to_a(std::string_view utf8);
+
+	// Canonical Unicode composition (NFC). Used to make text that differs only in
+	// normalization form (e.g. Korean Hangul as precomposed syllables vs decomposed
+	// conjoining jamo) compare and search as equal. ASCII input is returned as-is.
+	std::string normalize_nfc(std::string_view text);
 }

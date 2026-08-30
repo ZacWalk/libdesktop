@@ -73,6 +73,9 @@ namespace ui
 		core::color32 focus_handle = view_colors::focus_handle_color;
 
 		[[nodiscard]] virtual core::color32 style_color(text_style s) const;
+		// What the overview of a document beside its scrollbar draws a style in: muted, so it guides the eye to the
+		// text rather than taking it
+		[[nodiscard]] virtual core::color32 map_color(text_style s) const;
 		[[nodiscard]] virtual render::font_desc heading_font(int level) const;
 	};
 }

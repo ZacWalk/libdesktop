@@ -16,6 +16,8 @@ namespace platform::detail
 }
 #include "libdesktop/platform/win32.h"
 #include "../agent.h"
+#include "../tasks_internal.h"
+#include "../threads_internal.h"
 
 #include <Dbt.h>
 #include <ShlObj.h>
@@ -175,6 +177,11 @@ namespace
 		int frame_delay = 0;
 		// Set once the application chooses a delay, so the loop's default never overrides that choice.
 		bool frame_delay_chosen = false;
+		// When the application's next tick is due, by core::now_ms.
+		int64_t frame_due_ms = 0;
+		// What the timer runs at: the application's delay, or the display's refresh while frames are asked for.
+		int timer_period = 0;
+		std::vector<std::function<void()>> frame_requests;
 		DWORD ui_thread = 0;
 		core::thread_event idle_event{false, false};
 		bool screen_saver_enabled = true;
@@ -224,6 +231,7 @@ namespace
 				CloseHandle(timer);
 				timer = nullptr;
 			}
+			frame_requests.clear();
 			if (activity_window)
 			{
 				KillTimer(activity_window, platform_activity_timer_id);
@@ -243,16 +251,55 @@ namespace
 			const auto wanted = std::max(0, milliseconds);
 			if (wanted == frame_delay) return;
 			frame_delay = wanted;
+			frame_due_ms = core::now_ms() + frame_delay;
+			arm_timer();
+		}
+
+		void arm_timer()
+		{
+			auto wanted = frame_delay;
+			if (!frame_requests.empty())
+			{
+				const auto refresh = std::max(1, 1000 / std::max(1, platform::display_frequency()));
+				wanted = wanted > 0 ? std::min(wanted, refresh) : refresh;
+			}
+			if (wanted == timer_period) return;
+			timer_period = wanted;
 			ensure_timer();
 			if (!timer) return;
-			if (frame_delay == 0)
+			if (timer_period == 0)
 			{
 				CancelWaitableTimer(timer);
 				return;
 			}
+			// A frame asked for comes at once; the application's own tick keeps its time.
+			const auto first_ms = frame_requests.empty() ? std::max<int64_t>(0, frame_due_ms - core::now_ms()) : 0;
 			LARGE_INTEGER due{};
-			due.QuadPart = 0;
-			SetWaitableTimer(timer, &due, frame_delay, nullptr, nullptr, FALSE);
+			due.QuadPart = -first_ms * 10'000;
+			SetWaitableTimer(timer, &due, timer_period, nullptr, nullptr, FALSE);
+		}
+
+		// The frames asked for, then the application's tick once its delay has passed: at its own delay the timer
+		// fires as each is due, a little early or late, and running faster for frames it fires it when the time comes.
+		void on_frame_timer()
+		{
+			if (closed) return;
+			if (!frame_requests.empty())
+			{
+				const auto requests = std::exchange(frame_requests, {});
+				for (const auto& frame : requests)
+					if (frame) frame();
+			}
+			if (frame_delay > 0 && app && !closed)
+			{
+				const auto now = core::now_ms();
+				if (timer_period == frame_delay || now >= frame_due_ms)
+				{
+					frame_due_ms = now + frame_delay;
+					app->frame_tick();
+				}
+			}
+			arm_timer();
 		}
 
 		void dispatch_ui_task(const queued_ui_task& task)
@@ -276,8 +323,8 @@ namespace
 
 		void frame_tick_if_due()
 		{
-			if (!timer || frame_delay <= 0 || WaitForSingleObject(timer, 0) != WAIT_OBJECT_0) return;
-			if (app && !closed) app->frame_tick();
+			if (!timer || timer_period <= 0 || WaitForSingleObject(timer, 0) != WAIT_OBJECT_0) return;
+			on_frame_timer();
 		}
 
 		void ensure_activity_timer()
@@ -294,13 +341,10 @@ namespace
 			ensure_activity_timer();
 			event_handles.clear();
 			event_actions.clear();
-			if (timer && frame_delay > 0)
+			if (timer && timer_period > 0)
 			{
 				event_handles.push_back(timer);
-				event_actions.push_back([this]
-				{
-					if (app) app->frame_tick();
-				});
+				event_actions.push_back([this] { on_frame_timer(); });
 			}
 			event_handles.push_back(static_cast<HANDLE>(idle_event._h));
 			event_actions.push_back([this]
@@ -451,17 +495,17 @@ namespace
 	{
 		if (message.message == WM_MOUSEMOVE)
 		{
-			if (last_mouse_move != 0 && last_mouse_move != message.lParam) platform::ticks_since_last_user_action = 0;
+			if (last_mouse_move != 0 && last_mouse_move != message.lParam) platform::note_user_action();
 			last_mouse_move = message.lParam;
 		}
 		else if (message.message >= WM_LBUTTONDOWN && message.message <= WM_XBUTTONDBLCLK)
 		{
-			platform::ticks_since_last_user_action = 0;
+			platform::note_user_action();
 		}
 		else if ((message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) && message.wParam != VK_LEFT &&
 		         message.wParam != VK_RIGHT)
 		{
-			platform::ticks_since_last_user_action = 0;
+			platform::note_user_action();
 		}
 		return false;
 	}
@@ -522,7 +566,7 @@ namespace
 			if (message.message == WM_QUIT)
 			{
 				quit_code = static_cast<int>(message.wParam);
-				platform::is_closing = true;
+				platform::detail::set_closing(true);
 				if (current_state) current_state->closed = true;
 			}
 			else if (!dispatch_platform_message(message) && !(filter && filter(message)))
@@ -541,15 +585,15 @@ namespace
 		action();
 	}
 
-	uint32_t wait_for_events(const std::vector<std::reference_wrapper<core::thread_event>>& caller, const bool wait_all,
-	                         const uint32_t timeout_ms, const std::function<bool(MSG&)>& filter)
+	uint32_t wait_for_events(const std::vector<std::reference_wrapper<const core::thread_event>>& caller,
+	                         const bool wait_all, const uint32_t timeout_ms, const std::function<bool(MSG&)>& filter)
 	{
 		constexpr auto wait_timeout = WAIT_TIMEOUT - WAIT_OBJECT_0;
 		if (!current_state) return wait_timeout;
 		const auto caller_count = caller.size();
 		const auto deadline = timeout_ms && timeout_ms != UINT32_MAX ? GetTickCount64() + timeout_ms : UINT64_MAX;
 		std::vector<HANDLE> handles;
-		while (!platform::is_closing)
+		while (!platform::is_closing())
 		{
 			current_state->rebuild_events();
 			handles.clear();
@@ -588,12 +632,12 @@ namespace
 			// Input and queued UI work are drained after every wake, not only when the message queue won.
 			// A frame timer that is ready continuously must not starve paint, sent messages, or a worker
 			// completion that is ending this wait. Nor may input that keeps arriving starve the idle work.
-			if (!platform::is_closing) pump_messages(filter, message_budget_us);
-			if (!platform::is_closing &&
+			if (!platform::is_closing()) pump_messages(filter, message_budget_us);
+			if (!platform::is_closing() &&
 			    WaitForSingleObject(static_cast<HANDLE>(current_state->idle_event._h), 0) == WAIT_OBJECT_0)
 				if (current_state->app) current_state->app->idle();
 
-			if (caller_count != 0 && !platform::is_closing)
+			if (caller_count != 0 && !platform::is_closing())
 			{
 				bool signalled = wait_all;
 				uint32_t first = wait_timeout;
@@ -611,7 +655,7 @@ namespace
 	}
 
 	std::optional<uint32_t> ui_thread_wait_callback(
-		const std::vector<std::reference_wrapper<core::thread_event>>& events, const bool wait_all,
+		const std::vector<std::reference_wrapper<const core::thread_event>>& events, const bool wait_all,
 		const uint32_t timeout_ms)
 	{
 		if (!current_state || !platform::is_ui_thread()) return std::nullopt;
@@ -629,8 +673,8 @@ namespace platform::detail
 		if (platform::is_ui_thread() && current_state)
 		{
 			if (timeout_ms != 0) MsgWaitForMultipleObjectsEx(0, nullptr, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-			if (!platform::is_closing) pump_messages([](MSG& message) { return pre_translate(message); });
-			return !platform::is_closing && !current_state->closed;
+			if (!platform::is_closing()) pump_messages([](MSG& message) { return pre_translate(message); });
+			return !platform::is_closing() && !current_state->closed;
 		}
 
 		std::deque<queued_ui_task> tasks;
@@ -671,100 +715,103 @@ void reset_mouse_move_baseline()
 	last_mouse_move = 0;
 }
 
-namespace platform::keys
+namespace
 {
-	char32_t APPS = VK_APPS;
-	char32_t BACK = VK_BACK;
-	char32_t BROWSER_BACK = VK_BROWSER_BACK;
-	char32_t BROWSER_FAVORITES = VK_BROWSER_FAVORITES;
-	char32_t BROWSER_FORWARD = VK_BROWSER_FORWARD;
-	char32_t BROWSER_HOME = VK_BROWSER_HOME;
-	char32_t BROWSER_REFRESH = VK_BROWSER_REFRESH;
-	char32_t BROWSER_SEARCH = VK_BROWSER_SEARCH;
-	char32_t BROWSER_STOP = VK_BROWSER_STOP;
-	char32_t DEL = VK_DELETE;
-	char32_t DOWN = VK_DOWN;
-	char32_t ESCAPE = VK_ESCAPE;
-	char32_t F1 = VK_F1;
-	char32_t F10 = VK_F10;
-	char32_t F11 = VK_F11;
-	char32_t F2 = VK_F2;
-	char32_t F3 = VK_F3;
-	char32_t F4 = VK_F4;
-	char32_t F5 = VK_F5;
-	char32_t F6 = VK_F6;
-	char32_t F7 = VK_F7;
-	char32_t F8 = VK_F8;
-	char32_t F9 = VK_F9;
-	char32_t F12 = VK_F12;
-	char32_t INSERT = VK_INSERT;
-	char32_t LEFT = VK_LEFT;
-	char32_t MEDIA_NEXT_TRACK = VK_MEDIA_NEXT_TRACK;
-	char32_t MEDIA_PLAY_PAUSE = VK_MEDIA_PLAY_PAUSE;
-	char32_t MEDIA_PREV_TRACK = VK_MEDIA_PREV_TRACK;
-	char32_t MEDIA_STOP = VK_MEDIA_STOP;
-	char32_t NEXT = VK_NEXT;
-	char32_t OEM_1 = VK_OEM_1;
-	char32_t OEM_2 = VK_OEM_2;
-	char32_t OEM_3 = VK_OEM_3;
-	char32_t OEM_4 = VK_OEM_4;
-	char32_t OEM_5 = VK_OEM_5;
-	char32_t OEM_6 = VK_OEM_6;
-	char32_t OEM_7 = VK_OEM_7;
-	char32_t OEM_102 = VK_OEM_102;
-	char32_t OEM_COMMA = VK_OEM_COMMA;
-	char32_t OEM_PERIOD = VK_OEM_PERIOD;
-	char32_t OEM_MINUS = VK_OEM_MINUS;
-	char32_t OEM_PLUS = VK_OEM_PLUS;
-	char32_t PRIOR = VK_PRIOR;
-	char32_t RETURN = VK_RETURN;
-	char32_t RIGHT = VK_RIGHT;
-	char32_t SPACE = VK_SPACE;
-	char32_t TAB = VK_TAB;
-	char32_t UP = VK_UP;
-	char32_t VOLUME_DOWN = VK_VOLUME_DOWN;
-	char32_t VOLUME_MUTE = VK_VOLUME_MUTE;
-	char32_t VOLUME_UP = VK_VOLUME_UP;
-	char32_t HOME = VK_HOME;
-	char32_t END = VK_END;
-	char32_t SHIFT = VK_SHIFT;
-	char32_t CONTROL = VK_CONTROL;
-	char32_t ALT = VK_MENU;
-	char32_t LSHIFT = VK_LSHIFT;
-	char32_t RSHIFT = VK_RSHIFT;
-	char32_t LCONTROL = VK_LCONTROL;
-	char32_t RCONTROL = VK_RCONTROL;
-	char32_t LALT = VK_LMENU;
-	char32_t RALT = VK_RMENU;
-	char32_t LWIN = VK_LWIN;
-	char32_t RWIN = VK_RWIN;
-	char32_t PAUSE = VK_PAUSE;
-	char32_t CAPITAL = VK_CAPITAL;
-	char32_t NUMLOCK = VK_NUMLOCK;
-	char32_t SCROLL = VK_SCROLL;
-	char32_t SNAPSHOT = VK_SNAPSHOT;
-	char32_t NUMPAD0 = VK_NUMPAD0;
-	char32_t NUMPAD1 = VK_NUMPAD1;
-	char32_t NUMPAD2 = VK_NUMPAD2;
-	char32_t NUMPAD3 = VK_NUMPAD3;
-	char32_t NUMPAD4 = VK_NUMPAD4;
-	char32_t NUMPAD5 = VK_NUMPAD5;
-	char32_t NUMPAD6 = VK_NUMPAD6;
-	char32_t NUMPAD7 = VK_NUMPAD7;
-	char32_t NUMPAD8 = VK_NUMPAD8;
-	char32_t NUMPAD9 = VK_NUMPAD9;
-	char32_t MULTIPLY = VK_MULTIPLY;
-	char32_t ADD = VK_ADD;
-	char32_t SUBTRACT = VK_SUBTRACT;
-	char32_t DECIMAL = VK_DECIMAL;
-	char32_t DIVIDE = VK_DIVIDE;
-	char32_t SEPARATOR = VK_SEPARATOR;
+	// Windows reports its virtual-key codes, which are libdesktop's key codes as they are.
+	constexpr std::pair<char32_t, int> virtual_keys[] = {
+		{platform::keys::APPS, VK_APPS},
+		{platform::keys::BACK, VK_BACK},
+		{platform::keys::BROWSER_BACK, VK_BROWSER_BACK},
+		{platform::keys::BROWSER_FAVORITES, VK_BROWSER_FAVORITES},
+		{platform::keys::BROWSER_FORWARD, VK_BROWSER_FORWARD},
+		{platform::keys::BROWSER_HOME, VK_BROWSER_HOME},
+		{platform::keys::BROWSER_REFRESH, VK_BROWSER_REFRESH},
+		{platform::keys::BROWSER_SEARCH, VK_BROWSER_SEARCH},
+		{platform::keys::BROWSER_STOP, VK_BROWSER_STOP},
+		{platform::keys::DEL, VK_DELETE},
+		{platform::keys::DOWN, VK_DOWN},
+		{platform::keys::ESCAPE, VK_ESCAPE},
+		{platform::keys::F1, VK_F1},
+		{platform::keys::F2, VK_F2},
+		{platform::keys::F3, VK_F3},
+		{platform::keys::F4, VK_F4},
+		{platform::keys::F5, VK_F5},
+		{platform::keys::F6, VK_F6},
+		{platform::keys::F7, VK_F7},
+		{platform::keys::F8, VK_F8},
+		{platform::keys::F9, VK_F9},
+		{platform::keys::F10, VK_F10},
+		{platform::keys::F11, VK_F11},
+		{platform::keys::F12, VK_F12},
+		{platform::keys::INSERT, VK_INSERT},
+		{platform::keys::LEFT, VK_LEFT},
+		{platform::keys::MEDIA_NEXT_TRACK, VK_MEDIA_NEXT_TRACK},
+		{platform::keys::MEDIA_PLAY_PAUSE, VK_MEDIA_PLAY_PAUSE},
+		{platform::keys::MEDIA_PREV_TRACK, VK_MEDIA_PREV_TRACK},
+		{platform::keys::MEDIA_STOP, VK_MEDIA_STOP},
+		{platform::keys::NEXT, VK_NEXT},
+		{platform::keys::OEM_1, VK_OEM_1},
+		{platform::keys::OEM_2, VK_OEM_2},
+		{platform::keys::OEM_3, VK_OEM_3},
+		{platform::keys::OEM_4, VK_OEM_4},
+		{platform::keys::OEM_5, VK_OEM_5},
+		{platform::keys::OEM_6, VK_OEM_6},
+		{platform::keys::OEM_7, VK_OEM_7},
+		{platform::keys::OEM_102, VK_OEM_102},
+		{platform::keys::OEM_COMMA, VK_OEM_COMMA},
+		{platform::keys::OEM_PERIOD, VK_OEM_PERIOD},
+		{platform::keys::OEM_MINUS, VK_OEM_MINUS},
+		{platform::keys::OEM_PLUS, VK_OEM_PLUS},
+		{platform::keys::PRIOR, VK_PRIOR},
+		{platform::keys::RETURN, VK_RETURN},
+		{platform::keys::RIGHT, VK_RIGHT},
+		{platform::keys::SPACE, VK_SPACE},
+		{platform::keys::TAB, VK_TAB},
+		{platform::keys::UP, VK_UP},
+		{platform::keys::VOLUME_DOWN, VK_VOLUME_DOWN},
+		{platform::keys::VOLUME_MUTE, VK_VOLUME_MUTE},
+		{platform::keys::VOLUME_UP, VK_VOLUME_UP},
+		{platform::keys::HOME, VK_HOME},
+		{platform::keys::END, VK_END},
+		{platform::keys::SHIFT, VK_SHIFT},
+		{platform::keys::CONTROL, VK_CONTROL},
+		{platform::keys::ALT, VK_MENU},
+		{platform::keys::LSHIFT, VK_LSHIFT},
+		{platform::keys::RSHIFT, VK_RSHIFT},
+		{platform::keys::LCONTROL, VK_LCONTROL},
+		{platform::keys::RCONTROL, VK_RCONTROL},
+		{platform::keys::LALT, VK_LMENU},
+		{platform::keys::RALT, VK_RMENU},
+		{platform::keys::LWIN, VK_LWIN},
+		{platform::keys::RWIN, VK_RWIN},
+		{platform::keys::PAUSE, VK_PAUSE},
+		{platform::keys::CAPITAL, VK_CAPITAL},
+		{platform::keys::NUMLOCK, VK_NUMLOCK},
+		{platform::keys::SCROLL, VK_SCROLL},
+		{platform::keys::SNAPSHOT, VK_SNAPSHOT},
+		{platform::keys::NUMPAD0, VK_NUMPAD0},
+		{platform::keys::NUMPAD1, VK_NUMPAD1},
+		{platform::keys::NUMPAD2, VK_NUMPAD2},
+		{platform::keys::NUMPAD3, VK_NUMPAD3},
+		{platform::keys::NUMPAD4, VK_NUMPAD4},
+		{platform::keys::NUMPAD5, VK_NUMPAD5},
+		{platform::keys::NUMPAD6, VK_NUMPAD6},
+		{platform::keys::NUMPAD7, VK_NUMPAD7},
+		{platform::keys::NUMPAD8, VK_NUMPAD8},
+		{platform::keys::NUMPAD9, VK_NUMPAD9},
+		{platform::keys::MULTIPLY, VK_MULTIPLY},
+		{platform::keys::ADD, VK_ADD},
+		{platform::keys::SUBTRACT, VK_SUBTRACT},
+		{platform::keys::DECIMAL, VK_DECIMAL},
+		{platform::keys::DIVIDE, VK_DIVIDE},
+		{platform::keys::SEPARATOR, VK_SEPARATOR},
+	};
+	static_assert(std::ranges::all_of(virtual_keys,
+	                                  [](const auto& key) { return key.first == static_cast<char32_t>(key.second); }));
 }
 
 namespace platform
 {
-	int ticks_since_last_user_action = 0;
-
 	key_state current_key_state()
 	{
 		return {
@@ -855,7 +902,7 @@ namespace
 		if (!current_state->frame_delay_chosen) current_state->set_delay(default_frame_delay_ms);
 		MSG ignored{};
 		PeekMessageW(&ignored, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-		while (!platform::is_closing && !current_state->closed)
+		while (!platform::is_closing() && !current_state->closed)
 		{
 			current_state->rebuild_events();
 			const auto count = static_cast<DWORD>(current_state->event_handles.size());
@@ -866,9 +913,9 @@ namespace
 				dispatch_app_event(static_cast<size_t>(result - WAIT_OBJECT_0));
 			// Drain input after every wake. A frame timer that wins repeatedly must not starve messages, nor
 			// input that keeps arriving the idle work.
-			if (!platform::is_closing)
+			if (!platform::is_closing())
 				pump_messages([](MSG& message) { return pre_translate(message); }, message_budget_us);
-			if (!platform::is_closing && current_state->app) current_state->app->idle();
+			if (!platform::is_closing() && current_state->app) current_state->app->idle();
 		}
 		return quit_code;
 	}
@@ -877,7 +924,9 @@ namespace
 	{
 		if (!current_state) return false;
 		pump_messages([](MSG& message) { return pre_translate(message); });
-		return !platform::is_closing && !current_state->closed;
+		// An application running its own loop waits on no timer, so the frames asked for are served here.
+		if (!platform::is_closing() && current_state && !current_state->closed) current_state->frame_tick_if_due();
+		return !platform::is_closing() && !current_state->closed;
 	}
 
 	bool modal_filter_message(MSG& message, platform::modal_filter* filter)
@@ -944,7 +993,7 @@ namespace
 	{
 		if (!current_state) return done();
 		const auto deadline = timeout_ms == UINT32_MAX ? UINT64_MAX : GetTickCount64() + timeout_ms;
-		while (!platform::is_closing && !done())
+		while (!platform::is_closing() && !done())
 		{
 			current_state->rebuild_events();
 			DWORD wait_ms = INFINITE;
@@ -964,13 +1013,13 @@ namespace
 			// Within the same budget as the main loop, so a drag inside a popup does not hold the idle work either.
 			const auto started_us = core::now_us();
 			MSG message{};
-			while (!platform::is_closing && !done() && core::now_us() - started_us < message_budget_us &&
+			while (!platform::is_closing() && !done() && core::now_us() - started_us < message_budget_us &&
 			       PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
 			{
 				if (message.message == WM_QUIT)
 				{
 					quit_code = static_cast<int>(message.wParam);
-					platform::is_closing = true;
+					platform::detail::set_closing(true);
 					if (current_state) current_state->closed = true;
 					continue;
 				}
@@ -984,9 +1033,9 @@ namespace
 				if (pre_translate(message)) continue;
 				dispatch_message(message);
 			}
-			if (!platform::is_closing && current_state->app) current_state->app->idle();
+			if (!platform::is_closing() && current_state->app) current_state->app->idle();
 		}
-		return !platform::is_closing && done();
+		return !platform::is_closing() && done();
 	}
 
 }
@@ -999,11 +1048,33 @@ namespace platform
 		case system_color::window: return static_cast<core::color32>(GetSysColor(COLOR_WINDOW));
 		case system_color::window_text: return static_cast<core::color32>(GetSysColor(COLOR_WINDOWTEXT));
 		case system_color::desktop: return static_cast<core::color32>(GetSysColor(COLOR_DESKTOP));
+		case system_color::button_face: return static_cast<core::color32>(GetSysColor(COLOR_BTNFACE));
+		case system_color::button_text: return static_cast<core::color32>(GetSysColor(COLOR_BTNTEXT));
+		case system_color::highlight: return static_cast<core::color32>(GetSysColor(COLOR_HIGHLIGHT));
+		case system_color::highlight_text: return static_cast<core::color32>(GetSysColor(COLOR_HIGHLIGHTTEXT));
+		case system_color::gray_text: return static_cast<core::color32>(GetSysColor(COLOR_GRAYTEXT));
+		case system_color::scrollbar: return static_cast<core::color32>(GetSysColor(COLOR_SCROLLBAR));
 		}
 		return 0;
 	}
 
-	int run(const std::shared_ptr<app> application, const int argc, char** argv)
+	desktop_appearance system_appearance()
+	{
+		desktop_appearance result;
+		HIGHCONTRASTW contrast{sizeof(contrast)};
+		result.high_contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, &contrast, 0) != FALSE &&
+		                       (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
+		// The applications' preference, not SystemUsesLightTheme, which is the taskbar's. A system that keeps
+		// neither - Windows before 10 - is light.
+		DWORD light = 1;
+		DWORD size = sizeof(light);
+		if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+		                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size) == ERROR_SUCCESS)
+			result.dark = light == 0;
+		return result;
+	}
+
+	int run(const std::shared_ptr<app>& application, const int argc, char** argv)
 	{
 		(void)argc;
 		(void)argv;
@@ -1012,10 +1083,11 @@ namespace platform
 		get_resource_instance = GetModuleHandleW(nullptr);
 		set_ui_thread();
 		start_log();
-		is_closing = false;
+		detail::set_closing(false);
 		ui_accepting = true;
 		quit_code = 0;
 		last_mouse_move = 0;
+		note_user_action();
 		g_platform_app = application;
 		g_process_events = application;
 		std::unique_ptr<app_state> state;
@@ -1182,8 +1254,9 @@ namespace platform
 	void quit(const int exit_code)
 	{
 		quit_code = exit_code;
-		is_closing = true;
-		event_exit.set();
+		detail::set_closing(true);
+		detail::event_exit.set();
+		detail::process_closing();
 		PostQuitMessage(exit_code);
 	}
 
@@ -1192,11 +1265,19 @@ namespace platform
 		if (current_state) current_state->idle_event.set();
 	}
 
-	void set_frame_delay(const int milliseconds)
+	void set_frame_delay(const std::chrono::milliseconds delay)
 	{
 		if (!current_state) return;
 		current_state->frame_delay_chosen = true;
-		current_state->set_delay(milliseconds);
+		current_state->set_delay(static_cast<int>(std::clamp<int64_t>(delay.count(), 0, INT32_MAX)));
+	}
+
+	bool request_frame(std::function<void()> frame)
+	{
+		if (!current_state || current_state->closed || !frame) return false;
+		current_state->frame_requests.push_back(std::move(frame));
+		current_state->arm_timer();
+		return true;
 	}
 
 	void monitor_folders(const std::vector<watched_folder>& folders)
@@ -1222,9 +1303,9 @@ namespace platform
 		if (current_state) current_state->end_progress();
 	}
 
-	void run_ui(std::function<void()> task)
+	bool run_ui(std::function<void()> task)
 	{
-		post_ui_task(std::move(task));
+		return post_ui_task(std::move(task));
 	}
 
 	void send_system_event(const os_event_type event)
@@ -1250,8 +1331,9 @@ namespace platform
 		else pending_shutdown_hooks.emplace_back(std::move(hook));
 	}
 
-	bool run_modal_loop(const std::function<bool()>& done, modal_filter* filter, const uint32_t timeout_ms)
+	bool run_modal_loop(const std::function<bool()>& done, modal_filter* filter,
+	                    const std::chrono::milliseconds timeout)
 	{
-		return run_modal(done, filter, timeout_ms) != 0;
+		return run_modal(done, filter, detail::backend_ms(timeout)) != 0;
 	}
 }

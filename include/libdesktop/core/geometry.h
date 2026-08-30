@@ -10,6 +10,11 @@
 
 #pragma once
 
+#include "libdesktop/core/util.h"
+
+#include <algorithm>
+#include <cmath>
+
 namespace core
 {
 

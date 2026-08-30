@@ -15,6 +15,7 @@
 using namespace std::literals;
 #include "os.h"
 #include "../agent.h"
+#include "../threads_internal.h"
 #include "primitives.h"
 #include "libdesktop/core/cpu_features.h"
 
@@ -60,7 +61,7 @@ std::function<platform::file_presence(const core::file_path&)> platform::test_re
 #pragma comment(lib, "Netapi32")
 #pragma comment(lib, "Advapi32")
 
-core::thread_event platform::event_exit(true, false);
+core::thread_event platform::detail::event_exit(true, false);
 
 static platform::file_op_result file_operation_result(const os::file_operation& operation)
 {
@@ -1381,6 +1382,42 @@ public:
 	{
 		return save_bitmap_info(save_path, name, as_png, _medium.hBitmap);
 	}
+
+	// GDI's bitmap holds no alpha of its own, so the picture is opaque.
+	core::surface_ptr image() const override
+	{
+		BITMAP info{};
+		if (!_medium.hBitmap || GetObjectW(_medium.hBitmap, sizeof(info), &info) != sizeof(info) ||
+		    info.bmWidth <= 0 || info.bmHeight == 0)
+			return nullptr;
+
+		const auto width = info.bmWidth;
+		const auto height = std::abs(info.bmHeight);
+		BITMAPINFO format{};
+		format.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+		format.bmiHeader.biWidth = width;
+		format.bmiHeader.biHeight = -height;
+		format.bmiHeader.biPlanes = 1;
+		format.bmiHeader.biBitCount = 32;
+		format.bmiHeader.biCompression = BI_RGB;
+		std::vector<uint32_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height));
+		const auto dc = GetDC(nullptr);
+		if (!dc) return nullptr;
+		const auto rows = GetDIBits(dc, _medium.hBitmap, 0, static_cast<UINT>(height), pixels.data(), &format,
+		                            DIB_RGB_COLORS);
+		ReleaseDC(nullptr, dc);
+		if (rows != height) return nullptr;
+
+		auto surface = std::make_shared<core::surface>();
+		surface->alloc(width, height, core::pixel_format::bgra8);
+		for (auto y = 0; y < height; ++y)
+		{
+			auto* const line = reinterpret_cast<uint32_t*>(surface->pixels_line(y));
+			const auto* const source = pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+			for (auto x = 0; x < width; ++x) line[x] = source[x] | 0xff000000u;
+		}
+		return surface;
+	}
 };
 
 // A picture offered as a PNG file - by a browser, Office or the Snipping Tool, beside a bitmap - is saved as it came,
@@ -1403,6 +1440,13 @@ public:
 		if (!as_png && _bitmap) return _bitmap->save(save_path, name, false);
 		return save_pasted_picture(save_path, name, "png", [this](const core::file_path stage)
 		{ return platform::blob_save_to_file({_png.data(), _png.size()}, stage); });
+	}
+
+	// The PNG keeps the alpha the bitmap beside it loses; the bitmap is the picture where the PNG will not decode.
+	core::surface_ptr image() const override
+	{
+		if (auto surface = platform::load_image_memory({_png.data(), _png.size()})) return surface;
+		return _bitmap ? _bitmap->image() : nullptr;
 	}
 };
 
@@ -1567,8 +1611,8 @@ platform::file_op_result to_file_op_result(const int res, const BOOL fAnyOperati
 	static constexpr int FO_CANCELLED = 0x04c7;
 
 	platform::file_op_result result;
-	result.code = res == 0 ? platform::file_op_result_code::OK : platform::file_op_result_code::FAILED;
-	if (res == FO_CANCELLED || fAnyOperationsAborted != 0) result.code = platform::file_op_result_code::CANCELLED;
+	result.code = res == 0 ? platform::file_op_result_code::ok : platform::file_op_result_code::failed;
+	if (res == FO_CANCELLED || fAnyOperationsAborted != 0) result.code = platform::file_op_result_code::cancelled;
 	if (res != 0) result.error_message = shell_error_string(res);
 	return result;
 }
@@ -2222,13 +2266,13 @@ static platform::file_op_result last_op_result(const BOOL res)
 	{
 		const auto error = GetLastError();
 		result.code = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS
-		                  ? platform::file_op_result_code::ALREADY_EXISTS
-		                  : platform::file_op_result_code::FAILED;
+		                  ? platform::file_op_result_code::already_exists
+		                  : platform::file_op_result_code::failed;
 		result.error_message = last_os_error_impl();
 	}
 	else
 	{
-		result.code = platform::file_op_result_code::OK;
+		result.code = platform::file_op_result_code::ok;
 	}
 
 	return result;
@@ -2252,7 +2296,7 @@ platform::file_op_result platform::make_file_writable(const core::file_path path
 
 	if ((attributes & FILE_ATTRIBUTE_READONLY) == 0)
 	{
-		return {file_op_result_code::OK};
+		return {file_op_result_code::ok};
 	}
 
 	return last_op_result(SetFileAttributesW(w.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY));
@@ -2295,7 +2339,7 @@ platform::file_op_result platform::set_file_attributes(const core::file_path pat
 		if (!SetFileAttributesW(w.c_str(), attributes)) return last_op_result(FALSE);
 	}
 
-	return {file_op_result_code::OK};
+	return {file_op_result_code::ok};
 }
 
 std::optional<double> platform::file_age_seconds(const core::file_path path)
@@ -2370,7 +2414,7 @@ static platform::file_op_result flush_file_to_disk(const core::file_path path)
 platform::file_op_result platform::replacement_flush_result(const bool flushed, std::string error_message)
 {
 	file_op_result result;
-	result.code = flushed ? file_op_result_code::OK : file_op_result_code::FAILED;
+	result.code = flushed ? file_op_result_code::ok : file_op_result_code::failed;
 	result.error_message = std::move(error_message);
 	return result;
 }
@@ -2470,7 +2514,7 @@ platform::file_op_result platform::replace_file(const core::file_path destinatio
 	if (create_originals && destination_presence == file_presence::unknown)
 	{
 		file_op_result result;
-		result.code = file_op_result_code::FAILED;
+		result.code = file_op_result_code::failed;
 		result.error_message = std::format("Could not check {} before replacing it", destination.str());
 		core::log(__FUNCTION__, result.error_message);
 		return result;
@@ -2501,7 +2545,7 @@ platform::file_op_result platform::replace_file(const core::file_path destinatio
 		if (backup.is_empty())
 		{
 			file_op_result result;
-			result.code = file_op_result_code::FAILED;
+			result.code = file_op_result_code::failed;
 			result.error_message = std::format("Could not create a backup of {}", destination.str());
 			core::log(__FUNCTION__, result.error_message);
 			return result;
@@ -2522,7 +2566,7 @@ platform::file_op_result platform::replace_file(const core::file_path destinatio
 	const auto destinationW = to_extended(to_file_system_path(destination));
 	const auto destination_changed = [&]
 	{
-		file_op_result result{file_op_result_code::OK};
+		file_op_result result{file_op_result_code::ok};
 		if (!expected_destination) return result;
 
 		auto* const dh = CreateFileW(destinationW.c_str(), FILE_READ_ATTRIBUTES | DELETE,
@@ -2531,7 +2575,7 @@ platform::file_op_result platform::replace_file(const core::file_path destinatio
 
 		if (dh == INVALID_HANDLE_VALUE)
 		{
-			result.code = file_op_result_code::ALREADY_EXISTS;
+			result.code = file_op_result_code::already_exists;
 			result.error_message = std::format("Destination changed since review: {}", destination.str());
 			return result;
 		}
@@ -2544,7 +2588,7 @@ platform::file_op_result platform::replace_file(const core::file_path destinatio
 		if (!ok || ft_to_ts(modified) != expected_destination->modified ||
 		    static_cast<uint64_t>(size.QuadPart) != expected_destination->size)
 		{
-			result.code = file_op_result_code::ALREADY_EXISTS;
+			result.code = file_op_result_code::already_exists;
 			result.error_message = std::format("Destination changed since review: {}", destination.str());
 		}
 
@@ -2599,11 +2643,11 @@ platform::file_op_result platform::replace_file(const core::file_path destinatio
 
 			DWORD rename_error = ERROR_SUCCESS;
 
-			file_op_result precondition_result{file_op_result_code::OK};
+			file_op_result precondition_result{file_op_result_code::ok};
 			if (rename_by_handle(h, destinationW, true, rename_error, destination_changed, precondition_result))
 			{
 				file_op_result result;
-				result.code = file_op_result_code::OK;
+				result.code = file_op_result_code::ok;
 
 				// Authoritative modified time read back through the (renamed) handle. The caller
 				// uses this as both file_modified and metadata_scanned so a later background
@@ -2698,7 +2742,7 @@ platform::file_op_result platform::create_folder(const core::folder_path path)
 
 	if (platform::exists(path))
 	{
-		result.code = file_op_result_code::OK;
+		result.code = file_op_result_code::ok;
 		return result;
 	}
 
@@ -2730,7 +2774,7 @@ platform::file_op_result platform::create_folder(const core::folder_path path)
 	const auto operation = os::create_folder(path.text());
 	if (operation.success())
 	{
-		result.code = file_op_result_code::OK;
+		result.code = file_op_result_code::ok;
 		return result;
 	}
 
@@ -2739,7 +2783,7 @@ platform::file_op_result platform::create_folder(const core::folder_path path)
 	// Made meanwhile by another thread or process is made.
 	if (error == ERROR_ALREADY_EXISTS && platform::exists(path))
 	{
-		result.code = file_op_result_code::OK;
+		result.code = file_op_result_code::ok;
 	}
 	else
 	{
@@ -2844,6 +2888,21 @@ bool platform::run(const core::file_path exe, const std::string_view cmd)
 {
 	if (exe.is_empty() || detail::agent_skips_opening(exe.str())) return false;
 	return run_command_line(to_file_system_path(exe), core::utf8_to_utf16(cmd));
+}
+
+// The program's own name first, as CreateProcess's command line has it, and each argument quoted for the parser
+// that splits it again.
+bool platform::launch(const core::file_path exe, const std::span<const std::string> arguments)
+{
+	if (exe.is_empty() || detail::agent_skips_opening(exe.str())) return false;
+	auto command_line = quote_command_arg(exe.str());
+	for (const auto& argument : arguments)
+	{
+		if (argument.find('\0') != std::string::npos) return false;
+		command_line += ' ';
+		command_line += quote_command_arg(argument);
+	}
+	return run_command_line(to_file_system_path(exe), core::utf8_to_utf16(command_line));
 }
 
 static bool run_explorer(const std::wstring& path)
@@ -2965,21 +3024,6 @@ uint32_t platform::dialog_filter_index(const std::vector<file_dialog_filter>& fi
 	return os::file_dialog_filter_index(os_filters, path);
 }
 
-bool platform::prompt_for_save_path(core::file_path& path)
-{
-	if (detail::agent_skips("a save picker")) return false;
-	const std::vector<os::file_dialog_filter> filters = {
-		{std::string(platform::text().jpeg_best), "*.jpg;*.jpe;*.jpeg"},
-		{std::string(platform::text().png_best), "*.png"},
-		{std::string(platform::text().webp_best), "*.webp"},
-		{std::string(platform::text().jxl_best), "*.jxl"},
-		{std::string(platform::text().avif_best), "*.avif"},
-	};
-	const auto result = os::save_file_dialog(reinterpret_cast<uintptr_t>(app_wnd()), {}, path.pack(), filters);
-	if (!result.accepted()) return false;
-	path = core::file_path(result.paths.front());
-	return true;
-}
 
 bool platform::prompt_for_open_paths(std::vector<core::file_path>& paths,
                                      const std::vector<file_dialog_filter>& filters, const bool allow_multiple)
@@ -3257,7 +3301,7 @@ platform::file_op_result platform::install(const core::file_path installer_path,
 
 	if (success)
 	{
-		result.code = file_op_result_code::OK;
+		result.code = file_op_result_code::ok;
 	}
 	else if (!is_verified)
 	{
@@ -3309,6 +3353,27 @@ core::file_path platform::temp_file(const std::string_view ext, const core::fold
 
 	core::log(__FUNCTION__, std::format("could not find an unused temp name in {}", base.text()));
 	return result;
+}
+
+// The shell sets the desktop background, shows the properties sheet, prints and drives a scanner on every Windows.
+bool platform::can_set_desktop_wallpaper()
+{
+	return true;
+}
+
+bool platform::can_show_file_properties()
+{
+	return true;
+}
+
+bool platform::can_print()
+{
+	return true;
+}
+
+bool platform::can_scan()
+{
+	return true;
 }
 
 void platform::set_desktop_wallpaper(const core::file_path path)
@@ -3436,10 +3501,11 @@ platform::clipboard_data_ptr platform::clipboard()
 {
 	ComPtr<IDataObject> pdo;
 
-	// Fails while another process holds the clipboard; every accessor tolerates the resulting null object.
+	// Fails while another process holds the clipboard; every accessor tolerates the resulting null object. Each
+	// command refresh asks, so each distinct failure is logged once rather than on every refresh.
 	if (const auto hr = OleGetClipboard(&pdo); FAILED(hr))
 	{
-		core::log(__FUNCTION__, std::format("OleGetClipboard failed: {:x}", static_cast<uint32_t>(hr)));
+		core::log_once(__FUNCTION__, std::format("OleGetClipboard failed: {:x}", static_cast<uint32_t>(hr)));
 	}
 
 	return std::make_shared<data_object_client>(pdo.Get());
@@ -3709,13 +3775,18 @@ platform::data_object_probe platform::probe_drag_data_object(const clipboard_ima
 	return probe_drag_data_object_impl(data.Get());
 }
 
-platform::file_op_result platform::probe_paste_image(const clipboard_image_ptr& image, const core::folder_path folder,
-                                                     const std::string_view name, const bool as_png)
+platform::clipboard_bitmap_ptr platform::probe_paste_bitmap(const clipboard_image_ptr& image)
 {
 	const ComPtr<items_data_object> data = new items_data_object();
 	data->cache(image);
 	data_object_client client(data.Get());
-	const auto bitmap = client.has_bitmap() ? client.capture_bitmap() : nullptr;
+	return client.has_bitmap() ? client.capture_bitmap() : nullptr;
+}
+
+platform::file_op_result platform::probe_paste_image(const clipboard_image_ptr& image, const core::folder_path folder,
+                                                     const std::string_view name, const bool as_png)
+{
+	const auto bitmap = probe_paste_bitmap(image);
 	return bitmap ? bitmap->save(folder, name, as_png) : file_op_result{};
 }
 
@@ -3788,9 +3859,73 @@ std::string platform::file_op_result::format_error(const std::string_view text, 
 	return result;
 }
 
+// Recycling that never becomes a delete: each item through its folder's transfer source, which recycles it or fails
+// and never destroys it - where SHFileOperation, asked to recycle what it cannot, destroys it or asks to. Every item
+// is found before any is recycled, so a name that is not there recycles nothing.
+static platform::file_op_result recycle_only(const std::vector<core::file_path>& files,
+                                             const std::vector<core::folder_path>& folders)
+{
+	const auto failed = [](const HRESULT hr, const std::string_view what)
+	{
+		return platform::file_op_result{platform::file_op_result_code::failed,
+		                                std::format("{}: {}", what, format_os_error(static_cast<DWORD>(hr)))};
+	};
+
+	// COM for the shell's items, on a thread that has none of its own; one in the other apartment can use them too.
+	const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	const core::scope_exit uninitialize([initialized]
+	{
+		if (SUCCEEDED(initialized)) CoUninitialize();
+	});
+
+	ComPtr<IShellItem> bin;
+	if (const auto hr = SHCreateItemInKnownFolder(FOLDERID_RecycleBinFolder, 0, nullptr, IID_PPV_ARGS(&bin));
+	    FAILED(hr) || !bin)
+		return failed(hr, "The Recycle Bin is not available");
+
+	struct pending_item
+	{
+		ComPtr<IShellItem> item;
+		ComPtr<ITransferSource> source;
+	};
+
+	std::vector<std::wstring> paths;
+	paths.reserve(files.size() + folders.size());
+	for (const auto& file : files) paths.push_back(platform::to_shell_path(file));
+	for (const auto& folder : folders) paths.push_back(platform::to_shell_path(folder));
+
+	std::vector<pending_item> pending;
+	pending.reserve(paths.size());
+	for (const auto& path : paths)
+	{
+		pending_item next;
+		auto hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&next.item));
+		SFGAOF attributes = 0;
+		if (SUCCEEDED(hr) && next.item->GetAttributes(SFGAO_FILESYSTEM, &attributes) != S_OK) hr = E_INVALIDARG;
+		if (FAILED(hr) || !next.item) return failed(hr, std::format("{} cannot be found", core::utf16_to_utf8(path)));
+
+		ComPtr<IShellItem> parent;
+		hr = next.item->GetParent(&parent);
+		if (SUCCEEDED(hr) && parent) hr = parent->BindToHandler(nullptr, BHID_Transfer, IID_PPV_ARGS(&next.source));
+		if (FAILED(hr) || !next.source) return failed(hr, std::format("{} cannot be recycled", core::utf16_to_utf8(path)));
+		pending.push_back(std::move(next));
+	}
+
+	for (size_t i = 0; i < pending.size(); ++i)
+	{
+		ComPtr<IShellItem> recycled;
+		const auto hr = pending[i].source->RecycleItem(pending[i].item.Get(), bin.Get(), TSF_NORMAL, &recycled);
+		if (FAILED(hr) || !recycled)
+			return failed(FAILED(hr) ? hr : E_FAIL, std::format("{} cannot be recycled", core::utf16_to_utf8(paths[i])));
+	}
+	return {platform::file_op_result_code::ok};
+}
+
 platform::file_op_result platform::delete_items(const std::vector<core::file_path>& files,
                                                 const std::vector<core::folder_path>& folders, const delete_mode mode)
 {
+	if (mode == delete_mode::recycle_only) return recycle_only(files, folders);
+
 	const auto paths = all_file_system_paths(files, folders);
 
 	SHFILEOPSTRUCT shfo = {};
@@ -3847,6 +3982,11 @@ bool platform::can_recycle(const std::vector<core::file_path>& files, const std:
 	}
 
 	return true;
+}
+
+std::string_view platform::wastebasket_name()
+{
+	return "Recycle Bin";
 }
 
 platform::file_op_result platform::move_or_copy(const std::vector<core::file_path>& files,
@@ -4366,7 +4506,7 @@ platform::file_op_result platform::write_shell_tags(const core::file_path path, 
 {
 	const auto fail = [](const std::string_view step, const HRESULT hr)
 	{
-		return file_op_result{file_op_result_code::FAILED,
+		return file_op_result{file_op_result_code::failed,
 		                      std::format("{} failed: {}", step, format_os_error(static_cast<DWORD>(hr)))};
 	};
 
@@ -4407,7 +4547,7 @@ platform::file_op_result platform::write_shell_tags(const core::file_path path, 
 
 	if (FAILED(hr)) return fail("IPropertyStore::Commit"sv, hr);
 
-	return {file_op_result_code::OK};
+	return {file_op_result_code::ok};
 }
 
 platform::metadata_result platform::read_shell_metadata(const core::file_path path)

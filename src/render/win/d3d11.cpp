@@ -75,10 +75,10 @@ static bool should_animate()
 }
 
 // Animation is a rendering capability, which animate_alpha and the rest consult through
-// render::animations_enabled. The CPU software backend cannot afford per-frame fades.
+// render::animations_enabled(). The CPU software backend cannot afford per-frame fades.
 static void set_can_animate(const bool can_animate)
 {
-	render::animations_enabled = can_animate;
+	render::enable_animations(can_animate);
 }
 
 // Whether a decoder may produce NV12 for this backend. Three things have to agree: the CPU
@@ -835,7 +835,7 @@ struct texture_binding
 };
 
 // Answers an empty binding on failure, which leaves the caller to retry.
-static texture_binding make_texture_binding(ID3D11Device* device, ID3D11Texture2D* t, const core::texture_format fmt)
+static texture_binding make_texture_binding(ID3D11Device* device, ID3D11Texture2D* t, const core::pixel_format fmt)
 {
 	if (!device || !t) return {};
 
@@ -848,9 +848,9 @@ static texture_binding make_texture_binding(ID3D11Device* device, ID3D11Texture2
 	srv.Texture2D.MipLevels = 1;
 	srv.Texture2D.MostDetailedMip = 0;
 
-	if (fmt == core::texture_format::NV12 || fmt == core::texture_format::P010)
+	if (fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010)
 	{
-		const auto is_p010 = fmt == core::texture_format::P010;
+		const auto is_p010 = fmt == core::pixel_format::p010;
 		srv.Format = is_p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
 
 		if (FAILED(device->CreateShaderResourceView(t, &srv, &views.y)))
@@ -879,7 +879,7 @@ static texture_binding make_texture_binding(ID3D11Device* device, ID3D11Texture2
 	return result;
 }
 
-size_t d3d11_texture_pool::texture_bytes(const core::sizei dims, const core::texture_format format)
+size_t d3d11_texture_pool::texture_bytes(const core::sizei dims, const core::pixel_format format)
 {
 	if (dims.cx <= 0 || dims.cy <= 0) return 0;
 
@@ -887,13 +887,13 @@ size_t d3d11_texture_pool::texture_bytes(const core::sizei dims, const core::tex
 
 	switch (format)
 	{
-	case core::texture_format::RGB:
-	case core::texture_format::ARGB: return pixels * 4;
-	case core::texture_format::RGBX16:
-	case core::texture_format::RGBA16: return pixels * 8;
-	case core::texture_format::NV12: return pixels * 3 / 2;
-	case core::texture_format::P010: return pixels * 3;
-	case core::texture_format::None:
+	case core::pixel_format::bgrx8:
+	case core::pixel_format::bgra8: return pixels * 4;
+	case core::pixel_format::rgbx16:
+	case core::pixel_format::rgba16: return pixels * 8;
+	case core::pixel_format::nv12: return pixels * 3 / 2;
+	case core::pixel_format::p010: return pixels * 3;
+	case core::pixel_format::none:
 	default: break;
 	}
 
@@ -917,7 +917,7 @@ void d3d11_texture_pool::give(entry e)
 	_entries.emplace_back(std::move(e));
 }
 
-d3d11_texture_pool::entry d3d11_texture_pool::take(const core::sizei dims, const core::texture_format format)
+d3d11_texture_pool::entry d3d11_texture_pool::take(const core::sizei dims, const core::pixel_format format)
 {
 	core::assert_true(platform::is_ui_thread());
 
@@ -986,7 +986,7 @@ class d3d11_text_renderer final : core::no_copy, public IDWriteTextRenderer
 		if (!_atlas_binding || _atlas_binding_source != _texture.Get())
 		{
 			_atlas_binding = make_texture_binding(_f ? _f->d3d_device.Get() : nullptr, _texture.Get(),
-			                                      core::texture_format::RGB);
+			                                      core::pixel_format::bgrx8);
 			_atlas_binding_source = _texture.Get();
 		}
 
@@ -1108,13 +1108,13 @@ public:
 	ComPtr<IDXGIKeyedMutex> _shared_consumer_mutex; // keyed mutex viewed from the render device
 	ComPtr<ID3D11Device> _shared_texture_device;    // decode device the producer copy belongs to
 	core::sizei _shared_texture_dimensions;
-	core::texture_format _shared_texture_format = core::texture_format::None;
+	core::pixel_format _shared_texture_format = core::pixel_format::none;
 	// A driver that refuses the cross-device bridge refuses it for as long as the device, extent and
 	// format are the same, so the refusal is remembered against that key. Without it the kernel calls
 	// and the log line below repeat on the UI thread once per frame for the rest of the session.
 	ComPtr<ID3D11Device> _shared_texture_refused_device;
 	core::sizei _shared_texture_refused_dimensions;
-	core::texture_format _shared_texture_refused_format = core::texture_format::None;
+	core::pixel_format _shared_texture_refused_format = core::pixel_format::none;
 
 	void free_scaler() { _scaler.reset(); }
 
@@ -1145,7 +1145,7 @@ public:
 		_texture.Reset();
 		_binding = {};
 		_binding_source = nullptr;
-		_binding_format = core::texture_format::None;
+		_binding_format = core::pixel_format::none;
 		_poolable = false;
 	}
 
@@ -1158,7 +1158,7 @@ public:
 		_shared_producer_mutex.Reset();
 		_shared_consumer_mutex.Reset();
 		_shared_texture_device.Reset();
-		_shared_texture_format = core::texture_format::None;
+		_shared_texture_format = core::pixel_format::none;
 	}
 
 	bool is_valid() const override { return _texture != nullptr; }
@@ -1188,7 +1188,7 @@ public:
 	render::texture_update_result update(const render::video_frame_ptr& frame) override;
 	render::texture_update_result update(const core::const_surface_ptr& surface) override;
 	render::texture_update_result update_mipped(const core::const_surface_ptr& surface) override;
-	render::texture_update_result update(core::sizei dims, core::texture_format format, core::orientation orientation,
+	render::texture_update_result update(core::sizei dims, core::pixel_format format, core::orientation orientation,
 	                                     const uint8_t* pixels, size_t stride, size_t buffer_size) override;
 
 	friend class av_video_frames;
@@ -1196,7 +1196,7 @@ public:
 private:
 	texture_binding _binding;
 	ID3D11Texture2D* _binding_source = nullptr;
-	core::texture_format _binding_format = core::texture_format::None;
+	core::pixel_format _binding_format = core::pixel_format::none;
 	ComPtr<ID3D11ShaderResourceView> _tone_map_view;
 	core::tone_map_lut_ptr _tone_map_source;
 	// The texture is the plain kind - one level, sampled only, exactly _dimensions in _format - that
@@ -1211,7 +1211,7 @@ struct scene_atom
 	texture_binding tex;
 	ID3D11PixelShader* shader = nullptr;
 
-	core::texture_format tex_format = core::texture_format::None;
+	core::pixel_format tex_format = core::pixel_format::none;
 	render::texture_sampler sampler = render::texture_sampler::point;
 
 	uint32_t start_vertex = 0;
@@ -1354,9 +1354,9 @@ public:
 
 	core::sizei client_extent() const { return _client_extent; }
 
-	ID3D11PixelShader* calc_shader(bool is_bicubic, core::texture_format tex_fmt, bool tone_mapped = false) const;
+	ID3D11PixelShader* calc_shader(bool is_bicubic, core::pixel_format tex_fmt, bool tone_mapped = false) const;
 
-	void add_scene_atom(const texture_binding& tex, const ComPtr<ID3D11PixelShader>& ss, core::texture_format tex_fmt,
+	void add_scene_atom(const texture_binding& tex, const ComPtr<ID3D11PixelShader>& ss, core::pixel_format tex_fmt,
 	                    render::texture_sampler sampler, const vertex_2d* vertices, size_t vertex_count,
 	                    const WORD* indexes, size_t index_count,
 	                    core::color_space cs = core::color_space::rec601_limited,
@@ -1420,18 +1420,18 @@ private:
 	friend class render_font_d3d11;
 };
 
-static constexpr DXGI_FORMAT to_format(const core::texture_format format)
+static constexpr DXGI_FORMAT to_format(const core::pixel_format format)
 {
 	switch (format)
 	{
-	case core::texture_format::ARGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
-	case core::texture_format::NV12: return DXGI_FORMAT_NV12;
-	case core::texture_format::P010: return DXGI_FORMAT_P010;
+	case core::pixel_format::bgra8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case core::pixel_format::nv12: return DXGI_FORMAT_NV12;
+	case core::pixel_format::p010: return DXGI_FORMAT_P010;
 	// Red first in memory, as the wide formats are; an opaque one's fourth channel is 65535 by contract.
-	case core::texture_format::RGBX16:
-	case core::texture_format::RGBA16: return DXGI_FORMAT_R16G16B16A16_UNORM;
-	case core::texture_format::None:
-	case core::texture_format::RGB:
+	case core::pixel_format::rgbx16:
+	case core::pixel_format::rgba16: return DXGI_FORMAT_R16G16B16A16_UNORM;
+	case core::pixel_format::none:
+	case core::pixel_format::bgrx8:
 	default: break;
 	}
 
@@ -1981,7 +1981,7 @@ struct context_state final
 	bool lut_sampler_bound = false;
 	core::color_space uploaded_cs = core::color_space::rec601_limited;
 	core::chroma_siting uploaded_chroma = core::chroma_siting::center;
-	core::texture_format uploaded_yuv_format = core::texture_format::None;
+	core::pixel_format uploaded_yuv_format = core::pixel_format::none;
 	bool cs_uploaded = false;
 	const render::texture_transform* uploaded_transform = nullptr;
 	const render::panorama_params* uploaded_pano = nullptr;
@@ -2030,10 +2030,10 @@ struct context_state final
 		auto* const view = a.tex.id();
 		const auto tx_fmt = a.tex_format;
 		auto* const required_cbuffer = a.pano ? pano_cbuffer
-		                               : tx_fmt == core::texture_format::NV12 || tx_fmt == core::texture_format::P010
+		                               : tx_fmt == core::pixel_format::nv12 || tx_fmt == core::pixel_format::p010
 		                                   ? yuv_cbuffer
-		                               : tx_fmt != core::texture_format::None ? texture_transform_cbuffer
-		                                                                      : nullptr;
+		                               : tx_fmt != core::pixel_format::none ? texture_transform_cbuffer
+		                                                                    : nullptr;
 		if (required_cbuffer != pixel_cbuffer)
 		{
 			pixel_cbuffer = required_cbuffer;
@@ -2051,7 +2051,7 @@ struct context_state final
 		// For YUV shaders, upload the colour-space/range conversion matrix and the chroma siting when they
 		// change. The matrix also depends on the pixel format (P010 needs a level correction), so a
 		// format switch at the same colour space must still re-upload.
-		if ((tx_fmt == core::texture_format::NV12 || tx_fmt == core::texture_format::P010) && yuv_cbuffer &&
+		if ((tx_fmt == core::pixel_format::nv12 || tx_fmt == core::pixel_format::p010) && yuv_cbuffer &&
 		    (!cs_uploaded || a.cs != uploaded_cs || a.chroma != uploaded_chroma || tx_fmt != uploaded_yuv_format))
 		{
 			uploaded_cs = a.cs;
@@ -2067,7 +2067,7 @@ struct context_state final
 			};
 
 			static_assert(sizeof(shader_yuv_params) == 64);
-			const shader_yuv_params params{core::compute_yuv_matrix(a.cs, tx_fmt == core::texture_format::P010),
+			const shader_yuv_params params{core::compute_yuv_matrix(a.cs, tx_fmt == core::pixel_format::p010),
 			                               {core::chroma_shift_x(a.chroma), core::chroma_shift_y(a.chroma), 0.0f,
 			                                0.0f}};
 			D3D11_MAPPED_SUBRESOURCE mapped;
@@ -2105,8 +2105,8 @@ struct context_state final
 			uploaded_pano = a.pano.get();
 		}
 
-		if (tx_fmt != core::texture_format::None && tx_fmt != core::texture_format::NV12 &&
-		    tx_fmt != core::texture_format::P010 && !a.pano && texture_transform_cbuffer &&
+		if (tx_fmt != core::pixel_format::none && tx_fmt != core::pixel_format::nv12 &&
+		    tx_fmt != core::pixel_format::p010 && !a.pano && texture_transform_cbuffer &&
 		    (a.transform.get() != uploaded_transform || (!a.transform && !identity_transform_uploaded)))
 		{
 			struct alignas(16) shader_transform_params
@@ -2382,7 +2382,7 @@ render::present_result d3d11_draw_context_impl::render()
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 void d3d11_draw_context_impl::add_scene_atom(const texture_binding& tex, const ComPtr<ID3D11PixelShader>& shader,
-                                             const core::texture_format tex_fmt, const render::texture_sampler sampler,
+                                             const core::pixel_format tex_fmt, const render::texture_sampler sampler,
                                              const vertex_2d* vertices, const size_t vertex_count, const WORD* indexes,
                                              const size_t index_count, const core::color_space cs,
                                              const core::chroma_siting chroma,
@@ -2450,12 +2450,12 @@ void d3d11_draw_context_impl::add_scene_atom(const texture_binding& tex, const C
 	}
 }
 
-ID3D11PixelShader* d3d11_draw_context_impl::calc_shader(const bool is_bicubic, const core::texture_format tex_fmt,
+ID3D11PixelShader* d3d11_draw_context_impl::calc_shader(const bool is_bicubic, const core::pixel_format tex_fmt,
                                                         const bool tone_mapped) const
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	ID3D11PixelShader* shader = is_bicubic ? _pixel_shader_rgb_bicubic.Get() : _pixel_shader_rgb.Get();
-	if (tex_fmt == core::texture_format::NV12 || tex_fmt == core::texture_format::P010)
+	if (tex_fmt == core::pixel_format::nv12 || tex_fmt == core::pixel_format::p010)
 	{
 		if (tone_mapped) shader = is_bicubic ? _pixel_shader_yuv_hdr_bicubic.Get() : _pixel_shader_yuv_hdr.Get();
 		else shader = is_bicubic ? _pixel_shader_yuv_bicubic.Get() : _pixel_shader_yuv.Get();
@@ -2497,17 +2497,17 @@ bool d3d11_draw_context_impl::draw_panorama(const render::texture_ptr& t, const 
 
 	const WORD indexes[] = {0, 1, 2, 3, 0, 2};
 
-	add_scene_atom(binding, _pixel_shader_pano, tt->_format, render::texture_sampler::bilinear, vertices,
-	               std::size(vertices), indexes, std::size(indexes), tt->_cs, tt->_chroma, nullptr,
+	add_scene_atom(binding, _pixel_shader_pano, tt->format(), render::texture_sampler::bilinear, vertices,
+	               std::size(vertices), indexes, std::size(indexes), tt->color_space(), tt->chroma(), nullptr,
 	               std::make_shared<const render::panorama_params>(params));
 
 	return true;
 }
 
 // A YUV picture carries no alpha, so drawn at full opacity it covers whatever is beneath it.
-static bool covers_beneath(const core::texture_format fmt, const float alpha)
+static bool covers_beneath(const core::pixel_format fmt, const float alpha)
 {
-	return alpha >= 1.0f && (fmt == core::texture_format::NV12 || fmt == core::texture_format::P010);
+	return alpha >= 1.0f && (fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010);
 }
 
 void d3d11_draw_context_impl::draw_texture(const texture_d3d11_ptr& t, const core::recti dst, const core::recti src,
@@ -2548,7 +2548,7 @@ void d3d11_draw_context_impl::draw_texture(const texture_d3d11_ptr& t, const cor
 				0, 1, 2, 3, 0, 2,
 			};
 
-			const auto tex_fmt = t->_format;
+			const auto tex_fmt = t->format();
 			const auto& binding = t->binding();
 
 			// A texture whose view could not be made has nothing to sample. Drawn anyway, its quad would
@@ -2558,7 +2558,8 @@ void d3d11_draw_context_impl::draw_texture(const texture_d3d11_ptr& t, const cor
 			const auto shader = calc_shader(sampler == render::texture_sampler::bicubic, tex_fmt,
 			                                binding.tone_map != nullptr);
 			add_scene_atom(binding, shader, tex_fmt, sampler, vertices, std::size(vertices), indexes,
-			               std::size(indexes), t->_cs, t->_chroma, nullptr, nullptr, covers_beneath(tex_fmt, alpha));
+			               std::size(indexes), t->color_space(), t->chroma(), nullptr, nullptr,
+			               covers_beneath(tex_fmt, alpha));
 		}
 	}
 }
@@ -2595,14 +2596,15 @@ void d3d11_draw_context_impl::draw_texture(const texture_d3d11_ptr& t, const cor
 				0, 1, 2, 3, 0, 2,
 			};
 
-			const auto tex_fmt = t->_format;
+			const auto tex_fmt = t->format();
 			const auto& binding = t->binding();
 			if (!binding) return;
 
 			const auto shader = calc_shader(sampler == render::texture_sampler::bicubic, tex_fmt,
 			                                binding.tone_map != nullptr);
 			add_scene_atom(binding, shader, tex_fmt, sampler, vertices, std::size(vertices), indexes,
-			               std::size(indexes), t->_cs, t->_chroma, nullptr, nullptr, covers_beneath(tex_fmt, alpha));
+			               std::size(indexes), t->color_space(), t->chroma(), nullptr, nullptr,
+			               covers_beneath(tex_fmt, alpha));
 		}
 	}
 }
@@ -2750,7 +2752,7 @@ void d3d11_vertices::update_rects(const std::span<const render::vertex_rect> rec
 	scene_atom rect_atom = {
 		{},
 		_canvas->_pixel_shader_solid.Get(),
-		core::texture_format::None,
+		core::pixel_format::none,
 		render::texture_sampler::point,
 		0,
 		vertex_count,
@@ -2929,8 +2931,8 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 
 		core::sizei texture_extent = {static_cast<int>(tex_desc_src.Width), static_cast<int>(tex_desc_src.Height)};
 
-		auto video_tex_format = tex_desc_src.Format == DXGI_FORMAT_P010 ? core::texture_format::P010
-		                                                                : core::texture_format::NV12;
+		auto video_tex_format = tex_desc_src.Format == DXGI_FORMAT_P010 ? core::pixel_format::p010
+		                                                                : core::pixel_format::nv12;
 
 		// The shader samples NV12 and P010 and nothing else. Every other decoder layout was being
 		// claimed as NV12 and drawn with the wrong planes - and where a compatible shared texture
@@ -2943,8 +2945,8 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 		// The same refusal where this device cannot sample the planes, or its driver has already
 		// faulted on them: those close the YUV gates, and a hardware picture then has to arrive
 		// packed like every other one. Sharing it anyway built a texture that drew nothing.
-		const auto format_sampled = video_tex_format == core::texture_format::P010 ? render::p010_textures_enabled
-		                                                                           : render::yuv_textures_enabled;
+		const auto format_sampled = video_tex_format == core::pixel_format::p010 ? render::p010_textures_enabled
+		                                                                         : render::yuv_textures_enabled;
 		const auto format_bridged = format_supported && format_sampled;
 
 		if (!format_bridged)
@@ -3104,14 +3106,14 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 					_shared_texture_dimensions = texture_extent;
 					_shared_texture_format = video_tex_format;
 					_shared_texture_device = video_device;
-					_shared_texture_refused_format = core::texture_format::None;
+					_shared_texture_refused_format = core::pixel_format::none;
 					_shared_texture_refused_device.Reset();
 					release_texture(); // force the render-side SRV texture to be recreated below
 
 					// The decoder's surface pool is one texture array allocated in full when the stream
 					// opens, and it is the largest single allocation playback makes. Reported here
 					// because this is the only point that can see how many surfaces it really has.
-					const int64_t bytes_per_sample = video_tex_format == core::texture_format::P010 ? 2 : 1;
+					const int64_t bytes_per_sample = video_tex_format == core::pixel_format::p010 ? 2 : 1;
 					const auto surface_bytes = static_cast<int64_t>(tex_desc_src.Width) * tex_desc_src.Height * 3 *
 					                           bytes_per_sample / 2;
 
@@ -3165,7 +3167,7 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 						_shared_producer_mutex.Reset();
 						_shared_consumer_mutex.Reset();
 						_shared_texture_device.Reset();
-						_shared_texture_format = core::texture_format::None;
+						_shared_texture_format = core::pixel_format::none;
 					}
 				}
 				else
@@ -3178,7 +3180,7 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 					_shared_producer_mutex.Reset();
 					_shared_consumer_mutex.Reset();
 					_shared_texture_device.Reset();
-					_shared_texture_format = core::texture_format::None;
+					_shared_texture_format = core::pixel_format::none;
 				}
 			}
 
@@ -3196,7 +3198,7 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 					_shared_producer_mutex.Reset();
 					_shared_consumer_mutex.Reset();
 					_shared_texture_device.Reset();
-					_shared_texture_format = core::texture_format::None;
+					_shared_texture_format = core::pixel_format::none;
 				}
 				else
 				{
@@ -3257,7 +3259,7 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 						_shared_producer_mutex.Reset();
 						_shared_consumer_mutex.Reset();
 						_shared_texture_device.Reset();
-						_shared_texture_format = core::texture_format::None;
+						_shared_texture_format = core::pixel_format::none;
 					}
 
 					if (bridge_refused)
@@ -3276,7 +3278,7 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 						_shared_producer_mutex.Reset();
 						_shared_consumer_mutex.Reset();
 						_shared_texture_device.Reset();
-						_shared_texture_format = core::texture_format::None;
+						_shared_texture_format = core::pixel_format::none;
 						frame_in->request_cpu_frames();
 					}
 				}
@@ -3331,7 +3333,7 @@ int d3d11_draw_context_impl::line_height(const render::font_face font)
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-static void log_update_texture_crash(const core::texture_format fmt)
+static void log_update_texture_crash(const core::pixel_format fmt)
 {
 	core::log(__FUNCTION__, std::format("UpdateSubresource {} ****** crashed ******", to_string(fmt)));
 }
@@ -3359,13 +3361,12 @@ static void disable_yuv_textures()
 static HRESULT try_create_tex(ID3D11Device* pDevice, const D3D11_TEXTURE2D_DESC& desc,
                               const D3D11_SUBRESOURCE_DATA* p_source, ID3D11Texture2D** t)
 {
-	const auto is_yuv = desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010;
-
 	__try
 	{
 		return pDevice->CreateTexture2D(&desc, p_source, t);
 	}
-	__except (yuv_upload_seh_filter(is_yuv, GetExceptionCode()))
+	__except (
+		yuv_upload_seh_filter(desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010, GetExceptionCode()))
 	{
 		// Ensure we don't return a partially initialized texture on exception
 		if (t && *t)
@@ -3381,11 +3382,9 @@ static HRESULT try_create_tex(ID3D11Device* pDevice, const D3D11_TEXTURE2D_DESC&
 }
 
 static HRESULT try_update_tex(ID3D11DeviceContext* context, ID3D11Texture2D* texture,
-                              const core::sizei texture_dimensions, const core::texture_format fmt,
-                              const uint8_t* pixels, const size_t stride, const size_t buffer_size)
+                              const core::sizei texture_dimensions, const core::pixel_format fmt, const uint8_t* pixels,
+                              const size_t stride, const size_t buffer_size)
 {
-	const auto is_yuv = fmt == core::texture_format::NV12 || fmt == core::texture_format::P010;
-
 	D3D11_BOX box;
 	box.left = 0;
 	box.top = 0;
@@ -3399,7 +3398,8 @@ static HRESULT try_update_tex(ID3D11DeviceContext* context, ID3D11Texture2D* tex
 		context->UpdateSubresource(texture, 0, &box, pixels, static_cast<UINT>(stride), static_cast<UINT>(buffer_size));
 		return S_OK;
 	}
-	__except (yuv_upload_seh_filter(is_yuv, GetExceptionCode()))
+	__except (
+		yuv_upload_seh_filter(fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010, GetExceptionCode()))
 	{
 		log_update_texture_crash(fmt);
 		disable_yuv_textures();
@@ -3408,7 +3408,7 @@ static HRESULT try_update_tex(ID3D11DeviceContext* context, ID3D11Texture2D* tex
 	return E_FAIL;
 }
 
-render::texture_update_result d3d11_texture::update(const core::sizei dims, const core::texture_format fmt,
+render::texture_update_result d3d11_texture::update(const core::sizei dims, const core::pixel_format fmt,
                                                     const core::orientation orientation, const uint8_t* pixels,
                                                     const size_t stride, const size_t buffer_size)
 {
@@ -3420,7 +3420,7 @@ render::texture_update_result d3d11_texture::update(const core::sizei dims, cons
 
 	auto cx = dims.cx;
 	auto cy = dims.cy;
-	const auto is_yuv = fmt == core::texture_format::NV12 || fmt == core::texture_format::P010;
+	const auto is_yuv = fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010;
 
 	if (is_yuv)
 	{
@@ -3601,7 +3601,7 @@ render::texture_update_result d3d11_texture::update(const core::const_surface_pt
 
 		// Surfaces decoded before the gate closed are still cached, so convert them here rather than
 		// ask a driver that has already faulted for another YUV texture.
-		if (!render::yuv_textures_enabled && (fmt == core::texture_format::NV12 || fmt == core::texture_format::P010))
+		if (!render::yuv_textures_enabled && (fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010))
 		{
 			if (!_scaler && render::make_surface_scaler) _scaler = render::make_surface_scaler();
 
@@ -3672,7 +3672,7 @@ render::texture_update_result d3d11_texture::update_mipped(const core::const_sur
 	// A chain of levels that renders into itself is not the plain kind the pool keeps.
 	release_texture();
 	_texture = std::move(t);
-	_format = core::texture_format::ARGB;
+	_format = core::pixel_format::bgra8;
 	_dimensions = dims;
 	_orientation = s->orientation();
 	_cs = s->color_space();
@@ -3686,7 +3686,7 @@ render::texture_update_result d3d11_texture::update_mipped(const core::const_sur
 		// A published texture with no view is one nothing can generate mips for, and the next caller
 		// would sample level zero through an anisotropic sampler and alias without saying why.
 		release_texture();
-		_format = core::texture_format::None;
+		_format = core::pixel_format::none;
 		_dimensions = {};
 		return render::texture_update_result::failed;
 	}
@@ -4021,7 +4021,7 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 			{
 				if (tb && index_count > 0)
 				{
-					_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::texture_format::RGB,
+					_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::bgrx8,
 					                        render::texture_sampler::point, vertices, vertex_count, indexes,
 					                        index_count);
 				}
@@ -4093,7 +4093,7 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 				{
 					if (tb)
 					{
-						_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::texture_format::RGB,
+						_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::bgrx8,
 						                        render::texture_sampler::point, vertices, vertex_count, indexes,
 						                        index_count);
 					}
@@ -4110,7 +4110,7 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 		// run may contribute no geometry, and folding the flush into that case discarded it.
 		if (tb && index_count > 0)
 		{
-			_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::texture_format::RGB,
+			_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::bgrx8,
 			                        render::texture_sampler::point, vertices, vertex_count, indexes, index_count);
 		}
 	}
@@ -4198,7 +4198,7 @@ void d3d11_draw_context_impl::draw_border(const core::recti inside, const core::
 			0, 1, 2, 2, 1, 3, 1, 4, 3, 3, 4, 5, 4, 6, 5, 5, 6, 7, 6, 0, 7, 7, 0, 2,
 		};
 
-		add_scene_atom({}, _pixel_shader_solid, core::texture_format::None, render::texture_sampler::point, vertices,
+		add_scene_atom({}, _pixel_shader_solid, core::pixel_format::none, render::texture_sampler::point, vertices,
 		               std::size(vertices), indexes, std::size(indexes));
 	}
 }
@@ -4288,7 +4288,7 @@ void d3d11_draw_context_impl::draw_rounded_rect(const core::recti bounds_in, con
 			2,  7,  8,  8,  13, 2,
 		};
 
-		add_scene_atom({}, _pixel_shader_circle, core::texture_format::None, render::texture_sampler::point, vertices,
+		add_scene_atom({}, _pixel_shader_circle, core::pixel_format::none, render::texture_sampler::point, vertices,
 		               std::size(vertices), indexes, std::size(indexes));
 	}
 }
@@ -4314,7 +4314,7 @@ void d3d11_draw_context_impl::draw_rect(const core::recti bounds, const core::co
 
 		0, 1, 2, 2, 3, 0};
 
-	add_scene_atom({}, _pixel_shader_solid, core::texture_format::None, render::texture_sampler::point, vertices,
+	add_scene_atom({}, _pixel_shader_solid, core::pixel_format::none, render::texture_sampler::point, vertices,
 	               std::size(vertices), indexes, std::size(indexes));
 }
 
@@ -4415,7 +4415,7 @@ void d3d11_draw_context_impl::add_polygon_mesh(const render::polygon::mesh& mesh
 	{
 		return [this, &shader](const std::vector<vertex_2d>& vertices, const std::vector<WORD>& indexes)
 		{
-			add_scene_atom({}, shader, core::texture_format::None, render::texture_sampler::point, vertices.data(),
+			add_scene_atom({}, shader, core::pixel_format::none, render::texture_sampler::point, vertices.data(),
 			               vertices.size(), indexes.data(), indexes.size());
 		};
 	};
@@ -4548,7 +4548,7 @@ void d3d11_draw_context_impl::draw_line(const core::pointd a, const core::pointd
 	std::vector<vertex_2d> vertices;
 	std::vector<WORD> indexes;
 	append_d3d_line_geometry(vertices, indexes, a, b, c, width, _client_extent);
-	add_scene_atom({}, _pixel_shader_solid, core::texture_format::None, render::texture_sampler::point, vertices.data(),
+	add_scene_atom({}, _pixel_shader_solid, core::pixel_format::none, render::texture_sampler::point, vertices.data(),
 	               vertices.size(), indexes.data(), indexes.size());
 }
 
@@ -4609,7 +4609,7 @@ void d3d11_draw_context_impl::fill_ellipse(const core::recti bounds, const core:
 		indexes.push_back(static_cast<WORD>(1 + segments + i));
 	}
 
-	add_scene_atom({}, _pixel_shader_solid, core::texture_format::None, render::texture_sampler::point, vertices.data(),
+	add_scene_atom({}, _pixel_shader_solid, core::pixel_format::none, render::texture_sampler::point, vertices.data(),
 	               vertices.size(), indexes.data(), indexes.size());
 }
 
@@ -4657,7 +4657,7 @@ void d3d11_draw_context_impl::draw_ellipse(const core::recti bounds, const core:
 		}
 	}
 
-	add_scene_atom({}, _pixel_shader_solid, core::texture_format::None, render::texture_sampler::point, vertices.data(),
+	add_scene_atom({}, _pixel_shader_solid, core::pixel_format::none, render::texture_sampler::point, vertices.data(),
 	               vertices.size(), indexes.data(), indexes.size());
 }
 
@@ -4697,7 +4697,7 @@ void d3d11_draw_context_impl::draw_texture(const render::texture_ptr& t, const c
 	const auto& binding = tt->binding();
 	if (!binding) return;
 
-	const auto shader = calc_shader(sampler == render::texture_sampler::bicubic, tt->_format,
+	const auto shader = calc_shader(sampler == render::texture_sampler::bicubic, tt->format(),
 	                                binding.tone_map != nullptr);
 
 	if (!_last_transform || *_last_transform != transform)
@@ -4705,8 +4705,8 @@ void d3d11_draw_context_impl::draw_texture(const render::texture_ptr& t, const c
 		_last_transform = std::make_shared<render::texture_transform>(transform);
 	}
 
-	add_scene_atom(binding, shader, tt->_format, sampler, vertices, std::size(vertices), indexes, std::size(indexes),
-	               tt->_cs, tt->_chroma, _last_transform);
+	add_scene_atom(binding, shader, tt->format(), sampler, vertices, std::size(vertices), indexes, std::size(indexes),
+	               tt->color_space(), tt->chroma(), _last_transform);
 }
 
 void d3d11_draw_context_impl::draw_texture(const render::texture_ptr& t, const core::recti dst, const core::recti src,
@@ -4872,7 +4872,7 @@ core::surface_ptr render::test_draw_d3d11(const core::sizei extent, const std::f
 	if (FAILED(f->d3d_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return {};
 
 	auto result = std::make_shared<core::surface>();
-	if (result->alloc(extent, core::texture_format::ARGB, core::orientation::top_left))
+	if (result->alloc(extent, core::pixel_format::bgra8, core::orientation::top_left))
 	{
 		for (auto y = 0; y < extent.cy; ++y)
 		{

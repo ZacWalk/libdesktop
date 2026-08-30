@@ -29,29 +29,45 @@ bool ui::scrollbar::begin_tracking(const core::pointi point, const core::recti c
 {
 	if (!hit_test(point, client)) return false;
 
-	_tracking = true;
-	_hover_tracking = true;
-	_tracking_start_mouse = axis_position(_orient, point);
-	_tracking_start_pos = _position;
+	tracking = true;
+	hover_tracking = true;
+	tracking_start_mouse = axis_position(orient, point);
+	tracking_start_pos = position;
 	return true;
 }
 
 int ui::scrollbar::track_to(const core::pointi point, const core::recti client) const noexcept
 {
-	if (!_tracking) return _position;
+	if (!tracking || !can_scroll()) return position;
 
-	const auto extent = axis_extent(_orient, client);
-	if (extent <= 0) return _position;
+	const auto extent = axis_extent(orient, client);
+	const auto travel = extent - thumb(0, extent).length;
+	if (travel <= 0) return position;
 
-	const auto delta_mouse = axis_position(_orient, point) - _tracking_start_mouse;
-	const auto delta_content = core::mul_div(delta_mouse, _content_size, extent);
-	return std::clamp(_tracking_start_pos + delta_content, 0, std::max(0, _content_size - _page_size));
+	const auto delta_mouse = axis_position(orient, point) - tracking_start_mouse;
+	const auto maximum = content_size - page_size;
+	const auto start = core::mul_div(std::clamp(tracking_start_pos, 0, maximum), travel, maximum);
+	const auto destination = static_cast<int64_t>(start) + delta_mouse;
+	if (delta_mouse < 0 && destination <= 0) return 0;
+	if (delta_mouse > 0 && destination >= travel) return maximum;
+	const auto delta_content = static_cast<int64_t>(delta_mouse) * maximum / travel;
+	return static_cast<int>(std::clamp(tracking_start_pos + delta_content, int64_t{0}, static_cast<int64_t>(maximum)));
 }
 
-bool ui::scrollbar::set_hover(const bool hover) noexcept
+int ui::scrollbar::position_for_thumb(const int thumb_origin, const int track_start,
+                                    const int track_extent) const noexcept
 {
-	if (_hover == hover) return false;
-	_hover = hover;
+	if (!can_scroll()) return 0;
+	const auto travel = track_extent - thumb(track_start, track_extent).length;
+	return travel > 0 ? core::mul_div(std::clamp(thumb_origin - track_start, 0, travel), content_size - page_size,
+	                                 travel)
+	                  : position;
+}
+
+bool ui::scrollbar::set_hover(const bool over) noexcept
+{
+	if (hover == over) return false;
+	hover = over;
 	return true;
 }
 
@@ -62,23 +78,23 @@ bool ui::scrollbar::handle_mouse_down(const core::pointi point, const core::rect
 
 bool ui::scrollbar::handle_mouse_move(const core::pointi point, const core::recti client, int& new_position) noexcept
 {
-	if (_tracking)
+	if (tracking)
 	{
 		new_position = track_to(point, client);
 		return true;
 	}
 
 	set_hover(hit_test(point, client));
-	_hover_tracking = true;
+	hover_tracking = true;
 	return false;
 }
 
 bool ui::scrollbar::handle_mouse_up(const core::pointi point, const core::recti client, int& new_position) noexcept
 {
-	if (!_tracking) return false;
+	if (!tracking) return false;
 	new_position = track_to(point, client);
 	end_tracking();
-	_hover_tracking = false;
+	hover_tracking = false;
 	return true;
 }
 
@@ -88,17 +104,17 @@ void ui::scrollbar::draw(render::draw_context& dc, const core::recti client, con
 
 	const auto alpha = dc.colors.alpha;
 	const auto track = core::color(theme.handle, alpha);
-	const auto thumb_color = core::color(_tracking ? theme.handle_tracking : theme.handle_hover, alpha);
+	const auto thumb_color = core::color(tracking ? theme.handle_tracking : theme.handle_hover, alpha);
 	const auto tt = thumb_thickness();
 	const auto em = edge_margin();
 	const auto htw = hover_track_width();
-	const auto scaled_pad = std::max(0, core::round(10 * _dpi_scale));
+	const auto scaled_pad = std::max(0, core::round(10 * dpi_scale));
 
-	if (_orient == orientation::vertical)
+	if (orient == orientation::vertical)
 	{
 		const auto span = thumb(client.top, client.height());
 		auto x_pad = 0;
-		if (_hover || _tracking)
+		if (hover || tracking)
 		{
 			dc.draw_rect({client.right - htw, client.top, client.right, client.bottom}, track);
 			x_pad = scaled_pad;
@@ -110,7 +126,7 @@ void ui::scrollbar::draw(render::draw_context& dc, const core::recti client, con
 	{
 		const auto span = thumb(client.left, client.width());
 		auto y_pad = 0;
-		if (_hover || _tracking)
+		if (hover || tracking)
 		{
 			dc.draw_rect({client.left, client.bottom - htw, client.right, client.bottom}, track);
 			y_pad = scaled_pad;

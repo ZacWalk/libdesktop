@@ -5,9 +5,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Shared background workers, serial executors, and command-line helpers.
+// Purpose: The shared pool and parallel_for, the executor over them and the UI thread, waits on events, and command-line
+// helpers.
 
 #include "libdesktop/platform.h"
+#include "crash_internal.h"
+#include "threads_internal.h"
 
 #include <condition_variable>
 #include <cstdlib>
@@ -51,6 +54,8 @@ namespace
 
 	void consume_tasks(const std::shared_ptr<task_queue_state>& state)
 	{
+		platform::detail::use_crash_stack();
+
 		for (;;)
 		{
 			std::function<void()> task;
@@ -92,42 +97,6 @@ namespace
 		state->ready.notify_all();
 	}
 
-	class serial_executor_impl final : public platform::serial_executor
-	{
-		const std::shared_ptr<task_queue_state> _state = std::make_shared<task_queue_state>();
-		std::mutex _join_mutex;
-		std::thread _worker;
-		std::thread::id _worker_id;
-
-	public:
-		explicit serial_executor_impl(std::string name)
-		{
-			_state->workers = 1;
-			_worker = std::thread([state = _state, name = std::move(name)]
-			{
-				if (!name.empty()) core::set_thread_description(name);
-				consume_tasks(state);
-			});
-			_worker_id = _worker.get_id();
-		}
-
-		~serial_executor_impl() override
-		{
-			stop();
-			if (_worker.joinable()) _worker.detach();
-		}
-
-		bool post(std::function<void()> task) override { return enqueue_task(_state, std::move(task)); }
-
-		void stop() override
-		{
-			stop_queue(_state, false);
-			if (std::this_thread::get_id() == _worker_id) return;
-			std::lock_guard lock(_join_mutex);
-			if (_worker.joinable()) _worker.join();
-		}
-	};
-
 	class async_task_pool
 	{
 		const std::shared_ptr<task_queue_state> _state = std::make_shared<task_queue_state>();
@@ -136,9 +105,8 @@ namespace
 		bool _stopped = false;
 
 	public:
-		async_task_pool()
+		explicit async_task_pool(const size_t worker_count)
 		{
-			constexpr size_t worker_count = 4;
 			_workers.reserve(worker_count);
 			try
 			{
@@ -160,7 +128,7 @@ namespace
 			}
 		}
 
-		void post(std::function<void()> task) { enqueue_task(_state, std::move(task)); }
+		bool post(std::function<void()> task) { return enqueue_task(_state, std::move(task)); }
 
 		void stop(const bool bounded)
 		{
@@ -195,6 +163,8 @@ namespace
 	{
 		std::mutex mutex;
 		std::unique_ptr<async_task_pool> pool;
+		// parallel_for's, one worker fewer than the processors: its caller is the last.
+		std::unique_ptr<async_task_pool> parallel;
 		bool stopping = false;
 		std::once_flag shutdown_hook;
 	};
@@ -211,12 +181,15 @@ namespace
 	{
 		auto& state = get_dispatcher();
 		async_task_pool* pool = nullptr;
+		async_task_pool* parallel = nullptr;
 		{
 			std::lock_guard lock(state.mutex);
 			state.stopping = true;
 			pool = state.pool.get();
+			parallel = state.parallel.get();
 		}
 		if (pool) pool->stop(bounded);
+		if (parallel) parallel->stop(bounded);
 	}
 
 	void install_shutdown_hook()
@@ -242,43 +215,126 @@ namespace platform::detail
 
 namespace platform
 {
-	void run_async(std::function<void()> task)
+	bool run_async(std::function<void()> task)
 	{
-		if (!task) return;
+		if (!task) return false;
 		install_shutdown_hook();
 		auto& state = get_dispatcher();
 		std::lock_guard lock(state.mutex);
-		if (state.stopping) return;
-		if (!state.pool) state.pool = std::make_unique<async_task_pool>();
-		state.pool->post(std::move(task));
-	}
+		if (state.stopping) return false;
 
-	std::unique_ptr<serial_executor> create_serial_executor(const std::string_view name)
-	{
 		try
 		{
-			return std::make_unique<serial_executor_impl>(std::string(name));
+			if (!state.pool) state.pool = std::make_unique<async_task_pool>(4);
 		}
 		catch (const std::exception& error)
 		{
-			core::log("create_serial_executor", error.what());
-			return nullptr;
+			core::log("run_async", error.what());
+			return false;
 		}
+
+		return state.pool->post(std::move(task));
 	}
 
-	void pump_ui_tasks()
+	executor executor::process()
 	{
-		detail::pump_backend_ui_tasks(0);
+		return {[](std::function<void()> work) { return run_async(std::move(work)); },
+		        [](std::function<void()> work) { return run_ui(std::move(work)); }};
 	}
 
-	void pump_ui_tasks(const uint32_t timeout_ms)
+	executor executor::immediate()
 	{
-		detail::pump_backend_ui_tasks(timeout_ms);
+		const auto run = [](const std::function<void()>& work)
+		{
+			if (!work) return false;
+			work();
+			return true;
+		};
+		return {run, run};
 	}
 
-	double monotonic_seconds()
+	void parallel_for(const size_t count, const std::function<void(size_t)>& body)
 	{
-		return core::now();
+		if (count == 0 || !body) return;
+
+		// What the caller and the workers share. A worker that starts after every index has been taken finds none
+		// left and touches the body no more, so the caller may return the moment the last index has run.
+		struct shared_work
+		{
+			const std::function<void(size_t)>* body = nullptr;
+			size_t count = 0;
+			std::atomic_size_t next = 0;
+			std::atomic_size_t done = 0;
+			std::mutex mutex;
+			std::condition_variable finished;
+			std::exception_ptr error;
+		};
+
+		const auto work = std::make_shared<shared_work>();
+		work->body = &body;
+		work->count = count;
+		const auto take_share = [](shared_work& shared)
+		{
+			for (;;)
+			{
+				const auto i = shared.next.fetch_add(1);
+				if (i >= shared.count) return;
+				try
+				{
+					(*shared.body)(i);
+				}
+				catch (...)
+				{
+					const std::lock_guard lock(shared.mutex);
+					if (!shared.error) shared.error = std::current_exception();
+				}
+				if (shared.done.fetch_add(1) + 1 == shared.count)
+				{
+					const std::lock_guard lock(shared.mutex);
+					shared.finished.notify_all();
+				}
+			}
+		};
+
+		const auto processors = std::max(1u, std::thread::hardware_concurrency());
+		const auto helpers = std::min<size_t>(count - 1, processors - 1);
+		if (helpers > 0)
+		{
+			install_shutdown_hook();
+			auto& state = get_dispatcher();
+			const std::lock_guard lock(state.mutex);
+			if (!state.stopping)
+			{
+				if (!state.parallel)
+					state.parallel = std::make_unique<async_task_pool>(std::min<size_t>(processors - 1, 31));
+				for (size_t i = 0; i < helpers; ++i) state.parallel->post([work, take_share] { take_share(*work); });
+			}
+		}
+
+		take_share(*work);
+		std::unique_lock lock(work->mutex);
+		work->finished.wait(lock, [&work] { return work->done.load() == work->count; });
+		if (work->error) std::rethrow_exception(work->error);
+	}
+
+	std::optional<size_t> wait_for(const std::vector<std::reference_wrapper<const core::thread_event>>& events,
+	                               const std::chrono::milliseconds timeout)
+	{
+		auto watched = events;
+		watched.emplace_back(detail::event_exit);
+
+		// The backends' zero waits as long as it takes; a timeout shorter than a millisecond waits one.
+		const auto timeout_ms = timeout == std::chrono::milliseconds::max()
+		                            ? 0u
+		                            : static_cast<uint32_t>(std::clamp<int64_t>(timeout.count(), 1, 0xFFFFFFFE));
+		const auto index = detail::wait_events(watched, timeout_ms);
+		if (index < events.size()) return index;
+		return std::nullopt;
+	}
+
+	void pump_ui_tasks(const std::chrono::milliseconds timeout)
+	{
+		detail::pump_backend_ui_tasks(static_cast<uint32_t>(std::clamp<int64_t>(timeout.count(), 0, 0xFFFFFFFE)));
 	}
 
 	std::string quote_command_arg(const std::string_view arg)

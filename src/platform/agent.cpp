@@ -11,6 +11,8 @@
 
 #include "libdesktop/platform.h"
 #include "agent.h"
+#include "settings_internal.h"
+#include "crash_internal.h"
 
 namespace
 {
@@ -92,6 +94,7 @@ namespace platform::detail
 	void agent_session::read_loop()
 	{
 		core::set_thread_description("agent input");
+		use_crash_stack();
 
 		platform::line_splitter lines;
 		lines.max_line_bytes = core::mcp::server::max_message_bytes;
@@ -126,8 +129,10 @@ namespace platform::detail
 	{
 		if (!server || !claim_agent_stdio()) return nullptr;
 		agent_active = true;
-		core::log("agent session",
-		          std::format("Serving {} {} on stdin and stdout", server->info().name, server->info().version));
+		keep_settings_to_session();
+		const auto& info = server->info();
+		core::log("agent session", std::format("Serving {}{}{} on stdin and stdout", info.name,
+		                                       info.version.empty() ? "" : " ", info.version));
 		return std::make_unique<agent_session>(std::move(server));
 	}
 

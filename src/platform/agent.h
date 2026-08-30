@@ -54,7 +54,7 @@ namespace platform::detail
 		std::atomic_bool _reader_done = false;
 	};
 
-	// Null when there is no stdin or stdout to serve on.
+	// Null when there is no stdin or stdout to serve on. From here settings() is an overlay of the user's store.
 	std::unique_ptr<agent_session> start_agent_session(std::shared_ptr<core::mcp::server> server);
 	// When run has finished with the session.
 	void end_agent_session();

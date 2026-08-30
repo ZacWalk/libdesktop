@@ -24,8 +24,8 @@ namespace ui
 		struct cell
 		{
 			element_ptr element;
-			core::pointi offset;
-			core::sizei extent;
+			core::pointi offset{};
+			core::sizei extent{};
 		};
 		struct row
 		{
@@ -173,8 +173,8 @@ namespace ui
 		explicit table_element(const element_options& options = {}) :
 			element(options | element_style::has_tooltip | element_style::can_invoke)
 		{
-			_scroller._moves_pixels = false;
-			_scroller._scroll_child_controls = true;
+			_scroller.moves_pixels = false;
+			_scroller.scroll_child_controls = true;
 		}
 
 		// Clearing keeps the headings, the sort and the user's sizes, so refreshed rows arrive in the order
@@ -340,9 +340,10 @@ namespace ui
 					cells.push_back({cell, cell.inflate(-porch, 0)});
 				}
 
+				const auto divider_count = static_cast<int>(_columns.widths().size()) - 1;
 				std::vector<core::recti> dividers;
-				for (int i = 0; i < static_cast<int>(_columns.widths().size()) - 1; ++i)
-					dividers.push_back(divider_bounds(i).offset(offset));
+				dividers.reserve(static_cast<size_t>(std::max(divider_count, 0)));
+				for (int i = 0; i < divider_count; ++i) dividers.push_back(divider_bounds(i).offset(offset));
 
 				draw_table_headings(dc, band, _headings, cells, dividers, {_sort_column, _sort_ascending},
 				                    _pressed_heading, _active_divider);

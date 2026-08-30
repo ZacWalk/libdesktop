@@ -11,9 +11,13 @@
 
 #include "libdesktop/platform.h"
 #include "libdesktop/platform/win32.h"
+#include "../threads_internal.h"
 #include "os.h"
 
 #include <mmreg.h>
+
+#include <algorithm>
+#include <cmath>
 
 namespace
 {
@@ -57,9 +61,9 @@ namespace
 		void start() override { _native->start(); }
 		void stop() override { _native->stop(); }
 
-		void wait_for_buffer(const core::thread_event& wake_event, const uint32_t timeout_ms) override
+		void wait_for_buffer(const core::thread_event& wake_event, const std::chrono::milliseconds timeout) override
 		{
-			_native->wait_for_buffer(wake_event._h, timeout_ms);
+			_native->wait_for_buffer(wake_event._h, platform::detail::backend_ms(timeout));
 		}
 
 		size_t write(const core::cspan samples) override
@@ -68,7 +72,10 @@ namespace
 		}
 
 		void write_silence() override { _native->write_silence(); }
-		void volume(const double x) override { _native->volume(x); }
+		void set_volume(const float gain) override
+		{
+			if (std::isfinite(gain)) _native->set_volume(std::clamp(gain, 0.0f, 1.0f));
+		}
 	};
 }
 

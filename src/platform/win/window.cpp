@@ -10,6 +10,9 @@
 
 #include "libdesktop/platform.h"
 #include "libdesktop/platform/win32.h"
+#include "../tasks_internal.h"
+#include "../threads_internal.h"
+#include "../window_metrics.h"
 
 #include <Dbt.h>
 #include <dwmapi.h>
@@ -20,6 +23,7 @@
 #include <windowsx.h>
 
 #include <cmath>
+#include <map>
 
 #ifndef GET_X_LPARAM
 #define GET_X_LPARAM(lp) static_cast<int>(static_cast<short>(LOWORD(lp)))
@@ -55,10 +59,6 @@ namespace
 	constexpr UINT wm_ncuah_draw_frame = 0xaf;
 	constexpr UINT wm_pointer_wheel = 0x024e;
 	constexpr UINT wm_pointer_hwheel = 0x024f;
-
-	constexpr int resize_side = 9;
-	constexpr int resize_bottom = 16;
-	constexpr int resize_corner = 24;
 
 	uint16_t read_u16(const unsigned char* const data)
 	{
@@ -374,7 +374,7 @@ namespace
 		void invalidate(core::recti value) override;
 		void update_now() override;
 		void scroll(int dx, int dy, core::recti value) override;
-		void start_timer(uint32_t id, uint32_t milliseconds) override;
+		void start_timer(uint32_t id, std::chrono::milliseconds interval) override;
 		void stop_timer(uint32_t id) override;
 		bool is_minimized() const override;
 		bool is_maximized() const override;
@@ -385,6 +385,16 @@ namespace
 		bool presents_caption_button() const override;
 		void set_text_input(bool active, core::recti caret) override;
 		void save_placement(const platform::setting_file_ptr& store, std::string_view name) override;
+		bool is_hidden_from_desktop() const override;
+		platform::window_placement placement() const override;
+		void set_dark_caption(bool dark) override;
+		bool post_key(char32_t key, bool down, bool repeat) override;
+		bool post_pointer(platform::pointer_action action, platform::pointer_button button, core::pointi loc) override;
+		bool post_focus(bool focused) override;
+
+		// What posted input holds down, as the messages a keyboard and mouse send carry it.
+		bool _posted_alt = false;
+		WPARAM _posted_buttons = 0;
 	};
 
 	std::vector<std::weak_ptr<win_window>> app_windows;
@@ -527,44 +537,19 @@ namespace
 
 	LRESULT win_window::resize_hit(const core::pointi loc) const
 	{
-		if (!is_drawn_caption() || _full_screen || IsZoomed(_hwnd) || !_options.resizable) return HTCLIENT;
-		RECT rc{};
-		GetClientRect(_hwnd, &rc);
-		const auto ui_scale = _scale * std::max(1.0, _options.resize_scale);
-		const auto side = std::max(1, core::round(resize_side * ui_scale));
-		const auto bottom = std::max(1, core::round(resize_bottom * ui_scale));
-		const auto corner = std::max(side, core::round(resize_corner * ui_scale));
-		const auto left = loc.x < rc.left + side;
-		const auto right = loc.x >= rc.right - side;
-		const auto top = loc.y < rc.top + side;
-		const auto bottom_edge = loc.y >= rc.bottom - bottom;
-		const auto near_left = loc.x < rc.left + corner;
-		const auto near_right = loc.x >= rc.right - corner;
-		const auto near_top = loc.y < rc.top + corner;
-		const auto near_bottom = loc.y >= rc.bottom - corner;
-		if (top)
+		if (!is_drawn_caption() || _full_screen || !_options.resizable || is_maximized()) return HTCLIENT;
+		using enum platform::detail::resize_edge;
+		switch (platform::detail::resize_edge_at(client_extent(), loc, _scale * std::max(1.0, _options.resize_scale)))
 		{
-			if (near_left) return HTTOPLEFT;
-			if (near_right) return HTTOPRIGHT;
-			return HTTOP;
-		}
-		if (bottom_edge)
-		{
-			if (near_left) return HTBOTTOMLEFT;
-			if (near_right) return HTBOTTOMRIGHT;
-			return HTBOTTOM;
-		}
-		if (left)
-		{
-			if (near_top) return HTTOPLEFT;
-			if (near_bottom) return HTBOTTOMLEFT;
-			return HTLEFT;
-		}
-		if (right)
-		{
-			if (near_top) return HTTOPRIGHT;
-			if (near_bottom) return HTBOTTOMRIGHT;
-			return HTRIGHT;
+		case left: return HTLEFT;
+		case right: return HTRIGHT;
+		case top: return HTTOP;
+		case bottom: return HTBOTTOM;
+		case top_left: return HTTOPLEFT;
+		case top_right: return HTTOPRIGHT;
+		case bottom_left: return HTBOTTOMLEFT;
+		case bottom_right: return HTBOTTOMRIGHT;
+		case none: break;
 		}
 		return HTCLIENT;
 	}
@@ -578,25 +563,21 @@ namespace
 		if (!root || !root->_hwnd) return DefWindowProcW(_hwnd, WM_NCHITTEST, 0, lparam);
 		ScreenToClient(root->_hwnd, &root_client);
 		const auto loc = core::pointi{root_client.x, root_client.y};
+		if (const auto edge = root->resize_hit(loc); edge != HTCLIENT) return root == this ? edge : HTTRANSPARENT;
+
 		const auto root_events = root->events();
 		const auto hit = root_events ? root_events->hit_test(loc) : platform::hit_region::client;
-
-		// Drawn controls own their pixels even when those pixels overlap the native resize band.
 		if (hit == platform::hit_region::control) return HTCLIENT;
-		const auto edge = root->resize_hit(loc);
 
 		if (root != this)
 		{
-			// A child surface must let its top-level owner answer for the drawn caption and resize band.
-			if (edge != HTCLIENT || hit == platform::hit_region::caption ||
-			    hit == platform::hit_region::maximize_button)
+			if (hit == platform::hit_region::caption || hit == platform::hit_region::maximize_button)
 				return HTTRANSPARENT;
 			return DefWindowProcW(_hwnd, WM_NCHITTEST, 0, lparam);
 		}
 
 		if (is_drawn_caption())
 		{
-			if (edge != HTCLIENT) return edge;
 			if (hit == platform::hit_region::maximize_button && presents_caption_button()) return HTMAXBUTTON;
 			if (hit == platform::hit_region::caption) return HTCAPTION;
 			return HTCLIENT;
@@ -626,16 +607,6 @@ namespace
 		handled = false;
 		if (!is_drawn_caption()) return 0;
 		core::pointi loc;
-		if (message == WM_NCHITTEST)
-		{
-			if (caption_point(lparam, loc))
-			{
-				handled = true;
-				return HTMAXBUTTON;
-			}
-			return 0;
-		}
-
 		if (message == WM_NCMOUSEMOVE)
 		{
 			const auto hit = wparam == HTMAXBUTTON && caption_point(lparam, loc);
@@ -696,7 +667,9 @@ namespace
 	{
 		_scale = std::max<UINT>(1u, LOWORD(wparam)) / 96.0;
 		if (auto e = events()) e->scale_changed(_scale);
-		if (lparam && _options.kind != platform::window_kind::popup)
+		// A popup keeps its owner's size, and a presentation the monitor's it fills, whatever the new scale suggests.
+		if (lparam && _options.kind != platform::window_kind::popup &&
+		    _options.kind != platform::window_kind::presentation)
 		{
 			const auto suggested = reinterpret_cast<const RECT*>(lparam);
 			SetWindowPos(_hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
@@ -802,7 +775,7 @@ namespace
 		const auto keep_alive = weak_from_this().lock();
 		bool caption_handled = false;
 		if (is_drawn_caption() &&
-		    (message == WM_NCHITTEST || message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE ||
+		    (message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE ||
 		     message == WM_NCLBUTTONDOWN || message == WM_NCLBUTTONDBLCLK || message == WM_NCLBUTTONUP))
 		{
 			const auto result = caption_message(message, wparam, lparam, caption_handled);
@@ -1016,7 +989,6 @@ namespace
 		case WM_TIMER:
 			if (_options.kind == platform::window_kind::app && wparam == platform_activity_timer_id)
 			{
-				++platform::ticks_since_last_user_action;
 				dispatch_frame_tick_if_due();
 				return 0;
 			}
@@ -1090,6 +1062,8 @@ namespace
 		case WM_WTSSESSION_CHANGE:
 			if (_options.kind == platform::window_kind::app && wparam == WTS_SESSION_LOCK)
 				send_system_event(platform::os_event_type::screen_locked);
+			else if (_options.kind == platform::window_kind::app && wparam == WTS_SESSION_UNLOCK)
+				send_system_event(platform::os_event_type::screen_unlocked);
 			return 0;
 		case WM_POWERBROADCAST:
 			if (_options.kind == platform::window_kind::app)
@@ -1112,8 +1086,9 @@ namespace
 			if (_options.kind == platform::window_kind::app && wparam)
 			{
 				send_system_event(platform::os_event_type::session_ending);
-				platform::is_closing = true;
-				platform::event_exit.set();
+				platform::detail::set_closing(true);
+				platform::detail::event_exit.set();
+				platform::detail::process_closing();
 				platform::close_log();
 			}
 			return 0;
@@ -1410,9 +1385,9 @@ namespace
 		               SW_INVALIDATE | SW_ERASE);
 	}
 
-	void win_window::start_timer(const uint32_t id, const uint32_t milliseconds)
+	void win_window::start_timer(const uint32_t id, const std::chrono::milliseconds interval)
 	{
-		if (_hwnd) SetTimer(_hwnd, id, milliseconds, nullptr);
+		if (_hwnd) SetTimer(_hwnd, id, platform::detail::backend_ms(interval), nullptr);
 	}
 
 	void win_window::stop_timer(const uint32_t id)
@@ -1446,10 +1421,10 @@ namespace
 		UINT value = 0;
 		switch (command)
 		{
-		case platform::sys_command_type::MINIMIZE: value = SC_MINIMIZE; break;
-		case platform::sys_command_type::MAXIMIZE: value = SC_MAXIMIZE; break;
-		case platform::sys_command_type::RESTORE: value = SC_RESTORE; break;
-		case platform::sys_command_type::ACTIVATE:
+		case platform::sys_command_type::minimize: value = SC_MINIMIZE; break;
+		case platform::sys_command_type::maximize: value = SC_MAXIMIZE; break;
+		case platform::sys_command_type::restore: value = SC_RESTORE; break;
+		case platform::sys_command_type::activate:
 		{
 			if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
 			else ShowWindow(_hwnd, SW_SHOW);
@@ -1550,8 +1525,138 @@ namespace
 		WINDOWPLACEMENT placement{sizeof(placement)};
 		if (GetWindowPlacement(_hwnd, &placement))
 		{
-			store->write({}, name, core::cspan(reinterpret_cast<const uint8_t*>(&placement), sizeof(placement)));
+			store->write({}, name, std::span(reinterpret_cast<const uint8_t*>(&placement), sizeof(placement)));
 		}
+	}
+
+	bool win_window::is_hidden_from_desktop() const
+	{
+		if (!_hwnd) return false;
+		const auto root = is_child() ? GetAncestor(_hwnd, GA_ROOT) : _hwnd;
+		DWORD cloaked = 0;
+		// Cloaked by the application, as an offscreen window is; one the shell cloaks is on another virtual desktop.
+		return root && SUCCEEDED(DwmGetWindowAttribute(root, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+		       (cloaked & DWM_CLOAKED_APP) != 0 && GetForegroundWindow() != root;
+	}
+
+	platform::window_placement win_window::placement() const
+	{
+		WINDOWPLACEMENT native{sizeof(native)};
+		if (!_hwnd || is_child() || !GetWindowPlacement(_hwnd, &native)) return {bounds(), is_maximized()};
+		// Full screen, the window returns to the placement it had before it went full screen.
+		const auto& source = _full_screen ? _restore_placement : native;
+		auto normal = rect_from(source.rcNormalPosition);
+		// Workspace coordinates - the work area's, not the monitor's - for any window but a tool window.
+		if ((GetWindowLongPtrW(_hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0)
+		{
+			const auto monitor = MonitorFromRect(&source.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+			MONITORINFO info{sizeof(info)};
+			if (monitor && GetMonitorInfoW(monitor, &info))
+				normal = platform::placement_to_screen(normal, rect_from(info.rcMonitor), rect_from(info.rcWork));
+		}
+		const auto maximized = _full_screen ? source.showCmd == SW_SHOWMAXIMIZED : IsZoomed(_hwnd) != FALSE;
+		return {normal, maximized};
+	}
+
+	void win_window::set_dark_caption(const bool dark)
+	{
+		if (!_hwnd || is_child()) return;
+		// DWMWA_USE_IMMERSIVE_DARK_MODE, which Windows 10 before 20H1 numbers 19 and later builds 20; neither is in a
+		// Windows 7 target's headers.
+		constexpr DWORD immersive_dark_mode = 20;
+		constexpr DWORD immersive_dark_mode_before_20h1 = 19;
+		const BOOL value = dark ? TRUE : FALSE;
+		if (FAILED(DwmSetWindowAttribute(_hwnd, immersive_dark_mode, &value, sizeof(value))))
+			DwmSetWindowAttribute(_hwnd, immersive_dark_mode_before_20h1, &value, sizeof(value));
+		// The title bar keeps the colours it was drawn in until it is drawn again, and what it frames, drawn for the
+		// same theme, is drawn again with it.
+		RedrawWindow(_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+	}
+
+	bool win_window::post_key(const char32_t key, const bool down, const bool repeat)
+	{
+		if (!_hwnd || key == 0 || key > 0xff) return false;
+		const auto vk = static_cast<UINT>(key);
+		const auto is_alt = vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU;
+		if (is_alt) _posted_alt = down;
+		// With Alt held every key is a system key, as F10 is alone; the context bit says Alt is down.
+		const auto system = is_alt || _posted_alt || vk == VK_F10;
+		const auto message = down ? (system ? WM_SYSKEYDOWN : WM_KEYDOWN) : (system ? WM_SYSKEYUP : WM_KEYUP);
+		const auto extended = (vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_INSERT || vk == VK_DELETE ||
+		                      vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN ||
+		                      vk == VK_APPS || vk == VK_DIVIDE || vk == VK_NUMLOCK || vk == VK_SNAPSHOT;
+		auto flags = LPARAM{1} | static_cast<LPARAM>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) & 0xff) << 16;
+		if (extended) flags |= LPARAM{1} << 24;
+		if (_posted_alt) flags |= LPARAM{1} << 29;
+		// Bit 30 is the key's state before the message - down for a repeat or a release - and bit 31 a release.
+		if (!down || repeat) flags |= LPARAM{1} << 30;
+		if (!down) flags |= LPARAM{1} << 31;
+		return PostMessageW(_hwnd, message, vk, flags) != FALSE;
+	}
+
+	bool win_window::post_pointer(const platform::pointer_action action, const platform::pointer_button button,
+	                              const core::pointi loc)
+	{
+		if (!_hwnd) return false;
+		WPARAM held = 0;
+		UINT down = WM_LBUTTONDOWN;
+		UINT up = WM_LBUTTONUP;
+		WPARAM extra = 0;
+		switch (button)
+		{
+		case platform::pointer_button::left: held = MK_LBUTTON; break;
+		case platform::pointer_button::middle:
+			held = MK_MBUTTON;
+			down = WM_MBUTTONDOWN;
+			up = WM_MBUTTONUP;
+			break;
+		case platform::pointer_button::right:
+			held = MK_RBUTTON;
+			down = WM_RBUTTONDOWN;
+			up = WM_RBUTTONUP;
+			break;
+		case platform::pointer_button::x1:
+		case platform::pointer_button::x2:
+			held = button == platform::pointer_button::x1 ? MK_XBUTTON1 : MK_XBUTTON2;
+			down = WM_XBUTTONDOWN;
+			up = WM_XBUTTONUP;
+			extra = static_cast<WPARAM>(button == platform::pointer_button::x1 ? XBUTTON1 : XBUTTON2) << 16;
+			break;
+		}
+
+		UINT message = WM_MOUSEMOVE;
+		if (action == platform::pointer_action::leave)
+		{
+			_posted_buttons = 0;
+			return PostMessageW(_hwnd, WM_MOUSELEAVE, 0, 0) != FALSE;
+		}
+		if (action == platform::pointer_action::down || action == platform::pointer_action::double_click)
+		{
+			_posted_buttons |= held;
+			message = down;
+			// The system sends a button's second quick press as its double-click message instead of a press.
+			if (action == platform::pointer_action::double_click)
+			{
+				message = down == WM_LBUTTONDOWN   ? WM_LBUTTONDBLCLK
+				          : down == WM_MBUTTONDOWN ? WM_MBUTTONDBLCLK
+				          : down == WM_RBUTTONDOWN ? WM_RBUTTONDBLCLK
+				                                   : WM_XBUTTONDBLCLK;
+			}
+		}
+		else if (action == platform::pointer_action::up)
+		{
+			_posted_buttons &= ~held;
+			message = up;
+		}
+		else extra = 0;
+		const auto lparam = MAKELPARAM(static_cast<WORD>(static_cast<short>(loc.x)),
+		                               static_cast<WORD>(static_cast<short>(loc.y)));
+		return PostMessageW(_hwnd, message, _posted_buttons | extra, lparam) != FALSE;
+	}
+
+	bool win_window::post_focus(const bool focused)
+	{
+		return _hwnd && PostMessageW(_hwnd, focused ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0) != FALSE;
 	}
 
 	std::shared_ptr<platform::app> active_app()
@@ -1619,6 +1724,12 @@ namespace
 			style = WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_POPUP;
 			if (!window._options.can_focus || window._options.layered) ex_style |= WS_EX_NOACTIVATE;
 			if (window._options.layered) ex_style |= WS_EX_LAYERED;
+		}
+		else if (window._options.kind == platform::window_kind::presentation)
+		{
+			// Never the foreground window, and no taskbar button: it shows what the application's window shows.
+			style = WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_POPUP;
+			ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 		}
 		else
 		{
@@ -1840,6 +1951,105 @@ core::recti platform::monitor_work_area(const core::recti bounds)
 	return monitor_rect(bounds, true);
 }
 
+namespace
+{
+	struct monitor_identity
+	{
+		std::string id;
+		std::string name;
+	};
+
+	// The path and the name the display configuration gives each screen showing a view of the desktop, by the GDI name
+	// of the view (\\.\DISPLAY1). A view shown on several screens at once, as a duplicated desktop is, takes the first.
+	std::map<std::wstring, monitor_identity> monitor_identities()
+	{
+		std::map<std::wstring, monitor_identity> result;
+		std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+		std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+		LONG status = ERROR_INSUFFICIENT_BUFFER;
+		// The configuration can change between asking its size and reading it.
+		for (auto attempt = 0; attempt < 3 && status == ERROR_INSUFFICIENT_BUFFER; ++attempt)
+		{
+			UINT32 path_count = 0;
+			UINT32 mode_count = 0;
+			status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+			if (status != ERROR_SUCCESS) break;
+			paths.resize(path_count);
+			modes.resize(mode_count);
+			status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(),
+			                            nullptr);
+			paths.resize(path_count);
+		}
+		if (status != ERROR_SUCCESS)
+		{
+			core::log_once("platform", std::format("Cannot read the display configuration: {}", status));
+			return result;
+		}
+
+		for (const auto& path : paths)
+		{
+			DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+			source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+			source.header.size = sizeof(source);
+			source.header.adapterId = path.sourceInfo.adapterId;
+			source.header.id = path.sourceInfo.id;
+			DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+			target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+			target.header.size = sizeof(target);
+			target.header.adapterId = path.targetInfo.adapterId;
+			target.header.id = path.targetInfo.id;
+			if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+			    DisplayConfigGetDeviceInfo(&target.header) != ERROR_SUCCESS)
+				continue;
+			result.try_emplace(std::wstring(source.viewGdiDeviceName),
+			                   monitor_identity{core::utf16_to_utf8(target.monitorDevicePath),
+			                                    core::utf16_to_utf8(target.monitorFriendlyDeviceName)});
+		}
+		return result;
+	}
+}
+
+std::vector<platform::monitor> platform::monitors()
+{
+	struct listing
+	{
+		std::vector<monitor> monitors;
+		// The GDI name of the view each shows, beside it.
+		std::vector<std::wstring> views;
+	} found;
+	const auto add = [](HMONITOR handle, HDC, LPRECT, const LPARAM data) -> BOOL
+	{
+		MONITORINFOEXW info{};
+		info.cbSize = sizeof(info);
+		if (GetMonitorInfoW(handle, &info))
+		{
+			auto& listed = *reinterpret_cast<listing*>(data);
+			listed.monitors.push_back(
+				{rect_from(info.rcMonitor), rect_from(info.rcWork), (info.dwFlags & MONITORINFOF_PRIMARY) != 0, {}, {}});
+			listed.views.emplace_back(info.szDevice);
+		}
+		return TRUE;
+	};
+	if (!EnumDisplayMonitors(nullptr, nullptr, add, reinterpret_cast<LPARAM>(&found)))
+		core::log("platform", std::format("Cannot list the monitors: {}", GetLastError()));
+
+	const auto identities = monitor_identities();
+	for (size_t i = 0; i < found.monitors.size(); ++i)
+	{
+		auto& m = found.monitors[i];
+		if (const auto identity = identities.find(found.views[i]);
+		    identity != identities.end() && !identity->second.id.empty())
+		{
+			m.id = identity->second.id;
+			m.name = identity->second.name;
+		}
+		// Where the configuration cannot say, the view's own name, which holds while the screens stay as they are.
+		else m.id = core::utf16_to_utf8(found.views[i]);
+	}
+	std::ranges::stable_partition(found.monitors, &monitor::primary);
+	return std::move(found.monitors);
+}
+
 std::string_view platform::placement_setting_name()
 {
 	return "window_rect";
@@ -1849,12 +2059,10 @@ std::optional<platform::window_placement> platform::read_placement(const platfor
                                                                    const std::string_view name)
 {
 	if (!store) return std::nullopt;
+	const auto saved_bytes = store->get<std::vector<uint8_t>>({}, name.empty() ? placement_setting_name() : name);
 	WINDOWPLACEMENT placement{sizeof(placement)};
-	size_t length = sizeof(placement);
-	if (!store->read({}, name.empty() ? placement_setting_name() : name, reinterpret_cast<uint8_t*>(&placement),
-	                 length) ||
-	    length != sizeof(placement))
-		return std::nullopt;
+	if (!saved_bytes || saved_bytes->size() != sizeof(placement)) return std::nullopt;
+	std::memcpy(&placement, saved_bytes->data(), sizeof(placement));
 	if (placement.showCmd != SW_SHOW && placement.showCmd != SW_SHOWNORMAL && placement.showCmd != SW_SHOWMAXIMIZED)
 		placement.showCmd = SW_SHOWNORMAL;
 	if (IsRectEmpty(&placement.rcNormalPosition)) return std::nullopt;
@@ -2059,12 +2267,16 @@ core::surface_ptr platform::capture_window_surface(const std::any& window_handle
 	const auto previous = SelectObject(memory_dc, bitmap);
 	if (!previous || previous == HGDI_ERROR) return failed("SelectObject");
 	// The window's own composed content, so another window over it is not captured in its place. The
-	// screen is the fallback for a system that cannot render a window's content on request.
+	// screen is the fallback for a system that cannot render a window's content on request - but not for a cloaked
+	// window, an offscreen one, where the screen at its bounds shows other windows instead.
 	// PW_RENDERFULLCONTENT, which WinUser.h declares only for Windows 8.1 targets and later.
 	constexpr UINT render_full_content = 0x00000002;
+	DWORD cloaked = 0;
+	const auto is_cloaked = SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+	                        cloaked != 0;
 	const auto captured = PrintWindow(hwnd, memory_dc, render_full_content) != FALSE ||
-	                      BitBlt(memory_dc, 0, 0, width, height, screen_dc, bounds.left, bounds.top,
-	                             SRCCOPY | CAPTUREBLT) != FALSE;
+	                      (!is_cloaked && BitBlt(memory_dc, 0, 0, width, height, screen_dc, bounds.left, bounds.top,
+	                                             SRCCOPY | CAPTUREBLT) != FALSE);
 	const auto capture_error = captured ? ERROR_SUCCESS : GetLastError();
 	SelectObject(memory_dc, previous);
 	if (!captured)
@@ -2074,7 +2286,7 @@ core::surface_ptr platform::capture_window_surface(const std::any& window_handle
 	}
 
 	auto surface = std::make_shared<core::surface>();
-	if (!surface->alloc(width, height, core::texture_format::ARGB, core::orientation::top_left))
+	if (!surface->alloc(width, height, core::pixel_format::bgra8, core::orientation::top_left))
 	{
 		core::log(__FUNCTION__, "Cannot allocate window capture surface");
 		return nullptr;

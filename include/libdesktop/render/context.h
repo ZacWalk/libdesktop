@@ -9,10 +9,16 @@
 
 #pragma once
 
+#include "libdesktop/platform.h"
+
+#include <utility>
+
 namespace render
 {
-	// Rendering capability consulted by the UI animation helpers.
-	extern bool animations_enabled;
+	// Whether fades run, or each change takes its end at once: what the renderer can afford - the GPU's, not the
+	// CPU's - which sets it as it starts, and what a test asks for.
+	bool animations_enabled();
+	void enable_animations(bool enabled);
 
 	// The text size the scale factor is reckoned from: an application that sets a larger base size scales
 	// its whole interface up with it.
@@ -303,19 +309,26 @@ namespace render
 
 	class texture
 	{
-	public:
+	protected:
 		core::sizei _dimensions;
 		core::sizei _src_extent;
-		core::texture_format _format = core::texture_format::None;
+		core::pixel_format _format = core::pixel_format::none;
 		core::orientation _orientation = core::orientation::top_left;
 		core::color_space _cs = core::color_space::rec601_limited;
 		core::chroma_siting _chroma = core::chroma_siting::center;
 
+	public:
 		virtual ~texture() = default;
 
 		const core::sizei dimensions() const { return _dimensions; }
 
-		core::texture_format format() const { return _format; }
+		core::pixel_format format() const { return _format; }
+
+		core::orientation orientation() const { return _orientation; }
+
+		core::color_space color_space() const { return _cs; }
+
+		core::chroma_siting chroma() const { return _chroma; }
 
 		bool has_alpha() const { return core::has_alpha(_format); }
 
@@ -323,9 +336,8 @@ namespace render
 
 		virtual texture_update_result update(const video_frame_ptr& frame) = 0;
 		virtual texture_update_result update(const core::const_surface_ptr& surface) = 0;
-		virtual texture_update_result update(core::sizei dims, core::texture_format format,
-		                                     core::orientation orientation, const uint8_t* pixels, size_t stride,
-		                                     size_t buffer_size) = 0;
+		virtual texture_update_result update(core::sizei dims, core::pixel_format format, core::orientation orientation,
+		                                     const uint8_t* pixels, size_t stride, size_t buffer_size) = 0;
 
 		// Uploads with a full mip chain, for a source that will be minified a long way - a projected
 		// panorama samples thousands of pixels of sphere into one viewport. Separate from update()
@@ -481,8 +493,8 @@ namespace render
 	// mitred at its corners, or bevelled where a mitre would reach past four times the border's half width.
 	struct polygon_style
 	{
-		paint fill;
-		core::color border;
+		paint fill{};
+		core::color border{};
 		double border_width = 0.0;
 		// Anti-aliased edges. Crisp ones fill exactly the pixels whose centres are inside, so polygons that
 		// share an edge meet with neither gap nor overlap, as a mesh of them needs.

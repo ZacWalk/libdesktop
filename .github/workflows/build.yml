@@ -33,13 +33,16 @@ jobs:
         run: ./dd.ps1 test --non-interactive
 
   # On Linux all four libdesktop libraries and their suites build; Windows-only test files are skipped.
+  # The same steps run on Arm's runner, whose legs alone add arm64 to their names.
   linux:
-    runs-on: ubuntu-24.04
+    name: linux (${{ matrix.config }}${{ matrix.os == 'ubuntu-24.04-arm' && ', arm64' || '' }})
+    runs-on: ${{ matrix.os }}
 
     strategy:
       fail-fast: false
       matrix:
         config: [Debug, Release]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
 
     steps:
       - name: Checkout repository
@@ -48,14 +51,17 @@ jobs:
           persist-credentials: false
 
       # Pango, fontconfig and FreeType set libdesktop-render's text; SDL3, built from the pin, drives
-      # X11 and Wayland through the system libraries whose headers these are.
-      - name: Install Ninja and the window layer's development packages
+      # X11 and Wayland, and PulseAudio, ALSA and PipeWire, through the system libraries whose headers
+      # these are; the web client is the system's libcurl, JPEG decoding its libjpeg-turbo, and phones
+      # and cameras its libmtp.
+      - name: Install Ninja and the platform's development packages
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build pkg-config libpango1.0-dev libfontconfig-dev libfreetype-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libgles-dev libdrm-dev \
-            libgbm-dev libdecor-0-dev libdbus-1-dev libudev-dev
+            libgbm-dev libdecor-0-dev libdbus-1-dev libudev-dev \
+            libpulse-dev libasound2-dev libpipewire-0.3-dev libcurl4-openssl-dev libjpeg-turbo8-dev libmtp-dev
 
       - name: Configure
         run: cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config }}

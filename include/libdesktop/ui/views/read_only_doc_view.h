@@ -53,16 +53,15 @@ namespace ui
 			_hscroll.update(0, 0, 0);
 		}
 
-		bool on_wheel(const core::pointi loc, const int delta, const platform::key_state keys) override
+		bool on_wheel(const platform::wheel_event& e) override
 		{
-			(void)loc;
-			if (keys.control)
+			if (e.keys.control)
 			{
-				if (_context) _context->on_zoom(delta > 0 ? 2 : -2);
+				if (_context) _context->on_zoom(e.delta > 0 ? 2 : -2);
 				return true;
 			}
-			if (delta == 0 || max_scroll_pixel() <= 0) return false;
-			set_scroll_pixel(_scroll_offset.y - delta * std::max(1, _font_extent.cy));
+			if (e.delta == 0 || max_scroll_pixel() <= 0) return false;
+			set_scroll_pixel(_scroll_offset.y - e.delta * std::max(1, _font_extent.cy));
 			return true;
 		}
 

@@ -126,23 +126,23 @@ namespace ui
 		};
 		_cursor_loc = inside(_cursor_loc);
 		_anchor_loc = inside(_anchor_loc);
-		_selection = ::ui::text_selection(inside(_selection._start), inside(_selection._end));
+		_selection = ::ui::text_selection(inside(_selection.start), inside(_selection.end));
 	}
 	bool text_buffer::is_inside_selection(const ::ui::text_location& ptTextPos) const
 	{
 		const auto sel = _selection.normalize();
 
-		if (ptTextPos.y < sel._start.y) return false;
-		if (ptTextPos.y > sel._end.y) return false;
-		if (ptTextPos.y < sel._end.y && ptTextPos.y > sel._start.y) return true;
-		if (sel._start.y < sel._end.y)
+		if (ptTextPos.y < sel.start.y) return false;
+		if (ptTextPos.y > sel.end.y) return false;
+		if (ptTextPos.y < sel.end.y && ptTextPos.y > sel.start.y) return true;
+		if (sel.start.y < sel.end.y)
 		{
-			if (ptTextPos.y == sel._end.y) return ptTextPos.x < sel._end.x;
-			assert(ptTextPos.y == sel._start.y);
-			return ptTextPos.x >= sel._start.x;
+			if (ptTextPos.y == sel.end.y) return ptTextPos.x < sel.end.x;
+			assert(ptTextPos.y == sel.start.y);
+			return ptTextPos.x >= sel.start.x;
 		}
-		assert(sel._start.y == sel._end.y);
-		return ptTextPos.x >= sel._start.x && ptTextPos.x < sel._end.x;
+		assert(sel.start.y == sel.end.y);
+		return ptTextPos.x >= sel.start.x && ptTextPos.x < sel.end.x;
 	}
 
 	void text_buffer::reset()
@@ -159,7 +159,7 @@ namespace ui
 		}
 
 		_cursor_loc = {};
-		_selection._start = _selection._end = _cursor_loc;
+		_selection.start = _selection.end = _cursor_loc;
 	}
 
 	int text_buffer::max_line_length() const
@@ -336,7 +336,7 @@ namespace ui
 
 		if (!sel.empty() && !selecting)
 		{
-			_cursor_loc = sel._start;
+			_cursor_loc = sel.start;
 		}
 		else
 		{
@@ -364,7 +364,7 @@ namespace ui
 
 		if (!sel.empty() && !selecting)
 		{
-			_cursor_loc = sel._end;
+			_cursor_loc = sel.end;
 		}
 		else
 		{
@@ -495,7 +495,7 @@ namespace ui
 		const auto sel = _selection.normalize();
 		const auto line_count = static_cast<int>(_lines.size());
 
-		if (!sel.empty() && !selecting) _cursor_loc = lines_to_move > 0 ? sel._end : sel._start;
+		if (!sel.empty() && !selecting) _cursor_loc = lines_to_move > 0 ? sel.end : sel.start;
 
 		int yy = _cursor_loc.y + lines_to_move;
 		if (yy < 0) yy = 0;
@@ -577,7 +577,7 @@ namespace ui
 
 	std::string text_buffer::copy() const
 	{
-		if (_selection._start == _selection._end) return {};
+		if (_selection.start == _selection.end) return {};
 
 		const auto sel = _selection.normalize();
 		return combine(text(sel), "\r\n");
@@ -626,26 +626,26 @@ namespace ui
 
 			if (sel.empty())
 			{
-				if (sel._end.x == static_cast<int>(_lines[sel._end.y].size()))
+				if (sel.end.x == static_cast<int>(_lines[sel.end.y].size()))
 				{
-					if (sel._end.y == static_cast<int>(_lines.size()) - 1) return;
+					if (sel.end.y == static_cast<int>(_lines.size()) - 1) return;
 
-					sel._end.y++;
-					sel._end.x = 0;
+					sel.end.y++;
+					sel.end.x = 0;
 				}
 				else
 				{
 					// Advance past the full UTF-8 codepoint
 					std::string line_text;
-					_lines[sel._end.y].render(line_text);
-					auto pos = sel._end.x;
+					_lines[sel.end.y].render(line_text);
+					auto pos = sel.end.x;
 					if (pos < static_cast<int>(line_text.size()))
 					{
 						pos++;
 						while (pos < static_cast<int>(line_text.size()) && core::is_utf8_continuation(line_text[pos]))
 							pos++;
 					}
-					sel._end.x = pos;
+					sel.end.x = pos;
 				}
 			}
 
@@ -672,20 +672,20 @@ namespace ui
 
 	text_buffer::block_range text_buffer::prepare_block_selection(::ui::text_selection& sel)
 	{
-		const int nStartLine = sel._start.y;
-		int nEndLine = sel._end.y;
-		sel._start.x = 0;
+		const int nStartLine = sel.start.y;
+		int nEndLine = sel.end.y;
+		sel.start.x = 0;
 
-		if (sel._end.x > 0)
+		if (sel.end.x > 0)
 		{
-			if (sel._end.y == static_cast<int>(_lines.size()) - 1)
+			if (sel.end.y == static_cast<int>(_lines.size()) - 1)
 			{
-				sel._end.x = static_cast<int>(_lines[sel._end.y].size());
+				sel.end.x = static_cast<int>(_lines[sel.end.y].size());
 			}
 			else
 			{
-				sel._end.x = 0;
-				sel._end.y++;
+				sel.end.x = 0;
+				sel.end.y++;
 			}
 		}
 		else
@@ -694,8 +694,8 @@ namespace ui
 		}
 
 		select(sel);
-		cursor_pos(sel._end);
-		_host.ensure_visible(sel._end);
+		cursor_pos(sel.end);
+		_host.ensure_visible(sel.end);
 
 		return {nStartLine, nEndLine};
 	}
@@ -706,7 +706,7 @@ namespace ui
 		{
 			auto sel = selection();
 
-			if (sel._end.y > sel._start.y)
+			if (sel.end.y > sel.start.y)
 			{
 				undo_group ug(*this);
 				const auto [nStartLine, nEndLine] = prepare_block_selection(sel);
@@ -735,7 +735,7 @@ namespace ui
 		{
 			auto sel = selection();
 
-			if (sel._end.y > sel._start.y)
+			if (sel.end.y > sel.start.y)
 			{
 				std::string line_text;
 				undo_group ug(*this);
@@ -838,14 +838,14 @@ namespace ui
 		{
 			assert(selection.is_valid());
 
-			anchor_pos(selection._start);
-			cursor_pos(selection._end);
+			anchor_pos(selection.start);
+			cursor_pos(selection.end);
 
-			_host.ensure_visible(selection._end);
+			_host.ensure_visible(selection.end);
 			_host.invalidate_caret();
 
-			_host.invalidate_lines(selection._start.y, selection._end.y);
-			_host.invalidate_lines(_selection._start.y, _selection._end.y);
+			_host.invalidate_lines(selection.start.y, selection.end.y);
+			_host.invalidate_lines(_selection.start.y, _selection.end.y);
 			_selection = selection;
 		}
 	}
@@ -917,28 +917,28 @@ namespace ui
 		{
 			std::string line_text;
 
-			if (selection._start.y == selection._end.y)
+			if (selection.start.y == selection.end.y)
 			{
-				_lines[selection._start.y].render(line_text);
+				_lines[selection.start.y].render(line_text);
 				const auto len = static_cast<int>(line_text.size());
-				const auto start_x = std::clamp(selection._start.x, 0, len);
-				const auto end_x = std::clamp(selection._end.x, start_x, len);
+				const auto start_x = std::clamp(selection.start.x, 0, len);
+				const auto end_x = std::clamp(selection.end.x, start_x, len);
 				result.emplace_back(line_text.substr(start_x, end_x - start_x));
 			}
 			else
 			{
-				for (int y = selection._start.y; y <= selection._end.y; y++)
+				for (int y = selection.start.y; y <= selection.end.y; y++)
 				{
 					_lines[y].render(line_text);
 					const auto len = static_cast<int>(line_text.size());
 
-					if (y == selection._start.y)
+					if (y == selection.start.y)
 					{
-						result.emplace_back(line_text.substr(std::clamp(selection._start.x, 0, len)));
+						result.emplace_back(line_text.substr(std::clamp(selection.start.x, 0, len)));
 					}
-					else if (y == selection._end.y)
+					else if (y == selection.end.y)
 					{
-						result.emplace_back(line_text.substr(0, std::clamp(selection._end.x, 0, len)));
+						result.emplace_back(line_text.substr(0, std::clamp(selection.end.x, 0, len)));
 					}
 					else
 					{
@@ -953,13 +953,13 @@ namespace ui
 
 	bool text_buffer::can_undo() const
 	{
-		assert(_undo_pos >= 0 && _undo_pos <= _undo.size());
+		assert(_undo_pos <= _undo.size());
 		return _undo_pos > 0;
 	}
 
 	bool text_buffer::can_redo() const
 	{
-		assert(_undo_pos >= 0 && _undo_pos <= _undo.size());
+		assert(_undo_pos <= _undo.size());
 		return _undo_pos < _undo.size();
 	}
 
@@ -968,16 +968,16 @@ namespace ui
 		if (step.is_insert())
 		{
 			if (step.is_single_char()) return delete_text(step.char_end_location());
-			return delete_text(step._selection);
+			return delete_text(step.selection);
 		}
-		return insert_text(step._selection._start, step._text);
+		return insert_text(step.selection.start, step.text);
 	}
 
 	::ui::text_location text_buffer::apply_redo_step(const undo_step& step)
 	{
-		if (step.is_insert()) return insert_text(step._selection._start, step._text);
+		if (step.is_insert()) return insert_text(step.selection.start, step.text);
 		if (step.is_single_char()) return delete_text(step.char_end_location());
-		return delete_text(step._selection);
+		return delete_text(step.selection);
 	}
 
 	::ui::text_location text_buffer::apply_undo(const undo_item& item)
@@ -1026,8 +1026,8 @@ namespace ui
 		if (!query_editable()) return selection;
 
 		::ui::text_selection result;
-		result._start = delete_text(ug, selection);
-		result._end = insert_text(ug, result._start, text);
+		result.start = delete_text(ug, selection);
+		result.end = insert_text(ug, result.start, text);
 		return result;
 	}
 
@@ -1191,48 +1191,48 @@ namespace ui
 	{
 		if (!selection.empty())
 		{
-			if (selection._start.y == selection._end.y)
+			if (selection.start.y == selection.end.y)
 			{
-				auto& li = _lines[selection._start.y];
+				auto& li = _lines[selection.start.y];
 				auto& line_text = _edit_scratch;
 				li.render(line_text);
 
-				line_text.erase(line_text.begin() + selection._start.x, line_text.begin() + selection._end.x);
+				line_text.erase(line_text.begin() + selection.start.x, line_text.begin() + selection.end.x);
 				li.update(line_text);
 
 				clamp_locations();
 
-				invalidate_line(selection._start.y);
+				invalidate_line(selection.start.y);
 			}
 			else
 			{
 				auto& line_text_start = _edit_scratch;
 				auto& line_text_end = _edit_scratch2;
-				_lines[selection._start.y].render(line_text_start);
-				_lines[selection._end.y].render(line_text_end);
+				_lines[selection.start.y].render(line_text_start);
+				_lines[selection.end.y].render(line_text_end);
 
 				// Combine: keep prefix of start line + suffix of end line
-				line_text_start.erase(selection._start.x);
-				line_text_end.erase(0, selection._end.x);
+				line_text_start.erase(selection.start.x);
+				line_text_end.erase(0, selection.end.x);
 				line_text_start += line_text_end;
-				_lines[selection._start.y].update(line_text_start);
+				_lines[selection.start.y].update(line_text_start);
 
 				// Erase intermediate lines and the end line
-				_lines.erase(_lines.begin() + selection._start.y + 1, _lines.begin() + selection._end.y + 1);
+				_lines.erase(_lines.begin() + selection.start.y + 1, _lines.begin() + selection.end.y + 1);
 
 				clamp_locations();
 
 				_max_line_len = -1;
-				_host.line_count_changed(selection._start.y, selection._start.y - selection._end.y);
+				_host.line_count_changed(selection.start.y, selection.start.y - selection.end.y);
 			}
 		}
 
-		return selection._start;
+		return selection.start;
 	}
 
 	::ui::text_location text_buffer::delete_text(undo_group& ug, const ::ui::text_selection& selection)
 	{
-		if (selection.empty()) return selection._start;
+		if (selection.empty()) return selection.start;
 
 		ug.erase(selection, combine(text(selection)));
 		_modified = true;

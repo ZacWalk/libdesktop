@@ -29,6 +29,7 @@ namespace render::detail
 	void backend_shutdown();
 	bool backend_downgrade();
 	bool backend_gpu_active();
+	void hook_perf_summary();
 }
 
 namespace
@@ -64,6 +65,7 @@ namespace render
 		if (renderer_initialised)
 		{
 			platform::add_shutdown_hook([] { render::shutdown(); });
+			detail::hook_perf_summary();
 		}
 		return renderer_initialised;
 	}
@@ -111,6 +113,7 @@ namespace render::detail
 	void register_window_device(void* key, std::function<void()> prepare_loss, std::function<void()> rebuild_loss,
 	                            std::function<void()> update_font, std::function<void()> invalidate)
 	{
+		hook_perf_summary();
 		std::erase_if(live_devices, [key](const device_registration& device) { return device.key == key; });
 		live_devices.push_back(
 			{key, std::move(prepare_loss), std::move(rebuild_loss), std::move(update_font), std::move(invalidate)});

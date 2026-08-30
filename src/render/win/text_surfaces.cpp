@@ -159,7 +159,7 @@ core::const_surface_ptr render::create_icon_surface(const char32_t ch)
 
 	constexpr auto cxy = 160;
 
-	if (!surface_result->alloc(cxy, cxy, core::texture_format::ARGB, core::orientation::top_left))
+	if (!surface_result->alloc(cxy, cxy, core::pixel_format::bgra8, core::orientation::top_left))
 	{
 		return surface_result;
 	}
@@ -528,7 +528,7 @@ core::surface_ptr render::render_styled_text(const render::styled_text& spec)
 	const auto outline = radius > 0 ? dilate(coverage, width, height, radius) : std::vector<uint8_t>(coverage.size());
 
 	auto surface = std::make_shared<core::surface>();
-	if (!surface->alloc(width, height, core::texture_format::ARGB, core::orientation::top_left)) return {};
+	if (!surface->alloc(width, height, core::pixel_format::bgra8, core::orientation::top_left)) return {};
 	surface->make_blank();
 
 	const auto channel = [](const uint32_t c, const int shift)

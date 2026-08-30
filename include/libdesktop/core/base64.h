@@ -10,6 +10,13 @@
 
 #pragma once
 
+#include "libdesktop/core/dialect.h"
+
+#include <bit>
+#include <string>
+#include <string_view>
+#include <vector>
+
 std::string base64_encode(const uint8_t* input, size_t input_len);
 std::vector<uint8_t> base64_decode(const char* input, size_t input_len);
 

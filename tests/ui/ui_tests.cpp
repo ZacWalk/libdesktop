@@ -10,12 +10,20 @@ void register_ui_render_primitives_tests(test_registry& tests);
 void register_render_controls_tests(test_registry& tests);
 void register_render_elements_tests(test_registry& tests);
 void register_ui_menu_bar_tests(test_registry& tests);
+void register_ui_app_bars_tests(test_registry& tests);
+void register_ui_media_controls_tests(test_registry& tests);
 void register_ui_text_tests(test_registry& tests);
 void register_ui_view_tests(test_registry& tests);
 void register_ui_list_view_tests(test_registry& tests);
 void register_ui_doc_view_tests(test_registry& tests);
 void register_ui_markdown_view_tests(test_registry& tests);
 void register_ui_shell_tests(test_registry& tests);
+void register_ui_file_picker_tests(test_registry& tests);
+void register_ui_modal_dialog_tests(test_registry& tests);
+void register_ui_question_tests(test_registry& tests);
+void register_ui_compose_tests(test_registry& tests);
+void register_ui_completion_tests(test_registry& tests);
+void register_ui_agent_tests(test_registry& tests);
 #ifdef _WIN32
 void register_ui_render_win_tests(test_registry& tests);
 #endif
@@ -31,12 +39,20 @@ static void register_tests(test_registry& tests)
 	register_render_controls_tests(tests);
 	register_render_elements_tests(tests);
 	register_ui_menu_bar_tests(tests);
+	register_ui_app_bars_tests(tests);
+	register_ui_media_controls_tests(tests);
 	register_ui_text_tests(tests);
 	register_ui_view_tests(tests);
 	register_ui_list_view_tests(tests);
 	register_ui_doc_view_tests(tests);
 	register_ui_markdown_view_tests(tests);
 	register_ui_shell_tests(tests);
+	register_ui_file_picker_tests(tests);
+	register_ui_modal_dialog_tests(tests);
+	register_ui_question_tests(tests);
+	register_ui_compose_tests(tests);
+	register_ui_completion_tests(tests);
+	register_ui_agent_tests(tests);
 	register_text_tests(tests);
 }
 

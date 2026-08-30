@@ -20,6 +20,7 @@ namespace
 	{
 		std::string name;
 		std::string file_stem;
+		std::string id;
 	};
 
 	app_registration& app_registration_state()
@@ -44,6 +45,17 @@ void core::set_app_name(const std::string_view name)
 std::string_view core::app_name()
 {
 	return app_registration_state().name;
+}
+
+void core::set_app_id(const std::string_view id)
+{
+	app_registration_state().id.assign(id);
+}
+
+std::string_view core::app_id()
+{
+	const auto& state = app_registration_state();
+	return state.id.empty() ? std::string_view(state.file_stem) : std::string_view(state.id);
 }
 
 df_assert_pod(core::file_size);
@@ -113,44 +125,44 @@ namespace
 		return found == std::string_view::npos ? std::string::npos : found + from;
 	}
 
-	// The log is attached to support reports and crash uploads, so it must not carry the account
-	// name. Everything else about a path is kept - the folder shape is what makes a report
-	// reproducible. Deliberately pattern-based rather than a OS user-name comparison:
-	// that call logs on failure, and this runs holding the log lock. It also catches the 8.3 short
-	// form (ZACWAL~1) and names embedded in OS and third-party error strings.
-	std::string scrub_user_identity(const std::string_view message)
-	{
-		std::string result(message);
-
-		for (const auto users : {"\\users\\"sv, "/users/"sv})
-		{
-			for (size_t at = 0; (at = ifind_from(result, users, at)) != std::string::npos;)
-			{
-				const auto begin = at + users.size();
-				auto end = begin;
-				while (end < result.size() && result[end] != '\\' && result[end] != '/') ++end;
-
-				if (end == begin)
-				{
-					at = begin;
-					continue;
-				}
-
-				constexpr auto token = "%user%"sv;
-				result.replace(begin, end - begin, token);
-				at = begin + token.size();
-			}
-		}
-
-		return result;
-	}
-
 	// The end-of-session summaries are the highest-value lines in the file and are written last, so
 	// they stay exempt from the cap. Each is emitted once per session, so the exemption is bounded.
 	bool is_session_summary(const std::string_view context)
 	{
 		return context.starts_with("perf") || context == "main";
 	}
+}
+
+// The log is attached to support reports and crash uploads, so it must not carry the account
+// name. Everything else about a path is kept - the folder shape is what makes a report
+// reproducible. Deliberately pattern-based rather than a OS user-name comparison:
+// that call logs on failure, and this runs holding the log lock. It also catches the 8.3 short
+// form (ZACWAL~1) and names embedded in OS and third-party error strings.
+std::string core::scrub_user_identity(const std::string_view message)
+{
+	std::string result(message);
+
+	for (const auto users : {"\\users\\"sv, "/users/"sv, "/home/"sv})
+	{
+		for (size_t at = 0; (at = ifind_from(result, users, at)) != std::string::npos;)
+		{
+			const auto begin = at + users.size();
+			auto end = begin;
+			while (end < result.size() && result[end] != '\\' && result[end] != '/') ++end;
+
+			if (end == begin)
+			{
+				at = begin;
+				continue;
+			}
+
+			constexpr auto token = "%user%"sv;
+			result.replace(begin, end - begin, token);
+			at = begin + token.size();
+		}
+	}
+
+	return result;
 }
 
 void core::set_log_sink(const core::log_sink sink)
@@ -168,7 +180,7 @@ void core::set_log_observer(const core::log_sink observer)
 void core::log(const std::string_view context, const std::string_view message)
 {
 	core::exclusive_lock ll(log_mutex);
-	static const auto start_time = core::tick_count();
+	static const auto start_time = core::now_ms();
 
 #ifdef _DEBUG
 	core::debug_output(std::format("{}:{}\n", context, message));
@@ -176,7 +188,7 @@ void core::log(const std::string_view context, const std::string_view message)
 
 	if ((s_log_sink != nullptr || s_log_observer != nullptr) && (!log_truncated || is_session_summary(context)))
 	{
-		const auto time = core::tick_count() - start_time;
+		const auto time = core::now_ms() - start_time;
 		const auto thread_id = core::current_thread_id();
 
 		std::ostringstream line;
@@ -224,21 +236,6 @@ void core::log_once(const std::string_view context, const std::string_view messa
 	}
 
 	log(context, message);
-}
-
-core::version::version(const std::string_view version)
-{
-	const auto parts = core::split(version, true, [](const char c) { return c == '.'; });
-
-	if (!parts.empty())
-	{
-		major = core::to_int(parts[0]);
-	}
-
-	if (parts.size() > 1)
-	{
-		minor = core::to_int(parts[1]);
-	}
 }
 
 std::string core::url_extract(const std::string_view text)

@@ -8,6 +8,7 @@
 // Purpose: Windows shell integration, instance coordination, spelling, and file drag sources.
 
 #include "libdesktop/platform.h"
+#include "../threads_internal.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -978,7 +979,7 @@ platform::instance_receiver_result platform::receive_instance_requests(
 
 platform::instance_request_result platform::send_instance_request(const std::string_view name,
                                                                   const std::span<const core::file_path> files,
-                                                                  const uint32_t timeout_ms)
+                                                                  const std::chrono::milliseconds timeout)
 {
 	if (!valid_instance_name(name, 128) || files.size() > max_instance_request_files)
 		return {instance_request_status::failed, "Invalid instance request name or file count"};
@@ -998,7 +999,7 @@ platform::instance_request_result platform::send_instance_request(const std::str
 	std::string error;
 	const auto qualified = instance_user_name(name, L"Local\\libdesktop.request.", error);
 	if (qualified.empty()) return {instance_request_status::failed, std::move(error)};
-	const auto deadline = GetTickCount64() + timeout_ms;
+	const auto deadline = GetTickCount64() + detail::backend_ms(timeout);
 	HWND receiver = nullptr;
 	do
 	{
@@ -1046,6 +1047,7 @@ bool platform::begin_file_drag(platform::window*, const std::span<const core::fi
 	const auto result = DoDragDrop(data, source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
 	data->Release();
 	source->Release();
+	// NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks): the last Release, ours or the target's, deletes them
 	return result == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
 }
 

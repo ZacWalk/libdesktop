@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include "libdesktop/platform.h"
+
 #define WINVER _WIN32_WINNT_WIN7
 #define _WIN32_WINNT _WIN32_WINNT_WIN7
 #define _WIN32_WINDOWS _WIN32_WINNT_WIN7
@@ -102,7 +104,7 @@ void set_app_window_enabled_sync(void (*sync)());
 // this when it starts. platform::wait_for asks it first, and waits plainly when it answers nothing,
 // as it does on any other thread.
 using ui_thread_wait = std::optional<uint32_t> (*)(
-	const std::vector<std::reference_wrapper<core::thread_event>>& events, bool wait_all, uint32_t timeout_ms);
+	const std::vector<std::reference_wrapper<const core::thread_event>>& events, bool wait_all, uint32_t timeout_ms);
 void set_ui_thread_wait(ui_thread_wait wait);
 
 // The release the running system reports. Reads no files, so the UI thread may ask.
@@ -175,6 +177,8 @@ namespace platform
 	// Pastes what a copy of image offers, as Paste reads the clipboard, into folder under name.
 	file_op_result probe_paste_image(const clipboard_image_ptr& image, core::folder_path folder, std::string_view name,
 	                                 bool as_png);
+	// The picture Paste reads from what a copy of image offers; null where it finds none.
+	clipboard_bitmap_ptr probe_paste_bitmap(const clipboard_image_ptr& image);
 	struct clipboard_contract_probe
 	{
 		bool clone_keeps_position = false;
@@ -316,17 +320,23 @@ struct bstr_t
 	}
 };
 
-// This file is part of libdesktop, a C++20 platform layer for desktop applications
-// Copyright 2026  Zac Walker
-//
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+namespace platform
+{
+	// The registry settings backend, which settings() chooses where a legacy key is already there. Exposed so tests can
+	// exercise it directly; an application persists through settings().
+	setting_file_ptr create_registry_settings();
+	setting_file_ptr create_registry_settings(std::string_view root_key);
 
-// Purpose: What platform::run needs from process.cpp, which carries the process lifecycle around the
-// window. Windows-only, and for the application's window layer alone.
+	// What send_mail makes of Simple MAPI's result code, for a test of each code.
+	mail_result classify_mapi_result(uint32_t result_code);
 
-#pragma once
+	// Test seam: when set, show_choice asks this which button was pressed rather than showing a task dialog, given the
+	// ids it numbered the dialog's buttons with; IDCANCEL is the dialog cancelled, as Escape cancels it.
+	extern std::function<int(const std::vector<int>& button_ids)> test_choice_dialog;
+}
+
+// What platform::run needs from process.cpp, which carries the process lifecycle around the window: for the
+// application's window layer alone.
 
 // The running application, for the crash and recovery callbacks Windows makes with no context.
 extern std::weak_ptr<platform::process_events> g_process_events;

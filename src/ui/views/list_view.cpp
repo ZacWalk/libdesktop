@@ -9,6 +9,7 @@
 
 #include "libdesktop/ui/views/list_view.h"
 #include "libdesktop/ui/views/text_view.h"
+#include "../text/clipboard_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -245,7 +246,7 @@ namespace ui
 	bool list_view::set_clipboard(const std::string_view text) const
 	{
 		if (_clipboard) return _clipboard->set_text(text);
-		return system_clipboard().set_text(text);
+		return detail::system_clipboard().set_text(text);
 	}
 
 	bool list_view::copy_rows() const
@@ -295,7 +296,36 @@ namespace ui
 
 	int list_view::scrollbar_reserve() const
 	{
+		if (_scroll_column > 0) return _scroll_column;
 		return can_scroll() ? _vscroll.thumb_thickness() + _vscroll.edge_margin() + 4 : 0;
+	}
+
+	bool list_view::on_own_scrollbar(const core::pointi point) const
+	{
+		return _scroll_column > 0 ? scroll_column_bounds().contains(point)
+		                          : _vscroll.hit_test(point, scrollbar_rect());
+	}
+
+	void list_view::scroll_column(const int width)
+	{
+		if (width == _scroll_column) return;
+		_scroll_tracking = false;
+		view_base::scroll_column(width);
+		// The rows and columns end where the scrollbar begins
+		layout_list();
+	}
+
+	void list_view::scroll_vertically_to(const int position)
+	{
+		scroll_to(position);
+	}
+
+	void list_view::scroll_marks(std::vector<int>& centres) const
+	{
+		const auto [first, last] = selected_range();
+		if (first < 0) return;
+		for (auto i = first; i <= last; ++i)
+			if (_items[i]) centres.push_back(_items[i]->bounds.center().y - _header_height);
 	}
 
 	void list_view::update_scrollbar()
@@ -366,10 +396,11 @@ namespace ui
 	{
 		int y = _header_height + _theme.list_top_pad;
 		const auto item_height = _font_extent.cy + _theme.padding_y * 2;
+		const auto right = std::max(0, _view_extent.cx - _scroll_column);
 		for (const auto& item : _items)
 		{
 			if (!item) continue;
-			item->bounds = {0, y, _view_extent.cx, y + item_height};
+			item->bounds = {0, y, right, y + item_height};
 			y += item_height;
 		}
 		_content_extent.cy = y + _theme.list_scroll_pad;
@@ -387,6 +418,8 @@ namespace ui
 		if (_header_height > 0) draw_header(dc, {view.left, view.top, view.right, _header_height});
 
 		const auto items_top = view.top + _header_height;
+		const auto rows_right = std::max(view.left, view.right - _scroll_column);
+		measure_trailing(dc, list_font());
 		for (int index = first_visible_item(); index < static_cast<int>(_items.size()); ++index)
 		{
 			const auto& item = _items[index];
@@ -394,7 +427,7 @@ namespace ui
 			auto item_bounds = item->bounds.offset(0, -_scroll_offset.y);
 			if (item_bounds.top >= view.bottom) break;
 			if (item_bounds.bottom <= items_top) continue;
-			item_bounds = item_bounds.crop({view.left, items_top, view.right, view.bottom});
+			item_bounds = item_bounds.crop({view.left, items_top, rows_right, view.bottom});
 			const bool selected = is_selected(index);
 			const bool is_hovered = item == _hover_item;
 			if (is_hovered) dc.draw_rect(item_bounds, core::color(_theme.handle_hover));
@@ -402,7 +435,17 @@ namespace ui
 			draw_item(dc, item, item_bounds, selected, is_hovered);
 		}
 
-		_vscroll.draw(dc, scrollbar_rect(), _theme);
+		if (_scroll_column > 0)
+		{
+			draw_scroll_column(dc);
+			return;
+		}
+
+		const auto bar = scrollbar_rect();
+		_vscroll.draw(dc, bar, _theme);
+		const auto edge = _vscroll.edge_margin();
+		const core::recti lane{bar.right - _vscroll.thumb_thickness() - edge, bar.top, bar.right - edge, bar.bottom};
+		draw_scroll_marks(dc, lane, _vscroll.thumb(lane.top, lane.height()).length);
 	}
 
 	void list_view::on_focus(const bool focused, const bool)
@@ -449,17 +492,17 @@ namespace ui
 		return false;
 	}
 
-	void list_view::on_mouse_down(const core::pointi loc, const platform::key_state keys)
+	void list_view::on_pointer_down(const platform::pointer_event& e)
 	{
 		take_focus(false);
-		if (_column_drag.begin(_column_layout, column_divider_at(loc), loc.x))
+		if (_column_drag.begin(_column_layout, column_divider_at(e.loc), e.loc.x))
 		{
 			if (host()) host()->capture_pointer(true);
 			return;
 		}
-		if (loc.y < _header_height)
+		if (e.loc.y < _header_height)
 		{
-			if (const auto column = column_at(loc); column >= 0)
+			if (const auto column = column_at(e.loc); column >= 0)
 			{
 				const auto ascending = column == _sort_column ? !_sort_ascending : _columns[column].default_ascending;
 				set_sort(column, ascending);
@@ -470,45 +513,56 @@ namespace ui
 		}
 
 		const auto bar = scrollbar_rect();
-		if (_vscroll.handle_mouse_down(loc, bar))
+		const auto scrolls = _scroll_column > 0 ? scroll_column_press(e.loc) : _vscroll.handle_mouse_down(e.loc, bar);
+		if (scrolls)
 		{
 			_scroll_tracking = true;
 			if (host()) host()->capture_pointer(true);
 			return;
 		}
+		// The column's handle half belongs to the divider over it
+		if (_scroll_column > 0 && scroll_column_bounds().contains(e.loc)) return;
 
-		if (const auto item = selection_from_point({loc.x, loc.y + _scroll_offset.y}))
+		if (const auto item = selection_from_point({e.loc.x, e.loc.y + _scroll_offset.y}))
 		{
-			if (keys.shift && _selected_item) extend_selection_to(item);
+			if (e.keys.shift && _selected_item) extend_selection_to(item);
 			else select_list_item(item);
 		}
 		invalidate();
 	}
 
-	void list_view::on_mouse_move(const core::pointi loc, const bool captured)
+	void list_view::on_pointer_move(const platform::pointer_event& e)
 	{
 		if (_column_drag.active())
 		{
-			if (!captured) cancel_column_drag();
-			else if (_column_drag.update(_column_layout, loc.x)) invalidate();
+			if (!e.captured) cancel_column_drag();
+			else if (_column_drag.update(_column_layout, e.loc.x)) invalidate();
 			return;
 		}
 		const auto bar = scrollbar_rect();
-		if (_scroll_tracking && captured)
+		if (_scroll_tracking && e.captured)
 		{
+			if (_scroll_column > 0)
+			{
+				scroll_column_drag(e.loc);
+				return;
+			}
 			int new_position = _scroll_offset.y;
-			if (_vscroll.handle_mouse_move(loc, bar, new_position))
+			if (_vscroll.handle_mouse_move(e.loc, bar, new_position))
 			{
 				scroll_to(new_position);
 				return;
 			}
 		}
 
-		if (_vscroll.set_hover(_vscroll.hit_test(loc, bar))) invalidate();
+		const auto over_bar = _scroll_column > 0 ? scroll_column_track().contains(e.loc) : on_own_scrollbar(e.loc);
+		if (_vscroll.set_hover(over_bar)) invalidate();
 		if (!_scroll_tracking)
 		{
-			const auto item = loc.y >= _header_height ? selection_from_point({loc.x, loc.y + _scroll_offset.y})
-			                                          : nullptr;
+			const auto in_column = _scroll_column > 0 && scroll_column_bounds().contains(e.loc);
+			const auto item = e.loc.y >= _header_height && !in_column
+			                      ? selection_from_point({e.loc.x, e.loc.y + _scroll_offset.y})
+			                      : nullptr;
 			if (_hover_item != item)
 			{
 				_hover_item = item;
@@ -517,11 +571,11 @@ namespace ui
 		}
 	}
 
-	void list_view::on_mouse_up(const core::pointi loc, const platform::key_state)
+	void list_view::on_pointer_up(const platform::pointer_event& e)
 	{
 		if (_column_drag.active())
 		{
-			_column_drag.update(_column_layout, loc.x);
+			_column_drag.update(_column_layout, e.loc.x);
 			_column_drag.finish();
 			if (host()) host()->capture_pointer(false);
 			invalidate();
@@ -529,28 +583,32 @@ namespace ui
 		}
 		if (_scroll_tracking)
 		{
-			int new_position = _scroll_offset.y;
-			_vscroll.handle_mouse_up(loc, scrollbar_rect(), new_position);
-			scroll_to(new_position);
+			if (_scroll_column > 0) scroll_column_release(e.loc);
+			else
+			{
+				int new_position = _scroll_offset.y;
+				_vscroll.handle_mouse_up(e.loc, scrollbar_rect(), new_position);
+				scroll_to(new_position);
+			}
 			_scroll_tracking = false;
 			if (host()) host()->capture_pointer(false);
 			invalidate();
 		}
 	}
 
-	void list_view::on_double_click(const core::pointi loc, const platform::key_state keys)
+	void list_view::on_double_click(const platform::pointer_event& e)
 	{
-		if (const auto column = column_divider_at(loc); column >= 0)
+		if (const auto column = column_divider_at(e.loc); column >= 0)
 		{
 			_column_drag.finish();
 			if (host()) host()->capture_pointer(false);
 			fit_column(column);
 			return;
 		}
-		on_mouse_down(loc, keys);
+		on_pointer_down({.loc = e.loc, .keys = e.keys});
 	}
 
-	void list_view::on_mouse_leave()
+	void list_view::on_pointer_leave(const platform::pointer_event& /*e*/)
 	{
 		if (_hover_item || _vscroll.set_hover(false))
 		{
@@ -567,20 +625,20 @@ namespace ui
 		view_base::on_capture_lost();
 	}
 
-	bool list_view::on_wheel(const core::pointi, const int delta, const platform::key_state keys)
+	bool list_view::on_wheel(const platform::wheel_event& e)
 	{
-		if (keys.control)
+		if (e.keys.control)
 		{
-			zoom(delta > 0 ? 1 : -1);
+			zoom(e.delta > 0 ? 1 : -1);
 			return true;
 		}
-		scroll_to(_scroll_offset.y - delta / 2);
+		scroll_to(_scroll_offset.y - e.delta / 2);
 		return true;
 	}
 
 	std::vector<command_ptr> list_view::context_commands(const core::pointi loc)
 	{
-		if (loc.y >= _header_height && !_vscroll.hit_test(loc, scrollbar_rect()))
+		if (loc.y >= _header_height && !on_own_scrollbar(loc))
 		{
 			if (const auto item = selection_from_point({loc.x, loc.y + _scroll_offset.y}))
 			{
@@ -723,12 +781,14 @@ namespace ui
 			auto text_bounds = row;
 			text_bounds.left += indent + 14;
 			text_bounds = text_bounds.inflate(-_theme.padding_x, -_theme.padding_y);
+			text_bounds.right = std::min(text_bounds.right, draw_trailing(dc, *item, row, font, bg, text_bounds.left));
 			draw_text_cell(dc, item->text, text_bounds, font, item_text_color(*item), bg);
 			return;
 		}
 		auto text_bounds = row;
 		text_bounds.left += indent + 4;
 		text_bounds = text_bounds.inflate(-_theme.padding_x, -_theme.padding_y);
+		text_bounds.right = std::min(text_bounds.right, draw_trailing(dc, *item, row, font, bg, text_bounds.left));
 		auto content = text_bounds;
 		if (!item->prefix.empty())
 		{
@@ -741,6 +801,76 @@ namespace ui
 		}
 		if (item->has_match()) draw_matched_text(dc, *item, content, font, bg);
 		else draw_plain_text(dc, *item, content, font, bg);
+	}
+
+	void list_view::measure_trailing(render::draw_context& dc, const render::font_face font) const
+	{
+		_trailing_widths.clear();
+		if (!_columns.empty()) return;
+		const auto bottom = _scroll_offset.y + _view_extent.cy;
+		for (int index = first_visible_item(); index < static_cast<int>(_items.size()); ++index)
+		{
+			const auto& item = _items[index];
+			if (!item) continue;
+			if (item->bounds.top >= bottom) break;
+			const auto count = item->trailing.size();
+			if (_trailing_widths.size() < count) _trailing_widths.resize(count, 0);
+			// Columns are counted from the row's end, so rows with fewer cells line up with the last of the others
+			for (size_t slot = 0; slot < count; ++slot)
+			{
+				const auto& text = item->trailing[count - 1 - slot].text;
+				if (text.empty()) continue;
+				const auto width = dc.measure_text(text, font, render::text_style::single_line,
+				                                   std::numeric_limits<int>::max() / 4, 0)
+				                       .cx;
+				_trailing_widths[slot] = std::max(_trailing_widths[slot], width);
+			}
+		}
+	}
+
+	int list_view::draw_trailing(render::draw_context& dc, const list_item& item, const core::recti& row,
+	                             const render::font_face font, const core::color32 bg, const int text_left) const
+	{
+		const auto right = row.right - _theme.padding_x;
+		const auto count = item.trailing.size();
+		if (count == 0 || _trailing_widths.empty()) return right;
+
+		// The text keeps a quarter of the row; the columns furthest from the end give way first. A column no row in
+		// view fills takes no room, not even its gap
+		const auto gap = _theme.padding_x * 2;
+		const auto keep = text_left + std::max(0, row.width() / 4);
+		auto x = right;
+		auto shown = size_t{0};
+		while (shown < count && shown < _trailing_widths.size())
+		{
+			if (_trailing_widths[shown] == 0)
+			{
+				++shown;
+				continue;
+			}
+			const auto left = x - _trailing_widths[shown];
+			if (left - gap < keep) break;
+			x = left - gap;
+			++shown;
+		}
+
+		const auto y = centered_row_text_top(row);
+		auto column_right = right;
+		for (size_t slot = 0; slot < shown; ++slot)
+		{
+			const auto& cell = item.trailing[count - 1 - slot];
+			const auto width = _trailing_widths[slot];
+			if (width == 0) continue;
+			if (!cell.text.empty())
+			{
+				const auto size = dc.measure_text(cell.text, font, render::text_style::single_line,
+				                                  std::numeric_limits<int>::max() / 4, 0);
+				const core::recti clip{column_right - size.cx, y, column_right, y + size.cy};
+				draw_text_cell(dc, cell.text, clip, font, cell.has_color ? cell.color : _theme.dim_text, bg);
+			}
+			column_right -= width + gap;
+		}
+		return column_right == right ? right : column_right;
 	}
 
 	void list_view::draw_cells(render::draw_context& dc, const list_item& item, const core::recti& row,
@@ -756,12 +886,15 @@ namespace ui
 			if (right <= left || i >= item.cells.size() || item.cells[i].text.empty()) continue;
 			const auto& cell = item.cells[i];
 			const auto color = cell.has_color ? cell.color : row_color;
-			const auto size = dc.measure_text(cell.text, font, render::text_style::single_line,
+			// A value too wide for its column ends in an ellipsis, short of the next column.
+			const auto width = std::max(0, right - left - _theme.padding_x * (_columns[i].right_align ? 1 : 2));
+			const auto text = table_layout::fit_text(dc, cell.text, width, font);
+			const auto size = dc.measure_text(text, font, render::text_style::single_line,
 			                                  std::numeric_limits<int>::max() / 4, 0);
 			const auto x = _columns[i].right_align ? std::max(left, right - _theme.padding_x - size.cx)
 			                                       : left + _theme.padding_x;
 			const core::recti clip{x, y, std::min(x + size.cx, right), y + size.cy};
-			if (!clip.is_empty()) draw_text_cell(dc, cell.text, clip, font, color, bg);
+			if (!clip.is_empty()) draw_text_cell(dc, text, clip, font, color, bg);
 		}
 	}
 

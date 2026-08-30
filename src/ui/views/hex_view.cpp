@@ -39,6 +39,30 @@ namespace ui
 
 	hex_view::~hex_view() = default;
 
+	int hex_view::line_chars() const
+	{
+		return offset_chars + hex_chars + 1 + bytes_per_line + 1;
+	}
+
+	// Its rows never wrap, so a view too narrow for them scrolls sideways, though other read-only views do not.
+	void hex_view::recalc_horz_scrollbar()
+	{
+		_screen_chars = client_rect().width() / std::max(1, _font_extent.cx);
+		const auto chars = line_chars() + 2;
+		if (_screen_chars >= chars) _scroll_offset.x = 0;
+		_hscroll.update(chars, _screen_chars, scroll_char());
+	}
+
+	// A sideways wheel, or Shift with the wheel, moves the columns along, as a list or a text view does.
+	bool hex_view::on_wheel(const platform::wheel_event& e)
+	{
+		const auto sideways = e.axis == platform::wheel_axis::horizontal;
+		if ((!sideways && (!e.keys.shift || e.keys.control)) || e.delta == 0) return read_only_doc_view::on_wheel(e);
+		const auto chars = (sideways ? e.delta : -e.delta) / 40;
+		scroll_to_char(std::clamp(scroll_char() + chars, 0, std::max(0, line_chars() - _screen_chars + 2)));
+		return true;
+	}
+
 	void hex_view::draw_view(render::draw_context& draw) const
 	{
 		const auto client = client_rect();
@@ -56,7 +80,9 @@ namespace ui
 			const auto ascii_color = _theme.style_color(text_style::code_string);
 			const auto separator_color = _theme.style_color(text_style::code_comment);
 			constexpr int content_chars = offset_chars + hex_chars + 1 + bytes_per_line + 1;
-			const auto left_margin = std::max(cx, (client.right - content_chars * cx) / 2);
+			// Centred where the columns fit, else from the left edge, scrolled sideways.
+			const auto fits = client.width() >= (content_chars + 2) * cx;
+			const auto left_margin = fits ? std::max(cx, (client.right - content_chars * cx) / 2) : cx - _scroll_offset.x;
 			const auto first_line = cy > 0 ? std::max(0, (_scroll_offset.y - top_content_padding()) / cy) : 0;
 			int line_index = first_line;
 			int y = line_offset(line_index) - _scroll_offset.y + text_top();
@@ -79,6 +105,7 @@ namespace ui
 			}
 		}
 
+		_hscroll.draw(draw, scrollbar_rect(), _theme);
 		_vscroll.draw(draw, scrollbar_rect(), _theme);
 		draw_message_bar(draw);
 	}

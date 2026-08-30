@@ -38,12 +38,21 @@
 #include <ctime>
 #include <cwctype>
 #include <locale.h>
+// The size of a block malloc gave: glibc and musl declare malloc_usable_size in <malloc.h>, which Apple's C library has
+// not, declaring malloc_size in <malloc/malloc.h>.
+#if __has_include(<malloc/malloc.h>)
+#include <malloc/malloc.h>
+#else
 #include <malloc.h>
+#endif
 #include <string.h>
 #include <strings.h>
 #include <string>
 #include <tuple>
 #include <type_traits>
+
+// What follows gives GCC and Clang MSVC's own names, which are reserved identifiers.
+// NOLINTBEGIN(bugprone-reserved-identifier)
 
 // SAL annotations document ownership and locking, and MSVC's analyser acts on them. They have no
 // GCC or Clang equivalent, so they compile away rather than being deleted from the source.
@@ -247,8 +256,21 @@ inline void _aligned_free(void* p)
 	std::free(p);
 }
 
-// POSIX has no aligned realloc, and malloc_usable_size is the only way to learn how much of the
-// old block is safe to copy. It reports at least the requested size for a posix_memalign block.
+namespace core::compat
+{
+	// How much of a block from malloc or posix_memalign can be read: at least the size it was asked for.
+	inline size_t usable_size(void* p)
+	{
+#if __has_include(<malloc/malloc.h>)
+		return malloc_size(p);
+#else
+		return malloc_usable_size(p);
+#endif
+	}
+}
+
+// POSIX has no aligned realloc, and the size the C library keeps of a block is the only way to learn how much of the
+// old block is safe to copy.
 inline void* _aligned_realloc(void* p, const size_t size, const size_t alignment)
 {
 	if (p == nullptr) return _aligned_malloc(size, alignment);
@@ -262,7 +284,7 @@ inline void* _aligned_realloc(void* p, const size_t size, const size_t alignment
 	void* result = _aligned_malloc(size, alignment);
 	if (result == nullptr) return nullptr;
 
-	const size_t old_size = malloc_usable_size(p);
+	const size_t old_size = core::compat::usable_size(p);
 	std::memcpy(result, p, old_size < size ? old_size : size);
 	std::free(p);
 	return result;
@@ -308,5 +330,7 @@ inline int localtime_s(struct tm* result, const time_t* time)
 {
 	return localtime_r(time, result) == nullptr ? EINVAL : 0;
 }
+
+// NOLINTEND(bugprone-reserved-identifier)
 
 #endif // _MSC_VER

@@ -43,16 +43,14 @@ namespace ui
 		// Byte length of the UTF-8 text; O(1).
 		[[nodiscard]] size_t size() const { return _bytes ? _length : _text.size(); }
 
-		void render(std::string& text_out) const
+		[[nodiscard]] std::string_view view() const
 		{
-			if (!_bytes)
-			{
-				text_out.assign(_text);
-				return;
-			}
-
-			text_out.assign(reinterpret_cast<const char*>(_bytes->data() + _offset), _length);
+			return _bytes && _length > 0
+			           ? std::string_view(reinterpret_cast<const char*>(_bytes->data() + _offset), _length)
+			           : std::string_view(_text);
 		}
+
+		void render(std::string& text_out) const { text_out.assign(view()); }
 
 		// Replacing the text detaches the line from the shared bytes: an edited line
 		// owns itself, so the loaded buffer stays immutable for every other line.

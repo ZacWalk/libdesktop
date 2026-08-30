@@ -13,6 +13,7 @@ set(libdesktop_core_headers
     include/libdesktop/core/cpu_features.h
     include/libdesktop/core/date.h
     include/libdesktop/core/dialect.h
+    include/libdesktop/core/fuzzy.h
     include/libdesktop/core/geometry.h
     include/libdesktop/core/json.h
     include/libdesktop/core/kdtree.h
@@ -32,6 +33,7 @@ set(libdesktop_core_sources
     ${libdesktop_core_headers}
     src/core/util.cpp
     src/core/strings.cpp
+    src/core/fuzzy.cpp
     src/core/geometry.cpp
     src/core/base64.cpp
     src/core/json.cpp
@@ -58,17 +60,26 @@ if(libdesktop_core_x86)
     list(APPEND libdesktop_core_sources src/core/pixel_blend_avx2.cpp)
 endif()
 
-if(WIN32)
-    list(APPEND libdesktop_core_sources src/core/win/primitives.cpp)
-else()
-    list(APPEND libdesktop_core_sources src/core/linux/primitives.cpp)
+if(LIBDESKTOP_BACKEND STREQUAL "win")
+    list(APPEND libdesktop_core_sources src/core/win/primitives.cpp src/core/win/primitives.h)
+elseif(LIBDESKTOP_BACKEND STREQUAL "linux")
+    # The primitives any POSIX system shares, and Linux's answers to the seams they ask the system through.
+    list(APPEND libdesktop_core_sources
+        src/core/posix/primitives.cpp src/core/posix/primitives.h src/core/posix/system.h
+        src/core/linux/system.cpp)
 endif()
+
+# libdesktop/version.h, from the project's version, beside the public headers and on the same include path.
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.h.in" "${libdesktop_BINARY_DIR}/include/libdesktop/version.h"
+    @ONLY)
+list(APPEND libdesktop_core_sources "${libdesktop_BINARY_DIR}/include/libdesktop/version.h")
 
 add_library(libdesktop-core STATIC ${libdesktop_core_sources})
 add_library(libdesktop::core ALIAS libdesktop-core)
 
 target_compile_features(libdesktop-core PUBLIC cxx_std_20)
-target_include_directories(libdesktop-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(libdesktop-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${libdesktop_BINARY_DIR}/include")
 target_include_directories(libdesktop-core SYSTEM PUBLIC "${rapidjson_SOURCE_DIR}/include")
 target_precompile_headers(libdesktop-core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/libdesktop/core.h")
 
@@ -79,7 +90,7 @@ if(MSVC)
         set_source_files_properties(src/core/pixel_blend_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
         target_compile_definitions(libdesktop-core PRIVATE LIBDESKTOP_PIXEL_AVX2_TU)
     endif()
-elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(libdesktop-core PRIVATE -Wall -Wno-unknown-pragmas -Wno-multichar)
     if(libdesktop_core_x86)
         # GCC rejects a precompiled header built without -mavx2, so this one file compiles without it.

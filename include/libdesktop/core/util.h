@@ -11,6 +11,26 @@
 
 #pragma once
 
+#include "libdesktop/core/dialect.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <exception>
+#include <format>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
 // SSE2 and SSE4.2 are properties of the processor, not of the compiler. GCC and Clang carry the
 // same intrinsics, and x86-64 has SSE2 in its baseline, so the only extra requirement is naming
 // SSE4.2 on the one function that uses it - see DF_TARGET_SSE42 in util_simd.h.
@@ -55,6 +75,11 @@ namespace core
 	// The application registers its name before it uses the platform layer. Core owns the stored text.
 	void set_app_name(std::string_view name);
 	std::string_view app_name();
+	// The name a desktop knows the application by apart from the one it shows: a Linux window manager groups the
+	// application's windows by it, and its launcher's file name and its Flatpak carry it, as in
+	// "org.example.MyApp". Until one is set, and again after setting an empty one, it is app_file_stem().
+	void set_app_id(std::string_view id);
+	std::string_view app_id();
 
 	// The message is stored rather than passed to a base constructor: std::exception(const char*)
 	// is an MSVC extension and does not exist in libstdc++.
@@ -226,6 +251,10 @@ namespace core
 	void set_log_observer(log_sink observer);
 
 	void log(std::string_view context, std::string_view message);
+	// The text with the account name left out of every path in it: the folder after `\users\`, `/users/` or
+	// `/home/` becomes `%user%`. The log does this to each line, since it is attached to support reports and crash
+	// uploads; text that goes the same way does it too.
+	std::string scrub_user_identity(std::string_view text);
 	// For messages a codec can emit once per scanned item. Each distinct message reaches the log once.
 	void log_once(std::string_view context, std::string_view message);
 	void trace(std::string_view message);
@@ -233,6 +262,8 @@ namespace core
 	// foundation and the platform layer make for it.
 	std::string_view app_file_stem();
 
+	// The one clock: steady, from an arbitrary start, in seconds, whole milliseconds or whole microseconds. Every
+	// timer, frame, step, animation, idle measure and log time reads it.
 	double now();
 	int64_t now_ms();
 	int64_t now_us();
@@ -855,38 +886,6 @@ namespace core
 		scope_locked_inc(std::atomic_int& i) : _i(i) { gauge_enter(_i); }
 
 		~scope_locked_inc() override { gauge_leave(_i); }
-	};
-
-	struct version
-	{
-		int major = 0;
-		int minor = 0;
-
-		version(std::string_view version);
-
-		friend auto operator<=>(const version&, const version&) = default;
-
-		version operator+(const int i) const
-		{
-			version result = *this;
-			result.major += i;
-			return result;
-		}
-
-		friend std::ostringstream& operator<<(std::ostringstream& stream, const version& ver)
-		{
-			stream << ver.major;
-			stream << '.';
-			stream << ver.minor;
-			return stream;
-		}
-
-		std::string to_string() const
-		{
-			std::ostringstream s;
-			s << *this;
-			return s.str();
-		}
 	};
 
 	struct int_counter

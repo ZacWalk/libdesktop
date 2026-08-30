@@ -250,6 +250,93 @@ static void should_read_back_an_empty_setting()
 	assert_equal(7u, number, "untouched");
 }
 
+enum class test_setting_mode : int8_t
+{
+	first = -2,
+	second = 5,
+};
+
+// A store keeps four things, as the registry and an INI file do, so each type reads back as it was written: a
+// negative number, a wide one, an enumeration, a fraction, a list whose texts hold spaces and quotes, and bytes.
+static void should_keep_each_type_of_setting()
+{
+	const auto folder = temps.next_folder("ini-typed");
+	const std::vector<std::string> list = {"", "C:\\My Photos", "say \"it's cheese\"", "a\r\nb\t", "", "  "};
+	const std::vector<uint8_t> bytes = {0, 1, 2, 0xfe, 0xff};
+	{
+		const auto settings = platform::create_ini_file_settings(folder);
+		assert_equal(true, settings->write("typed", "flag", true), "a flag is written");
+		assert_equal(true, settings->write("typed", "count", -42), "a negative number");
+		assert_equal(true, settings->write("typed", "wide", int64_t{-5'000'000'000}), "a wide one");
+		assert_equal(true, settings->write("typed", "mode", test_setting_mode::first), "an enumeration");
+		assert_equal(true, settings->write("typed", "scale", 0.1), "a fraction");
+		assert_equal(true, settings->write("typed", "folders", list), "a list");
+		assert_equal(true, settings->write("typed", "legacy", "\"C:\\My Photos\" plain"), "a legacy list");
+		assert_equal(true, settings->write("typed", "legacy-negative", "-17"), "a signed value from an older INI");
+		assert_equal(true, settings->write("typed", "too-wide", 256), "a value wider than one byte");
+		assert_equal(true, settings->write("typed", "too-large", "1e100"), "a number outside the float range");
+		assert_equal(true, settings->write("typed", "blob", bytes), "bytes");
+	}
+
+	const auto reopened = platform::create_ini_file_settings(folder);
+	assert_equal(true, reopened->get("typed", "flag", false), "the flag reads back after a restart");
+	assert_equal(-42, reopened->get("typed", "count", 0), "the negative number");
+	assert_equal(true, reopened->get("typed", "wide", int64_t{0}) == -5'000'000'000, "the wide one");
+	assert_equal(true, reopened->get("typed", "mode", test_setting_mode::second) == test_setting_mode::first,
+	             "the enumeration");
+	assert_equal(true, reopened->get("typed", "scale", 0.0) == 0.1, "the fraction, exactly");
+	assert_equal(true, reopened->get<std::vector<std::string>>("typed", "folders") == list, "the list");
+	assert_equal(true, reopened->get<std::vector<std::string>>("typed", "legacy") ==
+	                       std::vector<std::string>{"C:\\My Photos", "plain"},
+	             "existing settings still read");
+	assert_equal(false, reopened->get<uint8_t>("typed", "too-wide").has_value(), "a narrow unsigned read refuses");
+	assert_equal(false, reopened->get<int8_t>("typed", "too-wide").has_value(), "a narrow signed read refuses");
+	assert_equal(-17, reopened->get("typed", "legacy-negative", 0), "older signed values still read");
+	assert_equal(1.0f, reopened->get("typed", "too-large", 1.0f), "out-of-range float keeps its default");
+	assert_equal(true, reopened->get<std::vector<uint8_t>>("typed", "blob") == bytes, "the bytes");
+
+	assert_equal(false, reopened->get<int>("typed", "folders").has_value(), "text that is no number is no number");
+	assert_equal(7, reopened->get("typed", "missing", 7), "a value never written is the fallback");
+	int count = 3;
+	assert_equal(false, reopened->read("typed", "missing", count), "and a read of one says so");
+	assert_equal(3, count, "leaving the value as it was");
+}
+
+// An agent session's store is an overlay: it reads what the user has, keeps what it changes, and writes nothing
+// beneath, so the user's next start finds what it left.
+static void should_keep_an_overlay_from_the_store_beneath()
+{
+	const auto folder = temps.next_folder("ini-overlay");
+	const auto beneath = platform::create_ini_file_settings(folder);
+	assert_equal(true, beneath->write("view", "zoom", 3), "the user's value is written");
+
+	const auto overlay = platform::overlay_settings(beneath);
+	assert_equal(3, overlay->get("view", "zoom", 0), "the overlay reads what is beneath");
+	assert_equal(true, overlay->write("view", "zoom", 5), "and keeps a change");
+	assert_equal(5, overlay->get("view", "zoom", 0), "which it reads back");
+	const std::vector<std::string> list{"", "a \"b' c"};
+	assert_equal(true, overlay->write("view", "folders", list) &&
+	                       overlay->get<std::vector<std::string>>("view", "folders") == list,
+	             "an overlay preserves every list element");
+	assert_equal(true, overlay->write("view", "zoom", std::string("seven")), "a change of kind");
+	assert_equal(false, overlay->get<int>("view", "zoom").has_value(), "hides what is beneath too");
+	assert_equal(3, platform::create_ini_file_settings(folder)->get("view", "zoom", 0), "and nothing reaches beneath");
+
+	const auto empty = platform::overlay_settings(nullptr);
+	assert_equal(false, empty->get<int>("view", "zoom").has_value(), "an overlay over nothing starts empty");
+	assert_equal(true, empty->write("view", "zoom", 9), "and keeps what is written");
+	assert_equal(9, empty->get("view", "zoom", 0), "to read back");
+}
+
+// A profile the user named keeps the process's settings in its folder, until an empty one returns them to the default.
+static void should_keep_settings_in_the_folder_named()
+{
+	const auto folder = temps.next_folder("settings-folder");
+	platform::use_settings_folder(folder);
+	const core::scope_exit restore([] { platform::use_settings_folder({}); });
+	assert_equal(true, platform::settings()->write("profile", "count", 11), "the process's settings are written");
+	assert_equal(11, platform::create_ini_file_settings(folder)->get("profile", "count", 0), "into the folder named");
+}
 // A destination that could not be checked was taken for one not there, so the backup asked for was
 // skipped while the replacement still went through - an original lost with no recovery point.
 static void should_not_replace_unchecked_destination_without_its_backup()
@@ -350,59 +437,6 @@ static void should_convert_local_dates_with_date_specific_rules()
 	}
 }
 
-static void should_signal_and_replace_pending_queue_work()
-{
-	platform::queue<int> values;
-	assert_equal(true, values.enqueue(1), "first enqueue signals empty transition");
-	assert_equal(false, values.enqueue(2), "additional queued work does not signal again");
-
-	int value = 0;
-	assert_equal(true, values.dequeue(value), "first value dequeued");
-	assert_equal(false, values.enqueue(3), "queue remains nonempty until the final value is dequeued");
-	assert_equal(true, values.dequeue(value), "second value dequeued");
-	assert_equal(true, values.dequeue(value), "third value dequeued");
-	assert_equal(true, values.enqueue(4), "enqueue signals after queue becomes empty again");
-
-	platform::task_queue tasks;
-	auto executed = 0;
-	tasks.enqueue([&executed] { executed = 1; });
-	tasks.reset_and_enqueue([&executed] { executed = 2; });
-	for (const auto& task : tasks.dequeue_all()) task();
-	assert_equal(2, executed, "reset_and_enqueue retains only the latest pending task");
-
-	tasks.enqueue_after(1000, [] {});
-	const auto delayed = tasks.dequeue_all();
-	assert_equal(1, static_cast<int>(delayed.size()), "delayed work remains queued");
-	const auto ready_at = delayed.front().ready_at_us();
-	assert_equal(1'000'000, static_cast<int>(ready_at - delayed.front().queued_at_us()),
-	             "enqueue_after moves readiness by the requested delay");
-	assert_equal(0, static_cast<int>(delayed.front().wait_us(ready_at - 1)), "the intentional delay is not queue wait");
-	assert_equal(250, static_cast<int>(delayed.front().wait_us(ready_at + 250)),
-	             "time after the deadline is queue wait");
-}
-
-#ifndef _WIN32
-static void should_allow_the_caller_to_own_copy_fallback()
-{
-	const auto root = temps.next_folder("rename-only");
-	const auto source = root.combine_file("source.txt");
-	const auto destination = root.combine_file("destination.txt");
-	write_test_file(source, "original");
-	platform::test_linux_move_file_failures({true, true});
-	const core::scope_exit restore([] { platform::test_linux_clear_move_file_failures(); });
-	const auto refused = platform::move_file(source, destination, true, false);
-	assert_equal(true, refused.failed() && static_cast<bool>(refused.error),
-	             "the unavailable rename retains its error");
-	assert_equal(true, platform::exists(source) && !platform::exists(destination),
-	             "rename-only never falls back to copying");
-	assert_equal(true, platform::move_file(source, destination, true).success(),
-	             "the existing move policy still copies");
-	assert_equal(true, !platform::exists(source) && platform::exists(destination), "the default completes the move");
-	assert_equal_strict("original", read_test_file(destination), "the copied contents are intact");
-}
-
-#endif
-
 void register_platform_tasks_tests(test_registry& tests);
 void register_platform_media_tests(test_registry& tests);
 void register_platform_services_tests(test_registry& tests);
@@ -411,6 +445,7 @@ void register_platform_shell_tests(test_registry& tests);
 void register_platform_system_win_tests(test_registry& tests);
 void register_platform_render_win_tests(test_registry& tests);
 void register_platform_prompt_win_tests(test_registry& tests);
+void register_platform_media_win_tests(test_registry& tests);
 void register_os_tests(test_registry& tests);
 #endif
 
@@ -426,17 +461,18 @@ void register_platform_system_tests(test_registry& tests)
 	tests.add("Should hash a file with SHA-256"s, should_hash_a_file_with_sha256);
 	tests.add("Should keep line breaks in INI settings"s, should_keep_line_breaks_in_ini_settings);
 	tests.add("Should read back an empty setting"s, should_read_back_an_empty_setting);
+	tests.add("Should keep each type of setting"s, should_keep_each_type_of_setting);
+	tests.add("Should keep an overlay from the store beneath"s, should_keep_an_overlay_from_the_store_beneath);
+	tests.add("Should keep settings in the folder named"s, should_keep_settings_in_the_folder_named);
 	tests.add("Should not replace an unchecked destination without its backup"s,
 	          should_not_replace_unchecked_destination_without_its_backup);
 	tests.add("Should replace bytes in files"s, should_replace_bytes_in_files);
 	tests.add("Should convert local dates with date specific rules"s,
 	          should_convert_local_dates_with_date_specific_rules);
-	tests.add("Should signal and replace pending queue work"s, should_signal_and_replace_pending_queue_work);
 #ifdef _WIN32
 	register_platform_system_win_tests(tests);
 	register_platform_render_win_tests(tests);
 	register_platform_prompt_win_tests(tests);
-#else
-	tests.add("Should allow the caller to own copy fallback"s, should_allow_the_caller_to_own_copy_fallback);
+	register_platform_media_win_tests(tests);
 #endif
 }

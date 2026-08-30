@@ -7,8 +7,8 @@
 
 // Purpose: Adapter from the UI clipboard seam to platform text clipboard services.
 
-#include "libdesktop/ui/text/clipboard.h"
-#include "libdesktop/platform/services.h"
+#include "clipboard_internal.h"
+#include "libdesktop/platform/clipboard.h"
 
 namespace ui
 {
@@ -23,7 +23,7 @@ namespace ui
 		};
 	}
 
-	text_clipboard& system_clipboard()
+	text_clipboard& detail::system_clipboard()
 	{
 		static system_text_clipboard clipboard;
 		return clipboard;

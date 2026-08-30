@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "libdesktop/platform.h"
+
 namespace render
 {
 	enum class font_face : int;
@@ -39,6 +41,22 @@ namespace render
 	// Custom face ids are process values, so every backend can resolve the same descriptor.
 	font_face make_font(const font_desc& desc);
 	font_metrics metrics(measure_context& mc, font_face face);
+
+	// Whether the system has fonts of a family, its name compared without regard to case: one in DirectWrite's
+	// system collection on Windows. Under fontconfig a face the configuration binds to the name as the same family
+	// counts, as a metric-compatible Liberation Sans may for Arial, and a face it would only substitute does not.
+	// For one of the generic families resolve_font_family lists, whether the system has a face of that kind. Each
+	// answer is kept for the life of the process, so a family installed while it runs is not seen. Any thread.
+	bool font_family_installed(std::string_view family);
+
+	// The family a comma-separated list of them resolves to: the first the system has, else the platform's
+	// sans-serif family, as a browser resolves a CSS font-family list. A name may be quoted; unquoted, the generic
+	// families serif, sans-serif, monospace, cursive, fantasy, system-ui, emoji and math stand for the platform's
+	// face of each kind. The result is a name font_family_installed accepts, empty only on a system with no fonts.
+	std::string resolve_font_family(std::string_view families);
+
+	// A face for desc in the family a list resolves to, as resolve_font_family resolves it; desc's own family is unused.
+	font_face make_font(std::string_view families, font_desc desc);
 
 	namespace detail
 	{

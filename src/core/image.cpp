@@ -70,9 +70,24 @@ void core::surface::swap_rb()
 	}
 }
 
+void core::surface::premultiply_alpha()
+{
+	if (_format != core::pixel_format::bgra8 || empty()) return;
+	for (auto y = 0; y < _dimensions.cy; ++y)
+	{
+		auto* row = pixels_line(y);
+		for (auto x = 0; x < _dimensions.cx; ++x, row += 4)
+		{
+			const auto alpha = row[3];
+			for (auto channel = 0; channel < 3; ++channel)
+				row[channel] = static_cast<uint8_t>((row[channel] * alpha + 127) / 255);
+		}
+	}
+}
+
 void core::surface::unpremultiply_alpha()
 {
-	if (_format != core::texture_format::ARGB || empty()) return;
+	if (_format != core::pixel_format::bgra8 || empty()) return;
 	for (auto y = 0; y < _dimensions.cy; ++y)
 	{
 		auto* row = pixels_line(y);
@@ -102,7 +117,7 @@ core::pixel_difference_result core::surface::pixel_difference(const core::const_
 	// ARGB share a layout; any other two formats cannot be compared byte for byte.
 	const auto same_layout = _format == other->_format || (is_packed(_format) && is_packed(other->_format));
 
-	if (!same_layout || _format == texture_format::None || !_pixels || !other->_pixels)
+	if (!same_layout || _format == pixel_format::none || !_pixels || !other->_pixels)
 	{
 		return core::pixel_difference_result::unknown;
 	}

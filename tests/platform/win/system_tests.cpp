@@ -313,7 +313,7 @@ class registry_test_root
 public:
 	explicit registry_test_root(const std::string_view name)
 	{
-		_root = std::format("Software\\LibDesktopTest\\{}-{}", name, core::tick_count());
+		_root = std::format("Software\\LibDesktopTest\\{}-{}", name, core::now_us());
 		_root_w = core::utf8_to_utf16(_root);
 	}
 
@@ -353,12 +353,24 @@ static void should_persist_to_registry()
 
 		assert_equal_strict(expected, actual, "Persist To Registry");
 	}
+
+	// The registry keeps a number as a DWORD or a QWORD and bytes as binary, so each reads back as it was written.
+	const std::vector<uint8_t> bytes = {0, 1, 2, 0xfe, 0xff};
+	const std::vector<std::string> list = {"", "a'b \"c\"", "\r\n\t"};
+	assert_equal(true, archive->write({}, "negative", -42), "a negative number is written");
+	assert_equal(true, archive->write({}, "wide", int64_t{-5'000'000'000}), "and a wide one");
+	assert_equal(true, archive->write({}, "blob", bytes), "and bytes");
+	assert_equal(true, archive->write({}, "list", list), "and text list");
+	assert_equal(-42, archive->get({}, "negative", 0), "the negative number reads back");
+	assert_equal(true, archive->get({}, "wide", int64_t{0}) == -5'000'000'000, "the wide one");
+	assert_equal(true, archive->get<std::vector<uint8_t>>({}, "blob") == bytes, "the bytes");
+	assert_equal(true, archive->get<std::vector<std::string>>({}, "list") == list, "the entire list");
 }
 
 static void should_validate_registry_value_types_and_sizes()
 {
 	const registry_test_root root("malformed");
-	const auto section = std::format("test-malformed-{}", core::tick_count());
+	const auto section = std::format("test-malformed-{}", core::now_us());
 	const auto sectionW = root.subkey(section);
 	HKEY key = nullptr;
 	assert_equal(static_cast<int>(ERROR_SUCCESS),
@@ -405,9 +417,8 @@ static void should_validate_registry_value_types_and_sizes()
 		             "read unterminated registry string");
 		assert_equal("raw"s, string_value, "unterminated registry string value");
 
-		uint8_t binary[16] = {};
-		auto binary_size = std::size(binary);
-		assert_equal(false, archive->read(section, "wrong-binary-type", binary, binary_size), "reject binary type");
+		std::vector<uint8_t> binary;
+		assert_equal(false, archive->read(section, "wrong-binary-type", binary), "reject binary type");
 	}
 }
 
@@ -474,16 +485,16 @@ static void should_double_terminate_shell_destination_buffers()
 
 static void should_classify_an_aborted_shell_operation_as_cancelled()
 {
-	assert_equal(static_cast<int>(platform::file_op_result_code::CANCELLED),
+	assert_equal(static_cast<int>(platform::file_op_result_code::cancelled),
 	             static_cast<int>(platform::probe_shell_file_operation_w(shell_aborts_w).result.code),
 	             "wide shell abort is cancellation");
-	assert_equal(static_cast<int>(platform::file_op_result_code::CANCELLED),
+	assert_equal(static_cast<int>(platform::file_op_result_code::cancelled),
 	             static_cast<int>(platform::probe_shell_file_operation_a(shell_aborts_a).result.code),
 	             "narrow shell abort is cancellation");
-	assert_equal(static_cast<int>(platform::file_op_result_code::OK),
+	assert_equal(static_cast<int>(platform::file_op_result_code::ok),
 	             static_cast<int>(platform::probe_shell_delete_operation(shell_success_w, true).result.code),
 	             "zero and no abort is success");
-	assert_equal(static_cast<int>(platform::file_op_result_code::FAILED),
+	assert_equal(static_cast<int>(platform::file_op_result_code::failed),
 	             static_cast<int>(platform::probe_shell_delete_operation(shell_fails_w, true).result.code),
 	             "nonzero shell result is failure");
 }
@@ -515,6 +526,29 @@ static void should_not_ask_again_for_a_delete_confirmed_as_permanent()
 	assert_equal(true, (flags & FOF_NOCONFIRMATION) != 0, "the rest was confirmed as permanent by the application");
 	assert_equal(false, (flags & FOF_WANTNUKEWARNING) != 0, "so Windows does not ask a second time");
 	assert_equal(true, (flags & FOF_SILENT) != 0, "and shows no progress of its own");
+}
+
+// Recycling only is all or nothing and never deletes: a selection with an item that cannot go to the Recycle Bin -
+// one that is not there, or one another handle holds - fails before anything is moved, and the files are left.
+static void should_leave_everything_where_it_cannot_all_be_recycled()
+{
+	const auto folder = temps.next_folder("recycle-only");
+	const auto original = folder.combine_file("original.txt");
+	write_test_file(original, "O");
+
+	const auto missing = platform::delete_items({original, folder.combine_file("missing.txt")}, {},
+	                                            platform::delete_mode::recycle_only);
+	assert_equal(true, missing.failed(), "a selection with a missing item fails");
+	assert_equal_strict("O", read_test_file(original), "and the item that is there stays");
+
+	const auto lock = CreateFileW(platform::to_file_system_path(original).c_str(), GENERIC_READ, FILE_SHARE_READ,
+	                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	assert_equal(true, lock != INVALID_HANDLE_VALUE, "the file is held");
+	if (lock == INVALID_HANDLE_VALUE) return;
+	const auto held = platform::delete_items({original}, {}, platform::delete_mode::recycle_only);
+	CloseHandle(lock);
+	assert_equal(true, held.failed(), "an item held open is not recycled");
+	assert_equal_strict("O", read_test_file(original), "nor deleted");
 }
 
 static void should_read_coherent_number_format_snapshots()
@@ -551,7 +585,7 @@ static void should_reject_unusable_file_names()
 
 static void should_publish_pasted_bitmap_after_closing_stage()
 {
-	const auto folder = temps.folder().combine(std::format("pasted-bitmap-{}", core::tick_count()));
+	const auto folder = temps.folder().combine(std::format("pasted-bitmap-{}", core::now_us()));
 	assert_equal(true, platform::create_folder(folder).success(), "create bitmap paste temp folder");
 
 	const uint32_t pixels[] = {0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff};
@@ -613,7 +647,7 @@ namespace
 // drops included - and the clipboard's memory, which can run past the file, no further than its IEND.
 static void should_paste_the_png_a_copy_offers()
 {
-	const auto folder = temps.folder().combine(std::format("pasted-png-{}", core::tick_count()));
+	const auto folder = temps.folder().combine(std::format("pasted-png-{}", core::now_us()));
 	assert_equal(true, platform::create_folder(folder).success(), "create PNG paste temp folder");
 
 	const auto image = std::make_shared<png_clipboard_image>(
@@ -645,6 +679,41 @@ static void should_paste_the_png_a_copy_offers()
 	             "not the mislabelled bytes");
 }
 
+namespace
+{
+	std::vector<uint8_t> bgra_of(const core::surface_ptr& surface)
+	{
+		std::vector<uint8_t> bytes;
+		if (!surface) return bytes;
+		const auto extent = surface->dimensions();
+		for (int y = 0; y < extent.cy; ++y)
+		{
+			const auto* const line = surface->pixels_line(y);
+			bytes.insert(bytes.end(), line, line + static_cast<size_t>(extent.cx) * 4);
+		}
+		return bytes;
+	}
+}
+
+// A paste reads the pixels of the PNG a copy offers, alpha included, and - where the bytes are not a PNG file - the
+// bitmap's beside them, which are opaque as a bitmap keeps no alpha.
+static void should_read_the_pixels_a_copy_offers()
+{
+	const auto png = platform::probe_paste_bitmap(std::make_shared<png_clipboard_image>(
+		std::vector<uint8_t>(std::begin(two_pixel_png), std::end(two_pixel_png))));
+	assert_equal(true, png != nullptr, "the picture is found");
+	const auto from_png = png ? png->image() : nullptr;
+	assert_equal(true, from_png && from_png->dimensions() == core::sizei{2, 1}, "the PNG is decoded");
+	assert_equal(true, bgra_of(from_png) == std::vector<uint8_t>{0, 0, 255, 255, 255, 0, 0, 128},
+	             "into its pixels, alpha included");
+
+	const auto bitmap = platform::probe_paste_bitmap(std::make_shared<png_clipboard_image>(std::vector<uint8_t>(64, 0x42)));
+	const auto from_bitmap = bitmap ? bitmap->image() : nullptr;
+	assert_equal(true, from_bitmap && from_bitmap->dimensions() == core::sizei{2, 1}, "the bitmap is read instead");
+	assert_equal(true, bgra_of(from_bitmap) == std::vector<uint8_t>{0, 0, 255, 255, 255, 0, 0, 255},
+	             "into its pixels, opaque");
+}
+
 // The recent-folder list must not wait on a share that has dropped, so a network location is
 // recognised from its spelling and volume type without being reached.
 static void should_recognise_network_locations()
@@ -670,8 +739,6 @@ static void should_keep_tabs_and_line_breaks_on_the_clipboard()
 	                    "other text passes through");
 }
 
-// The synchronous web client against a scripted loopback server: what each request puts on the wire,
-// and what each response comes back as, including the ways a response or an attachment can fail.
 // create_folder makes each missing folder on the way down and reports one already there as made, past
 // MAX_PATH as well as short of it. It fails where nothing can be made - under a file, or with a name the
 // file system refuses - with the system's reason.
@@ -726,21 +793,6 @@ static void should_create_folders_on_the_way_down()
 	assert_equal_strict("deep", read_test_file(inside), "and holds a file");
 }
 
-static void should_open_exclusive_create_for_live_logs()
-{
-	const auto path = platform::temp_file(".exclusive-log");
-	auto first = platform::open_file(path, platform::file_open_mode::create_exclusive);
-	assert_equal(true, first != nullptr, "an exclusive log opens");
-
-	auto second = platform::open_file(path, platform::file_open_mode::create_exclusive);
-	assert_equal(true, second == nullptr, "a live log rejects a second writer");
-
-	first.reset();
-	second = platform::open_file(path, platform::file_open_mode::create_exclusive);
-	assert_equal(true, second != nullptr, "a closed log can be truncated and reopened");
-	platform::delete_file(path);
-}
-
 static void should_remove_an_empty_directory_by_its_handle()
 {
 	const auto path = temps.next_folder("locked-directory");
@@ -763,7 +815,7 @@ static void should_remove_an_empty_directory_by_its_handle()
 
 static void should_rename_a_directory_by_its_handle()
 {
-	const auto suffix = std::format("{}", core::tick_count());
+	const auto suffix = std::format("{}", core::now_us());
 	const auto source = temps.next_folder("locked-rename-source-" + suffix);
 	const auto destination = source.parent().combine("locked-rename-destination-" + suffix);
 	assert_equal(true, platform::create_folder(source).success(), "the source directory is created");
@@ -799,6 +851,11 @@ static void should_exclude_mutations_while_verifying_a_locked_file()
 	assert_equal(true, expected.has_value() && platform::file_sha256(reader) == expected,
 	             "the held content is hashed without reopening a mutation handle");
 	assert_equal(true, platform::open_file_lock(source) == nullptr, "a second mutation token is refused");
+	const auto held = platform::open_file_lock_result(source);
+	assert_equal(true,
+	             !held.success() &&
+	                 held.result.error == std::error_code(ERROR_SHARING_VIOLATION, std::system_category()),
+	             "saying another holds the file", held.result.error_message);
 	const auto source_w = platform::to_file_system_path(source);
 	const auto writer = CreateFileW(source_w.c_str(), GENERIC_WRITE,
 	                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
@@ -815,6 +872,43 @@ static void should_exclude_mutations_while_verifying_a_locked_file()
 	assert_equal(true, platform::file_sha256(reader) == expected, "the reader retains the renamed identity");
 	assert_equal(false, platform::exists(source), "the old pathname is absent after the token rename");
 	assert_equal(true, platform::exists(destination), "the verified destination is present");
+}
+
+// A commit held to the file at its destination keeps it from writers and renames while it validates, so what it
+// compared is what it moves aside.
+static void should_hold_the_destination_while_a_commit_validates()
+{
+	const auto root = temps.next_folder("held-destination");
+	const auto destination = root.combine_file("photo.jpg");
+	write_test_file(destination, "original");
+	platform::atomic_file_writer_options options;
+	options.commit = platform::atomic_commit::keep_original;
+	options.expected_destination = platform::file_attributes(destination);
+	DWORD written = ERROR_SUCCESS;
+	auto renamed = true;
+	options.validate = [&]
+	{
+		const auto path = platform::to_file_system_path(destination);
+		const auto writer = CreateFileW(path.c_str(), GENERIC_WRITE,
+		                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+		                                0, nullptr);
+		written = GetLastError();
+		if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
+		renamed = platform::move_file(destination, root.combine_file("moved.jpg"), true, false).success();
+		return true;
+	};
+
+	const auto opened = platform::create_atomic_file_writer_result(destination, options);
+	assert_equal(true, opened.success(), "the writer opens");
+	if (!opened.writer) return;
+	const std::string_view text = "edited";
+	assert_equal(true, opened.writer->write({reinterpret_cast<const uint8_t*>(text.data()), text.size()}).success(),
+	             "and writes");
+	assert_equal(true, opened.writer->commit().success(), "the commit publishes");
+	assert_equal(true, written == ERROR_SHARING_VIOLATION, "no writer could open the destination as it validated");
+	assert_equal(false, renamed, "nor could another handle rename it");
+	assert_equal_strict("edited", read_test_file(destination), "the stage is published");
+	assert_equal_strict("original", read_test_file(root.combine_file("photo-original.jpg")), "the original kept");
 }
 
 static void should_keep_move_failures_and_rename_nonempty_trees()
@@ -878,101 +972,18 @@ static void should_keep_move_failures_and_rename_nonempty_trees()
 	}
 }
 
-static void should_send_web_requests_and_read_their_responses()
+// What the synchronous web client sends and how it answers is checked on both backends in platform_web_tests.cpp;
+// this is what only Windows has to answer for: files whose paths are longer than MAX_PATH.
+static void should_send_web_requests_to_and_from_long_paths()
 {
 	loopback::server server;
 	assert_equal(true, server.listening(), "the loopback server listens");
 
 	constexpr std::string_view boundary = "54B8723DE6044695A68C838E8BF0CB00";
-	server.respond("/hello", {loopback::http_response(200, "OK", "hello world", "Content-Type: text/plain\r\n")});
 	server.respond("/file", {loopback::http_response(200, "OK", "file body")});
-	server.respond("/short", {"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789"});
-	server.respond("/empty", {"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"});
 
 	const auto host = platform::connect_to_host("127.0.0.1", false, server.port());
 	assert_equal(true, host != nullptr, "connected");
-
-	platform::web_request get;
-	get.path = "/hello";
-	auto r = platform::send_request(host, get);
-	assert_equal(200, r.status_code, "status");
-	assert_equal_strict("hello world", r.body, "body");
-	assert_equal_strict("text/plain", r.content_type, "content type");
-	assert_equal_strict("GET /hello HTTP/1.1", server.last().request_line, "request line");
-	assert_equal_strict(core::app_name(), loopback::header_value(server.last(), "User-Agent"),
-	                    "the application is the agent");
-
-	platform::web_request query;
-	query.path = "/query";
-	query.query = {{"a", "1"}, {"b", "x y"}};
-	query.headers = {{"X-Test", "1"}};
-	r = platform::send_request(host, query);
-	assert_equal(404, r.status_code, "an unscripted path is missing");
-	assert_equal_strict("missing", r.body, "the 404 body");
-	assert_equal_strict("GET /query?a=1&b=x%20y HTTP/1.1", server.last().request_line, "query encoding");
-	assert_equal_strict("1", loopback::header_value(server.last(), "X-Test"), "a request header");
-
-	platform::web_request form;
-	form.verb = platform::web_request_verb::POST;
-	form.path = "/form";
-	form.form_data = {{"name", "value"}};
-	r = platform::send_request(host, form);
-	assert_equal(404, r.status_code, "form status");
-	assert_equal_strict("POST /form HTTP/1.1", server.last().request_line, "form request line");
-	assert_equal_strict(std::format("multipart/form-data; boundary={}", boundary),
-	                    loopback::header_value(server.last(), "Content-Type"), "form content type");
-	assert_equal_strict(
-		std::format("--{0}\r\nContent-Disposition: form-data; name=\"name\"\r\nContent-Type: text/plain; "
-	                "charset=\"utf-8\"\r\n\r\nvalue\r\n--{0}--",
-	                boundary),
-		server.last().body, "form body");
-
-	const auto zip = temps.next_path(".zip");
-	write_test_file(zip, std::string_view("PK\x03\x04zip", 7));
-	platform::web_request upload;
-	upload.verb = platform::web_request_verb::POST;
-	upload.path = "/upload";
-	upload.form_data = {{"k", "v"}};
-	upload.file_form_data_name = "ff";
-	upload.file_name = "logs.zip";
-	upload.file_path = zip;
-	r = platform::send_request(host, upload);
-	assert_equal(404, r.status_code, "upload status");
-	assert_equal_strict(
-		std::format("--{0}\r\nContent-Disposition: form-data; name=\"k\"\r\nContent-Type: text/plain; "
-	                "charset=\"utf-8\"\r\n\r\nv\r\n--{0}\r\nContent-Disposition: form-data; name=\"ff\"; "
-	                "filename=\"logs.zip\"\r\nContent-Type: application/x-zip-compressed\r\n\r\n{1}\r\n--{0}--",
-	                boundary, std::string_view("PK\x03\x04zip", 7)),
-		server.last().body, "upload body");
-
-	// An attachment that cannot be read is left off and the rest of the request still goes. The client
-	// before the os:: client sent an empty file part instead.
-	auto unreadable = upload;
-	unreadable.file_path = temps.next_path(".zip");
-	const auto requests_before = server.requests().size();
-	r = platform::send_request(host, unreadable);
-	assert_equal(404, r.status_code, "the request without its attachment was answered");
-	assert_equal(true, server.requests().size() == requests_before + 1, "the request was sent");
-	assert_equal_strict(std::format("--{0}\r\nContent-Disposition: form-data; name=\"k\"\r\nContent-Type: text/plain; "
-	                                "charset=\"utf-8\"\r\n\r\nv\r\n--{0}--",
-	                                boundary),
-	                    server.last().body, "the body without the attachment");
-
-	const auto download = temps.next_path(".txt");
-	platform::web_request fetch;
-	fetch.path = "/file";
-	fetch.download_file_path = download;
-	r = platform::send_request(host, fetch);
-	assert_equal(200, r.status_code, "download status");
-	assert_equal(true, r.body.empty(), "a download leaves the body empty");
-	assert_equal_strict("file body", read_test_file(download), "downloaded content");
-
-	// A bare file name is sent as the root's, as WinINet sent it: download_and_verify asks for one.
-	platform::web_request bare;
-	bare.path = "hello";
-	r = platform::send_request(host, bare);
-	assert_equal(200, r.status_code, "a path without its leading slash");
-	assert_equal_strict("GET /hello HTTP/1.1", server.last().request_line, "is sent with one");
 
 	// Downloads and attachments reach files whose paths are longer than MAX_PATH.
 	const auto long_root = temps.next_folder("long");
@@ -990,16 +1001,23 @@ static void should_send_web_requests_and_read_their_responses()
 	assert_equal(true, platform::exists(deep), "and exists");
 
 	const auto long_download = deep.combine_file("download.txt");
+	platform::web_request fetch;
+	fetch.path = "/file";
 	fetch.download_file_path = long_download;
-	r = platform::send_request(host, fetch);
+	auto r = platform::send_request(host, fetch);
 	assert_equal(200, r.status_code, "a download to a long path");
 	assert_equal_strict("file body", read_test_file(long_download), "the long path holds the download");
 
 	const auto long_zip = deep.combine_file("logs.zip");
 	write_test_file(long_zip, std::string_view("PK\x03\x04zip", 7));
-	auto long_upload = upload;
-	long_upload.file_path = long_zip;
-	r = platform::send_request(host, long_upload);
+	platform::web_request upload;
+	upload.verb = platform::web_request_verb::post;
+	upload.path = "/upload";
+	upload.form_data = {{"k", "v"}};
+	upload.file_form_data_name = "ff";
+	upload.file_name = "logs.zip";
+	upload.file_path = long_zip;
+	r = platform::send_request(host, upload);
 	assert_equal(404, r.status_code, "an attachment from a long path");
 	assert_equal_strict(
 		std::format("--{0}\r\nContent-Disposition: form-data; name=\"k\"\r\nContent-Type: text/plain; "
@@ -1007,38 +1025,6 @@ static void should_send_web_requests_and_read_their_responses()
 	                "filename=\"logs.zip\"\r\nContent-Type: application/x-zip-compressed\r\n\r\n{1}\r\n--{0}--",
 	                boundary, std::string_view("PK\x03\x04zip", 7)),
 		server.last().body, "is sent whole");
-
-	// A transfer cut short is no response at all, and leaves nothing at the download path. The client
-	// before the os:: client answered both with status 200 and what had arrived, so a truncated download
-	// was taken for a whole one.
-	platform::web_request cut;
-	cut.path = "/short";
-	r = platform::send_request(host, cut);
-	assert_equal(0, r.status_code, "a body cut short has no status");
-	assert_equal(true, r.body.empty(), "nor a body");
-
-	const auto cut_download = temps.next_path(".txt");
-	cut.download_file_path = cut_download;
-	r = platform::send_request(host, cut);
-	assert_equal(0, r.status_code, "a download cut short has no status");
-	assert_equal(false, platform::exists(cut_download), "and leaves no file");
-
-	platform::web_request empty;
-	empty.path = "/empty";
-	r = platform::send_request(host, empty);
-	assert_equal(204, r.status_code, "no content");
-	assert_equal(true, r.body.empty(), "no body");
-
-	int closed_port = 0;
-	{
-		const loopback::server gone;
-		closed_port = gone.port();
-	}
-	const auto nowhere = platform::connect_to_host("127.0.0.1", false, closed_port);
-	assert_equal(true, nowhere != nullptr, "connecting does not reach the server");
-	r = platform::send_request(nowhere, get);
-	assert_equal(0, r.status_code, "a refused request has no status");
-	assert_equal(true, r.body.empty(), "nor a body");
 }
 
 static void should_keep_offscreen_windows_out_of_the_shell()
@@ -1072,6 +1058,207 @@ static void should_keep_offscreen_windows_out_of_the_shell()
 	const POINT middle{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
 	assert_equal(false, GetAncestor(WindowFromPoint(middle), GA_ROOT) == native, "nor does the pointer find it");
 	assert_equal(false, window->is_occluded(), "while it paints, as a window on the desktop does");
+}
+
+// What an application shows on another screen is a window of its own over the bounds it is given, owned by the
+// application's window, with no taskbar button, that never activates.
+static void should_present_without_a_taskbar_button_or_the_keyboard()
+{
+	platform::window_options app_options;
+	app_options.kind = platform::window_kind::app;
+	app_options.offscreen = true;
+	app_options.client_size = {240, 160};
+	const auto events = std::make_shared<platform::window_events>();
+	const auto app = platform::create_window(app_options, events);
+	assert_equal(true, app != nullptr, "an application window is created");
+	if (!app) return;
+	const core::scope_exit destroy_app([&] { app->destroy(); });
+
+	platform::window_options options;
+	options.kind = platform::window_kind::presentation;
+	options.parent = app.get();
+	const auto presentation = platform::create_window(options, events);
+	assert_equal(true, presentation != nullptr, "a presentation is created");
+	if (!presentation) return;
+	const core::scope_exit destroy([&] { presentation->destroy(); });
+
+	const auto native = std::any_cast<HWND>(presentation->native_handle());
+	const auto style = GetWindowLongPtrW(native, GWL_STYLE);
+	const auto ex_style = GetWindowLongPtrW(native, GWL_EXSTYLE);
+	assert_equal(true, (style & WS_POPUP) != 0 && (style & WS_CAPTION) != WS_CAPTION,
+	             "it is a window of its own without a caption");
+	assert_equal(true, (ex_style & WS_EX_TOOLWINDOW) != 0, "with no taskbar button");
+	assert_equal(true, (ex_style & WS_EX_NOACTIVATE) != 0, "that never activates");
+	assert_equal(true, GetWindow(native, GW_OWNER) == std::any_cast<HWND>(app->native_handle()),
+	             "owned by the application's window");
+
+	// Placed without being shown, so the test puts nothing on a screen.
+	const core::recti bounds{-3000, -2000, -2000, -1400};
+	presentation->set_bounds(bounds, false);
+	assert_equal(true, presentation->bounds() == bounds, "it covers the bounds it is given");
+	assert_equal(false, presentation->is_visible(), "and shows only when asked");
+}
+
+std::optional<int> run_inherited_pipe_child(const int argc, char* argv[])
+{
+	if (argc < 2) return {};
+	const std::string_view mode(argv[1]);
+	if (mode == "--hold-line-pipes")
+	{
+		(void)std::getchar();
+		return 0;
+	}
+	if (mode != "--inherit-line-pipes") return {};
+
+	const auto exe = platform::to_file_system_path(platform::running_app_path());
+	auto args = L"\"" + exe + L"\" --hold-line-pipes";
+	STARTUPINFOW startup{sizeof(startup)};
+	startup.dwFlags = STARTF_USESTDHANDLES;
+	startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+	startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+	startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+	PROCESS_INFORMATION process{};
+	if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
+	                    &startup, &process))
+		return 1;
+	CloseHandle(process.hThread);
+	CloseHandle(process.hProcess);
+	std::fputs("last stdout", stdout);
+	std::fputs("last stderr", stderr);
+	return 7;
+}
+
+static void should_keep_resize_edges_separate_from_scroll_controls()
+{
+	class drawn_content final : public platform::window_events
+	{
+		platform::hit_region hit_test(core::pointi) override { return platform::hit_region::control; }
+	};
+	platform::window_options options;
+	options.kind = platform::window_kind::app;
+	options.offscreen = true;
+	options.drawn_caption = true;
+	options.client_size = {640, 320};
+	const auto events = std::make_shared<drawn_content>();
+	const auto window = platform::create_window(options, events);
+	assert_equal(true, window != nullptr, "a real custom-caption window is created");
+	if (!window) return;
+	const core::scope_exit destroy([&] { window->destroy(); });
+	const auto native = std::any_cast<HWND>(window->native_handle());
+	const auto hit = [&](const core::pointi pt)
+	{
+		const auto screen = window->client_to_screen(pt);
+		return static_cast<int>(SendMessageW(native, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)));
+	};
+	const auto extent = window->client_extent();
+	const auto side = core::round(9 * window->scale());
+	const auto y = extent.cy / 2;
+	assert_equal(HTLEFT, hit({side - 1, y}), "a full-sized control cannot take the left resize hit band");
+	assert_equal(HTRIGHT, hit({extent.cx - side, y}), "the resize band starts inside the drawn client");
+	assert_equal(HTCLIENT, hit({extent.cx - side - 1, y}), "the inner part of a scrollbar remains interactive");
+	assert_equal(HTBOTTOM, hit({extent.cx / 2, extent.cy - 1}), "the bottom is still resizable");
+	assert_equal(HTBOTTOMRIGHT, hit({extent.cx - 1, extent.cy - 1}), "the corner resizes diagonally");
+	window->set_resize_scale(2);
+	const auto larger_side = core::round(18 * window->scale());
+	assert_equal(HTRIGHT, hit({extent.cx - larger_side, y}), "large text enlarges the invisible resize band");
+	assert_equal(HTCLIENT, hit({extent.cx - larger_side - 1, y}), "the wider scrollbar still responds inside it");
+	assert_equal(true, window->client_extent() == extent, "a resize band never insets the drawn content");
+
+	window->full_screen(true);
+	assert_equal(HTCLIENT, hit({window->client_extent().cx - 1, window->client_extent().cy / 2}),
+	             "fullscreen has no resize hit band");
+}
+
+// Input posted to a window arrives through its message queue, as the keyboard's and the mouse's do: nothing reaches the
+// window until the queue is read, and then each in the order it was posted.
+static void should_take_posted_input_through_the_message_queue()
+{
+	class recorded_events final : public platform::window_events
+	{
+	public:
+		std::vector<std::string> heard;
+
+		bool key_down(const char32_t key, const platform::key_state keys, const bool system) override
+		{
+			heard.push_back(std::format("down {}{}{}", static_cast<uint32_t>(key), keys.repeat ? " repeat" : "",
+			                            system ? " system" : ""));
+			return true;
+		}
+		bool key_up(const char32_t key, platform::key_state, const bool system) override
+		{
+			heard.push_back(std::format("up {}{}", static_cast<uint32_t>(key), system ? " system" : ""));
+			return true;
+		}
+		void pointer_move(const core::pointi loc, platform::key_state) override
+		{
+			heard.push_back(std::format("move {} {}", loc.x, loc.y));
+		}
+		void pointer_down(platform::pointer_button, const core::pointi loc, platform::key_state) override
+		{
+			heard.push_back(std::format("press {} {}", loc.x, loc.y));
+		}
+		void pointer_up(platform::pointer_button, const core::pointi loc, platform::key_state) override
+		{
+			heard.push_back(std::format("release {} {}", loc.x, loc.y));
+		}
+		void focus_changed(const bool has_focus) override { heard.push_back(has_focus ? "focus" : "blur"); }
+	};
+
+	const auto deliver = []
+	{
+		MSG message{};
+		while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+	};
+
+	platform::window_options options;
+	options.kind = platform::window_kind::app;
+	options.offscreen = true;
+	options.client_size = {240, 160};
+	const auto events = std::make_shared<recorded_events>();
+	const auto window = platform::create_window(options, events);
+	assert_equal(true, window != nullptr, "a real offscreen application window is created");
+	if (!window) return;
+	const core::scope_exit destroy([&] { window->destroy(); });
+	window->show(true);
+	deliver();
+	events->heard.clear();
+
+	assert_equal(true, window->is_hidden_from_desktop(), "an offscreen window is kept from the desktop");
+	const auto placement = window->placement();
+	assert_equal(true, placement.bounds == window->bounds() && !placement.maximized,
+	             "and returns, when restored, to where it is");
+
+	assert_equal(true, window->post_focus(true), "the keyboard arriving is queued");
+	assert_equal(true, window->post_key('A', true, false) && window->post_key('A', true, true), "a key and its repeat");
+	assert_equal(true, window->post_key('A', false, false), "and its release");
+	assert_equal(true, window->post_key(platform::keys::ALT, true, false) && window->post_key('X', true, false),
+	             "a key with Alt held");
+	window->post_key('X', false, false);
+	window->post_key(platform::keys::ALT, false, false);
+	assert_equal(true, window->post_pointer(platform::pointer_action::move, platform::pointer_button::left, {20, 30}),
+	             "the pointer moving");
+	window->post_pointer(platform::pointer_action::down, platform::pointer_button::left, {20, 30});
+	window->post_pointer(platform::pointer_action::up, platform::pointer_button::left, {21, 31});
+	assert_equal(true, events->heard.empty(), "nothing arrives until the queue is read");
+
+	deliver();
+	const auto alt = static_cast<uint32_t>(platform::keys::ALT);
+	// Windows reports Alt's own release as a system key, as it does the keyboard's.
+	const std::vector<std::string> expected{"focus",
+	                                        "down 65",
+	                                        "down 65 repeat",
+	                                        "up 65",
+	                                        std::format("down {} system", alt),
+	                                        "down 88 system",
+	                                        "up 88 system",
+	                                        std::format("up {} system", alt),
+	                                        "move 20 30",
+	                                        "press 20 30",
+	                                        "release 21 31"};
+	assert_equal(true, events->heard == expected,
+	             "each arrives through the queue, in order, as the keyboard and mouse send it");
+	if (events->heard != expected)
+		for (const auto& heard : events->heard) std::printf("  heard: %s\n", heard.c_str());
 }
 
 // Windows reports AltGr as Ctrl+Alt. A key-down is AltGr typing where the layout types a character for it with
@@ -1140,6 +1327,12 @@ static void should_tell_alt_graph_typing_from_a_ctrl_alt_shortcut()
 void register_platform_system_win_tests(test_registry& tests)
 {
 	tests.add("Should keep offscreen windows out of the shell"s, should_keep_offscreen_windows_out_of_the_shell);
+	tests.add("Should present without a taskbar button or the keyboard"s,
+	          should_present_without_a_taskbar_button_or_the_keyboard);
+	tests.add("Should keep resize edges separate from scroll controls"s,
+	          should_keep_resize_edges_separate_from_scroll_controls);
+	tests.add("Should take posted input through the message queue"s,
+	          should_take_posted_input_through_the_message_queue);
 	tests.add("Should tell AltGr typing from a Ctrl+Alt shortcut"s,
 	          should_tell_alt_graph_typing_from_a_ctrl_alt_shortcut);
 	tests.add("Should convert dates with their own DST offset"s, should_convert_dates_with_their_own_dst_offset);
@@ -1163,19 +1356,23 @@ void register_platform_system_win_tests(test_registry& tests)
 	          should_let_windows_confirm_recycle_that_would_destroy);
 	tests.add("Should not ask again for a delete confirmed as permanent"s,
 	          should_not_ask_again_for_a_delete_confirmed_as_permanent);
+	tests.add("Should leave everything where it cannot all be recycled"s,
+	          should_leave_everything_where_it_cannot_all_be_recycled);
 	tests.add("Should read coherent number format snapshots"s, should_read_coherent_number_format_snapshots);
 	tests.add("Should reject unusable file names"s, should_reject_unusable_file_names);
 	tests.add("Should publish pasted bitmap after closing stage"s, should_publish_pasted_bitmap_after_closing_stage);
 	tests.add("Should paste the PNG a copy offers"s, should_paste_the_png_a_copy_offers);
+	tests.add("Should read the pixels a copy offers"s, should_read_the_pixels_a_copy_offers);
 	tests.add("Should recognise network locations"s, should_recognise_network_locations);
 	tests.add("Should keep tabs and line breaks on the clipboard"s, should_keep_tabs_and_line_breaks_on_the_clipboard);
 	tests.add("Should create folders on the way down"s, should_create_folders_on_the_way_down);
-	tests.add("Should open exclusive create for live logs"s, should_open_exclusive_create_for_live_logs);
 	tests.add("Should remove an empty directory by its handle"s, should_remove_an_empty_directory_by_its_handle);
 	tests.add("Should rename a directory by its handle"s, should_rename_a_directory_by_its_handle);
 	tests.add("Should exclude mutations while verifying a locked file"s,
 	          should_exclude_mutations_while_verifying_a_locked_file);
+	tests.add("Should hold the destination while a commit validates"s,
+	          should_hold_the_destination_while_a_commit_validates);
 	tests.add("Should keep move failures and rename nonempty trees"s,
 	          should_keep_move_failures_and_rename_nonempty_trees);
-	tests.add("Should send web requests and read their responses"s, should_send_web_requests_and_read_their_responses);
+	tests.add("Should send web requests to and from long paths"s, should_send_web_requests_to_and_from_long_paths);
 }

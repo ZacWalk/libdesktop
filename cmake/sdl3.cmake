@@ -1,4 +1,4 @@
-# SDL3 is shared by the platform and render Linux backends. Keep the acquisition here so the
+# SDL3 is shared by the platform and render SDL backends. Keep the acquisition here so the
 # UI target does not own an operating-system window dependency.
 if(NOT TARGET SDL3::SDL3-static)
     dd_dependency_arguments("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json" sdl3

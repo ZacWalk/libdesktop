@@ -225,7 +225,7 @@ namespace
 		try
 		{
 			auto result = std::make_shared<core::surface>();
-			result->alloc(width, height, core::texture_format::ARGB, core::orientation::top_left);
+			result->alloc(width, height, core::pixel_format::bgra8, core::orientation::top_left);
 			for (int y = 0; y < height; ++y)
 				std::memcpy(result->pixels_line(y), pixels.data() + static_cast<size_t>(y) * width,
 				            static_cast<size_t>(width) * sizeof(uint32_t));

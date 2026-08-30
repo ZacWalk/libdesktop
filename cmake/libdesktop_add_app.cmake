@@ -2,7 +2,9 @@
 #
 # The executable gets its Windows icon, manifest and version information from generated
 # resources. EMBED data is registered with platform::register_embedded_resources and is
-# available on every backend.
+# available on every backend. So is the application's artwork: ICON_BITMAP, or else the
+# app-icon.bmp the icon generator writes beside ICON, embedded as app-icon.bmp. It is the
+# window's icon off Windows, and platform::load_app_icon draws it in a title bar.
 #
 #   libdesktop_add_app(myapp
 #       SOURCES     src/main.cpp src/document.cpp
@@ -18,7 +20,7 @@ set(LIBDESKTOP_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}" CACHE INTERNAL "libdesktop 
 function(libdesktop_add_app target)
     cmake_parse_arguments(LDA
         "CONSOLE"
-        "ICON;MANIFEST;DESCRIPTION;OUTPUT_NAME;VERSION;COMPANY"
+        "ICON;ICON_BITMAP;MANIFEST;DESCRIPTION;OUTPUT_NAME;VERSION;COMPANY"
         "SOURCES;EMBED"
         ${ARGN})
 
@@ -45,16 +47,35 @@ function(libdesktop_add_app target)
     endif()
 
     # --- embedded data files -------------------------------------------------
-    if(LDA_EMBED)
-        set(embed_inputs "")
-        set(embed_names "")
-        foreach(item IN LISTS LDA_EMBED)
-            get_filename_component(absolute "${item}" ABSOLUTE)
-            get_filename_component(name "${item}" NAME)
-            list(APPEND embed_inputs "${absolute}")
-            list(APPEND embed_names "${name}")
-        endforeach()
+    set(embed_inputs "")
+    set(embed_names "")
+    foreach(item IN LISTS LDA_EMBED)
+        get_filename_component(absolute "${item}" ABSOLUTE)
+        get_filename_component(name "${item}" NAME)
+        list(APPEND embed_inputs "${absolute}")
+        list(APPEND embed_names "${name}")
+    endforeach()
 
+    # The application's artwork: a 32-bit BMP, which SDL decodes for the window's icon off Windows without an image
+    # library, by the name the backend reads it by. One the application embeds itself is left as it is.
+    if(NOT "app-icon.bmp" IN_LIST embed_names)
+        set(icon_bitmap "")
+        if(LDA_ICON_BITMAP)
+            get_filename_component(icon_bitmap "${LDA_ICON_BITMAP}" ABSOLUTE)
+        elseif(LDA_ICON)
+            get_filename_component(icon_folder "${LDA_ICON}" ABSOLUTE)
+            get_filename_component(icon_folder "${icon_folder}" DIRECTORY)
+            if(EXISTS "${icon_folder}/app-icon.bmp")
+                set(icon_bitmap "${icon_folder}/app-icon.bmp")
+            endif()
+        endif()
+        if(icon_bitmap)
+            list(APPEND embed_inputs "${icon_bitmap}")
+            list(APPEND embed_names "app-icon.bmp")
+        endif()
+    endif()
+
+    if(embed_inputs)
         set(embed_cpp "${generated_dir}/embedded_resources.cpp")
         add_custom_command(
             OUTPUT "${embed_cpp}"
@@ -140,4 +161,46 @@ function(libdesktop_add_app target)
 
     target_link_libraries(${target} PRIVATE libdesktop::platform)
     set_target_properties(${target} PROPERTIES OUTPUT_NAME "${LDA_OUTPUT_NAME}")
+endfunction()
+
+# libdesktop_add_agent_test() — a CTest test that drives the application's agent session as an agent does, with no
+# window on the desktop: tools/agent_smoke.py starts it with -mcp, lists its tools, controls and commands, takes a
+# screenshot and decodes it, reads the renderer's counters, and ends the session. On Linux it runs on SDL's offscreen
+# video driver. Without Python 3.9 there is no test.
+#
+#   libdesktop_add_agent_test(myapp
+#       NAME    myapp-agent        # <target>-agent by default
+#       ARGS    --profile=test     # given to the application after -mcp
+#       LABELS  headless           # headless by default
+#       TIMEOUT 120)
+function(libdesktop_add_agent_test target)
+    cmake_parse_arguments(LDAT "" "NAME;TIMEOUT" "ARGS;LABELS" ${ARGN})
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    if(NOT Python3_Interpreter_FOUND)
+        message(STATUS "libdesktop_add_agent_test(${target}): Python 3.9 was not found, so there is no agent test.")
+        return()
+    endif()
+
+    if(NOT LDAT_NAME)
+        set(LDAT_NAME "${target}-agent")
+    endif()
+    if(NOT LDAT_TIMEOUT)
+        set(LDAT_TIMEOUT 120)
+    endif()
+    if(NOT LDAT_LABELS)
+        set(LDAT_LABELS headless)
+    endif()
+
+    set(arguments "")
+    foreach(argument IN LISTS LDAT_ARGS)
+        list(APPEND arguments "--arg=${argument}")
+    endforeach()
+
+    add_test(NAME ${LDAT_NAME}
+        COMMAND "${Python3_EXECUTABLE}" "${LIBDESKTOP_CMAKE_DIR}/../tools/agent_smoke.py" ${arguments}
+                $<TARGET_FILE:${target}>)
+    set_tests_properties(${LDAT_NAME} PROPERTIES LABELS "${LDAT_LABELS}" TIMEOUT ${LDAT_TIMEOUT})
+    if(NOT WIN32)
+        set_tests_properties(${LDAT_NAME} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy")
+    endif()
 endfunction()

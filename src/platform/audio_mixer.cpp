@@ -177,8 +177,9 @@ namespace
 
 		void set_volume(const float gain) override
 		{
+			if (!std::isfinite(gain)) return;
 			std::lock_guard lock(_mixer->mutex());
-			_gain = gain;
+			_gain = std::clamp(gain, 0.0f, 1.0f);
 		}
 
 		void set_pan(const float pan) override
@@ -305,6 +306,8 @@ namespace
 		float _current[2] = {};
 		double _phase = 1.0;
 		float _gain = 1.0f;
+		// Set as a block is played out or dropped, for a producer waiting for room.
+		core::thread_event _room{false, false};
 
 		void take_frame()
 		{
@@ -328,6 +331,7 @@ namespace
 				_read = 0;
 				_spare.push_back(std::move(block));
 				_blocks.pop_front();
+				_room.set();
 			}
 		}
 
@@ -364,6 +368,26 @@ namespace
 			return _blocks.size() < _max_blocks;
 		}
 
+		void wait_for_buffer(const core::thread_event& wake_event, const std::chrono::milliseconds timeout) override
+		{
+			const auto forever = timeout == std::chrono::milliseconds::max();
+			const auto deadline = forever ? 0 : core::now_ms() + std::min<int64_t>(timeout.count(), INT32_MAX);
+
+			while (!can_write())
+			{
+				auto left = std::chrono::milliseconds::max();
+
+				if (!forever)
+				{
+					left = std::chrono::milliseconds{deadline - core::now_ms()};
+					if (left <= std::chrono::milliseconds::zero()) return;
+				}
+
+				// Room is the one reason to look again: the wake, the timeout and the process closing all end it.
+				if (platform::wait_for({wake_event, _room}, left) != size_t{1}) return;
+			}
+		}
+
 		bool write(const std::span<const int16_t> samples) override
 		{
 			// A block that ends part-way through a frame is refused whole, as XAudio2 refused it.
@@ -387,8 +411,9 @@ namespace
 
 		void set_volume(const float gain) override
 		{
+			if (!std::isfinite(gain)) return;
 			std::lock_guard lock(_mixer->mutex());
-			_gain = gain;
+			_gain = std::clamp(gain, 0.0f, 1.0f);
 		}
 
 		void stop() override
@@ -405,6 +430,7 @@ namespace
 			_previous[0] = _previous[1] = 0.0f;
 			_current[0] = _current[1] = 0.0f;
 			_phase = 1.0;
+			_room.set();
 		}
 
 		void mix(float* const bus, const uint32_t frames, const uint32_t bus_channels,
@@ -535,7 +561,7 @@ namespace
 				}
 
 				if (endpoint->is_stopped()) endpoint->start();
-				endpoint->wait_for_buffer(_wake, 50);
+				endpoint->wait_for_buffer(_wake, std::chrono::milliseconds{50});
 			}
 		}
 	public:

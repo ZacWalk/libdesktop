@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Bounded platform image decoding and compound-document previews.
+// Purpose: Bounded platform image decoding, compound-document previews, and encoding a surface as PNG.
 
 #pragma once
 
@@ -71,7 +71,17 @@ namespace platform
 	std::optional<image_probe> probe_image_memory(std::span<const uint8_t> data);
 	std::vector<std::string> installed_image_extensions();
 
+	// The application's own artwork, in colour: the app-icon.bmp libdesktop_add_app embeds beside its ICON on every
+	// platform, 128 pixels square with straight alpha. Null where the application embeds none.
+	core::surface_ptr load_app_icon();
+
 	// Extract and rasterise an OLE SummaryInformation PIDSI_THUMBNAIL metafile preview. Source
 	// dimensions retain the stored logical extent, just as a regular image result does.
 	image_load_result load_compound_preview(std::span<const uint8_t> data, const image_load_options& options = {});
+
+	// Packed pixels as a compressed PNG file's bytes, their alpha straight - a bgrx8 view of a picture writes it opaque,
+	// whatever its fourth bytes hold: a screenshot, a picture for a README. Empty, and logged, for a planar or wide
+	// picture, or where the platform has no PNG encoder - WIC's on Windows, which writes an opaque picture without alpha
+	// and keeps the smaller of its rows unfiltered and filtered; SDL's on Linux.
+	std::vector<uint8_t> encode_png(const core::surface_view& image);
 }

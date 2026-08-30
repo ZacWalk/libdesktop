@@ -175,16 +175,18 @@ namespace ui
 
 		platform::cursor cursor() const override { return platform::cursor::link; }
 
-		void on_mouse_left_button_down(core::pointi, platform::key_state) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
+			if (e.button != platform::pointer_button::left) return;
 			_tracking = true;
 			if (_pressed) _pressed(true);
 			_host->invalidate(host_invalid::redraw);
 		}
 
-		void on_mouse_left_button_up(const core::pointi point, platform::key_state) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
-			const auto clicked = _tracking && _bounds.contains(point);
+			if (e.button != platform::pointer_button::left) return;
+			const auto clicked = _tracking && _bounds.contains(e.loc);
 			escape();
 			if (clicked && _click) _click();
 		}
@@ -236,25 +238,28 @@ namespace ui
 
 		platform::cursor cursor() const override { return platform::cursor::left_right; }
 
-		void on_mouse_left_button_down(const core::pointi point, platform::key_state) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			_dragging = _actions.begin && _actions.begin(point.x);
+			if (e.button != platform::pointer_button::left) return;
+			_dragging = _actions.begin && _actions.begin(e.loc.x);
 		}
 
-		void on_mouse_move(const core::pointi point) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
-			if (_dragging && _actions.move) _actions.move(point.x);
+			if (_dragging && _actions.move) _actions.move(e.loc.x);
 		}
 
-		void on_mouse_left_button_up(const core::pointi point, platform::key_state) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
-			on_mouse_move(point);
+			if (e.button != platform::pointer_button::left) return;
+			on_pointer_move({.loc = e.loc});
 			if (!std::exchange(_dragging, false)) return;
 			if (_actions.finish) _actions.finish();
 		}
 
-		void on_mouse_left_button_double_click(core::pointi, platform::key_state) override
+		void on_double_click(const platform::pointer_event& e) override
 		{
+			if (e.button != platform::pointer_button::left) return;
 			if (std::exchange(_dragging, false) && _actions.finish) _actions.finish();
 			if (_actions.fit) _actions.fit();
 		}

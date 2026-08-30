@@ -1,0 +1,347 @@
+// This file is part of libdesktop, a C++20 platform layer for desktop applications
+// Copyright 2026  Zac Walker
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Purpose: The agent mode's switches and what they ask of a session, a tool call's arguments typed from the command
+// line, and key chords; tools/test_agent_session.py serves whole sessions.
+
+#include "libdesktop/ui.h"
+#include "libdesktop/ui/agent.h"
+#include "test.h"
+
+#include <stdexcept>
+
+using namespace std::literals;
+
+// What -mcp-ui and -mcp-allow ask of a session. What is not understood is reported, not guessed at, and nothing
+// beyond reading is allowed unless asked for.
+static void should_read_an_agent_session_s_options()
+{
+	const auto options = ui::parse_agent_options("visible", "write, capture,dev");
+	assert_equal(true, options.presence == ui::agent_presence::visible, "the window on the desktop");
+	assert_equal(true, options.allow.write && options.allow.capture && options.allow.dev, "each tier asked for");
+	assert_equal(false, options.allow.network || options.allow.launch, "and no other");
+	assert_equal(true, options.problems.empty(), "spaces round a tier are allowed");
+	assert_equal(true, ui::parse_agent_options({}, "launch").allow.launch,
+	             "opening other programs is a tier of its own");
+
+	const auto plain = ui::parse_agent_options({}, {});
+	assert_equal(true, plain.presence == ui::agent_presence::none, "no window until a tool needs one");
+	assert_equal(false,
+	             plain.allow.write || plain.allow.capture || plain.allow.network || plain.allow.dev ||
+	                 plain.allow.launch,
+	             "reading alone");
+	assert_equal(true, plain.allow.allows(ui::agent_tier::read) && !plain.allow.allows(ui::agent_tier::refused),
+	             "reading is always allowed, and what is refused never");
+
+	const auto wrong = ui::parse_agent_options("hidden", "write,everything");
+	assert_equal(2_z, wrong.problems.size(), "what is not understood is reported");
+	assert_equal(true, wrong.presence == ui::agent_presence::none && wrong.allow.write,
+	             "and what is understood is kept");
+}
+
+// The switches are read wherever they are on a command line, beside the application's own, which are passed over;
+// after -tool:<name>, what is not a switch is one of its arguments.
+static void should_read_the_agent_mode_s_switches()
+{
+	ui::agent_command_line session;
+	session.parse(R"(--offscreen -MCP -mcp-ui:visible "-mcp-allow:write,capture" -profile:here)");
+	assert_equal(true, session.session && session.wanted(), "-mcp asks for a session, whatever its case");
+	assert_equal("visible"s, session.ui, "where its window is");
+	assert_equal("write,capture"s, session.allow, "what it may do, quoted or not");
+	assert_equal(true, session.tool.empty(), "and no tool");
+	const auto options = session.options();
+	assert_equal(true, options.allow.write && options.allow.capture && !options.allow.dev, "its tiers");
+
+	ui::agent_command_line once;
+	once.parse(R"(--tool:screenshot "path=C:\shots\a b.png" max_size=800)");
+	assert_equal("screenshot"s, once.tool, "-tool: names one tool");
+	assert_equal(2_z, once.tool_arguments.size(), "and what follows is its arguments");
+	assert_equal("path=C:\\shots\\a b.png"s, once.tool_arguments.front(), "a quoted pair keeps its space");
+	assert_equal(true, once.options().allow.write && once.options().allow.launch,
+	             "a single call may do all it asks, since it names the tool");
+
+	ui::agent_command_line neither;
+	neither.parse("-test --offscreen file.txt");
+	assert_equal(false, neither.wanted(), "a command line with neither switch asks for no agent mode");
+	assert_equal(false, neither.read("-mcpx"), "a switch that only starts like one is not the agent mode's");
+}
+
+// -tool:<name> takes name=value pairs, each read as the tool's schema types it, so a call from the command line reaches
+// the tool with the arguments a client would send.
+static void should_type_a_tool_call_s_arguments()
+{
+	constexpr auto schema =
+		R"({"type":"object","properties":{"path":{"type":"string"},"count":{"type":"integer"},"scale":{"type":"number"},"overwrite":{"type":"boolean"},"names":{"type":"array","items":{"type":"string"}},"checks":{"type":"object"}}})"sv;
+
+	std::string error;
+	const auto arguments = ui::tool_arguments_json(schema,
+	                                               {"path=C:\\a b\\c=d.dfv", "count=3", "scale=0.5", "overwrite=yes",
+	                                                "names=a.jpg,b.jpg", R"(checks={"Keep":true})", "other=7"},
+	                                               error);
+	assert_equal(std::string{}, error, "every pair reads");
+
+	rapidjson::Document json;
+	json.Parse(arguments.c_str());
+	assert_equal(true, json.IsObject(), "the arguments are an object");
+	assert_equal("C:\\a b\\c=d.dfv"s, std::string(json["path"].GetString()), "the first = ends the name");
+	assert_equal(3, json["count"].GetInt(), "an integer");
+	assert_equal(0.5, json["scale"].GetDouble(), "a number");
+	assert_equal(true, json["overwrite"].GetBool(), "yes is true");
+	assert_equal(2_z, static_cast<size_t>(json["names"].Size()), "a list is split at its commas");
+	assert_equal(true, json["checks"]["Keep"].GetBool(), "an object is given as JSON");
+	assert_equal("7"s, std::string(json["other"].GetString()), "a name the schema has not is text, which it refuses");
+
+	error.clear();
+	ui::tool_arguments_json(schema, {"count=three"}, error);
+	assert_equal(false, error.empty(), "a number that is not one is refused");
+	error.clear();
+	ui::tool_arguments_json(schema, {"overwrite"}, error);
+	assert_equal(false, error.empty(), "and a pair without its =");
+}
+
+// A key is named as ui_act and ui_input take it: modifiers in any order before a letter, a digit or a key's name.
+static void should_read_a_key_chord()
+{
+	char32_t key = 0;
+	platform::key_state keys;
+	assert_equal(true, ui::parse_key_chord("shift+Ctrl+a", key, keys), "a letter with modifiers");
+	assert_equal(true, key == U'A' && keys.control && keys.shift && !keys.alt, "is its key code, held keys and all");
+
+	keys = {};
+	assert_equal(true, ui::parse_key_chord("page-down", key, keys) && key == platform::keys::NEXT, "a key's name");
+	keys = {};
+	assert_equal(true, ui::parse_key_chord("alt+F4", key, keys) && key == platform::keys::F4 && keys.alt,
+	             "a function key, in any case");
+	keys = {};
+	assert_equal(true, ui::parse_key_chord("7", key, keys) && key == U'7', "a digit");
+
+	assert_equal(false, ui::parse_key_chord("hyper+a", key, keys), "a modifier there is not");
+	assert_equal(false, ui::parse_key_chord("banana", key, keys), "a key there is not");
+	assert_equal(false, ui::parse_key_chord("", key, keys), "nothing");
+}
+
+// Punctuation by its name or as the character it types, one Shift types with Shift, a modifier alone - held as it goes
+// down - and the keypad; and the key each character is typed with on a US keyboard, as press types it.
+static void should_read_punctuation_and_the_keys_characters_need()
+{
+	const auto read = [](const std::string_view chord)
+	{
+		char32_t key = 0;
+		platform::key_state keys;
+		if (!ui::parse_key_chord(chord, key, keys)) return "none"s;
+		return std::format("{:x}{}{}", static_cast<uint32_t>(key), keys.shift ? "s" : "", keys.control ? "c" : "");
+	};
+
+	assert_equal("bc bc be bf ba de db dd dc c0 bd bb"s,
+	             std::format("{} {} {} {} {} {} {} {} {} {} {} {}", read("comma"), read(","), read("period"), read("/"),
+	                         read("semicolon"), read("quote"), read("["), read("right-bracket"), read("backslash"),
+	                         read("`"), read("-"), read("equals")),
+	             "punctuation by its name or as itself");
+	assert_equal("bfs 31s bfs"s, std::format("{} {} {}", read("?"), read("!"), read("shift+slash")),
+	             "a character Shift types is its key with Shift");
+	assert_equal("bdc 11c 10s"s, std::format("{} {} {}", read("ctrl+-"), read("ctrl"), read("shift")),
+	             "a chord ends in punctuation, and a modifier alone is held as it goes down");
+	assert_equal("60 6b 13"s, std::format("{} {} {}", read("numpad0"), read("add"), read("pause")),
+	             "the keypad and the keys games read");
+	assert_equal("none"s, read("ctrl+é"), "what no key types is no key");
+
+	const auto typed = [](const char32_t c)
+	{
+		char32_t key = 0;
+		auto shift = false;
+		if (!ui::key_for_character(c, key, shift)) return "none"s;
+		return std::format("{:x}{}", static_cast<uint32_t>(key), shift ? "s" : "");
+	};
+	assert_equal("41 41s 37 37s bfs d 20 9 none"s,
+	             std::format("{} {} {} {} {} {} {} {} {}", typed(U'a'), typed(U'A'), typed(U'7'), typed(U'&'),
+	                         typed(U'?'), typed(U'\n'), typed(U' '), typed(U'\t'), typed(U'é')),
+	             "each character's key, and Shift for those that need it");
+}
+
+// A menu that is a button's, as a "..." menu is, names its commands as a shell's menu bar does: by each row's words,
+// a submenu's after its row, a row's buttons each by its own text.
+static void should_name_a_menu_s_commands()
+{
+	assert_equal("save_as"s, ui::agent_command_name("Save &As..."), "words in lower case, joined by _");
+	assert_equal("go_to_line"s, ui::agent_command_name("&Go to Line...\tCtrl+G"), "the keys after a tab are not named");
+
+	const auto named = [](const std::string_view text)
+	{
+		auto result = std::make_shared<ui::command>();
+		result->text = text;
+		return result;
+	};
+	const auto row = std::make_shared<ui::command>();
+	row->buttons = {named("Zoom out"), nullptr, named("100%"), named("Zoom in")};
+	const auto history = named("&History");
+	history->menu = [named]
+	{
+		return std::vector<ui::command_ptr>{named("&Back"), nullptr, named("&Back")};
+	};
+	const auto commands = ui::agent_commands_of({named("&Open file..."), nullptr, history, row});
+
+	std::vector<std::string> names;
+	names.reserve(commands.size());
+	for (const auto& c : commands) names.push_back(c.name);
+	assert_equal("open_file, history, history_back, history_back_3, zoom_out, 100, zoom_in"s,
+	             core::combine(names, ", ", false),
+	             "rows, a submenu's rows and a row's buttons, a name taken twice told apart");
+	assert_equal(true, commands[5].command == row->buttons[2], "empty slots are skipped without shifting the target");
+}
+
+// A name has no & in it whichever rule the menus mark their letters by: one written for Windows' rule, E&xit, is
+// named as one written for the word's start.
+static void should_name_a_command_without_its_marked_letter()
+{
+	const auto previous = ui::current_mnemonic_rule();
+	ui::set_mnemonic_rule(ui::mnemonic_rule::word_start);
+	assert_equal("exit"s, ui::agent_command_name("E&xit"), "a letter marked inside a word");
+	assert_equal("save_all"s, ui::agent_command_name("Save A&ll"), "in a word after the first");
+	assert_equal("r_d"s, ui::agent_command_name("R&&D"), "&& is the text's own &, which parts words");
+
+	const auto file = std::make_shared<ui::command>();
+	file->text = "&File";
+	file->menu = []
+	{
+		auto exit = std::make_shared<ui::command>();
+		exit->text = "E&xit";
+		return std::vector<ui::command_ptr>{exit};
+	};
+	const auto commands = ui::agent_commands_of({file});
+	assert_equal("file_exit"s, commands.back().name, "a submenu's row after its menu's name");
+	ui::set_mnemonic_rule(previous);
+}
+
+// A command's id names it, in every language its text is shown in: a row with one is named by it alone, its submenu's
+// rows after it; a set names what was added to it by id and its menus' rows after, a row added as well listed once.
+static void should_name_a_command_by_its_id()
+{
+	const auto file = std::make_shared<ui::command>(ui::command{.id = "file", .text = "&Datei"});
+	const auto open = std::make_shared<ui::command>(ui::command{.id = "file_open", .text = "&Öffnen..."});
+	const auto close = std::make_shared<ui::command>(ui::command{.text = "&Schließen"});
+	file->menu = [open, close]
+	{
+		return std::vector<ui::command_ptr>{open, close};
+	};
+
+	std::vector<std::string> names;
+	for (const auto& c : ui::agent_commands_of({file})) names.push_back(c.name);
+	assert_equal("file, file_open, file_schlie_en"s, core::combine(names, ", ", false),
+	             "an id names its row alone, and a row without one after its menu's name");
+
+	ui::command_set set;
+	set.add(std::make_shared<ui::command>(ui::command{.id = "view_refresh", .text = "&Aktualisieren"}));
+	set.add(open);
+	set.add_menus({file});
+	names.clear();
+	for (const auto& c : ui::agent_commands_of(set)) names.push_back(c.name);
+	assert_equal("view_refresh, file_open, file, file_schlie_en"s, core::combine(names, ", ", false),
+	             "a set lists what was added by id, then its menus' rows, each command once");
+}
+
+namespace
+{
+	// An application whose commands are its menus', and which has no window.
+	class menu_app final : public ui::agent_app
+	{
+	public:
+		std::vector<ui::command_ptr> menus;
+		ui::window_frame_ptr window = ui::no_frame();
+
+		ui::window_frame_ptr agent_window() override { return window; }
+		ui::frame_host* agent_window_host() override { return nullptr; }
+		std::vector<ui::agent_command> agent_commands() override { return ui::agent_commands_of(menus); }
+	};
+}
+
+// The session offers what the menus show: a command that is not visible, and what a hidden row's menu or row of
+// buttons holds, are neither listed nor run, though the application lists them, so its tiers hold for them.
+static void should_offer_only_the_commands_the_menus_show()
+{
+	const auto named = [](const std::string_view text)
+	{
+		auto result = std::make_shared<ui::command>();
+		result->text = text;
+		result->invoke = [] {};
+		return result;
+	};
+	const auto hidden = named("Hidden");
+	hidden->visible = false;
+	const auto more = named("More");
+	more->visible = false;
+	const auto inside = named("Inside");
+	more->menu = [inside]
+	{
+		return std::vector<ui::command_ptr>{inside};
+	};
+	const auto row = std::make_shared<ui::command>();
+	row->visible = false;
+	row->buttons = {named("Cut")};
+
+	menu_app app;
+	app.menus = {named("Shown"), hidden, more, row};
+	const auto listed = ui::agent_commands_of(app.menus);
+	std::vector<std::string> flagged;
+	for (const auto& c : listed)
+		if (c.in_hidden_menu) flagged.push_back(c.name);
+	assert_equal("more_inside, cut"s, core::combine(flagged, ", ", false),
+	             "what a hidden row holds is said to be hidden with it");
+
+	ui::agent_host host(app, {}, true);
+	const auto offered = [&host]
+	{
+		std::vector<std::string> names;
+		for (const auto& c : host.commands()) names.push_back(c.name);
+		return core::combine(names, ", ", false);
+	};
+	assert_equal("shown"s, offered(), "the session lists only what the menus show");
+	assert_equal(false, host.find_command("hidden").has_value() || host.find_command("more_inside").has_value(),
+	             "and runs nothing else");
+	more->visible = true;
+	assert_equal("shown, more, more_inside"s, offered(), "a row shown again offers its menu");
+}
+
+static void should_report_a_failed_agent_command()
+{
+	struct enabled_frame final : ui::null_frame
+	{
+		bool is_enabled() const override { return true; }
+	};
+
+	menu_app app;
+	app.window = std::make_shared<enabled_frame>();
+	app.menus = {std::make_shared<ui::command>(
+		ui::command{.id = "throws", .invoke = [] { throw std::runtime_error("command broke"); }})};
+	auto host = std::make_shared<ui::agent_host>(app, ui::agent_options{}, false);
+	std::string reply;
+	const auto server = host->server();
+	server->connect([&reply](const std::string_view message) { reply = message; },
+	                [](const std::function<void()>& task) { task(); });
+	server->receive(
+		R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"command_run","arguments":{"command":"throws"}}})");
+	platform::pump_ui_tasks();
+	host->tick();
+	assert_equal(true, reply.find("\"isError\":true") != std::string::npos, "the tool returns an error");
+	assert_equal(true, reply.find("command broke") != std::string::npos && reply.find("Ran throws") == std::string::npos,
+	             "the tool reports the exception instead of success: " + reply);
+	server->close();
+}
+
+void register_ui_agent_tests(test_registry& tests)
+{
+	tests.add("Should read an agent session's options", should_read_an_agent_session_s_options);
+	tests.add("Should read the agent mode's switches", should_read_the_agent_mode_s_switches);
+	tests.add("Should type a tool call's arguments", should_type_a_tool_call_s_arguments);
+	tests.add("Should read a key chord", should_read_a_key_chord);
+	tests.add("Should read punctuation and the keys characters need",
+	          should_read_punctuation_and_the_keys_characters_need);
+	tests.add("Should name a menu's commands", should_name_a_menu_s_commands);
+	tests.add("Should name a command without its marked letter", should_name_a_command_without_its_marked_letter);
+	tests.add("Should name a command by its id", should_name_a_command_by_its_id);
+	tests.add("Should offer only the commands the menus show", should_offer_only_the_commands_the_menus_show);
+	tests.add("Should report a failed agent command", should_report_a_failed_agent_command);
+}

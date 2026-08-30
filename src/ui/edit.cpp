@@ -7,8 +7,8 @@
 
 // Purpose: The drawn text edit behind make_edit - one line or many, with its caret, selection, scrolling and
 // scrollbar, clipboard, undo, spelling underline and suggestions, context menu, password, number and cue styles, and
-// the list of suggestions it drops down, which completes a typed path from folders listed on a worker - for every
-// window layer.
+// the list of suggestions it drops down, which completes a typed path from folders listed on a worker, or the word
+// before the caret from its owner's answer - for every window layer.
 
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/views/scrollbar.h"
@@ -74,160 +74,166 @@ namespace ui
 {
 	class drawn_edit;
 
-	// The suggestions an edit drops down, in a popup that takes no focus, so typing carries on in the edit while the
-	// list follows it. It shows a page of rows at a time, scrolled by the wheel and its scrollbar, and to keep the row
-	// the keys choose in view.
-	class completion_list final : public frame_host, public std::enable_shared_from_this<completion_list>
+	namespace
 	{
-	public:
-		std::weak_ptr<drawn_edit> edit;
-		frame_ptr frame;
-		std::vector<std::string> items;
-		int selected = -1;
-		// The first row shown, and how many rows the popup shows at once.
-		int top = 0;
-		int rows = 0;
-		int row_height = 0;
-		double scale = 1.0;
-		core::sizei extent;
-		render::font_face font = render::font_face::dialog;
-		double wheel_pending = 0.0;
-		// The scrollbar's thumb is held, from where it was pressed.
-		bool dragging = false;
-		int drag_start_y = 0;
-		int drag_start_top = 0;
-
-		int border() const { return std::max(1, core::round(scale)); }
-		int count() const { return static_cast<int>(items.size()); }
-		bool scrolls() const { return rows > 0 && count() > rows; }
-		int max_top() const { return std::max(0, count() - rows); }
-
-		// The scrollbar's track, inside the border down the right edge.
-		core::recti bar_bounds() const
+		// The suggestions an edit drops down, in a popup that takes no focus, so typing carries on in the edit while
+		// the list follows it. It shows a page of rows at a time, scrolled by the wheel and its scrollbar, and to keep
+		// the row the keys choose in view.
+		class suggestion_list final : public frame_host, public std::enable_shared_from_this<suggestion_list>
 		{
-			const auto edge = border();
-			return {extent.cx - edge - drawn::scaled(8, scale), edge, extent.cx - edge, edge + rows * row_height};
-		}
+		public:
+			std::weak_ptr<drawn_edit> edit;
+			frame_ptr frame;
+			std::vector<std::string> items;
+			int selected = -1;
+			// The first row shown, and how many rows the popup shows at once.
+			int top = 0;
+			int rows = 0;
+			int row_height = 0;
+			double scale = 1.0;
+			core::sizei extent;
+			render::font_face font = render::font_face::dialog;
+			double wheel_pending = 0.0;
+			// The scrollbar's thumb is held, from where it was pressed.
+			bool dragging = false;
+			int drag_start_y = 0;
+			int drag_start_top = 0;
 
-		core::recti thumb_bounds() const
-		{
-			scrollbar bar;
-			bar.set_dpi_scale(scale);
-			bar.update(count() * row_height, rows * row_height, top * row_height);
-			const auto track = bar_bounds();
-			const auto span = bar.thumb(track.top, track.height());
-			return {track.left, span.start, track.right, span.start + span.length};
-		}
+			int border() const { return std::max(1, core::round(scale)); }
+			int count() const { return static_cast<int>(items.size()); }
+			bool scrolls() const { return rows > 0 && count() > rows; }
+			int max_top() const { return std::max(0, count() - rows); }
 
-		bool on_bar(const core::pointi loc) const { return scrolls() && loc.x >= bar_bounds().left; }
-
-		void scroll_to(const int row)
-		{
-			const auto first = std::clamp(row, 0, max_top());
-			if (first == top) return;
-			top = first;
-			if (frame) frame->invalidate();
-		}
-
-		// Scrolls as little as shows the row.
-		void reveal(const int row)
-		{
-			if (row < 0) return;
-			if (row < top) scroll_to(row);
-			else if (row >= top + rows) scroll_to(row - rows + 1);
-		}
-
-		int row_at(const core::pointi loc) const
-		{
-			if (row_height <= 0 || loc.y < border() || on_bar(loc)) return -1;
-			const auto row = top + (loc.y - border()) / row_height;
-			return row < std::min(count(), top + rows) ? row : -1;
-		}
-
-		void on_window_layout(render::measure_context& mc, const core::sizei e, const bool /*is_minimized*/) override
-		{
-			extent = e;
-			scale = mc.scale_factor;
-			row_height = mc.text_line_height(font) + drawn::scaled(6, scale);
-		}
-
-		void on_window_paint(render::draw_context& dc) override
-		{
-			scale = dc.scale_factor;
-			const auto edge = border();
-			const auto pad = drawn::scaled(drawn::element_padding, scale) / 2;
-			row_height = dc.text_line_height(font) + drawn::scaled(6, scale);
-			top = std::clamp(top, 0, max_top());
-
-			dc.clear(drawn::solid(style::colors.edit_background));
-			drawn::draw_outline(dc, {0, 0, extent.cx, extent.cy},
-			                    drawn::solid(style::colors.dialog_selected_background), edge);
-
-			const auto right = scrolls() ? bar_bounds().left : extent.cx - edge;
-			const auto last = std::min(count(), top + rows);
-
-			for (auto i = top; i < last; ++i)
+			// The scrollbar's track, inside the border down the right edge.
+			core::recti bar_bounds() const
 			{
-				const auto y = edge + (i - top) * row_height;
-				const core::recti row(edge, y, right, y + row_height);
-				if (row.top >= extent.cy) break;
-
-				if (i == selected) dc.draw_rect(row, drawn::solid(style::colors.dialog_selected_background));
-
-				dc.draw_text(items[static_cast<size_t>(i)], row.inflate(-pad, 0), font, render::text_style::single_line,
-				             drawn::solid(style::colors.edit_text), {});
+				const auto edge = border();
+				return {extent.cx - edge - drawn::scaled(8, scale), edge, extent.cx - edge, edge + rows * row_height};
 			}
 
-			if (scrolls())
+			core::recti thumb_bounds() const
 			{
-				const auto thumb = thumb_bounds().inflate(-drawn::scaled(2, scale), 0);
-				const auto shade = dragging ? style::colors.dialog_selected_background
-				                            : core::lerp(style::colors.edit_background, style::colors.edit_text, 0.35f);
-				dc.draw_rounded_rect(thumb, drawn::solid(shade), thumb.width() / 2);
+				scrollbar bar;
+				bar.set_dpi_scale(scale);
+				bar.update(count() * row_height, rows * row_height, top * row_height);
+				const auto track = bar_bounds();
+				const auto span = bar.thumb(track.top, track.height());
+				return {track.left, span.start, track.right, span.start + span.length};
 			}
-		}
 
-		void on_mouse_move(const core::pointi loc, const bool is_tracking) override
-		{
-			if (dragging)
+			bool on_bar(const core::pointi loc) const { return scrolls() && loc.x >= bar_bounds().left; }
+
+			void scroll_to(const int row)
 			{
-				if (is_tracking)
+				const auto first = std::clamp(row, 0, max_top());
+				if (first == top) return;
+				top = first;
+				if (frame) frame->invalidate();
+			}
+
+			// Scrolls as little as shows the row.
+			void reveal(const int row)
+			{
+				if (row < 0) return;
+				if (row < top) scroll_to(row);
+				else if (row >= top + rows) scroll_to(row - rows + 1);
+			}
+
+			int row_at(const core::pointi loc) const
+			{
+				if (row_height <= 0 || loc.y < border() || on_bar(loc)) return -1;
+				const auto row = top + (loc.y - border()) / row_height;
+				return row < std::min(count(), top + rows) ? row : -1;
+			}
+
+			void on_window_layout(render::measure_context& mc, const core::sizei e,
+			                      const bool /*is_minimized*/) override
+			{
+				extent = e;
+				scale = mc.scale_factor;
+				row_height = mc.text_line_height(font) + drawn::scaled(6, scale);
+			}
+
+			void on_window_paint(render::draw_context& dc) override
+			{
+				scale = dc.scale_factor;
+				const auto edge = border();
+				const auto pad = drawn::scaled(drawn::element_padding, scale) / 2;
+				row_height = dc.text_line_height(font) + drawn::scaled(6, scale);
+				top = std::clamp(top, 0, max_top());
+
+				dc.clear(drawn::solid(style::colors.edit_background));
+				drawn::draw_outline(dc, {0, 0, extent.cx, extent.cy},
+				                    drawn::solid(style::colors.dialog_selected_background), edge);
+
+				const auto right = scrolls() ? bar_bounds().left : extent.cx - edge;
+				const auto last = std::min(count(), top + rows);
+
+				for (auto i = top; i < last; ++i)
 				{
-					const auto track = bar_bounds();
-					if (track.height() > 0)
-						scroll_to(drag_start_top + scale_distance(loc.y - drag_start_y, count(), track.height()));
-					return;
+					const auto y = edge + (i - top) * row_height;
+					const core::recti row(edge, y, right, y + row_height);
+					if (row.top >= extent.cy) break;
+
+					if (i == selected) dc.draw_rect(row, drawn::solid(style::colors.dialog_selected_background));
+
+					dc.draw_text(items[static_cast<size_t>(i)], row.inflate(-pad, 0), font,
+					             render::text_style::single_line, drawn::solid(style::colors.edit_text), {});
 				}
 
-				// The pointer was taken before the button came up.
+				if (scrolls())
+				{
+					const auto thumb = thumb_bounds().inflate(-drawn::scaled(2, scale), 0);
+					const auto shade = dragging
+					                       ? style::colors.dialog_selected_background
+					                       : core::lerp(style::colors.edit_background, style::colors.edit_text, 0.35f);
+					dc.draw_rounded_rect(thumb, drawn::solid(shade), thumb.width() / 2);
+				}
+			}
+
+			void on_pointer_move(const platform::pointer_event& e) override
+			{
+				if (dragging)
+				{
+					if (e.captured)
+					{
+						const auto track = bar_bounds();
+						if (track.height() > 0)
+							scroll_to(drag_start_top + scale_distance(e.loc.y - drag_start_y, count(), track.height()));
+						return;
+					}
+
+					// The pointer was taken before the button came up.
+					dragging = false;
+					if (frame) frame->invalidate();
+				}
+
+				if (on_bar(e.loc)) return;
+				const auto row = row_at(e.loc);
+				if (row == selected) return;
+				selected = row;
+				if (frame) frame->invalidate();
+			}
+
+			void on_pointer_down(const platform::pointer_event& /*e*/) override;
+
+			void on_pointer_up(const platform::pointer_event& e) override
+			{
+				if (e.button != platform::pointer_button::left) return;
+				if (!dragging) return;
 				dragging = false;
 				if (frame) frame->invalidate();
 			}
 
-			if (on_bar(loc)) return;
-			const auto row = row_at(loc);
-			if (row == selected) return;
-			selected = row;
-			if (frame) frame->invalidate();
-		}
-
-		void on_mouse_left_button_down(const core::pointi loc, const platform::key_state keys) override;
-
-		void on_mouse_left_button_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) override
-		{
-			if (!dragging) return;
-			dragging = false;
-			if (frame) frame->invalidate();
-		}
-
-		void on_mouse_wheel(const core::pointi /*loc*/, const int delta, const platform::key_state /*keys*/,
-		                    bool& was_handled) override
-		{
-			was_handled = true;
-			const auto steps = platform::accumulate_wheel_steps(wheel_pending, delta);
-			if (steps != 0) scroll_to(top - steps * wheel_lines);
-		}
-	};
+			bool on_wheel(const platform::wheel_event& e) override
+			{
+				if (e.axis != platform::wheel_axis::vertical) return false;
+				const auto steps = platform::accumulate_wheel_steps(wheel_pending, e.delta);
+				if (steps != 0) scroll_to(top - steps * wheel_lines);
+				return true;
+			}
+		};
+	}
 
 	class drawn_edit final : public control_with_features<drawn_edit, edit>
 	{
@@ -247,7 +253,8 @@ namespace ui
 		text_edit_model _model;
 		std::function<void(const std::string&)> _changed;
 		icon_index _icon{};
-		core::color32 _background = style::colors.edit_background;
+		// The field's colour once set_background pins it; until then the palette's, so one installed later shows.
+		std::optional<core::color32> _background;
 		std::vector<std::string> _auto_completes;
 
 		mutable std::vector<visual_line> _lines;
@@ -276,7 +283,9 @@ namespace ui
 		int _spelling_ticks = 0;
 		std::vector<spelling_range> _unknown;
 		std::shared_ptr<std::atomic_bool> _respell = std::make_shared<std::atomic_bool>(false);
-		std::shared_ptr<completion_list> _popup;
+		std::shared_ptr<suggestion_list> _popup;
+		// Where the word complete_word last answered for starts: what a completion chosen replaces, to the caret.
+		size_t _word_start = 0;
 		// The folder a typed path names, ending in its separator, and the names of the folders in it, listed once
 		// for every name typed there. A folder is listed on a worker, one at a time: _listing is the one in hand.
 		std::string _folders_of;
@@ -836,7 +845,7 @@ namespace ui
 
 			if (!_popup)
 			{
-				_popup = std::make_shared<completion_list>();
+				_popup = std::make_shared<suggestion_list>();
 				_popup->edit = std::static_pointer_cast<drawn_edit>(shared_from_this());
 				_popup->font = _styles.font;
 				_popup->frame = h->create_popup(_popup, {style::colors.edit_background, style::colors.edit_text,
@@ -851,7 +860,13 @@ namespace ui
 			const auto row_height = mc->text_line_height(_styles.font) + drawn::scaled(6, s);
 			const auto edge = std::max(1, core::round(s));
 			const auto rows = std::min(static_cast<int>(items.size()), completion_rows);
-			const auto screen = bounds.offset(screen_offset());
+			auto screen = bounds.offset(screen_offset());
+			// A word completed in a multi-line edit has its list under the line it is on, not the whole edit.
+			if (_styles.complete_word && _styles.multi_line)
+			{
+				const auto caret = caret_bounds().offset(screen_offset());
+				if (!caret.is_empty()) screen.bottom = std::clamp(caret.bottom, screen.top, screen.bottom);
+			}
 			const auto height = rows * row_height + edge * 2;
 			core::recti r(screen.left, screen.bottom, screen.right, screen.bottom + height);
 
@@ -934,7 +949,19 @@ namespace ui
 
 		void update_completions()
 		{
-			if (!is_focused() || _styles.multi_line) return close_popup();
+			if (!is_focused()) return close_popup();
+
+			if (_styles.complete_word)
+			{
+				const auto caret = _model.caret();
+				if (_model.has_selection()) return close_popup();
+				auto found = _styles.complete_word(_model.text(), caret);
+				if (found.start > caret) return close_popup();
+				_word_start = found.start;
+				return show_popup(std::move(found.offers));
+			}
+
+			if (_styles.multi_line) return close_popup();
 
 			if (_styles.file_system_auto_complete)
 			{
@@ -958,7 +985,9 @@ namespace ui
 		void accept(const std::string& value)
 		{
 			close_popup();
-			_model.select_all();
+			// A word completed replaces the word alone, from where it starts to the caret.
+			if (_styles.complete_word) _model.select(std::min(_word_start, _model.caret()), _model.caret());
+			else _model.select_all();
 			_model.insert(value);
 			_layout_valid = false;
 			respell();
@@ -1220,6 +1249,7 @@ namespace ui
 
 		bool claims_key(const char32_t key, const platform::key_state keys) const override
 		{
+			if (_styles.claims_key && _styles.claims_key(key, keys)) return true;
 			if (keys.alt || keys.control) return false;
 			if (!popup_open()) return key == platform::keys::DOWN && drops_list();
 			return key == platform::keys::UP || key == platform::keys::DOWN || key == platform::keys::ESCAPE ||
@@ -1301,7 +1331,12 @@ namespace ui
 
 			if (!vertical) _goal_x = -1;
 			if (changed) text_changed(true);
-			else caret_changed();
+			else
+			{
+				// The word a list completes is where the caret was; moved elsewhere, it no longer is.
+				if (_styles.complete_word) close_popup();
+				caret_changed();
+			}
 			return true;
 		}
 
@@ -1328,9 +1363,9 @@ namespace ui
 			return true;
 		}
 
-		void on_mouse_down(const core::pointi loc, const platform::key_state keys) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			if (press_scrollbar(loc)) return;
+			if (press_scrollbar(e.loc)) return;
 
 			// The press that focused an edit selecting all on focus leaves that selection, as the
 			// native edit did.
@@ -1340,8 +1375,8 @@ namespace ui
 				return;
 			}
 
-			const auto pos = pos_at(loc);
-			if (keys.shift) _model.select(_model.anchor(), pos);
+			const auto pos = pos_at(e.loc);
+			if (e.keys.shift) _model.select(_model.anchor(), pos);
 			else _model.select(pos, pos);
 			_selecting = true;
 			_goal_x = -1;
@@ -1349,22 +1384,22 @@ namespace ui
 			caret_changed();
 		}
 
-		void on_mouse_move(const core::pointi loc, const bool captured) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
 			if (_scrolling)
 			{
-				if (captured) drag_thumb(loc);
+				if (e.captured) drag_thumb(e.loc);
 				return;
 			}
 
-			if (!captured) hover_scrollbar(on_scrollbar(loc));
-			if (!captured || !_selecting) return;
+			if (!e.captured) hover_scrollbar(on_scrollbar(e.loc));
+			if (!e.captured || !_selecting) return;
 			const auto anchor = _model.anchor();
-			_model.select(anchor, pos_at(loc));
+			_model.select(anchor, pos_at(e.loc));
 			caret_changed();
 		}
 
-		void on_mouse_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) override
+		void on_pointer_up(const platform::pointer_event& /*e*/) override
 		{
 			_selecting = false;
 			if (!_scrolling) return;
@@ -1372,24 +1407,24 @@ namespace ui
 			invalidate();
 		}
 
-		void on_mouse_leave() override { hover_scrollbar(false); }
+		void on_pointer_leave(const platform::pointer_event& /*e*/) override { hover_scrollbar(false); }
 
 		// A selection being dragged keeps what it reached, and a dragged scrollbar where it was dragged to.
-		void on_capture_lost() override { on_mouse_up({}, {}); }
+		void on_capture_lost() override { on_pointer_up({.loc = {}}); }
 
-		bool on_wheel(const core::pointi /*loc*/, const int delta, const platform::key_state keys) override
+		bool on_wheel(const platform::wheel_event& e) override
 		{
 			auto* const mc = metrics();
-			if (!_styles.multi_line || keys.control || !mc) return false;
+			if (!_styles.multi_line || e.keys.control || !mc) return false;
 			ensure_layout(*mc);
 			// At either end of its text, the wheel scrolls whatever holds the edit.
-			return scroll_by(-scale_distance(delta, wheel_lines * _line_height, 120));
+			return scroll_by(-scale_distance(e.delta, wheel_lines * _line_height, 120));
 		}
 
-		void on_double_click(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_double_click(const platform::pointer_event& e) override
 		{
-			if (press_scrollbar(loc)) return;
-			_model.select_word(pos_at(loc));
+			if (press_scrollbar(e.loc)) return;
+			_model.select_word(pos_at(e.loc));
 			_selecting = false;
 			_goal_x = -1;
 			caret_changed();
@@ -1440,7 +1475,8 @@ namespace ui
 
 				for (const auto& suggestion : suggestions)
 				{
-					add(suggestion, true, [weak, word, suggestion]
+					// A word is shown as it is spelled: its ampersands are no mnemonics.
+					add(escape_mnemonic(suggestion), true, [weak, word, suggestion]
 					{
 						if (const auto self = weak.lock())
 						{
@@ -1455,7 +1491,7 @@ namespace ui
 
 				auto* const dictionary = _styles.spelling;
 				const auto respell = _respell;
-				add(str_format(t.menu_add_fmt.sv(), word.word), true, [dictionary, respell, word]
+				add(str_format(t.menu_add_fmt.sv(), escape_mnemonic(word.word)), true, [dictionary, respell, word]
 				{
 					// The dictionary may finish on another thread; the edit looks again on its next tick.
 					dictionary->add_word(word.word, [respell] { respell->store(true); });
@@ -1464,17 +1500,7 @@ namespace ui
 				result.emplace_back(nullptr);
 			}
 
-			if (_model.can_undo())
-			{
-				add(t.menu_undo.sv(), true,
-				    act([](drawn_edit& e)
-				{
-					e._model.undo();
-					e.text_changed(false);
-				}));
-				result.emplace_back(nullptr);
-			}
-
+			// Cut, Copy and Paste first, as every context menu has them; then what acts on the whole text.
 			add(t.menu_cut.sv(), can_copy(),
 			    act([](drawn_edit& e)
 			{
@@ -1493,6 +1519,17 @@ namespace ui
 				e.text_changed(false);
 			}));
 			result.emplace_back(nullptr);
+
+			if (_model.can_undo())
+			{
+				add(t.menu_undo.sv(), true,
+				    act([](drawn_edit& e)
+				{
+					e._model.undo();
+					e.text_changed(false);
+				}));
+			}
+
 			add(t.menu_select_all.sv(), !_model.text().empty(),
 			    act([](drawn_edit& e)
 			{
@@ -1511,7 +1548,8 @@ namespace ui
 		{
 			const auto s = dc.scale_factor;
 			const auto alpha = dc.colors.alpha;
-			const auto bg = enabled ? _background : core::average(_background, style::colors.dialog_background);
+			const auto field = _background.value_or(style::colors.edit_background);
+			const auto bg = enabled ? field : core::average(field, style::colors.dialog_background);
 			const auto fg = text_on_background(bg);
 
 			if (_styles.rounded_corners)
@@ -1664,28 +1702,32 @@ namespace ui
 		}
 	};
 
-	void completion_list::on_mouse_left_button_down(const core::pointi loc, const platform::key_state /*keys*/)
+	namespace
 	{
-		if (on_bar(loc))
+		void suggestion_list::on_pointer_down(const platform::pointer_event& pointer)
 		{
-			const auto thumb = thumb_bounds();
-			if (loc.y < thumb.top) scroll_to(top - rows);
-			else if (loc.y >= thumb.bottom) scroll_to(top + rows);
-			else
+			if (pointer.button != platform::pointer_button::left) return;
+			if (on_bar(pointer.loc))
 			{
-				dragging = true;
-				drag_start_y = loc.y;
-				drag_start_top = top;
-				if (frame) frame->invalidate();
+				const auto thumb = thumb_bounds();
+				if (pointer.loc.y < thumb.top) scroll_to(top - rows);
+				else if (pointer.loc.y >= thumb.bottom) scroll_to(top + rows);
+				else
+				{
+					dragging = true;
+					drag_start_y = pointer.loc.y;
+					drag_start_top = top;
+					if (frame) frame->invalidate();
+				}
+				return;
 			}
-			return;
-		}
 
-		const auto row = row_at(loc);
-		const auto e = edit.lock();
-		if (row < 0 || !e) return;
-		const auto value = items[static_cast<size_t>(row)];
-		e->accept(value);
+			const auto row = row_at(pointer.loc);
+			const auto e = edit.lock();
+			if (row < 0 || !e) return;
+			const auto value = items[static_cast<size_t>(row)];
+			e->accept(value);
+		}
 	}
 }
 
@@ -1698,6 +1740,7 @@ ui::edit_ptr ui::make_drawn_edit(const edit_styles& styles, const std::string_vi
 	e->_model.select(0, 0);
 	e->_changed = std::move(changed);
 	e->_auto_completes = styles.auto_complete_list;
+	e->traits.forwards_unhandled_keys = styles.forwards_unhandled_keys;
 
 	if (styles.spelling)
 	{
@@ -1725,14 +1768,19 @@ void ui::test_folder_lister(folder_lister lister)
 
 // The edit has one implementation, so its methods reach it directly.
 
-std::string ui::edit::window_text() const
+std::string ui::edit::text() const
 {
 	return static_cast<const drawn_edit*>(this)->window_text();
 }
 
-void ui::edit::window_text(const std::string_view text)
+std::string ui::edit::cue() const
 {
-	static_cast<drawn_edit*>(this)->window_text(text);
+	return static_cast<const drawn_edit*>(this)->_styles.cue;
+}
+
+void ui::edit::text(const std::string_view words)
+{
+	static_cast<drawn_edit*>(this)->window_text(words);
 }
 
 void ui::edit::select(const int start, const int end)

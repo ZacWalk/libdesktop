@@ -8,12 +8,13 @@
 // Purpose: A Model Context Protocol server over newline-delimited JSON-RPC, for an application an agent drives: the
 // protocol both eras of client speak - modern requests that carry their version in _meta, and the legacy initialize
 // handshake - the tools the application offers, the checks their arguments pass, and their results, progress and
-// cancellation. The transport is the caller's: a line in, a message out. Not in core.h; an application that serves
-// MCP includes it.
+// cancellation; a result's structure is built with core::json::writer. The transport is the caller's: a line in, a
+// message out. Not in core.h; an application that serves MCP includes it.
 
 #pragma once
 
 #include "libdesktop/core.h"
+#include "libdesktop/core/json_writer.h"
 
 namespace core::mcp
 {
@@ -41,11 +42,12 @@ namespace core::mcp
 			image
 		};
 
+		// Each member has a default, so a designated initializer may name only those it sets.
 		kind_t kind = kind_t::text;
-		std::string text;
+		std::string text{};
 		// An image's encoded bytes, which the server sends as base64, and their type.
-		std::string data;
-		std::string mime_type;
+		std::string data{};
+		std::string mime_type{};
 	};
 
 	struct tool_result
@@ -59,6 +61,9 @@ namespace core::mcp
 		// A failure the model can act on: what failed, why, and what to do.
 		static tool_result error(std::string message);
 	};
+
+	// A result in words for the model, with the same as a JSON object for a client that reads it.
+	tool_result structured_result(std::string text, std::string json, bool is_error = false);
 
 	// One tools/call: its arguments, whether the client has cancelled it, and its answer. Shared, so a handler can
 	// carry it to a worker and answer from there.
@@ -143,6 +148,9 @@ namespace core::mcp
 
 		// A tool whose schema is not valid JSON, or whose name is taken, is refused, and logged.
 		bool add_tool(tool t);
+		// Takes a tool away, before the session is served, so another can be added in its place. False where there
+		// was none of that name.
+		bool remove_tool(std::string_view name);
 		std::vector<std::string> tool_names() const;
 		const server_info& info() const { return _info; }
 

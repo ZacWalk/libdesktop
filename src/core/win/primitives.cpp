@@ -73,16 +73,6 @@ void* core::memory_pool::alloc(const size_t size)
 	return result;
 }
 
-uint32_t core::tick_count()
-{
-	return GetTickCount();
-}
-
-uint64_t core::tick_count64()
-{
-	return GetTickCount64();
-}
-
 uint32_t core::current_thread_id()
 {
 	return GetCurrentThreadId();

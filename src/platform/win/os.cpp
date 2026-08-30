@@ -897,6 +897,26 @@ uintptr_t os::native_file_handle(const file_ptr& file)
 	return native ? reinterpret_cast<uintptr_t>(native->native_handle()) : 0;
 }
 
+os::file_attributes os::query_open_file(const uintptr_t handle)
+{
+	file_attributes result;
+	const auto file = reinterpret_cast<HANDLE>(handle);
+	BY_HANDLE_FILE_INFORMATION info = {};
+	if (!GetFileInformationByHandle(file, &info))
+	{
+		result.error = GetLastError();
+		return result;
+	}
+
+	fill_attributes(result, info.dwFileAttributes, info.ftCreationTime, info.ftLastWriteTime, info.nFileSizeHigh,
+	                info.nFileSizeLow);
+	FILE_ATTRIBUTE_TAG_INFO tag = {};
+	result.link = result.reparse && (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) ||
+	                                 IsReparseTagNameSurrogate(tag.ReparseTag));
+	fill_identity(file, result);
+	return result;
+}
+
 os::file_operation os::copy_file(const std::string_view source, const std::string_view destination,
                                  const bool fail_if_exists)
 {
@@ -1453,6 +1473,35 @@ public:
 	}
 };
 
+// The URL a request's response came from, after the redirects it followed; empty where the handle cannot say.
+static std::string wininet_request_url(const HINTERNET request)
+{
+	DWORD size = 0;
+	if (InternetQueryOptionW(request, INTERNET_OPTION_URL, nullptr, &size) ||
+	    GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0)
+		return {};
+
+	std::wstring url(size / sizeof(wchar_t) + 1, L'\0');
+	size = static_cast<DWORD>(url.size() * sizeof(wchar_t));
+	if (!InternetQueryOptionW(request, INTERNET_OPTION_URL, url.data(), &size)) return {};
+	url.resize(wcsnlen(url.c_str(), url.size()));
+	return core::utf16_to_utf8(url);
+}
+
+static std::string winhttp_request_url(const HINTERNET request)
+{
+	DWORD size = 0;
+	if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, nullptr, &size) ||
+	    GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0)
+		return {};
+
+	std::wstring url(size / sizeof(wchar_t) + 1, L'\0');
+	size = static_cast<DWORD>(url.size() * sizeof(wchar_t));
+	if (!WinHttpQueryOption(request, WINHTTP_OPTION_URL, url.data(), &size)) return {};
+	url.resize(wcsnlen(url.c_str(), url.size()));
+	return core::utf16_to_utf8(url);
+}
+
 os::web_host_ptr os::connect_to_host(const std::string_view host, const bool secure_in, const int port_in,
                                      const std::string_view user_agent, const bool timeouts)
 {
@@ -1505,7 +1554,7 @@ os::web_response os::send_request(const web_host_ptr& host, const web_request& r
 		return result;
 	};
 
-	if (!host || (req.verb != web_request_verb::GET && req.verb != web_request_verb::POST) ||
+	if (!host || (req.verb != web_request_verb::get && req.verb != web_request_verb::post) ||
 	    req.body.size() > MAXDWORD || req.path.size() >= INT_MAX ||
 	    (!req.path.empty() && (req.path.front() != '/' || req.path.starts_with("//"))))
 		return fail(web_response_error::invalid_request);
@@ -1622,7 +1671,7 @@ os::web_response os::send_request(const web_host_ptr& host, const web_request& r
 	}
 	const auto path = format_path(req);
 	if (path.size() >= INT_MAX || header_str.size() >= INT_MAX) return fail(web_response_error::invalid_request);
-	const auto wverb = req.verb == web_request_verb::GET ? L"GET" : L"POST";
+	const auto wverb = req.verb == web_request_verb::get ? L"GET" : L"POST";
 	const auto wpath = widen(path.empty() ? "/" : path);
 	auto flags = INTERNET_FLAG_KEEP_CONNECTION | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_AUTH |
 	             INTERNET_FLAG_RELOAD;
@@ -1746,6 +1795,8 @@ os::web_response os::send_request(const web_host_ptr& host, const web_request& r
 	        : !HttpQueryInfoW(request_handle, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, nullptr))
 		return transport_failure();
 	result.status_code = static_cast<int>(status);
+	// Where the redirects led, so the caller can read what the server sent against the server's own address.
+	result.url = bounded ? winhttp_request_url(bounded_request.value) : wininet_request_url(request_handle);
 
 	size = 0;
 	if (bounded)

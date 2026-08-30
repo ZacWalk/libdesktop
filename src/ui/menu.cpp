@@ -8,10 +8,12 @@
 // Purpose: The drawn menu: a column of rows - commands with their checks, accelerator text and submenus,
 // separators, rows of buttons laid out by flex, and content its owner draws - each measured, laid out,
 // drawn and hit by itself, in popups opened beside a button or at a point, driven by the pointer and the
-// keyboard. A dimmed command says nothing of why: that is the toolbar's bubble. The popups and the
-// message loop are the window layer's, through menu_host; everything else is the same on every platform.
+// keyboard. A dimmed command says why in a bubble once the pointer rests on it, and a button of a row shows its
+// tooltip - its name, its keys and why it is dimmed - the same way. The popups and the message loop are the window
+// layer's, through menu_host; everything else is the same on every platform.
 
 #include "libdesktop/ui.h"
+#include "libdesktop/ui/app_bars.h"
 #include "libdesktop/ui/elements.h"
 #include "controls_internal.h"
 
@@ -79,8 +81,8 @@ namespace ui
 			{
 				const auto s = dc.scale_factor;
 				const auto cell = bounds.offset(element_offset);
-				const auto base = command->clr ? core::average(command->clr, style::colors.menu_text)
-				                               : style::colors.menu_text;
+				const auto base = command->color ? core::average(command->color, style::colors.menu_text)
+				                                 : style::colors.menu_text;
 				const auto clr = drawn::solid(command->enable ? base
 				                                              : core::average(style::colors.menu_background, base));
 				const auto icon_top = cell.top + drawn::scaled(button_padding_top, s);
@@ -119,6 +121,11 @@ namespace ui
 			bool selectable() const { return type == kind::item || type == kind::buttons; }
 
 			bool has_submenu() const { return type == kind::item && command && static_cast<bool>(command->menu); }
+
+			bool says_why() const
+			{
+				return type == kind::item && command && !command->enable && !command->disabled_reason.empty();
+			}
 		};
 
 		// One level of the menu, drawn in its own popup.
@@ -140,10 +147,17 @@ namespace ui
 
 			// A row the pointer rests on whose submenu opens, or a level to close, once it has rested.
 			int pending = -2;
-			uint32_t pending_since = 0;
+			int64_t pending_since = 0;
 			// The row of the level before whose submenu this is. The hover selection moves on at once, so it
 			// cannot say which submenu is open.
 			int opened_from = -1;
+			// The button of a row, or the dimmed item, the pointer rests on, since when, and the bubble it shows once
+			// it has rested.
+			int hover_row = -1;
+			int hover_cell = -1;
+			int64_t hover_since = 0;
+			bubble_window_ptr tooltip;
+			bool tooltip_shown = false;
 
 			explicit menu_popup(const std::vector<command_ptr>& commands)
 			{
@@ -203,11 +217,10 @@ namespace ui
 						const auto text = mc.measure_text(parse_mnemonic(r.command->text).text,
 						                                  render::font_face::dialog, render::text_style::single_line,
 						                                  10000);
-						const auto accelerator = r.command->keyboard_accelerator_text.empty()
-						                             ? core::sizei{}
-						                             : mc.measure_text(r.command->keyboard_accelerator_text,
-						                                               render::font_face::dialog,
-						                                               render::text_style::single_line, 10000);
+						const auto keys = primary_accelerator_text(*r.command);
+						const auto accelerator = keys.empty() ? core::sizei{}
+						                                      : mc.measure_text(keys, render::font_face::dialog,
+						                                                        render::text_style::single_line, 10000);
 						width = std::max(width, text.cx + accelerator.cx + drawn::scaled(64, scale));
 						r.line_height = std::max(text.cy + drawn::scaled(8, scale), drawn::scaled(20, scale));
 					}
@@ -305,6 +318,62 @@ namespace ui
 			{
 				if (!valid(i)) return screen;
 				return rows[static_cast<size_t>(i)].bounds.offset(screen.top_left());
+			}
+
+			// The pointer is over a button of a row, a dimmed item that says why, or (-1) neither: its bubble shows
+			// once the pointer rests there.
+			void hover_button(const int row, const int cell)
+			{
+				const auto explains = valid(row) && (rows[static_cast<size_t>(row)].type == kind::buttons ||
+				                                     rows[static_cast<size_t>(row)].says_why());
+				const auto next_row = explains ? row : -1;
+				const auto next_cell = explains ? cell : -1;
+				if (next_row == hover_row && next_cell == hover_cell) return;
+				hide_tooltip();
+				hover_row = next_row;
+				hover_cell = next_cell;
+				hover_since = core::now_ms();
+			}
+
+			// A button's tooltip under it, as a toolbar's is; a dimmed item's reason beside the menu, clear of the
+			// rows around it.
+			void show_tooltip_once_rested()
+			{
+				if (tooltip_shown || !frame || !valid(hover_row)) return;
+				if (core::now_ms() - hover_since < command_tooltips::delay.count()) return;
+				const auto& r = rows[static_cast<size_t>(hover_row)];
+				element_ptr content;
+				core::recti anchor;
+				const auto beside = r.type == kind::item;
+
+				if (beside)
+				{
+					const auto reason = std::make_shared<elements>();
+					reason->add(std::make_shared<text_element>(r.command->disabled_reason, render::font_face::dialog,
+					                                           render::text_style::multiline,
+					                                           element_options(flex_item::line_break)));
+					content = reason;
+					anchor = r.bounds.offset(screen.top_left());
+				}
+				else
+				{
+					if (hover_cell < 0 || hover_cell >= static_cast<int>(r.cells.size())) return;
+					const auto& cell = r.cells[static_cast<size_t>(hover_cell)];
+					content = make_command_tooltip(*cell->command);
+					anchor = cell->bounds.offset(screen.top_left());
+				}
+
+				if (!content) return;
+				if (!tooltip) tooltip = frame->create_bubble();
+				if (!tooltip) return;
+				tooltip->show(content, anchor, -1, hover_bubble::default_preferred_size, beside);
+				tooltip_shown = true;
+			}
+
+			void hide_tooltip()
+			{
+				if (tooltip && tooltip_shown) tooltip->hide();
+				tooltip_shown = false;
 			}
 
 			void select(const int i, const int cell = 0)
@@ -474,14 +543,15 @@ namespace ui
 					}
 
 					const auto& c = row.command;
-					const auto text_base = c->clr ? core::average(c->clr, style::colors.menu_text)
-					                              : style::colors.menu_text;
+					const auto text_base = c->color ? core::average(c->color, style::colors.menu_text)
+					                                : style::colors.menu_text;
 					const auto text_clr = c->enable ? text_base : core::average(background, text_base);
+					const auto& line = r;
 
 					if (is_selected) dc.draw_rect(r, drawn::solid(lit));
 
 					const auto icon = c->checked && c->icon == icon_index{} ? chrome_icons().check : c->icon;
-					const core::recti icon_bounds(r.left, r.top, r.left + icon_column, r.bottom);
+					const core::recti icon_bounds(line.left, line.top, line.left + icon_column, line.bottom);
 
 					if (icon != icon_index{})
 					{
@@ -495,7 +565,7 @@ namespace ui
 						drawn::draw_check_mark(dc, icon_bounds.inflate(-padding), drawn::solid(text_clr));
 					}
 
-					auto text_bounds = r;
+					auto text_bounds = line;
 					text_bounds.left += icon_column + padding;
 					text_bounds.right -= icon_column;
 
@@ -503,29 +573,28 @@ namespace ui
 					dc.draw_text(label.text, text_bounds, render::font_face::dialog, render::text_style::single_line,
 					             drawn::solid(text_clr), {});
 					drawn::draw_mnemonic_underline(dc, label, text_bounds.left,
-					                               r.center().y - dc.text_line_height(render::font_face::dialog) / 2,
+					                               line.center().y - dc.text_line_height(render::font_face::dialog) / 2,
 					                               drawn::solid(text_clr));
 
-					if (!c->keyboard_accelerator_text.empty())
+					if (const auto keys = primary_accelerator_text(*c); !keys.empty())
 					{
-						dc.draw_text(c->keyboard_accelerator_text, text_bounds, render::font_face::dialog,
-						             render::text_style::single_line_far,
+						dc.draw_text(keys, text_bounds, render::font_face::dialog, render::text_style::single_line_far,
 						             drawn::solid(style::colors.menu_shortcut_text), {});
 					}
 
 					if (c->menu)
 					{
-						const core::recti arrow(r.right - icon_column, r.top, r.right, r.bottom);
+						const core::recti arrow(line.right - icon_column, line.top, line.right, line.bottom);
 						dc.draw_text("\xE2\x80\xBA", arrow, render::font_face::dialog,
 						             render::text_style::single_line_center, drawn::solid(text_clr), {});
 					}
 				}
 			}
 
-			void on_mouse_move(core::pointi loc, bool is_tracking) override;
-			void on_mouse_left_button_down(core::pointi loc, platform::key_state keys) override;
-			void on_mouse_left_button_up(core::pointi loc, platform::key_state keys) override;
-			void on_mouse_leave(core::pointi loc) override;
+			void on_pointer_move(const platform::pointer_event& /*e*/) override;
+			void on_pointer_down(const platform::pointer_event& /*e*/) override;
+			void on_pointer_up(const platform::pointer_event& /*e*/) override;
+			void on_pointer_leave(const platform::pointer_event& /*e*/) override;
 			std::vector<command_ptr> menu(core::pointi loc) override;
 			void tick() override;
 		};
@@ -581,7 +650,8 @@ namespace ui
 						case menu_row::kind::content: row.type = menu_row_state::kind::content; break;
 						case menu_row::kind::item:
 							row.text = parse_mnemonic(r.command->text).text;
-							row.keys = r.command->keyboard_accelerator_text;
+							row.keys = primary_accelerator_text(*r.command);
+							if (r.says_why()) row.reason = r.command->disabled_reason;
 							row.enabled = r.command->enable;
 							row.checked = r.command->checked;
 							row.submenu = r.has_submenu();
@@ -595,6 +665,8 @@ namespace ui
 								menu_row_state shown;
 								shown.command = cell->command;
 								shown.text = parse_mnemonic(cell->command->text).text;
+								shown.keys = primary_accelerator_text(*cell->command);
+								if (!cell->command->enable) shown.reason = cell->command->disabled_reason;
 								shown.enabled = cell->command->enable;
 								shown.checked = cell->command->checked;
 								shown.selected = row.selected && l->selected_cell == static_cast<int>(c);
@@ -631,11 +703,14 @@ namespace ui
 					if (!c)
 					{
 						if (!result.empty() && result.back()) result.emplace_back(nullptr);
+						continue;
 					}
-					else if (is_shown(c))
-					{
-						result.push_back(c);
-					}
+
+					// Each row, and each button of a row, is brought up to date as its menu opens.
+					update_command(*c);
+					for (const auto& b : c->buttons)
+						if (b) update_command(*b);
+					if (is_shown(c)) result.push_back(c);
 				}
 
 				while (!result.empty() && !result.back()) result.pop_back();
@@ -648,6 +723,8 @@ namespace ui
 				{
 					const auto popup = _levels.back();
 					_levels.pop_back();
+					popup->hide_tooltip();
+					popup->tooltip.reset();
 					if (popup->frame) popup->frame->destroy();
 					popup->frame.reset();
 					popup->owner_menu = nullptr;
@@ -888,10 +965,11 @@ namespace ui
 			}
 		};
 
-		void menu_popup::on_mouse_move(const core::pointi loc, const bool /*is_tracking*/)
+		void menu_popup::on_pointer_move(const platform::pointer_event& e)
 		{
 			if (!owner_menu) return;
-			const auto [row, cell] = row_at(loc);
+			const auto [row, cell] = row_at(e.loc);
+			hover_button(row, cell);
 			if (row < 0 || (row == selected && cell == selected_cell)) return;
 
 			const auto row_changed = row != selected;
@@ -901,30 +979,33 @@ namespace ui
 			if (row_changed)
 			{
 				pending = has_submenu(row) ? row : -1;
-				pending_since = core::tick_count();
+				pending_since = core::now_ms();
 			}
 		}
 
-		void menu_popup::on_mouse_left_button_down(const core::pointi loc, const platform::key_state /*keys*/)
+		void menu_popup::on_pointer_down(const platform::pointer_event& e)
 		{
+			if (e.button != platform::pointer_button::left) return;
 			if (!owner_menu) return;
-			const auto [row, cell] = row_at(loc);
+			const auto [row, cell] = row_at(e.loc);
 			if (has_submenu(row)) owner_menu->open_submenu(level, row, false);
 		}
 
-		void menu_popup::on_mouse_left_button_up(const core::pointi loc, const platform::key_state /*keys*/)
+		void menu_popup::on_pointer_up(const platform::pointer_event& e)
 		{
+			if (e.button != platform::pointer_button::left) return;
 			if (!owner_menu) return;
-			const auto [row, cell] = row_at(loc);
+			const auto [row, cell] = row_at(e.loc);
 			if (row < 0) return;
 			select(row, cell);
 			owner_menu->activate(level, row, false);
 		}
 
-		void menu_popup::on_mouse_leave(const core::pointi /*loc*/)
+		void menu_popup::on_pointer_leave(const platform::pointer_event& /*e*/)
 		{
 			if (!owner_menu) return;
 			pending = -2;
+			hover_button(-1, -1);
 			// The row whose submenu is open is lit again, as the way back to it, whatever the pointer passed
 			// over on its way out.
 			const auto& levels = owner_menu->_levels;
@@ -950,8 +1031,10 @@ namespace ui
 
 		void menu_popup::tick()
 		{
-			if (!owner_menu || pending == -2) return;
-			if (core::tick_count() - pending_since < submenu_delay_ms) return;
+			if (!owner_menu) return;
+			show_tooltip_once_rested();
+			if (pending == -2) return;
+			if (core::now_ms() - pending_since < submenu_delay_ms) return;
 
 			const auto row = pending;
 			pending = -2;
@@ -968,8 +1051,7 @@ void ui::track_drawn_menu(menu_host& host, const core::recti button_bounds, cons
 	command_ptr chosen;
 
 	{
-		core::scope_locked_inc active(ui::command_active);
-		core::scope_locked_inc open(ui::menu_active);
+		ui::menu_scope open;
 		drawn_menu menu(host);
 		if (!menu.open_root(commands, button_bounds, owner_bounds)) return;
 
@@ -981,12 +1063,7 @@ void ui::track_drawn_menu(menu_host& host, const core::recti button_bounds, cons
 	}
 
 	// Invoked once the menu has gone, so a command that opens a dialog or another menu finds none in the way.
-	if (chosen && chosen->invoke)
-	{
-		core::scope_locked_inc active(ui::command_active);
-		const auto invoke = chosen->invoke;
-		invoke();
-	}
+	if (chosen) run_command(chosen);
 }
 
 ui::menu_session* ui::open_menu_session()

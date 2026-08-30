@@ -8,10 +8,13 @@
 // Purpose: Portable platform services whose implementation uses the OS-neutral core/platform contracts.
 
 #include "libdesktop/platform.h"
+
+#include "threads_internal.h"
 #include "libdesktop/core/json.h"
 #include "libdesktop/platform/file.h"
 #include "libdesktop/core/selector.h"
 #include "rapidjson/istreamwrapper.h"
+#include "crash_internal.h"
 
 namespace
 {
@@ -22,13 +25,59 @@ namespace
 	void write_log_line(const std::string_view line)
 	{
 		core::exclusive_lock lock(log_file_mutex);
-		if (log_file.is_open()) log_file.write(line.data(), static_cast<std::streamsize>(line.size()));
+		// The file's buffer goes with a process that crashes, so a report keeps the last lines itself.
+		platform::detail::keep_log_tail(line);
+		if (!log_file.is_open()) return;
+		log_file.write(line.data(), static_cast<std::streamsize>(line.size()));
+		// Flushed line by line, so a process that is ended - a hang, a runner's time limit, Task Manager - still
+		// leaves what it had logged.
+		log_file.flush();
 	}
 }
 
-std::atomic_bool platform::is_closing = false;
+namespace
+{
+	std::atomic_bool closing = false;
+}
+
+bool platform::is_closing()
+{
+	return closing.load();
+}
+
+void platform::detail::set_closing(const bool value)
+{
+	closing = value;
+}
+
 core::file_path platform::log_path;
 core::file_path platform::previous_log_path;
+
+std::optional<platform::monitor> platform::other_monitor(const core::recti bounds, const std::span<const monitor> all,
+                                                        const std::string_view preferred)
+{
+	if (all.size() < 2) return std::nullopt;
+	const auto overlap = [bounds](const monitor& m)
+	{
+		const auto shared = bounds.intersection(m.bounds);
+		return static_cast<int64_t>(std::max(0, shared.width())) * std::max(0, shared.height());
+	};
+	// A window on no monitor at all is taken to be on the primary, which comes first.
+	const auto on = std::ranges::max_element(all, {}, overlap);
+	const auto shown = overlap(*on) > 0 ? on : all.begin();
+	if (!preferred.empty())
+		for (auto i = all.begin(); i != all.end(); ++i)
+			if (i != shown && !i->bounds.is_empty() && i->id == preferred) return *i;
+	for (auto i = all.begin(); i != all.end(); ++i)
+		if (i != shown && !i->bounds.is_empty()) return *i;
+	return std::nullopt;
+}
+
+std::optional<platform::monitor> platform::other_monitor(const core::recti bounds)
+{
+	const auto all = monitors();
+	return other_monitor(bounds, all);
+}
 
 void platform::start_log()
 {
@@ -67,6 +116,12 @@ core::file_path platform::close_log()
 core::date_t platform::utc_to_local(const core::date_t timestamp)
 {
 	return core::date_t(utc_to_local(timestamp._i));
+}
+
+core::surface_ptr platform::load_app_icon()
+{
+	const auto data = embedded_resource_data("app-icon.bmp");
+	return data.empty() ? nullptr : load_image_memory(data);
 }
 
 core::date_t platform::local_to_utc(const core::date_t timestamp)

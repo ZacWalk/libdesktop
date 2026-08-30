@@ -5,13 +5,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: The drawn controls - push, check and radio buttons, command links, the slider, the toolbar
-// and the date field - what every control answers as an element of the tree, the input manager that
-// finds them in a frame's tree and routes its input to them, and the slider arithmetic, spelling and
-// caption-button helpers they share. The text edit is render_edit.cpp's and the menu render_menu.cpp's.
+// Purpose: The drawn controls - push, check and radio buttons, command links, the slider, the toolbar, the
+// date field, the drop-down list and the progress bar - what every control answers as an element of the tree, the
+// input manager that finds them in a frame's tree and routes its input to them, the chrome's shapes, and the slider
+// arithmetic, spelling and caption-button helpers they share. The text edit is edit.cpp's, the menu menu.cpp's and the
+// tab strip tabs.cpp's.
 
 #include "libdesktop/ui.h"
+#include "libdesktop/render/software.h"
+#include "libdesktop/ui/list_selection.h"
 #include "controls_internal.h"
+
+#include <algorithm>
+#include <chrono>
+#include <numbers>
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Helpers
@@ -21,7 +28,64 @@ void ui::drawn::draw_icon(render::draw_context& dc, const icon_index icon, const
                           const core::color c)
 {
 	if (icon == icon_index{} || bounds.is_empty()) return;
-	dc.draw_text(icon_to_utf8(icon), bounds, icon_face(icon), render::text_style::single_line_center, c, {});
+	if (is_mirrored(icon)) draw_mirrored_icon(dc, icon, bounds, c, icon_face(icon));
+	else dc.draw_text(icon_to_utf8(icon), bounds, icon_face(icon), render::text_style::single_line_center, c, {});
+}
+
+// No backend's text turns a glyph round, so a mirrored icon is drawn by the software renderer at the window's size, in
+// its colour, turned round and drawn as a picture - kept, as an icon is drawn again every frame.
+void ui::draw_mirrored_icon(render::draw_context& dc, const icon_index icon, const core::recti bounds,
+                            const core::color c, const render::font_face font)
+{
+	if (bounds.is_empty() || c.a <= 0.0f) return;
+
+	struct drawn_glyph
+	{
+		icon_index icon{};
+		render::font_face font{};
+		core::sizei extent;
+		int font_size = 0;
+		core::color color;
+		core::surface_ptr surface;
+	};
+	static std::vector<drawn_glyph> drawn;
+
+	const auto extent = bounds.extent();
+	const auto font_size = core::round(dc.scale_factor * render::default_font_size);
+	const auto opaque = core::color(c.r, c.g, c.b, 1.0f);
+	auto found = std::ranges::find_if(drawn, [&](const drawn_glyph& g)
+	{
+		return g.icon == icon && g.font == font && g.extent == extent && g.font_size == font_size && g.color.r == c.r &&
+		       g.color.g == c.g && g.color.b == c.b;
+	});
+
+	if (found == drawn.end())
+	{
+		auto surface = std::make_shared<core::surface>();
+		const auto context = render::create_surface_context(surface);
+		if (!context) return;
+		context->begin_draw(extent, font_size, {});
+		context->scale_metrics(dc.scale_factor);
+		context->clear(core::color(0.0f, 0.0f, 0.0f, 0.0f));
+		context->draw_text(icon_to_utf8(icon), core::recti(extent), font, render::text_style::single_line_center,
+		                   opaque, {});
+		if (context->render().failed || surface->dimensions() != extent ||
+		    core::bytes_per_pixel(surface->format()) != 4)
+			return;
+
+		for (auto y = 0; y < extent.cy; ++y)
+		{
+			auto* const line = reinterpret_cast<uint32_t*>(surface->pixels_line(y));
+			std::reverse(line, line + extent.cx);
+		}
+
+		constexpr size_t kept = 16;
+		if (drawn.size() >= kept) drawn.erase(drawn.begin());
+		drawn.push_back({icon, font, extent, font_size, opaque, std::move(surface)});
+		found = std::prev(drawn.end());
+	}
+
+	render::draw_surface(dc, found->surface, bounds, c.a, render::texture_sampler::point);
 }
 
 render::font_face ui::icon_face(const icon_index icon, const chrome_icon_set& chrome)
@@ -99,6 +163,154 @@ void ui::drawn::draw_check_mark(render::draw_context& dc, const core::recti boun
 	const std::array<core::pointd, 3> tick{
 		{{cx - unit * 2.5, cy}, {cx - unit * 0.75, cy + unit * 1.75}, {cx + unit * 2.5, cy - unit * 2.0}}};
 	dc.draw_polyline(std::span<const core::pointd>(tick), c, std::max(1.0, dc.scale_factor * 1.5));
+}
+
+std::vector<core::pointd> ui::drawn::rounded_outline(const double left, const double top, const double right,
+                                                     const double bottom, const double radius, const bool top_only)
+{
+	const auto r = std::clamp(radius, 0.0, std::max(0.0, std::min(right - left, bottom - top) / 2.0));
+	if (r < 0.5) return {{left, top}, {right, top}, {right, bottom}, {left, bottom}};
+
+	std::vector<core::pointd> points;
+	// Each quarter in steps short enough to read as a curve at the sizes the chrome is drawn at.
+	const auto steps = std::clamp(static_cast<int>(std::ceil(r / 2.0)), 3, 12);
+	const auto corner = [&](const double cx, const double cy, const double from)
+	{
+		for (auto i = 0; i <= steps; ++i)
+		{
+			const auto a = from + std::numbers::pi / 2.0 * i / steps;
+			points.emplace_back(cx + r * std::cos(a), cy + r * std::sin(a));
+		}
+	};
+
+	// Round from the top left, y growing downwards: an angle of pi points left and 1.5 pi up.
+	corner(left + r, top + r, std::numbers::pi);
+	corner(right - r, top + r, std::numbers::pi * 1.5);
+	if (top_only)
+	{
+		points.emplace_back(right, bottom);
+		points.emplace_back(left, bottom);
+	}
+	else
+	{
+		corner(right - r, bottom - r, 0.0);
+		corner(left + r, bottom - r, std::numbers::pi / 2.0);
+	}
+	return points;
+}
+
+std::vector<core::pointd> ui::drawn::circle_outline(const core::pointd centre, const double radius)
+{
+	std::vector<core::pointd> points;
+	const auto steps = std::clamp(static_cast<int>(std::ceil(radius * 2.0)), 12, 48);
+	points.reserve(static_cast<size_t>(steps));
+	for (auto i = 0; i < steps; ++i)
+	{
+		const auto a = std::numbers::pi * 2.0 * i / steps;
+		points.emplace_back(centre.X + radius * std::cos(a), centre.Y + radius * std::sin(a));
+	}
+	return points;
+}
+
+void ui::drawn::draw_check_box(render::draw_context& dc, const core::recti icon, const bool checked,
+                               const core::color ink, const core::color accent, const core::color mark)
+{
+	if (icon.is_empty()) return;
+	const auto line = std::max(1.0, 1.5 * dc.scale_factor);
+	const auto side = std::round(std::min(icon.width(), icon.height()) * 7.0 / 9.0);
+	const auto left = icon.left + std::round((icon.width() - side) / 2.0);
+	const auto top = icon.top + std::round((icon.height() - side) / 2.0);
+	// A border straddles its outline, so the outline is half a line in and the box stays inside the icon.
+	const auto box = rounded_outline(left + line / 2.0, top + line / 2.0, left + side - line / 2.0,
+	                                 top + side - line / 2.0, 2.0 * dc.scale_factor);
+
+	if (checked)
+	{
+		dc.draw_polygon(box, {.fill = accent, .border = accent, .border_width = line});
+		draw_check_mark(dc,
+		                core::recti(static_cast<int>(left), static_cast<int>(top), static_cast<int>(left + side),
+		                            static_cast<int>(top + side)),
+		                mark);
+	}
+	else
+	{
+		dc.draw_polygon(box, {.fill = {}, .border = ink, .border_width = line});
+	}
+}
+
+void ui::drawn::draw_radio_button(render::draw_context& dc, const core::recti icon, const bool checked,
+                                  const core::color ink, const core::color accent)
+{
+	if (icon.is_empty()) return;
+	const auto line = std::max(1.0, 1.5 * dc.scale_factor);
+	const core::pointd centre(icon.left + icon.width() / 2.0, icon.top + icon.height() / 2.0);
+	const auto radius = std::min(icon.width(), icon.height()) * 7.0 / 18.0 - line / 2.0;
+	dc.draw_polygon(circle_outline(centre, radius),
+	                {.fill = {}, .border = checked ? accent : ink, .border_width = line});
+	if (checked) dc.draw_polygon(circle_outline(centre, radius / 2.0), {.fill = accent});
+}
+
+void ui::drawn::draw_caption_glyph(render::draw_context& dc, const caption_glyph glyph, const core::recti bounds,
+                                   const core::color c)
+{
+	if (bounds.is_empty() || glyph == caption_glyph::none) return;
+	const auto half = std::max(4.0, 5.0 * dc.scale_factor);
+	const auto line = std::max(1.0, dc.scale_factor);
+	const auto cx = bounds.left + bounds.width() / 2.0;
+	const auto cy = bounds.top + bounds.height() / 2.0;
+	const render::polygon_style outline{.fill = {}, .border = c, .border_width = line};
+
+	switch (glyph)
+	{
+	case caption_glyph::minimize: dc.draw_line({cx - half, cy}, {cx + half, cy}, c, line); break;
+	case caption_glyph::maximize:
+		dc.draw_polygon(rounded_outline(cx - half, cy - half, cx + half, cy + half, 0.0), outline);
+		break;
+	case caption_glyph::restore:
+	{
+		// The window in front, and the edges of the one behind it that show above and to its right.
+		const auto step = std::round(half * 0.4);
+		dc.draw_polygon(rounded_outline(cx - half, cy - half + step, cx + half - step, cy + half, 0.0), outline);
+		const std::array<core::pointd, 5> behind{{{cx - half + step, cy - half + step},
+		                                          {cx - half + step, cy - half},
+		                                          {cx + half, cy - half},
+		                                          {cx + half, cy + half - step},
+		                                          {cx + half - step, cy + half - step}}};
+		dc.draw_polyline(std::span<const core::pointd>(behind), c, line);
+		break;
+	}
+	case caption_glyph::close:
+		dc.draw_line({cx - half, cy - half}, {cx + half, cy + half}, c, line);
+		dc.draw_line({cx + half, cy - half}, {cx - half, cy + half}, c, line);
+		break;
+	case caption_glyph::none: break;
+	}
+}
+
+void ui::drawn::draw_progress(render::draw_context& dc, const core::recti track, const double fraction,
+                              const core::color ground, const core::color fill)
+{
+	if (track.is_empty()) return;
+	const auto radius = track.height() / 2;
+	dc.draw_rounded_rect(track, ground, radius);
+
+	if (fraction < 0.0)
+	{
+		const auto width = track.width();
+		const auto segment = std::max(1, width / 3);
+		const auto ms = static_cast<uint64_t>(core::now_ms());
+		const auto phase = static_cast<int>((ms / 12) % static_cast<uint64_t>(width + segment));
+		const auto left = std::max(track.left, track.left + phase - segment);
+		const auto right = std::min(track.right, track.left + phase);
+		if (right > left) dc.draw_rounded_rect(core::recti(left, track.top, right, track.bottom), fill, radius);
+	}
+	else
+	{
+		const auto done = std::clamp(fraction, 0.0, 1.0);
+		const auto right = track.left + std::max(track.height(), static_cast<int>(track.width() * done));
+		dc.draw_rounded_rect(core::recti(track.left, track.top, std::min(right, track.right), track.bottom), fill,
+		                     radius);
+	}
 }
 
 int ui::slider_value_to_track_x(const core::recti track_bounds, const int value, const int min_value,
@@ -188,7 +400,41 @@ std::vector<ui::spelling_range> ui::unknown_words(const std::string_view text, c
 	return spelling_ranges(text, [dictionary](const std::string_view word) { return dictionary->is_word_valid(word); });
 }
 
+namespace
+{
+	std::atomic<ui::mnemonic_rule> application_mnemonic_rule{ui::mnemonic_rule::anywhere};
+}
+
+void ui::set_mnemonic_rule(const mnemonic_rule rule)
+{
+	application_mnemonic_rule = rule;
+}
+
+ui::mnemonic_rule ui::current_mnemonic_rule()
+{
+	return application_mnemonic_rule;
+}
+
+std::string ui::escape_mnemonic(const std::string_view text)
+{
+	std::string result;
+	result.reserve(text.size());
+
+	for (const auto c : text)
+	{
+		result += c;
+		if (c == '&') result += '&';
+	}
+
+	return result;
+}
+
 ui::mnemonic_label ui::parse_mnemonic(const std::string_view label)
+{
+	return parse_mnemonic(label, current_mnemonic_rule());
+}
+
+ui::mnemonic_label ui::parse_mnemonic(const std::string_view label, const mnemonic_rule rule)
 {
 	mnemonic_label result;
 	result.text.reserve(label.size());
@@ -206,16 +452,18 @@ ui::mnemonic_label ui::parse_mnemonic(const std::string_view label)
 				continue;
 			}
 
-			// A marker comes before a word and not inside one, as the application's labels are written:
-			// "&OK", "As &JPEG" and "分析(&A)" have one, while "R&B" and "Fitness & Workout" keep their
-			// ampersand.
 			const auto is_word = [](const unsigned char c)
 			{
 				return std::isalnum(c) || c == '_' || c >= 0x80;
 			};
-			const auto begins_word = i == 0 || !is_word(static_cast<unsigned char>(label[i - 1]));
+			// By the word rule a marker comes before a word and not inside one: "&OK", "As &JPEG" and "分析(&A)" have
+			// one, while "R&B" and "Fitness & Workout" keep their ampersand. By Windows' it marks what follows it, but
+			// a space.
+			const auto marks = rule == mnemonic_rule::anywhere
+			                       ? std::isspace(next) == 0
+			                       : (i == 0 || !is_word(static_cast<unsigned char>(label[i - 1]))) && is_word(next);
 
-			if (begins_word && is_word(next))
+			if (marks)
 			{
 				if (result.key == 0)
 				{
@@ -393,25 +641,25 @@ namespace ui
 			return false;
 		}
 
-		void on_mouse_down(const core::pointi /*loc*/, const platform::key_state /*keys*/) override
+		void on_pointer_down(const platform::pointer_event& /*e*/) override
 		{
 			_pressed = true;
 			_pressed_inside = true;
 			invalidate();
 		}
 
-		void on_mouse_move(const core::pointi loc, const bool captured) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
-			if (!captured || !_pressed) return;
-			const auto inside = bounds.contains(loc);
+			if (!e.captured || !_pressed) return;
+			const auto inside = bounds.contains(e.loc);
 			if (inside == _pressed_inside) return;
 			_pressed_inside = inside;
 			invalidate();
 		}
 
-		void on_mouse_up(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
-			const auto fire = _pressed && bounds.contains(loc);
+			const auto fire = _pressed && bounds.contains(e.loc);
 			_pressed = false;
 			_pressed_inside = false;
 			invalidate();
@@ -486,15 +734,32 @@ namespace ui
 				clr_bg = focused ? style::colors.dialog_selected_background : dc.colors.background;
 				if (focused) dc.draw_rect(bounds, drawn::solid(clr_bg, alpha));
 
-				const auto icon = _kind == kind::check
-				                      ? (_checked ? chrome_icons().checkbox_on : chrome_icons().checkbox_off)
-				                      : (_checked ? chrome_icons().radio_on : chrome_icons().radio_off);
+				const auto& chrome = chrome_icons();
+				const auto icon = _kind == kind::check ? (_checked ? chrome.checkbox_on : chrome.checkbox_off)
+				                                       : (_checked ? chrome.radio_on : chrome.radio_off);
 				const auto top = bounds.center().y - icon_cxy / 2;
 				const core::recti icon_bounds(bounds.left + pad, top, bounds.left + pad + icon_cxy, top + icon_cxy);
+				const auto ink = drawn::solid(text_on(clr_text, clr_bg, enabled), alpha);
 
-				if (_checked) dc.draw_rect(icon_bounds, drawn::solid(style::colors.dialog_selected_background, alpha));
+				if (icon != icon_index{})
+				{
+					if (_checked)
+						dc.draw_rect(icon_bounds, drawn::solid(style::colors.dialog_selected_background, alpha));
+					drawn::draw_icon(dc, icon, icon_bounds, ink);
+				}
+				else
+				{
+					// With no glyph from the application the box is drawn as a shape, in the accent - or, on the
+					// focus colour the accent is, in the text's.
+					const auto accent = focused ? ink
+					                            : drawn::solid(text_on(style::colors.dialog_selected_background, clr_bg,
+					                                                   enabled),
+					                                           alpha);
+					const auto mark = drawn::solid(focused ? clr_bg : style::colors.dialog_selected_text, alpha);
+					if (_kind == kind::check) drawn::draw_check_box(dc, icon_bounds, _checked, ink, accent, mark);
+					else drawn::draw_radio_button(dc, icon_bounds, _checked, ink, accent);
+				}
 
-				drawn::draw_icon(dc, icon, icon_bounds, drawn::solid(text_on(clr_text, clr_bg, enabled), alpha));
 				client.left += icon_cxy + pad;
 			}
 			else
@@ -545,7 +810,9 @@ namespace ui
 				                                            : render::text_style::multiline;
 				const auto extent = dc.measure_text(_label, render::font_face::dialog, text_style,
 				                                    std::max(1, client.width()));
-				const auto top = client.top + std::max(0, (client.height() - extent.cy) / 2);
+				// Centred on the button even where it is laid out shorter than its text and padding, so what does
+				// not fit is lost evenly above and below rather than the line pushed down and cut off.
+				const auto top = client.top + (client.height() - extent.cy) / 2;
 				dc.draw_text(_label, {client.left, top, client.right, top + extent.cy}, render::font_face::dialog,
 				             text_style, text_color, {});
 			}
@@ -580,7 +847,7 @@ namespace ui
 	// Slider
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 
-	class drawn_slider final : public trackbar
+	class drawn_slider final : public slider_control
 	{
 	public:
 		int _min = 0;
@@ -635,22 +902,22 @@ namespace ui
 			invalidate();
 		}
 
-		void on_mouse_down(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
 			_tracking = true;
 			const auto track = track_bounds(scale());
-			set_value(slider_track_x_to_value(track, loc.x, _min, _max, _pos), true);
+			set_value(slider_track_x_to_value(track, e.loc.x, _min, _max, _pos), true);
 			invalidate();
 		}
 
-		void on_mouse_move(const core::pointi loc, const bool captured) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
-			if (!captured || !_tracking) return;
+			if (!e.captured || !_tracking) return;
 			const auto track = track_bounds(scale());
-			set_value(slider_track_x_to_value(track, loc.x, _min, _max, _pos), true);
+			set_value(slider_track_x_to_value(track, e.loc.x, _min, _max, _pos), true);
 		}
 
-		void on_mouse_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) override
+		void on_pointer_up(const platform::pointer_event& /*e*/) override
 		{
 			if (!_tracking) return;
 			_tracking = false;
@@ -661,7 +928,7 @@ namespace ui
 		}
 
 		// A drag the pointer was taken from settles where it is, as a released one does.
-		void on_capture_lost() override { on_mouse_up({}, {}); }
+		void on_capture_lost() override { on_pointer_up({.loc = {}}); }
 
 		bool on_key(const char32_t key, const platform::key_state keys) override
 		{
@@ -680,10 +947,10 @@ namespace ui
 			return true;
 		}
 
-		bool on_wheel(const core::pointi /*loc*/, const int delta, const platform::key_state /*keys*/) override
+		bool on_wheel(const platform::wheel_event& e) override
 		{
-			if (!is_focused() || delta == 0) return false;
-			step_to(_pos + (delta > 0 ? 1 : -1));
+			if (!is_focused() || e.delta == 0) return false;
+			step_to(_pos + (e.delta > 0 ? 1 : -1));
 			return true;
 		}
 
@@ -732,6 +999,7 @@ namespace ui
 			bool checked = false;
 			bool highlight = false;
 			icon_index icon{};
+			caption_glyph caption = caption_glyph::none;
 			std::string text;
 			// Relative to the toolbar's top left.
 			core::recti bounds;
@@ -773,11 +1041,13 @@ namespace ui
 			for (auto& b : _buttons)
 			{
 				if (!b.command) continue;
+				update_command(*b.command);
 				const auto& c = *b.command;
 				b.visible = c.visible;
 				b.enable = c.enable;
 				b.checked = c.checked;
 				b.highlight = c.highlight;
+				b.caption = c.caption;
 				if (text_changed || c.text_can_change) b.text = c.toolbar_text;
 				if (text_changed || c.icon_can_change) b.icon = c.icon;
 			}
@@ -793,7 +1063,7 @@ namespace ui
 			const auto pad = drawn::scaled(6, s);
 			const auto gap = drawn::scaled(4, s);
 			const auto icon_cxy = drawn::icon_cxy(s);
-			const auto has_icon = b.icon != icon_index{};
+			const auto has_icon = b.icon != icon_index{} || b.caption != caption_glyph::none;
 			const auto line_height = mc.text_line_height(render::font_face::dialog);
 			const auto text_cx = b.text.empty() ? 0
 			                                    : mc.measure_text(b.text, render::font_face::dialog,
@@ -935,8 +1205,7 @@ namespace ui
 			}
 			else if (command->invoke)
 			{
-				const auto invoke = command->invoke;
-				invoke();
+				run_command(command);
 			}
 		}
 
@@ -961,6 +1230,21 @@ namespace ui
 				if (_buttons[i].command == command) return button_rect(i).offset(screen_offset());
 			}
 			return {};
+		}
+
+		bool open_menu(const command_ptr& command)
+		{
+			for (size_t i = 0; i < _buttons.size(); ++i)
+			{
+				if (!command || _buttons[i].command != command) continue;
+				if (!command->menu || !can_activate(static_cast<int>(i)) || !is_visible() || !input() ||
+				    button_rect(i).is_empty())
+					return false;
+				report_control_used(*this, command);
+				show_menu(i);
+				return true;
+			}
+			return false;
 		}
 
 		std::vector<shown_button> shown_buttons() const
@@ -1075,11 +1359,11 @@ namespace ui
 			return false;
 		}
 
-		void on_mouse_move(const core::pointi loc, const bool captured) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
-			const auto i = button_at(loc);
+			const auto i = button_at(e.loc);
 
-			if (captured && _pressed >= 0)
+			if (e.captured && _pressed >= 0)
 			{
 				const auto inside = i == _pressed;
 				if (inside != _pressed_inside)
@@ -1093,14 +1377,14 @@ namespace ui
 			set_hot(i);
 		}
 
-		void on_mouse_leave() override
+		void on_pointer_leave(const platform::pointer_event& /*e*/) override
 		{
 			if (!is_focused()) set_hot(-1);
 		}
 
-		void on_mouse_down(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			const auto i = button_at(loc);
+			const auto i = button_at(e.loc);
 			if (!can_activate(i)) return;
 
 			const auto index = static_cast<size_t>(i);
@@ -1117,12 +1401,12 @@ namespace ui
 			invalidate(button_rect(index));
 		}
 
-		void on_mouse_up(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
 			if (_pressed < 0) return;
 
 			const auto index = static_cast<size_t>(_pressed);
-			const auto fire = button_at(loc) == _pressed && can_activate(_pressed);
+			const auto fire = button_at(e.loc) == _pressed && can_activate(_pressed);
 			_pressed = -1;
 			_pressed_inside = false;
 			invalidate(button_rect(index));
@@ -1145,7 +1429,8 @@ namespace ui
 			for (size_t i = 0; i < _buttons.size(); ++i)
 			{
 				const auto& b = _buttons[i];
-				if (b.command && b.visible && b.enable && b.command->caption_maximize && button_rect(i).contains(loc))
+				if (b.command && b.visible && b.enable && is_maximize_caption(*b.command) &&
+				    button_rect(i).contains(loc))
 				{
 					return b.id;
 				}
@@ -1232,11 +1517,17 @@ namespace ui
 				}
 
 				const auto c = drawn::solid(draw_clr, alpha);
-				const auto has_icon = b.icon != icon_index{};
+				const auto has_icon = b.icon != icon_index{} || b.caption != caption_glyph::none;
+				// A caption button the application gave no glyph is drawn as a shape.
+				const auto draw_glyph = [&dc, &b, c](const core::recti where)
+				{
+					if (b.icon == icon_index{}) drawn::draw_caption_glyph(dc, b.caption, where, c);
+					else drawn::draw_icon(dc, b.icon, where, c);
+				};
 
 				if (b.text.empty())
 				{
-					drawn::draw_icon(dc, b.icon, r, c);
+					draw_glyph(r);
 				}
 				else
 				{
@@ -1245,7 +1536,7 @@ namespace ui
 					if (has_icon)
 					{
 						const core::recti icon_bounds(x, r.top, x + icon_cxy, r.bottom);
-						drawn::draw_icon(dc, b.icon, icon_bounds, c);
+						draw_glyph(icon_bounds);
 						x = icon_bounds.right + gap;
 					}
 					else
@@ -1420,7 +1711,8 @@ namespace ui
 			for (auto m = 1; m <= 12; ++m)
 			{
 				auto c = std::make_shared<command>();
-				c->text = core::month(m, true);
+				// The locale's name for the month, shown as it is.
+				c->text = escape_mnemonic(core::month(m, true));
 				c->checked = m == current;
 				c->invoke = [weak = std::weak_ptr(std::static_pointer_cast<drawn_date_time>(shared_from_this())), m]
 				{
@@ -1534,17 +1826,17 @@ namespace ui
 			return handled;
 		}
 
-		bool on_wheel(const core::pointi /*loc*/, const int delta, const platform::key_state /*keys*/) override
+		bool on_wheel(const platform::wheel_event& e) override
 		{
-			if (!is_focused() || delta == 0) return false;
-			_model.step(delta > 0 ? 1 : -1);
+			if (!is_focused() || e.delta == 0) return false;
+			_model.step(e.delta > 0 ? 1 : -1);
 			notify();
 			return true;
 		}
 
-		void on_mouse_down(const core::pointi loc, const platform::key_state /*keys*/) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			const auto index = segment_at(loc);
+			const auto index = segment_at(e.loc);
 			const auto reopen = _model.active() == index && _model.active_has_menu();
 			_model.active(index);
 			invalidate();
@@ -1588,19 +1880,234 @@ namespace ui
 			             drawn::solid(fg, alpha), {});
 		}
 	};
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Drop-down list
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+
+	class drawn_dropdown final : public dropdown_list
+	{
+	public:
+		std::vector<std::string> _labels;
+		int _chosen = -1;
+		std::function<void(int)> _changed;
+		bool _pressed = false;
+
+		// How far Page Up and Page Down go.
+		static constexpr int page = 8;
+
+		drawn_dropdown() { traits.first_focus_candidate = true; }
+
+		[[nodiscard]] int count() const { return static_cast<int>(_labels.size()); }
+
+		static int arrow_width(const double scale) { return std::max(6, drawn::scaled(10, scale)); }
+
+		void select(const int index)
+		{
+			const auto next = index >= 0 && index < count() ? index : -1;
+			if (next == _chosen) return;
+			_chosen = next;
+			invalidate();
+		}
+
+		// The user's choice, which the owner hears of.
+		void choose(const int index)
+		{
+			if (index < 0 || index >= count() || index == _chosen) return;
+			_chosen = index;
+			report_control_used(*this);
+			invalidate();
+			// Last, because the owner may replace the controls this one is among.
+			if (const auto changed = _changed) changed(index);
+		}
+
+		void drop_down()
+		{
+			auto* const h = host();
+			if (!h || !enabled || _labels.empty()) return;
+
+			std::vector<command_ptr> commands;
+			const auto weak = std::weak_ptr(std::static_pointer_cast<drawn_dropdown>(shared_from_this()));
+
+			for (int i = 0; i < count(); ++i)
+			{
+				auto item = std::make_shared<command>();
+				// A label is the application's text, where a menu's & marks a mnemonic.
+				item->text = escape_mnemonic(_labels[static_cast<size_t>(i)]);
+				item->checkable = true;
+				item->checked = i == _chosen;
+				item->invoke = [weak, i]
+				{
+					if (const auto self = weak.lock()) self->choose(i);
+				};
+				commands.push_back(std::move(item));
+			}
+
+			if (const auto in = input()) in->track_menu(window_bounds(), commands);
+		}
+
+		// As wide as its widest label, so choosing another moves nothing beside it.
+		core::sizei measure_content(render::measure_context& mc, const int width_limit) const override
+		{
+			const auto pad = drawn::scaled(drawn::button_padding, mc.scale_factor);
+			auto widest = 0;
+
+			for (const auto& label : _labels)
+				widest = std::max(widest, mc.measure_text(label, render::font_face::dialog,
+				                                          render::text_style::single_line, std::max(1, width_limit))
+				                              .cx);
+
+			return {widest + pad * 3 + arrow_width(mc.scale_factor),
+			        mc.text_line_height(render::font_face::dialog) + pad * 2};
+		}
+
+		// Drawn as a push button is, its choice beside the arrow that says it drops down.
+		void paint(render::draw_context& dc, const bool focused) const override
+		{
+			const auto s = dc.scale_factor;
+			const auto alpha = dc.colors.alpha;
+			const auto pad = drawn::scaled(drawn::button_padding, s);
+			auto background = style::colors.button_background;
+
+			if (!enabled) background = core::average(style::colors.dialog_background, background);
+			else if (hovered && !_pressed) background = core::lighten(background, 0.1f);
+
+			if (_pressed) dc.draw_rect(bounds, drawn::solid(style::colors.dialog_selected_background, alpha));
+			else
+			{
+				drawn::fill_gradient(dc, bounds, background, core::emphasize(background, 0.123f), alpha);
+				drawn::draw_outline(dc, bounds, drawn::solid(core::darken(background, 0.22f), alpha),
+				                    std::max(1, core::round(s)));
+			}
+
+			if (focused)
+			{
+				drawn::draw_outline(dc, bounds, drawn::solid(style::colors.dialog_selected_background, alpha),
+				                    std::max(1, drawn::scaled(drawn::focus_padding, s)));
+			}
+
+			const auto text = drawn::solid(text_on(style::colors.dialog_text, background, enabled), alpha);
+			const auto arrow = arrow_width(s);
+			const auto half = arrow / 2.0;
+			const auto x = static_cast<double>(bounds.right - pad) - half;
+			const auto y = static_cast<double>(bounds.center().y);
+			const std::array<core::pointd, 3> chevron{
+				{{x - half, y - half / 2.0}, {x, y + half / 2.0}, {x + half, y - half / 2.0}}};
+			dc.draw_polyline(std::span<const core::pointd>(chevron), text, std::max(1.0, s * 1.5));
+
+			if (_chosen < 0) return;
+			const auto& label = _labels[static_cast<size_t>(_chosen)];
+			const core::recti area{bounds.left + pad, bounds.top, bounds.right - pad * 2 - arrow, bounds.bottom};
+			const auto extent = dc.measure_text(label, render::font_face::dialog, render::text_style::single_line,
+			                                    std::max(1, area.width()));
+			const auto top = area.top + std::max(0, (area.height() - extent.cy) / 2);
+			dc.draw_text(label, {area.left, top, area.right, top + extent.cy}, render::font_face::dialog,
+			             render::text_style::single_line, text, {});
+		}
+
+		bool on_key(const char32_t key, const platform::key_state keys) override
+		{
+			if (keys.control) return false;
+
+			const auto arrow = key == platform::keys::UP || key == platform::keys::DOWN;
+			if ((keys.alt && arrow) || (!keys.alt && (key == platform::keys::F4 || key == platform::keys::SPACE)))
+			{
+				drop_down();
+				return true;
+			}
+
+			if (keys.alt) return false;
+
+			if (arrow || key == platform::keys::HOME || key == platform::keys::END || key == platform::keys::PRIOR ||
+			    key == platform::keys::NEXT)
+			{
+				choose(step_list_cursor(_chosen, count(), key, page, false));
+				return true;
+			}
+
+			return false;
+		}
+
+		// The wheel steps through the list while it has the keyboard, as the arrows do: one turned while passing
+		// over it on its way down a page changes nothing.
+		bool on_wheel(const platform::wheel_event& e) override
+		{
+			if (!is_focused() || e.delta == 0 || _labels.empty()) return false;
+			choose(std::clamp(_chosen + (e.delta > 0 ? -1 : 1), 0, count() - 1));
+			return true;
+		}
+
+		void on_pointer_down(const platform::pointer_event& /*e*/) override
+		{
+			_pressed = true;
+			invalidate();
+		}
+
+		void on_pointer_up(const platform::pointer_event& e) override
+		{
+			const auto drop = _pressed && bounds.contains(e.loc);
+			_pressed = false;
+			invalidate();
+			if (drop) drop_down();
+		}
+
+		// A press the pointer was taken from drops nothing down.
+		void on_capture_lost() override
+		{
+			_pressed = false;
+			invalidate();
+		}
+	};
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Progress bar
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+
+	class drawn_progress final : public control_with_features<drawn_progress, progress_bar>
+	{
+	public:
+		std::optional<double> _value = 0.0;
+
+		drawn_progress() { traits.focus_on_click = false; }
+
+		bool can_focus() const override { return false; }
+
+		core::sizei measure_content(render::measure_context& mc, const int width_limit) const override
+		{
+			const auto s = mc.scale_factor;
+			return {std::min(std::max(0, width_limit), drawn::scaled(160, s)), drawn::scaled(8, s)};
+		}
+
+		// The status bar's pill, along the whole control.
+		void paint(render::draw_context& dc, bool /*focused*/) const override
+		{
+			const auto alpha = enabled ? dc.colors.alpha : dc.colors.alpha * 0.5f;
+			const auto height = std::min(bounds.height(), std::max(2, drawn::scaled(6, dc.scale_factor)));
+			const auto top = bounds.top + (bounds.height() - height) / 2;
+			drawn::draw_progress(dc, core::recti(bounds.left, top, bounds.right, top + height), _value.value_or(-1.0),
+			                     drawn::solid(core::average(dc.colors.background, dc.colors.foreground), alpha * 0.5f),
+			                     drawn::solid(style::colors.view_selected_background, alpha));
+		}
+
+		// While how much is unknown the pill slides, so it is drawn again each tick.
+		void on_control_tick()
+		{
+			if (!_value) invalidate();
+		}
+	};
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Making controls, apart from any frame
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-ui::edit_ptr ui::make_edit(const edit_styles& styles, const std::string_view text,
-                           std::function<void(const std::string&)> changed)
+ui::edit_ptr ui::detail::make_edit(const edit_styles& styles, const std::string_view text,
+                                   std::function<void(const std::string&)> changed)
 {
 	return make_drawn_edit(styles, text, std::move(changed));
 }
 
-ui::trackbar_ptr ui::make_slider(const int min, const int max, std::function<void(int, bool)> changed)
+ui::slider_control_ptr ui::detail::make_slider(const int min, const int max, std::function<void(int, bool)> changed)
 {
 	auto c = std::make_shared<drawn_slider>();
 	c->_min = min;
@@ -1617,13 +2124,9 @@ ui::toolbar_ptr ui::make_toolbar(const toolbar_styles& styles, const std::vector
 	return c;
 }
 
-ui::button_ptr ui::make_button(const std::string_view text, std::function<void()> invoke, const bool default_button)
-{
-	return make_button(icon_index{}, text, {}, std::move(invoke), default_button);
-}
-
-ui::button_ptr ui::make_button(const icon_index icon, const std::string_view title, const std::string_view details,
-                               std::function<void()> invoke, const bool default_button)
+ui::button_ptr ui::detail::make_button(const icon_index icon, const std::string_view title,
+                                       const std::string_view details, std::function<void()> invoke,
+                                       const bool default_button)
 {
 	auto c = std::make_shared<drawn_button>(drawn_button::kind::push, default_button, radio_group_default);
 	c->_icon = icon;
@@ -1633,27 +2136,45 @@ ui::button_ptr ui::make_button(const icon_index icon, const std::string_view tit
 	return c;
 }
 
-ui::button_ptr ui::make_check_button(const bool val, const std::string_view text, const bool is_radio,
-                                     std::function<void(bool)> changed, const int radio_group)
+ui::button_ptr ui::detail::make_check_button(const bool checked, const std::string_view text, const bool is_radio,
+                                             std::function<void(bool)> changed, const int radio_group)
 {
 	auto c = std::make_shared<drawn_button>(is_radio ? drawn_button::kind::radio : drawn_button::kind::check, false,
 	                                        radio_group);
 	c->set_text(text);
-	c->_checked = val;
+	c->_checked = checked;
 	c->_changed = std::move(changed);
 	return c;
 }
 
-ui::date_time_control_ptr ui::make_date_time_control(const core::date_t val, std::function<void(core::date_t)> changed,
-                                                     const bool include_time)
+ui::date_time_control_ptr ui::detail::make_date_time_control(const core::date_t value,
+                                                             std::function<void(core::date_t)> changed,
+                                                             const bool include_time)
 {
 	std::string separator;
 	const auto order = locale_date_order(separator);
 	auto c = std::make_shared<drawn_date_time>(order, include_time);
 	c->_separator = separator;
 	// The native picker showed the current time for a value it could not hold.
-	c->_model.value(val.is_valid() ? val : platform::utc_to_local(core::utc_now()));
+	c->_model.value(value.is_valid() ? value : platform::utc_to_local(core::utc_now()));
 	c->_changed = std::move(changed);
+	return c;
+}
+
+ui::dropdown_list_ptr ui::detail::make_dropdown_list(std::vector<std::string> items, const int selected,
+                                                     std::function<void(int)> changed)
+{
+	auto c = std::make_shared<drawn_dropdown>();
+	c->_labels = std::move(items);
+	c->select(selected);
+	c->_changed = std::move(changed);
+	return c;
+}
+
+ui::progress_bar_ptr ui::detail::make_progress_bar(const std::optional<double> fraction)
+{
+	auto c = std::make_shared<drawn_progress>();
+	c->_value = fraction;
 	return c;
 }
 
@@ -1798,6 +2319,11 @@ void ui::control::invalidate(const core::recti r) const
 	if (const auto in = input()) in->invalidate(r.offset(origin()));
 }
 
+void ui::control::invalidate_layout() const
+{
+	if (auto* const h = host()) h->invalidate_layout();
+}
+
 bool ui::control::is_focused() const
 {
 	const auto in = input();
@@ -1815,24 +2341,24 @@ core::pointi ui::control::screen_offset() const
 	return h ? h->client_to_screen(origin()) : origin();
 }
 
-std::string ui::button::window_text() const
+std::string ui::button::text() const
 {
 	return static_cast<const drawn_button*>(this)->window_text();
 }
 
-void ui::button::window_text(const std::string_view text)
+void ui::button::text(const std::string_view words)
 {
-	static_cast<drawn_button*>(this)->window_text(text);
+	static_cast<drawn_button*>(this)->window_text(words);
 }
 
-bool ui::button::is_checked() const
+bool ui::button::checked() const
 {
 	return static_cast<const drawn_button*>(this)->is_checked();
 }
 
-void ui::button::set_checked(const bool checked)
+void ui::button::checked(const bool on)
 {
-	static_cast<drawn_button*>(this)->set_checked(checked);
+	static_cast<drawn_button*>(this)->set_checked(on);
 }
 
 void ui::button::click()
@@ -1845,14 +2371,14 @@ void ui::button::notify_changed()
 	static_cast<drawn_button*>(this)->notify_changed();
 }
 
-int ui::trackbar::get_pos() const
+int ui::slider_control::value() const
 {
 	return static_cast<const drawn_slider*>(this)->get_pos();
 }
 
-void ui::trackbar::set_pos(const int val)
+void ui::slider_control::value(const int position)
 {
-	static_cast<drawn_slider*>(this)->set_pos(val);
+	static_cast<drawn_slider*>(this)->set_pos(position);
 }
 
 core::sizei ui::toolbar::measure_toolbar(render::measure_context& mc, const int cx)
@@ -1875,6 +2401,11 @@ std::vector<ui::toolbar::shown_button> ui::toolbar::buttons() const
 	return static_cast<const drawn_toolbar*>(this)->shown_buttons();
 }
 
+bool ui::toolbar::open_menu(const command_ptr& command)
+{
+	return static_cast<drawn_toolbar*>(this)->open_menu(command);
+}
+
 namespace
 {
 	ui::control_used_listener& control_used()
@@ -1895,22 +2426,67 @@ void ui::report_control_used(const control& c, const command_ptr& command)
 	if (const auto listener = control_used()) listener(c, command);
 }
 
-std::string ui::date_time_control::window_text() const
+std::string ui::date_time_control::text() const
 {
 	return static_cast<const drawn_date_time*>(this)->window_text();
 }
 
-core::date_t ui::date_time_control::date() const
+core::date_t ui::date_time_control::value() const
 {
 	return static_cast<const drawn_date_time*>(this)->_model.value();
 }
 
-void ui::date_time_control::date(const core::date_t val)
+void ui::date_time_control::value(const core::date_t date)
 {
 	auto* const c = static_cast<drawn_date_time*>(this);
 	c->_model.commit_typing();
-	c->_model.value(val);
+	c->_model.value(date);
 	c->notify();
+}
+
+int ui::dropdown_list::selected() const
+{
+	return static_cast<const drawn_dropdown*>(this)->_chosen;
+}
+
+void ui::dropdown_list::select(const int index)
+{
+	static_cast<drawn_dropdown*>(this)->select(index);
+}
+
+const std::vector<std::string>& ui::dropdown_list::items() const
+{
+	return static_cast<const drawn_dropdown*>(this)->_labels;
+}
+
+void ui::dropdown_list::items(std::vector<std::string> labels, const int selected)
+{
+	auto* const c = static_cast<drawn_dropdown*>(this);
+	c->_labels = std::move(labels);
+	c->_chosen = -1;
+	c->select(selected);
+	// Measured as wide as its widest label, which may have changed.
+	c->invalidate_layout();
+	c->invalidate();
+}
+
+std::string ui::dropdown_list::text() const
+{
+	const auto* const c = static_cast<const drawn_dropdown*>(this);
+	return c->_chosen >= 0 ? c->_labels[static_cast<size_t>(c->_chosen)] : std::string{};
+}
+
+std::optional<double> ui::progress_bar::value() const
+{
+	return static_cast<const drawn_progress*>(this)->_value;
+}
+
+void ui::progress_bar::value(const std::optional<double> fraction)
+{
+	auto* const c = static_cast<drawn_progress*>(this);
+	if (c->_value == fraction) return;
+	c->_value = fraction;
+	c->invalidate();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1954,7 +2530,7 @@ ui::input_manager::~input_manager() = default;
 
 void ui::input_manager::detach()
 {
-	if (_caret_timer && _host) _host->caret_timer(false, 0);
+	if (_caret_timer && _host) _host->caret_timer(false, {});
 	_caret_timer = false;
 
 	// An owner can still hold a control; it only loses the way back to this window.
@@ -2109,7 +2685,7 @@ void ui::input_manager::set_hover(const control_ptr& c)
 	if (previous)
 	{
 		previous->hovered = false;
-		previous->on_mouse_leave();
+		previous->on_pointer_leave({});
 		previous->invalidate();
 	}
 
@@ -2139,32 +2715,49 @@ void ui::input_manager::cancel_capture()
 	if (captured) captured->on_capture_lost();
 }
 
-bool ui::input_manager::mouse_move(const core::pointi loc)
+namespace
+{
+	platform::pointer_event local_to(const ui::control& c, platform::pointer_event e)
+	{
+		e.loc = e.loc - c.origin();
+		return e;
+	}
+}
+
+bool ui::input_manager::pointer_move(const platform::pointer_event& e)
 {
 	if (const auto captured = _captured.lock())
 	{
-		const auto local = loc - captured->origin();
-		captured->on_mouse_move(local, true);
-		if (_host) _host->set_cursor(captured->cursor_at(local));
+		auto local = local_to(*captured, e);
+		local.captured = true;
+		captured->on_pointer_move(local);
+		if (_host) _host->set_cursor(captured->cursor_at(local.loc));
 		return true;
 	}
 
-	const auto c = control_at(loc);
+	const auto c = control_at(e.loc);
 	set_hover(c);
 	if (!c) return false;
 
-	const auto local = loc - c->origin();
-	if (_host) _host->set_cursor(c->cursor_at(local));
-	c->on_mouse_move(local, false);
+	auto local = local_to(*c, e);
+	local.captured = false;
+	if (_host) _host->set_cursor(c->cursor_at(local.loc));
+	c->on_pointer_move(local);
 	return true;
 }
 
-bool ui::input_manager::mouse_down(const core::pointi loc, const platform::key_state keys)
+// A left press focuses and captures, as a person's does; another button the control takes reaches it alone.
+bool ui::input_manager::pointer_down(const platform::pointer_event& e)
 {
 	cancel_system_mode();
-	const auto c = control_at(loc);
-	if (!c) return false;
+	const auto c = control_at(e.loc);
+	if (!c || !c->takes(local_to(*c, e))) return false;
 	if (!c->enabled) return true;
+	if (e.button != platform::pointer_button::left)
+	{
+		c->on_pointer_down(local_to(*c, e));
+		return true;
+	}
 
 	const auto had_focus = has_focus(*c);
 	c->click_took_focus = !had_focus;
@@ -2179,32 +2772,45 @@ bool ui::input_manager::mouse_down(const core::pointi loc, const platform::key_s
 	_capturing = true;
 	_host->capture_pointer(true);
 	c->click_took_focus = !had_focus && has_focus(*c);
-	c->on_mouse_down(loc - c->origin(), keys);
+	c->on_pointer_down(local_to(*c, e));
 	c->click_took_focus = false;
 	return true;
 }
 
-bool ui::input_manager::mouse_up(const core::pointi loc, const platform::key_state keys)
+bool ui::input_manager::pointer_up(const platform::pointer_event& e)
 {
+	if (e.button != platform::pointer_button::left)
+	{
+		const auto c = control_at(e.loc);
+		if (!c || !c->enabled || !c->takes(local_to(*c, e))) return false;
+		c->on_pointer_up(local_to(*c, e));
+		return true;
+	}
+
 	// A press a control took ends here even when its owner has let go of the control since: the window's
 	// pointer is let go of, and the release is not the frame's either.
 	if (_capturing)
 	{
 		const auto captured = _captured.lock();
 		release_capture();
-		if (captured) captured->on_mouse_up(loc - captured->origin(), keys);
+		if (captured) captured->on_pointer_up(local_to(*captured, e));
 		return true;
 	}
 
-	return control_at(loc) != nullptr;
+	return control_at(e.loc) != nullptr;
 }
 
-bool ui::input_manager::mouse_double_click(const core::pointi loc, const platform::key_state keys)
+bool ui::input_manager::double_click(const platform::pointer_event& e)
 {
 	cancel_system_mode();
-	const auto c = control_at(loc);
-	if (!c) return false;
+	const auto c = control_at(e.loc);
+	if (!c || !c->takes(local_to(*c, e))) return false;
 	if (!c->enabled) return true;
+	if (e.button != platform::pointer_button::left)
+	{
+		c->on_double_click(local_to(*c, e));
+		return true;
+	}
 
 	const auto had_focus = has_focus(*c);
 	c->click_took_focus = !had_focus;
@@ -2219,21 +2825,23 @@ bool ui::input_manager::mouse_double_click(const core::pointi loc, const platfor
 	_capturing = true;
 	_host->capture_pointer(true);
 	c->click_took_focus = !had_focus && has_focus(*c);
-	c->on_double_click(loc - c->origin(), keys);
+	c->on_double_click(local_to(*c, e));
 	c->click_took_focus = false;
 	return true;
 }
 
-void ui::input_manager::mouse_leave()
+void ui::input_manager::pointer_leave()
 {
 	if (!_capturing) set_hover(nullptr);
 }
 
-bool ui::input_manager::wheel(const core::pointi loc, const int delta, const platform::key_state keys)
+bool ui::input_manager::wheel(const platform::wheel_event& e)
 {
-	const auto c = control_at(loc);
+	const auto c = control_at(e.loc);
 	if (!c || !c->enabled) return false;
-	return c->on_wheel(loc - c->origin(), delta, keys);
+	auto local = e;
+	local.loc = e.loc - c->origin();
+	return c->on_wheel(local);
 }
 
 bool ui::input_manager::context_menu(const core::pointi loc)
@@ -2264,13 +2872,13 @@ bool ui::is_tab_stop(const control& c, const std::vector<control_ptr>& controls)
 	const auto group = c.traits.radio_group;
 	if (group < 0) return true;
 	const auto* const radio = dynamic_cast<const button*>(&c);
-	if (!radio || radio->is_checked()) return true;
+	if (!radio || radio->checked()) return true;
 
 	return std::ranges::none_of(controls, [&c, group](const auto& other)
 	{
 		if (other.get() == &c || other->traits.radio_group != group) return false;
 		const auto* const member = dynamic_cast<const button*>(other.get());
-		return member && member->is_checked() && member->can_focus();
+		return member && member->checked() && member->can_focus();
 	});
 }
 
@@ -2300,6 +2908,42 @@ bool ui::input_manager::move_focus(const bool forward)
 	if (stops[next] == focused.get() && !is_tab_stop(*stops[next], controls)) return false;
 	focus(stops[next], stops[next]->traits.typing);
 	return true;
+}
+
+namespace
+{
+	// The shown elements holding target under e, outermost first; false, with nothing added, where e holds none.
+	bool find_holders(const ui::element_ptr& e, const ui::element* const target, std::vector<ui::element_ptr>& holders)
+	{
+		if (!e || !e->is_visible()) return false;
+		if (e.get() == target) return true;
+		holders.push_back(e);
+		auto found = false;
+		e->visit_children([&](const ui::element_ptr& child)
+		{
+			if (!found) found = find_holders(child, target, holders);
+		});
+		if (!found) holders.pop_back();
+		return found;
+	}
+}
+
+bool ui::input_manager::offer_to_holders(const control& focused, const char32_t key,
+                                         const platform::key_state keys) const
+{
+	const auto h = _host ? _host->listener() : nullptr;
+	if (!h) return false;
+
+	std::vector<element_ptr> holders;
+	auto found = false;
+	h->visit_elements([&](const element_ptr& root, core::pointi)
+	{
+		if (!found) found = find_holders(root, &focused, holders);
+	});
+
+	for (auto i = holders.rbegin(); found && i != holders.rend(); ++i)
+		if ((*i)->key_from_within(key, keys)) return true;
+	return false;
 }
 
 bool ui::input_manager::key_down(const char32_t key, const platform::key_state keys)
@@ -2344,6 +2988,8 @@ bool ui::input_manager::key_down(const char32_t key, const platform::key_state k
 
 			return true;
 		}
+
+		if (offer_to_holders(*focused, key, keys)) return true;
 	}
 
 	if (key == platform::keys::TAB && !keys.control && !keys.alt)
@@ -2600,7 +3246,7 @@ void ui::input_manager::update_text_input()
 	const auto typing = is_typing();
 	const auto focused = _focused.lock();
 	const auto caret = typing ? focused->caret_bounds().offset(focused->origin()) : core::recti{};
-	const auto blinks = typing && platform::caret_blink_time() != 0;
+	const auto blinks = typing && platform::caret_blink_time() > std::chrono::milliseconds::zero();
 
 	if (_host)
 	{
@@ -2637,7 +3283,7 @@ void ui::input_manager::pressed_radio(const button& pressed)
 		if (auto b = std::dynamic_pointer_cast<button>(c)) members.push_back(std::move(b));
 	}
 
-	for (const auto& c : members) c->set_checked(c.get() == &pressed);
+	for (const auto& c : members) c->checked(c.get() == &pressed);
 	for (const auto& c : members) c->notify_changed();
 }
 

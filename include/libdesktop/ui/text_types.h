@@ -46,36 +46,36 @@ namespace ui
 	class text_selection
 	{
 	public:
-		text_location _start;
-		text_location _end;
+		text_location start;
+		text_location end;
 
 		text_selection() = default;
 
-		text_selection(const text_location& start, const text_location& end) : _start(start), _end(end) {}
+		text_selection(const text_location& from, const text_location& to) : start(from), end(to) {}
 
-		text_selection(const text_location& loc) : _start(loc), _end(loc) {}
+		text_selection(const text_location& loc) : start(loc), end(loc) {}
 
-		text_selection(const int x1, const int y1, const int x2, const int y2) : _start(x1, y1), _end(x2, y2) {}
+		text_selection(const int x1, const int y1, const int x2, const int y2) : start(x1, y1), end(x2, y2) {}
 
 		bool operator==(const text_selection& other) const = default;
 
-		[[nodiscard]] bool empty() const { return _start == _end; }
+		[[nodiscard]] bool empty() const { return start == end; }
 
-		[[nodiscard]] bool is_valid() const { return _start.x >= 0 && _start.y >= 0 && _end.x >= 0 && _end.y >= 0; }
+		[[nodiscard]] bool is_valid() const { return start.x >= 0 && start.y >= 0 && end.x >= 0 && end.y >= 0; }
 
 		[[nodiscard]] text_selection normalize() const
 		{
 			text_selection result;
 
-			if (_start < _end)
+			if (start < end)
 			{
-				result._start = _start;
-				result._end = _end;
+				result.start = start;
+				result.end = end;
 			}
 			else
 			{
-				result._start = _end;
-				result._end = _start;
+				result.start = end;
+				result.end = start;
 			}
 
 			return result;
@@ -106,6 +106,18 @@ namespace ui
 		code_operator,
 		code_string,
 		code_preprocessor,
+		// What decides where code goes next: if, for, return
+		code_control,
+		// A type or a namespace: a name before ::, after class, or where a declaration puts its type
+		code_type,
+		// A function where it is called or declared
+		code_function,
+		// Any other name: a variable, a parameter, a member
+		code_identifier,
+		// An ALL_CAPS name: a macro, a constant
+		code_constant,
+		// An escape inside a string: \n
+		code_escape,
 
 		md_heading1,
 		md_heading2,
@@ -123,8 +135,8 @@ namespace ui
 	// One styled run, starting at a byte offset in the line.
 	struct text_block
 	{
-		int _char_pos;
-		text_style _color;
+		int pos;
+		text_style style;
 	};
 
 	// Fills buf with the runs for one line and returns the cookie the next line

@@ -10,11 +10,13 @@
 // with - moved here with their tests from Diffractor - are checked on their own.
 
 #include "libdesktop/ui.h"
+#include "libdesktop/ui/app_bars.h"
 #include "libdesktop/ui/controls.h"
 #include "libdesktop/render/software.h"
 #include "libdesktop/ui/elements.h"
 #include "libdesktop/ui/test_support.h"
 #include "test.h"
+#include "controls_internal.h"
 
 using namespace std::literals;
 
@@ -79,6 +81,30 @@ namespace
 		}
 	};
 
+	// A bubble shown from a popup, recording what it was given to show.
+	class recording_bubble final : public ui::bubble_frame
+	{
+	public:
+		ui::element_ptr content;
+		core::recti anchor;
+		int x_focus = 0;
+		bool beside = false;
+		bool visible = false;
+
+		void show(const ui::element_ptr& shown, const core::recti bounds, const int focus, int,
+		          const bool horizontal) override
+		{
+			content = shown;
+			anchor = bounds;
+			x_focus = focus;
+			beside = horizontal;
+			visible = true;
+		}
+
+		void hide() override { visible = false; }
+		bool is_visible() const override { return visible; }
+	};
+
 	// A popup the menu draws in, recording what the window layer would be asked.
 	class recording_frame final : public ui::null_frame
 	{
@@ -89,6 +115,13 @@ namespace
 		int invalidations = 0;
 		// What draws in it and is given its pointer, as a window would give it.
 		ui::frame_host_weak_ptr content;
+		std::shared_ptr<recording_bubble> bubble;
+
+		ui::bubble_window_ptr create_bubble() override
+		{
+			bubble = std::make_shared<recording_bubble>();
+			return bubble;
+		}
 
 		void destroy() override
 		{
@@ -173,12 +206,12 @@ namespace
 		ui::edit_ptr create_edit(const ui::edit_styles& styles, const std::string_view text,
 		                         std::function<void(const std::string&)> changed)
 		{
-			return add(ui::make_edit(styles, text, std::move(changed)));
+			return add(ui::detail::make_edit(styles, text, std::move(changed)));
 		}
 
-		ui::trackbar_ptr create_slider(const int min, const int max, std::function<void(int, bool)> changed)
+		ui::slider_control_ptr create_slider(const int min, const int max, std::function<void(int, bool)> changed)
 		{
-			return add(ui::make_slider(min, max, std::move(changed)));
+			return add(ui::detail::make_slider(min, max, std::move(changed)));
 		}
 
 		ui::toolbar_ptr create_toolbar(const ui::toolbar_styles& styles, const std::vector<ui::command_ptr>& buttons)
@@ -190,20 +223,20 @@ namespace
 		                             const std::string_view details, std::function<void()> invoke,
 		                             const bool default_button)
 		{
-			return add(ui::make_button(icon, title, details, std::move(invoke), default_button));
+			return add(ui::detail::make_button(icon, title, details, std::move(invoke), default_button));
 		}
 
 		ui::button_ptr create_check_button(const bool val, const std::string_view text, const bool is_radio,
 		                                   std::function<void(bool)> changed, const int radio_group)
 		{
-			return add(ui::make_check_button(val, text, is_radio, std::move(changed), radio_group));
+			return add(ui::detail::make_check_button(val, text, is_radio, std::move(changed), radio_group));
 		}
 
 		ui::date_time_control_ptr create_date_time_control(const core::date_t val,
 		                                                   std::function<void(core::date_t)> changed,
 		                                                   const bool include_time)
 		{
-			return add(ui::make_date_time_control(val, std::move(changed), include_time));
+			return add(ui::detail::make_date_time_control(val, std::move(changed), include_time));
 		}
 
 		// Where a layout puts a control, and whether it is shown; then found there.
@@ -279,7 +312,7 @@ namespace
 			caret = c;
 		}
 
-		void caret_timer(bool, uint32_t) override {}
+		void caret_timer(bool, std::chrono::milliseconds) override {}
 		bool is_dialog() const override { return dialog; }
 
 		void close(const bool cancel) override
@@ -296,8 +329,8 @@ namespace
 
 		void click(const core::pointi loc, const platform::key_state keys = {}) const
 		{
-			input->mouse_down(loc, keys);
-			input->mouse_up(loc, keys);
+			input->pointer_down({.loc = loc, .keys = keys});
+			input->pointer_up({.loc = loc, .keys = keys});
 		}
 	};
 
@@ -712,23 +745,23 @@ static void should_type_into_the_focused_edit_and_report_each_change()
 
 	host.type("ab");
 	host.type("\x01");
-	assert_equal_strict("ab", edit->window_text(), "what is typed is the text, without control characters");
+	assert_equal_strict("ab", edit->text(), "what is typed is the text, without control characters");
 	assert_equal(true, host.key(platform::keys::BACK), "Backspace is the edit's");
-	assert_equal_strict("a", edit->window_text(), "and takes the last character");
+	assert_equal_strict("a", edit->text(), "and takes the last character");
 	assert_equal(2_z, changes.size(), "each change is reported once");
 	assert_equal_strict("a", changes.back(), "with the text as it now is");
 
 	assert_equal(false, host.key(platform::keys::F5), "a key the edit has no use for is not taken");
 
-	edit->window_text("set");
-	assert_equal_strict("set", edit->window_text(), "text set from code replaces the text");
+	edit->text("set");
+	assert_equal_strict("set", edit->text(), "text set from code replaces the text");
 	assert_equal(2_z, changes.size(), "and is the owner's own value, so it is not reported back");
 	host.type("s");
 	assert_equal_strict("sets", changes.back(), "typing after it is, from the end it leaves the caret at");
 
 	assert_equal(true, host.key(U'A', control_key()), "Ctrl+A is the edit's");
 	host.type("all");
-	assert_equal_strict("all", edit->window_text(), "and selects the whole text");
+	assert_equal_strict("all", edit->text(), "and selects the whole text");
 
 	host.lose_keyboard_focus();
 	assert_equal(false, edit->has_focus(), "an edit has the focus only while its window has the keyboard");
@@ -749,37 +782,37 @@ static void should_place_the_caret_where_it_is_pressed()
 		return core::pointi{4 + offset * 8, 14};
 	};
 
-	host.input->mouse_down(at(6), {});
-	host.input->mouse_move(at(11));
-	host.input->mouse_up(at(11), {});
+	host.input->pointer_down({.loc = at(6)});
+	host.input->pointer_move({.loc = at(11)});
+	host.input->pointer_up({.loc = at(11)});
 	host.type("there");
-	assert_equal_strict("hello there", edit->window_text(), "a drag selects what it passes over");
+	assert_equal_strict("hello there", edit->text(), "a drag selects what it passes over");
 
 	host.click(at(5));
 	host.click(at(0), shift_key());
 	host.type("Oh");
-	assert_equal_strict("Oh there", edit->window_text(), "Shift and a press extend the selection");
+	assert_equal_strict("Oh there", edit->text(), "Shift and a press extend the selection");
 
-	host.input->mouse_double_click(at(4), {});
-	host.input->mouse_up(at(4), {});
+	host.input->double_click({.loc = at(4)});
+	host.input->pointer_up({.loc = at(4)});
 	host.type("hi");
-	assert_equal_strict("Oh hi", edit->window_text(), "a double press selects a word");
+	assert_equal_strict("Oh hi", edit->text(), "a double press selects a word");
 
 	// A press within a character of more than one byte lands on the nearer side of it, never inside it.
-	edit->window_text("A\xc3\xa9"
-	                  "B");
+	edit->text("A\xc3\xa9"
+	           "B");
 	host.click({4 + 15, 14});
 	host.type("x");
 	assert_equal_strict("Ax\xc3\xa9"
 	                    "B",
-	                    edit->window_text(), "nearer its start, before it");
-	edit->window_text("A\xc3\xa9"
-	                  "B");
+	                    edit->text(), "nearer its start, before it");
+	edit->text("A\xc3\xa9"
+	           "B");
 	host.click({4 + 17, 14});
 	host.type("x");
 	assert_equal_strict("A\xc3\xa9"
 	                    "xB",
-	                    edit->window_text(), "nearer its end, after it");
+	                    edit->text(), "nearer its end, after it");
 }
 
 // The address and filter boxes select everything when they take the focus, and the press that gave
@@ -794,12 +827,12 @@ static void should_keep_the_selection_a_focusing_press_made()
 
 	host.click({4 + 3 * 8, 14});
 	host.type("x");
-	assert_equal_strict("x", edit->window_text(), "the press that focused the edit left everything selected");
+	assert_equal_strict("x", edit->text(), "the press that focused the edit left everything selected");
 
-	edit->window_text("search");
+	edit->text("search");
 	host.click({4 + 3 * 8, 14});
 	host.type("x");
-	assert_equal_strict("seaxrch", edit->window_text(), "a press in a focused edit places the caret");
+	assert_equal_strict("seaxrch", edit->text(), "a press in a focused edit places the caret");
 }
 
 // An owner's key handler sees each key before the edit edits with it, and a key it takes goes no
@@ -836,16 +869,16 @@ static void should_select_by_byte_offsets()
 
 	edit->select(6, -1);
 	host.type("y");
-	assert_equal_strict("\xc3\xa9\xf0\x9f\x98\x80y", edit->window_text(),
+	assert_equal_strict("\xc3\xa9\xf0\x9f\x98\x80y", edit->text(),
 	                    "an accented letter is two bytes and an emoji four, and -1 is the end");
 
 	edit->select(0, 2);
 	host.type("e");
-	assert_equal_strict("e\xf0\x9f\x98\x80y", edit->window_text(), "a selection from the start");
+	assert_equal_strict("e\xf0\x9f\x98\x80y", edit->text(), "a selection from the start");
 
 	edit->select(3, 3);
 	host.type("z");
-	assert_equal_strict("ez\xf0\x9f\x98\x80y", edit->window_text(), "an offset inside a character moves to its start");
+	assert_equal_strict("ez\xf0\x9f\x98\x80y", edit->text(), "an offset inside a character moves to its start");
 }
 
 // Text is the same on every platform: lines end in '\n' however they were given.
@@ -863,14 +896,14 @@ static void should_report_line_breaks_as_new_lines()
 	host.type("a");
 	assert_equal(true, host.key(platform::keys::RETURN), "Return is a new line in an edit that takes it");
 	host.type("b");
-	assert_equal_strict("a\nb", edit->window_text(), "lines end LF");
-	assert_equal_strict(edit->window_text(), last, "and the change reports the same");
+	assert_equal_strict("a\nb", edit->text(), "lines end LF");
+	assert_equal_strict(edit->text(), last, "and the change reports the same");
 
-	edit->window_text("one\r\ntwo");
-	assert_equal_strict("one\ntwo", edit->window_text(), "a CR LF given from code reads back as LF");
+	edit->text("one\r\ntwo");
+	assert_equal_strict("one\ntwo", edit->text(), "a CR LF given from code reads back as LF");
 	edit->select(4, -1);
 	host.type("z");
-	assert_equal_strict("one\nz", edit->window_text(), "and offsets count the line break as one byte");
+	assert_equal_strict("one\nz", edit->text(), "and offsets count the line break as one byte");
 }
 
 // A long paragraph wraps after the last space that fits, and Up and Down move between the lines it
@@ -894,16 +927,16 @@ static void should_wrap_lines_and_move_between_them()
 	edit->select(1, 1);
 	host.key(platform::keys::DOWN);
 	host.type("X");
-	assert_equal_strict("aaa bbb cXcc", edit->window_text(), "Down keeps the column on the next line");
+	assert_equal_strict("aaa bbb cXcc", edit->text(), "Down keeps the column on the next line");
 
 	host.key(platform::keys::HOME);
 	host.type("Y");
-	assert_equal_strict("aaa bbb YcXcc", edit->window_text(), "Home goes to the start of the line, not the text");
+	assert_equal_strict("aaa bbb YcXcc", edit->text(), "Home goes to the start of the line, not the text");
 
 	host.key(platform::keys::UP);
 	host.key(platform::keys::END);
 	host.type("Z");
-	assert_equal_strict("aaa bbbZ YcXcc", edit->window_text(), "End stops before the space a line wrapped at");
+	assert_equal_strict("aaa bbbZ YcXcc", edit->text(), "End stops before the space a line wrapped at");
 }
 
 static void should_hit_test_the_last_trailing_spelling_character()
@@ -946,10 +979,13 @@ static void should_offer_spelling_suggestions_over_a_misspelled_word()
 	assert_equal(false, plain.front()->enable, "and Cut needs a selection");
 
 	over.front()->invoke();
-	assert_equal_strict("prefix the", edit->window_text(), "a suggestion replaces the whole word");
+	assert_equal_strict("prefix the", edit->text(), "a suggestion replaces the whole word");
 	assert_equal_strict("prefix the", last, "and is reported as a change");
+	assert_equal_strict("Cut|Copy|Paste|Delete|-|Undo|Select All",
+	                    command_texts(ui::probe_edit_context_commands(edit, elsewhere)),
+	                    "with something to undo, Undo follows Cut, Copy and Paste, which stay first");
 
-	edit->window_text("teh");
+	edit->text("teh");
 	const auto add = ui::probe_edit_context_commands(edit, {4 + 8, 15});
 	const auto add_word = std::ranges::find_if(add,
 	                                           [](const ui::command_ptr& c) { return c && c->text == "Add 'teh'"; });
@@ -966,6 +1002,46 @@ static void should_offer_spelling_suggestions_over_a_misspelled_word()
 	             "at the press, in screen pixels");
 }
 
+// A suggestion, and the word offered to the dictionary, are shown as they are spelled under either rule the
+// application's labels are read by: an ampersand in them marks nothing, and the suggestion chosen is the word itself.
+static void should_show_a_suggestion_s_ampersand_as_it_is()
+{
+	class ampersand_dictionary final : public ui::spelling_dictionary
+	{
+	public:
+		void queue_load() override {}
+		bool is_word_valid(const std::string_view word) const override { return word != "rnb"; }
+		std::vector<std::string> suggest(const std::string_view) const override { return {"R&B"}; }
+
+		void add_word(const std::string_view, std::function<void()> done) override
+		{
+			if (done) done();
+		}
+	};
+
+	const auto saved = ui::current_mnemonic_rule();
+	const core::scope_exit restore([saved] { ui::set_mnemonic_rule(saved); });
+	test_host host;
+	ampersand_dictionary dictionary;
+	ui::edit_styles styles;
+	styles.spelling = &dictionary;
+	const auto edit = host.create_edit(styles, "rnb", {});
+	host.place(edit, {0, 0, 220, 30}, true);
+
+	for (const auto rule : {ui::mnemonic_rule::anywhere, ui::mnemonic_rule::word_start})
+	{
+		ui::set_mnemonic_rule(rule);
+		const auto rows = ui::probe_edit_context_commands(edit, {4 + 8, 15});
+		assert_equal(true, !rows.empty() && rows.front(), "the suggestion is offered");
+		if (rows.empty() || !rows.front()) return;
+		assert_equal_strict("R&B", ui::parse_mnemonic(rows.front()->text).text, "shown as it is spelled");
+		assert_equal(0, static_cast<int>(ui::parse_mnemonic(rows.front()->text).key), "marking nothing");
+	}
+
+	ui::probe_edit_context_commands(edit, {4 + 8, 15}).front()->invoke();
+	assert_equal_strict("R&B", edit->text(), "and the word chosen is the suggestion itself");
+}
+
 static void should_shape_edit_text_once_per_change()
 {
 	test_host host;
@@ -974,7 +1050,7 @@ static void should_shape_edit_text_once_per_change()
 	auto& mc = host.fixed;
 
 	auto text = std::string(2048, 'a');
-	edit->window_text(text);
+	edit->text(text);
 	const auto after_first = mc.layout_updates;
 	assert_equal(true, after_first >= 1, "the text is shaped");
 	assert_equal(0, mc.prefix_measures, "prefix measuring is not used when shaping succeeds");
@@ -982,13 +1058,13 @@ static void should_shape_edit_text_once_per_change()
 	host.click({119, 14});
 	host.type("b");
 	assert_equal(after_first + 1, mc.layout_updates, "one change is shaped once");
-	assert_equal(2049_z, edit->window_text().size(), "the caret reached the end of long text");
+	assert_equal(2049_z, edit->text().size(), "the caret reached the end of long text");
 
 	host.place(edit, {0, 0, 120, 28}, false);
 	host.place(edit, {0, 0, 120, 28}, true);
 	host.input->blink();
 	const auto settled = mc.layout_updates;
-	edit->window_text(edit->window_text());
+	edit->text(edit->text());
 	assert_equal(settled, mc.layout_updates, "an unchanged text is not shaped again");
 }
 
@@ -1010,7 +1086,7 @@ static void should_scroll_a_list_of_suggestions_to_what_the_keys_choose()
 	};
 	const auto open = [&host, &edit]
 	{
-		edit->window_text({});
+		edit->text({});
 		host.type("i");
 		return host.popups.empty() ? nullptr : host.popups.front()->content.lock();
 	};
@@ -1020,34 +1096,33 @@ static void should_scroll_a_list_of_suggestions_to_what_the_keys_choose()
 	assert_equal(8 * 26 + 2, host.popups.front()->bounds.height(), "with room for eight of its twenty rows");
 
 	for (auto i = 0; i < 12; ++i) host.key(platform::keys::DOWN);
-	list->on_mouse_left_button_down({20, row_y(7)}, {});
-	assert_equal_strict("item 11", edit->window_text(), "Down scrolls the twelfth row into the last place shown");
+	list->on_pointer_down({.loc = {20, row_y(7)}});
+	assert_equal_strict("item 11", edit->text(), "Down scrolls the twelfth row into the last place shown");
 
 	list = open();
 	host.key(platform::keys::NEXT);
 	host.key(platform::keys::NEXT);
 	host.key(platform::keys::RETURN);
-	assert_equal_strict("item 15", edit->window_text(), "Page Down moves a page of rows at a time");
+	assert_equal_strict("item 15", edit->text(), "Page Down moves a page of rows at a time");
 
 	list = open();
-	auto handled = false;
-	list->on_mouse_wheel({20, row_y(0)}, -120, {}, handled);
-	list->on_mouse_left_button_down({20, row_y(0)}, {});
+	const auto handled = list->on_wheel({.loc = {20, row_y(0)}, .delta = -120});
+	list->on_pointer_down({.loc = {20, row_y(0)}});
 	assert_equal(true, handled, "the list takes the wheel");
-	assert_equal_strict("item 03", edit->window_text(), "and scrolls three rows a detent");
+	assert_equal_strict("item 03", edit->text(), "and scrolls three rows a detent");
 
 	// The scrollbar runs down the right inside the border, its thumb a page long at the top.
 	list = open();
-	list->on_mouse_left_button_down({195, row_y(7)}, {});
-	list->on_mouse_left_button_down({20, row_y(0)}, {});
-	assert_equal_strict("item 08", edit->window_text(), "a press on the scrollbar below its thumb shows the next page");
+	list->on_pointer_down({.loc = {195, row_y(7)}});
+	list->on_pointer_down({.loc = {20, row_y(0)}});
+	assert_equal_strict("item 08", edit->text(), "a press on the scrollbar below its thumb shows the next page");
 
 	// A drag of the thumb whose pointer is taken before the release ends there, and the rows follow the pointer.
 	list = open();
-	list->on_mouse_left_button_down({195, row_y(0)}, {});
-	list->on_mouse_move({20, row_y(2)}, false);
+	list->on_pointer_down({.loc = {195, row_y(0)}});
+	list->on_pointer_move({.loc = {20, row_y(2)}, .captured = false});
 	host.key(platform::keys::RETURN);
-	assert_equal_strict("item 02", edit->window_text(), "a move no longer tracked ends the thumb's drag");
+	assert_equal_strict("item 02", edit->text(), "a move no longer tracked ends the thumb's drag");
 }
 
 // A typed path's folders are listed on a worker, once for each folder whatever is typed in it. Neither typing nor
@@ -1107,12 +1182,12 @@ static void should_list_a_typed_path_s_folders_on_a_worker()
 	assert_equal(true, host.popups.empty(), "nothing is offered until it answers");
 
 	answer(true);
-	platform::pump_ui_tasks(5000);
+	platform::pump_ui_tasks(std::chrono::milliseconds(5000));
 	assert_equal(true, !host.popups.empty() && host.popups.front()->visible, "its answer is offered as it arrives");
 	host.key(platform::keys::DOWN);
 	host.key(platform::keys::DOWN);
 	host.key(platform::keys::RETURN);
-	assert_equal_strict("C:\\Photos\\Alpha", edit->window_text(),
+	assert_equal_strict("C:\\Photos\\Alpha", edit->text(),
 	                    "offering the folders whose names start with what was typed after the separator");
 
 	answer(false);
@@ -1125,7 +1200,7 @@ static void should_list_a_typed_path_s_folders_on_a_worker()
 	host.input->layout();
 	other.reset();
 	answer(true);
-	platform::pump_ui_tasks(5000);
+	platform::pump_ui_tasks(std::chrono::milliseconds(5000));
 
 	std::lock_guard lock(drive->lock);
 	assert_equal(false, drive->late, "and the drive answered every listing in time");
@@ -1161,8 +1236,68 @@ static void should_take_the_keys_of_an_open_list_first()
 
 	host.key(platform::keys::ESCAPE);
 	assert_equal(false, claims(platform::keys::ESCAPE), "a closed list takes nothing");
-	edit->window_text("zebra");
+	edit->text("zebra");
 	assert_equal(false, claims(platform::keys::DOWN), "nor Down where the list has nothing to show");
+}
+
+// An edit completing the word before its caret offers what its owner answers for that word, in a list under the line
+// the caret is on, and the completion chosen replaces that word alone, keeping the text before it and after the caret.
+// Return is the owner's until a row is chosen, and the caret moved elsewhere closes the list.
+static void should_complete_the_word_before_the_caret()
+{
+	test_host host;
+	ui::edit_styles styles;
+	styles.multi_line = true;
+	size_t asked_at = 0;
+	styles.complete_word = [&asked_at](const std::string_view text, const size_t caret)
+	{
+		asked_at = caret;
+		const auto space = caret == 0 ? std::string_view::npos : text.rfind(' ', caret - 1);
+		ui::word_completions result;
+		result.start = space == std::string_view::npos ? 0 : space + 1;
+		const auto word = text.substr(result.start, caret - result.start);
+
+		for (const std::string_view offer : {"beach", "beachball", "boat"})
+			if (!word.empty() && offer.starts_with(word) && offer != word) result.offers.emplace_back(offer);
+
+		return result;
+	};
+	const auto edit = host.create_edit(styles, {}, {});
+	// Four lines of 20 inside 4 pixels of padding, the client's origin at 1000, 500 on the screen.
+	host.place(edit, {0, 0, 200, 88}, true);
+	edit->focus();
+	const auto claims = [&host](const char32_t key)
+	{
+		return host.input->claims_key(key, {});
+	};
+	const auto shown = [&host]
+	{
+		return !host.popups.empty() && host.popups.front()->visible;
+	};
+
+	host.type("sea b");
+	assert_equal(5_z, asked_at, "the owner is asked with the caret after what was typed");
+	assert_equal(true, shown(), "a word that begins some of the owner's words is offered them");
+	assert_equal(524, host.popups.front()->bounds.top, "under the caret's line rather than the whole edit");
+	assert_equal(false, claims(platform::keys::RETURN), "Return is the owner's until a row is chosen");
+	host.key(platform::keys::DOWN);
+	host.key(platform::keys::DOWN);
+	host.key(platform::keys::RETURN);
+	assert_equal_strict("sea beachball", edit->text(), "the one chosen replaces the word alone");
+	assert_equal(false, shown(), "and the list goes");
+
+	edit->text("x tail");
+	edit->select(1, 1);
+	host.type(" bo");
+	assert_equal(true, shown(), "a word typed before others is completed too");
+	host.key(platform::keys::DOWN);
+	host.key(platform::keys::RETURN);
+	assert_equal_strict("x boat tail", edit->text(), "keeping what follows the caret");
+
+	host.type(" b");
+	assert_equal(true, shown(), "the list drops again for the next word");
+	host.key(platform::keys::LEFT);
+	assert_equal(false, shown(), "and the caret moved elsewhere closes it");
 }
 
 // A multi-line edit taller than it shows scrolls with the wheel, three lines a detent, as far as its text goes, when
@@ -1183,24 +1318,25 @@ static void should_scroll_a_multi_line_edit_with_the_wheel_and_its_scrollbar()
 	};
 
 	assert_equal(4, top(), "the text shows from its first line");
-	assert_equal(true, host.input->wheel({50, 40}, -120, {}), "the wheel scrolls the text");
+	assert_equal(true, host.input->wheel({.loc = {50, 40}, .delta = -120}), "the wheel scrolls the text");
 	assert_equal(4 - 60, top(), "three lines a detent");
-	host.input->wheel({50, 40}, -120, {});
+	host.input->wheel({.loc = {50, 40}, .delta = -120});
 	assert_equal(4 - 120, top(), "as far as its last line");
-	assert_equal(false, host.input->wheel({50, 40}, -120, {}), "past which the wheel is left to what holds the edit");
-	assert_equal(true, host.input->wheel({50, 40}, 60, {}), "and back, part of a detent at a time");
+	assert_equal(false, host.input->wheel({.loc = {50, 40}, .delta = -120}),
+	             "past which the wheel is left to what holds the edit");
+	assert_equal(true, host.input->wheel({.loc = {50, 40}, .delta = 60}), "and back, part of a detent at a time");
 	assert_equal(4 - 90, top(), "by part of three lines");
 
 	// The thumb runs down the right inside the padding: 80 pixels of track for 200 of text, 80 of them shown.
 	host.click({192, 6});
 	assert_equal(4 - 30, top(), "a press above the thumb pages up a view less a line");
-	host.input->mouse_down({192, 30}, {});
-	host.input->mouse_move({192, 54});
-	host.input->mouse_up({192, 54}, {});
+	host.input->pointer_down({.loc = {192, 30}});
+	host.input->pointer_move({.loc = {192, 54}});
+	host.input->pointer_up({.loc = {192, 54}});
 	assert_equal(4 - 90, top(), "and the thumb drags the text with it");
 
 	host.type("X");
-	assert_equal_strict("1\nX2\n3\n4\n5\n6\n7\n8\n9\n10", edit->window_text(), "none of which moved the caret");
+	assert_equal_strict("1\nX2\n3\n4\n5\n6\n7\n8\n9\n10", edit->text(), "none of which moved the caret");
 	assert_equal(4 - 20, top(), "which typing brings back into view");
 }
 
@@ -1219,21 +1355,21 @@ static void should_show_the_text_a_multi_line_edit_is_given_from_its_first_line(
 		return ui::probe_edit_range_bounds(edit, offset, offset + 1).top;
 	};
 
-	edit->window_text("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+	edit->text("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
 	assert_equal(4, top_of(0), "text given to an edit without the focus shows from its start");
 
 	host.click({4 + 4, 4 + 20 + 10});
 	host.type("X");
-	assert_equal_strict("1\nX2\n3\n4\n5\n6\n7\n8\n9\n10", edit->window_text(),
+	assert_equal_strict("1\nX2\n3\n4\n5\n6\n7\n8\n9\n10", edit->text(),
 	                    "a press that gives it the focus puts the caret where it lands");
 
-	edit->window_text("a\nb\nc\nd\ne\nf\ng");
+	edit->text("a\nb\nc\nd\ne\nf\ng");
 	assert_equal(4 + 3 * 20, top_of(12), "text given while it has the focus shows its caret, at the end");
 
 	const auto other = host.create_edit({}, "other", {});
 	host.place(other, {0, 100, 200, 128}, true);
 	other->focus();
-	edit->window_text("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+	edit->text("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
 	assert_equal(4, top_of(0), "given again once the focus has gone, it reads from the start");
 	host.key(platform::keys::TAB, shift_key());
 	assert_equal(4 + 3 * 20, top_of(18), "and Tab back to it brings the caret into view");
@@ -1255,35 +1391,35 @@ static void should_end_a_press_whose_pointer_is_taken()
 	host.place(button, {0, 40, 100, 70}, true);
 	host.place(edit, {0, 80, 300, 108}, true);
 
-	host.input->mouse_down({100, 15}, {});
+	host.input->pointer_down({.loc = {100, 15}});
 	assert_equal(true, host.captured && !reports.empty() && reports.back().second,
 	             "a press on a slider drags it, holding the pointer");
 	host.input->cancel_capture();
 	assert_equal(false, host.captured, "taken, the pointer is let go of");
 	assert_equal(false, reports.back().second, "and the slider settles where it was, as a release settles it");
 	const auto settled = reports.size();
-	host.input->mouse_move({180, 15});
-	host.input->mouse_up({180, 15}, {});
+	host.input->pointer_move({.loc = {180, 15}});
+	host.input->pointer_up({.loc = {180, 15}});
 	assert_equal(settled, reports.size(), "after which the pointer moving and let go of drags it no further");
 
-	host.input->mouse_down({50, 55}, {});
+	host.input->pointer_down({.loc = {50, 55}});
 	host.input->cancel_capture();
-	host.input->mouse_up({50, 55}, {});
+	host.input->pointer_up({.loc = {50, 55}});
 	assert_equal(0, pressed, "a button whose press was taken presses nothing");
 
-	host.input->mouse_down({4, 94}, {});
+	host.input->pointer_down({.loc = {4, 94}});
 	host.input->cancel_capture();
-	host.input->mouse_move({4 + 5 * 8, 94});
+	host.input->pointer_move({.loc = {4 + 5 * 8, 94}});
 	host.type("X");
-	assert_equal_strict("Xhello world", edit->window_text(), "and an edit selects no further than the press");
+	assert_equal_strict("Xhello world", edit->text(), "and an edit selects no further than the press");
 
 	auto gone = host.create_button(icon_index{}, "Gone", {}, {}, false);
 	host.place(gone, {0, 120, 100, 150}, true);
-	host.input->mouse_down({50, 135}, {});
+	host.input->pointer_down({.loc = {50, 135}});
 	assert_equal(true, host.captured, "a press holds the pointer");
 	host.events->roots.pop_back();
 	gone.reset();
-	host.input->mouse_up({50, 135}, {});
+	host.input->pointer_up({.loc = {50, 135}});
 	assert_equal(false, host.captured, "and its release lets go of it though the control has gone");
 }
 
@@ -1313,7 +1449,7 @@ static void should_move_focus_with_tab_in_creation_order()
 	host.key(platform::keys::TAB);
 	assert_equal(true, second->has_focus(), "Tab passes over a disabled control");
 	host.type("x");
-	assert_equal_strict("x", second->window_text(), "and an edit Tab reaches has all its text selected");
+	assert_equal_strict("x", second->text(), "and an edit Tab reaches has all its text selected");
 
 	host.key(platform::keys::TAB);
 	assert_equal(true, check->has_focus(), "Tab passes over a hidden control");
@@ -1420,7 +1556,8 @@ static void should_press_a_dialog_button_with_the_key_its_label_marks()
 	assert_equal(static_cast<int>('O'), static_cast<int>(ui::parse_mnemonic("&OK").key), "it marks the key");
 	assert_equal_strict("R&B", ui::parse_mnemonic("R&&B").text, "a doubled marker is an ampersand");
 	assert_equal(0, static_cast<int>(ui::parse_mnemonic("R&&B").key), "and marks nothing");
-	assert_equal_strict("R&B", ui::parse_mnemonic("R&B").text, "an ampersand inside a word is text");
+	assert_equal_strict("R&B", ui::parse_mnemonic("R&B", ui::mnemonic_rule::word_start).text,
+	                    "by the word rule an ampersand inside a word is text");
 	assert_equal_strict("Fitness & Workout", ui::parse_mnemonic("Fitness & Workout").text,
 	                    "and so is one between words");
 	const auto cjk = ui::parse_mnemonic("\xe5\x88\x86\xe6\x9e\x90(&A)");
@@ -1455,7 +1592,7 @@ static void should_press_a_dialog_button_with_the_key_its_label_marks()
 	host.place(edit, {0, 0, 100, 20}, true);
 	host.place(check, {0, 30, 100, 50}, true);
 	host.place(ok, {0, 60, 100, 80}, true);
-	assert_equal_strict("&OK", ok->window_text(), "the label keeps its marker");
+	assert_equal_strict("&OK", ok->text(), "the label keeps its marker");
 
 	edit->focus();
 	host.key('O');
@@ -1474,8 +1611,58 @@ static void should_press_a_dialog_button_with_the_key_its_label_marks()
 	assert_equal(false, host.key('Z'), "a letter nothing is marked with is left alone");
 }
 
+// An application that writes its labels as Windows does - the rule they are read by unless it sets another - marks a
+// letter inside a word - "E&xit", "Cu&t" - and doubles the ampersands of a name or an address it shows; an ampersand
+// before a space is shown, as nobody marks a space. The rule is the application's, and a label read by the other rule
+// is read as that one reads it.
+static void should_mark_a_letter_inside_a_word_by_windows_rule()
+{
+	const auto saved = ui::current_mnemonic_rule();
+	const core::scope_exit restore([saved] { ui::set_mnemonic_rule(saved); });
+	assert_equal(true, saved == ui::mnemonic_rule::anywhere, "an application reads labels by Windows' rule at first");
+	ui::set_mnemonic_rule(ui::mnemonic_rule::anywhere);
+
+	const auto exit = ui::parse_mnemonic("E&xit");
+	assert_equal_strict("Exit", exit.text, "the marker inside a word is not shown");
+	assert_equal(static_cast<int>('X'), static_cast<int>(exit.key), "and marks the letter after it");
+	assert_equal(1_z, exit.offset, "which is underlined");
+	assert_equal(static_cast<int>('L'), static_cast<int>(ui::parse_mnemonic("Save A&ll").key), "after a word too");
+	assert_equal_strict("R&B", ui::parse_mnemonic("R&&B").text, "a doubled marker is an ampersand");
+	assert_equal_strict("Fitness & Workout", ui::parse_mnemonic("Fitness & Workout").text,
+	                    "and so is one before a space");
+	assert_equal(0, static_cast<int>(ui::parse_mnemonic("Fitness & Workout").key), "which marks nothing");
+	assert_equal_strict("Rock &", ui::parse_mnemonic("Rock &").text, "nor does one at the end");
+	assert_equal_strict("RB", ui::parse_mnemonic("R&B").text, "a name shown as it is has its ampersands doubled");
+	assert_equal_strict("R&B", ui::parse_mnemonic(ui::escape_mnemonic("R&B")).text, "as escape_mnemonic doubles them");
+	assert_equal(0, static_cast<int>(ui::parse_mnemonic(ui::escape_mnemonic("a=1&b=2")).key), "leaving nothing marked");
+	const auto cyrillic = ui::parse_mnemonic("\xd0\x9e&\xd1\x82\xd0\xba");
+	assert_equal_strict("\xd0\x9e\xd1\x82\xd0\xba", cyrillic.text, "a letter no key code names is shown whole");
+	assert_equal(2_z, cyrillic.offset, "and underlined, though it is no key");
+
+	assert_equal_strict("R&B", ui::parse_mnemonic("R&B", ui::mnemonic_rule::word_start).text,
+	                    "read by the word rule, an ampersand inside a word is text");
+	ui::set_mnemonic_rule(ui::mnemonic_rule::word_start);
+	assert_equal(static_cast<int>('X'), static_cast<int>(ui::parse_mnemonic("E&xit", ui::mnemonic_rule::anywhere).key),
+	             "and read by Windows' rule, it marks the letter after it");
+}
+
 // Each group of radio buttons keeps one checked, and every member hears its state, as the native
 // auto-radio buttons did. Another group is left alone.
+// A push button laid out shorter than its name and padding keeps the name centred on it, so what does not fit is cut
+// evenly rather than the line pushed down and lost below the button.
+static void should_centre_a_short_push_button_s_name()
+{
+	test_host host;
+	const auto button = host.create_button(icon_index{}, "Go", {}, {}, false);
+	host.place(button, {0, 0, 100, 10}, true);
+	ui::test::fake_draw_context draw({0, 0, 200, 100});
+	host.paint(draw);
+	const auto found = std::ranges::find_if(draw.texts, [](const auto& t) { return t.text == "Go"; });
+	assert_equal(true, found != draw.texts.end(), "the name is drawn");
+	if (found != draw.texts.end())
+		assert_equal(5, found->clip.center().y, "centred on the button, not pushed below its padding");
+}
+
 static void should_check_one_radio_button_in_its_group()
 {
 	test_host host;
@@ -1518,48 +1705,48 @@ static void should_report_slider_changes_while_dragging_and_once_released()
 	const auto slider = host.create_slider(0, 100, [&changes](const int v, const bool tracking)
 	{ changes.emplace_back(v, tracking); });
 	host.place(slider, {0, 0, 100, 20}, true);
-	slider->set_pos(100);
+	slider->value(100);
 	assert_equal(true, changes.empty(), "setting the position reports nothing");
 
 	// The thumb is 12 across, so the track runs from 6 to 94.
-	host.input->mouse_down({94, 10}, {});
+	host.input->pointer_down({.loc = {94, 10}});
 	assert_equal(true, changes.empty(), "pressing the maximum thumb where it is drawn keeps the maximum");
-	host.input->mouse_move({50, 10});
-	assert_equal(50, slider->get_pos(), "the track's midpoint is the range's");
+	host.input->pointer_move({.loc = {50, 10}});
+	assert_equal(50, slider->value(), "the track's midpoint is the range's");
 	assert_equal(true, changes.back() == std::pair{50, true}, "reported while dragging");
-	host.input->mouse_move({6, 10});
-	host.input->mouse_up({6, 10}, {});
-	assert_equal(0, slider->get_pos(), "the track's start is the minimum");
+	host.input->pointer_move({.loc = {6, 10}});
+	host.input->pointer_up({.loc = {6, 10}});
+	assert_equal(0, slider->value(), "the track's start is the minimum");
 	assert_equal(true, changes.back() == std::pair{0, false}, "and the release settles it");
 
 	// The thumb is where it is drawn wherever the slider is placed, and at any scale.
 	host.place(slider, {20, 0, 120, 20}, true);
-	slider->set_pos(100);
+	slider->value(100);
 	changes.clear();
-	host.input->mouse_down({114, 10}, {});
-	assert_equal(100, slider->get_pos(), "an offset slider keeps its maximum under its drawn thumb");
+	host.input->pointer_down({.loc = {114, 10}});
+	assert_equal(100, slider->value(), "an offset slider keeps its maximum under its drawn thumb");
 	assert_equal(true, changes.empty(), "and reports nothing");
-	host.input->mouse_up({114, 10}, {});
+	host.input->pointer_up({.loc = {114, 10}});
 
 	host.fixed.scale_factor = 2.0;
 	host.input->scale_changed();
 	host.place(slider, {0, 0, 200, 40}, true);
-	slider->set_pos(0);
-	host.input->mouse_down({188, 20}, {});
-	assert_equal(100, slider->get_pos(), "at twice the scale the track ends where the larger thumb is drawn");
-	host.input->mouse_up({188, 20}, {});
+	slider->value(0);
+	host.input->pointer_down({.loc = {188, 20}});
+	assert_equal(100, slider->value(), "at twice the scale the track ends where the larger thumb is drawn");
+	host.input->pointer_up({.loc = {188, 20}});
 
 	host.fixed.scale_factor = 1.0;
 	host.input->scale_changed();
 	host.place(slider, {0, 0, 100, 20}, true);
-	slider->set_pos(0);
+	slider->value(0);
 
 	slider->focus();
 	changes.clear();
 	host.key(platform::keys::RIGHT);
-	assert_equal(1, slider->get_pos(), "Right steps up");
+	assert_equal(1, slider->value(), "Right steps up");
 	host.key(platform::keys::END);
-	assert_equal(100, slider->get_pos(), "End goes to the maximum");
+	assert_equal(100, slider->value(), "End goes to the maximum");
 	assert_equal(true, std::ranges::all_of(changes, [](const auto& c) { return !c.second; }),
 	             "keys report settled values");
 
@@ -1604,7 +1791,8 @@ static void should_invoke_a_toolbar_command_on_a_release_over_its_button()
 	more->icon = static_cast<icon_index>(0xE001);
 	more->menu = []
 	{
-		return std::vector<ui::command_ptr>{std::make_shared<ui::command>("Item", std::any{}, [] {}, false)};
+		return std::vector<ui::command_ptr>{
+			std::make_shared<ui::command>(ui::command{.text = "Item", .invoke = [] {}})};
 	};
 
 	ui::toolbar_styles styles;
@@ -1614,20 +1802,20 @@ static void should_invoke_a_toolbar_command_on_a_release_over_its_button()
 	assert_equal(true, extent == core::sizei(30 + 8 + 30, 40), "fixed buttons, and a separator between");
 	host.place(toolbar, {10, 10, 10 + extent.cx, 10 + extent.cy}, true);
 
-	host.input->mouse_move({20, 20});
+	host.input->pointer_move({.loc = {20, 20}});
 	assert_equal(true, !host.events->hovered.empty() && host.events->hovered.back() == run,
 	             "the owner hears which command is under the pointer");
 
-	host.input->mouse_down({20, 20}, {});
-	host.input->mouse_move({300, 20});
-	host.input->mouse_up({300, 20}, {});
+	host.input->pointer_down({.loc = {20, 20}});
+	host.input->pointer_move({.loc = {300, 20}});
+	host.input->pointer_up({.loc = {300, 20}});
 	assert_equal(0, invoked, "a press dragged off its button invokes nothing");
 
 	host.click({20, 20});
 	assert_equal(1, invoked, "a press and release over it invokes the command once");
 	assert_equal(false, toolbar->has_focus(), "a toolbar does not take the focus from a press");
 
-	host.input->mouse_down({10 + 38 + 15, 20}, {});
+	host.input->pointer_down({.loc = {10 + 38 + 15, 20}});
 	assert_equal(1_z, host.menus.size(), "a button with a menu drops it on the press");
 	assert_equal_strict("Item", command_texts(host.menus.front()), "with the command's menu");
 	assert_equal(true, host.menu_bounds.front() == toolbar->button_bounds(more), "beside the button, in screen pixels");
@@ -1776,7 +1964,7 @@ static void should_tell_the_application_of_each_control_used()
 	host.type("a");
 	assert_equal(3_z, used.size(), "typing into an edit is told");
 	assert_equal(true, used.back().first == edit.get(), "as the edit's");
-	edit->window_text("set");
+	edit->text("set");
 	assert_equal(3_z, used.size(), "text the application sets is not");
 
 	ui::on_control_used({});
@@ -1820,7 +2008,7 @@ static void should_answer_as_the_caption_button_only_for_maximize()
 	other->icon = static_cast<icon_index>(0xE000);
 	const auto maximize = std::make_shared<ui::command>();
 	maximize->icon = static_cast<icon_index>(0xE001);
-	maximize->caption_maximize = true;
+	maximize->caption = ui::caption_glyph::maximize;
 	maximize->invoke = [&maximized]
 	{
 		++maximized;
@@ -1868,10 +2056,10 @@ static void should_step_and_type_a_date_field()
 	host.key(platform::keys::UP);
 	assert_equal(before + 1, changes.size(), "Up steps the segment and reports the date");
 
-	const auto texts_before = date->window_text();
+	const auto texts_before = date->text();
 	host.type("0");
 	host.type("1");
-	assert_equal(true, date->window_text() != texts_before, "digits type into the field");
+	assert_equal(true, date->text() != texts_before, "digits type into the field");
 	assert_equal(true, changes.size() >= before + 3, "and each is reported");
 
 	// The locale decides which segment comes first, so the walk starts from the first, whichever that is.
@@ -1898,13 +2086,13 @@ static void should_set_a_date_field_from_code()
 	host.type("1");
 
 	const auto chosen = core::date_t(1985, 7, 14, 10, 30, 0);
-	date->date(chosen);
-	assert_equal(true, date->date() == chosen, "the field holds the date given");
+	date->value(chosen);
+	assert_equal(true, date->value() == chosen, "the field holds the date given");
 	assert_equal(true, !changes.empty() && changes.back() == chosen, "and its owner hears of it");
-	assert_equal(true, date->window_text().find("1985") != std::string::npos, "and shows it");
+	assert_equal(true, date->text().find("1985") != std::string::npos, "and shows it");
 
 	next->focus();
-	assert_equal(true, date->date() == chosen, "a digit typed before it was set is not applied afterwards");
+	assert_equal(true, date->value() == chosen, "a digit typed before it was set is not applied afterwards");
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1940,7 +2128,8 @@ namespace
 
 	ui::command_ptr menu_command(const std::string_view text, int& invoked)
 	{
-		return std::make_shared<ui::command>(text, std::any{}, [&invoked] { ++invoked; }, false);
+		return std::make_shared<ui::command>(
+			ui::command{.text = std::string(text), .invoke = [&invoked] { ++invoked; }});
 	}
 
 	// Content of a fixed size, which remembers where it was laid out.
@@ -1961,9 +2150,9 @@ static void should_choose_a_menu_command_with_the_keyboard()
 	auto first = 0;
 	auto second = 0;
 	auto nested = 0;
-	const auto hidden = std::make_shared<ui::command>("Hidden", std::any{}, [] {}, false);
+	const auto hidden = std::make_shared<ui::command>(ui::command{.text = "Hidden", .invoke = [] {}});
 	hidden->visible = false;
-	const auto submenu = std::make_shared<ui::command>("More", std::any{}, nullptr, false);
+	const auto submenu = std::make_shared<ui::command>(ui::command{.text = "More"});
 	submenu->menu = [&nested]
 	{
 		return std::vector<ui::command_ptr>{menu_command("Deep", nested)};
@@ -2011,33 +2200,45 @@ static void should_choose_a_menu_command_with_the_keyboard()
 // can tell its commands being shown from one of them running: the chosen command runs once the menu has gone.
 static void should_tell_an_open_menu_from_the_command_it_runs()
 {
-	const auto commands_before = ui::command_active.load();
-	const auto menus_before = ui::menu_active.load();
-	auto open_commands = -1;
-	auto open_menus = -1;
-	auto running_commands = -1;
-	auto running_menus = -1;
-	const auto chosen = std::make_shared<ui::command>("Chosen", std::any{}, [&]
+	assert_equal(false, ui::is_command_active() || ui::is_menu_active(), "nothing is active before");
+	auto open_command = false;
+	auto open_menu = false;
+	auto open_running = true;
+	auto running_command = false;
+	auto running_menu = true;
+	auto running_running = false;
+	const auto chosen = std::make_shared<ui::command>(ui::command{.text = "Chosen",
+	                                                              .invoke = [&]
 	{
-		running_commands = ui::command_active.load();
-		running_menus = ui::menu_active.load();
-	}, false);
+		running_command = ui::is_command_active();
+		running_menu = ui::is_menu_active();
+		running_running = ui::is_command_running();
+	}});
 
 	test_menu_host host;
 	host.drive = [&](ui::menu_session& session)
 	{
-		open_commands = ui::command_active.load();
-		open_menus = ui::menu_active.load();
+		open_command = ui::is_command_active();
+		open_menu = ui::is_menu_active();
+		open_running = ui::is_command_running();
 		session.key_down(platform::keys::DOWN, {});
 		session.key_down(platform::keys::RETURN, {});
 	};
 
 	ui::track_drawn_menu(host, {100, 100, 140, 120}, {0, 0, 800, 600}, {chosen});
-	assert_equal(commands_before + 1, open_commands, "an open menu counts as active");
-	assert_equal(menus_before + 1, open_menus, "and as an open menu");
-	assert_equal(commands_before + 1, running_commands, "the command it runs is active");
-	assert_equal(menus_before, running_menus, "with the menu no longer open");
-	assert_equal(menus_before, ui::menu_active.load(), "and nothing is left raised");
+	assert_equal(true, open_command, "an open menu counts as active");
+	assert_equal(true, open_menu, "and as an open menu");
+	assert_equal(false, open_running, "but runs no command");
+	assert_equal(true, running_command, "the command it runs is active");
+	assert_equal(true, running_running, "and running");
+	assert_equal(false, running_menu, "with the menu no longer open");
+	assert_equal(false, ui::is_command_active() || ui::is_menu_active(), "and nothing is left raised");
+
+	{
+		const ui::command_scope command;
+		const ui::menu_scope menu;
+		assert_equal(true, ui::is_command_running(), "a menu opened from a running command's dialog leaves it running");
+	}
 }
 
 static void should_open_a_menu_beside_its_button_and_inside_the_display()
@@ -2076,7 +2277,7 @@ static void should_open_the_submenu_of_the_next_item_the_pointer_rests_on()
 	auto invoked = 0;
 	const auto submenu = [&invoked](const std::string_view text)
 	{
-		auto c = std::make_shared<ui::command>(text, std::any{}, nullptr, false);
+		auto c = std::make_shared<ui::command>(ui::command{.text = std::string(text)});
 		c->menu = [&invoked]
 		{
 			return std::vector<ui::command_ptr>{menu_command("Item", invoked)};
@@ -2095,12 +2296,12 @@ static void should_open_the_submenu_of_the_next_item_the_pointer_rests_on()
 	host.drive = [&host, &row](ui::menu_session& session)
 	{
 		const auto root = host.popups.front().second.lock();
-		root->on_mouse_move(row(0), false);
-		root->on_mouse_left_button_down(row(0), {});
+		root->on_pointer_move({.loc = row(0), .captured = false});
+		root->on_pointer_down({.loc = row(0)});
 		assert_equal(2_z, session.popups().size(), "a press opens the first item's submenu");
 		const auto first = host.popups.back().first;
 
-		root->on_mouse_move(row(1), false);
+		root->on_pointer_move({.loc = row(1), .captured = false});
 		std::this_thread::sleep_for(std::chrono::milliseconds(300));
 		root->tick();
 		assert_equal(2_z, session.popups().size(), "resting on the next item still shows one submenu");
@@ -2109,8 +2310,8 @@ static void should_open_the_submenu_of_the_next_item_the_pointer_rests_on()
 
 		// The pointer crosses the plain item on its way into the open submenu, which leaves that item lit
 		// rather than the one whose submenu it is.
-		root->on_mouse_move(row(2), false);
-		root->on_mouse_leave(row(2));
+		root->on_pointer_move({.loc = row(2), .captured = false});
+		root->on_pointer_leave({.loc = row(2)});
 		session.key_down(platform::keys::LEFT, {});
 		session.key_down(platform::keys::RETURN, {});
 		assert_equal(2_z, session.popups().size(), "so Return there opens that submenu again");
@@ -2172,8 +2373,8 @@ static void should_choose_from_a_row_of_buttons_in_a_menu()
 	host.drive = [&host](ui::menu_session&)
 	{
 		const auto popup = host.popups.back().second.lock();
-		popup->on_mouse_move({150, 20}, false);
-		popup->on_mouse_left_button_up({150, 20}, {});
+		popup->on_pointer_move({.loc = {150, 20}, .captured = false});
+		popup->on_pointer_up({.loc = {150, 20}});
 	};
 	ui::track_drawn_menu(host, {100, 100, 140, 120}, {0, 0, 800, 600}, commands);
 	assert_equal(1, paste, "a click chooses the button under the pointer");
@@ -2234,6 +2435,79 @@ static void should_draw_a_row_of_buttons_as_a_command_bar_does()
 	assert_equal(0, invoked, "and nothing was chosen");
 }
 
+// A button of a row shows its tooltip once the pointer has rested on it, as a toolbar's button does - its name, its
+// keys and why it is dimmed - and moving off it hides it again.
+static void should_show_a_row_button_s_tooltip_once_the_pointer_rests()
+{
+	auto invoked = 0;
+	const auto cut = menu_command("&Cut", invoked);
+	cut->accelerator_text = "Ctrl+X";
+	cut->enable = false;
+	cut->disabled_reason = "Nothing is selected";
+	const auto row = std::make_shared<ui::command>();
+	row->buttons = {cut, menu_command("Copy", invoked), menu_command("Paste", invoked)};
+
+	const auto texts_of = [](const ui::element_ptr& content)
+	{
+		std::vector<std::string> result;
+		if (content)
+			content->visit_children([&result](const ui::element_ptr& child)
+			{
+				if (const auto text = std::dynamic_pointer_cast<ui::text_element_base>(child))
+					result.push_back(text->text());
+			});
+		return result;
+	};
+
+	test_menu_host host;
+	auto shown_at_once = true;
+	auto hidden_after = false;
+	std::vector<std::string> said;
+	core::recti anchor;
+	core::recti cell;
+	int menu_focus = 0;
+	const auto toolbar_frame = std::make_shared<recording_frame>();
+	ui::command_tooltips toolbar_tooltips;
+	host.drive = [&](ui::menu_session& session)
+	{
+		const auto frame = host.popups.back().first;
+		const auto popup = host.popups.back().second.lock();
+		cell = session.levels().front().rows.front().cells.front().bounds.offset(frame->bounds.top_left());
+		toolbar_tooltips.hover(toolbar_frame, cut, cell);
+		popup->on_pointer_move({.loc = {20, 20}, .captured = false});
+		popup->tick();
+		shown_at_once = frame->bubble && frame->bubble->visible;
+		std::this_thread::sleep_for(ui::command_tooltips::delay + std::chrono::milliseconds{50});
+		popup->tick();
+		if (frame->bubble && frame->bubble->visible)
+		{
+			said = texts_of(frame->bubble->content);
+			anchor = frame->bubble->anchor;
+			menu_focus = frame->bubble->x_focus;
+		}
+		popup->on_pointer_move({.loc = {20, 100}, .captured = false});
+		hidden_after = frame->bubble && !frame->bubble->visible;
+		session.cancel();
+	};
+
+	ui::track_drawn_menu(host, {100, 100, 140, 120}, {0, 0, 800, 600}, {row});
+	toolbar_tooltips.tick();
+	assert_equal(false, shown_at_once, "a button's tooltip waits for the pointer to rest");
+	assert_equal(-1, menu_focus, "the menu tooltip requests the button's centre, not a screen coordinate offset");
+	assert_equal(true, toolbar_frame->bubble && toolbar_frame->bubble->anchor == cell &&
+	                       toolbar_frame->bubble->x_focus == -1,
+	             "a toolbar tooltip centres on its screen-space button too");
+	assert_equal(2_z, said.size(), "then says what it is and why it is dimmed");
+	if (said.size() == 2)
+	{
+		assert_equal_strict("Cut  (Ctrl+X)", said[0], "its name and its keys");
+		assert_equal_strict("Nothing is selected", said[1], "and why it is dimmed");
+	}
+	assert_equal(true, anchor == cell, "beside the button");
+	assert_equal(true, hidden_after, "and moving off the button hides it");
+	assert_equal(0, invoked, "and nothing was chosen");
+}
+
 // A label's '&' marks the letter that chooses it, as a native menu's does: underlined, not shown as an
 // ampersand; the one item marking a letter is chosen at once, and several take turns being selected. A
 // checked item still shows its check when the application gave the chrome no check glyph.
@@ -2279,9 +2553,9 @@ static void should_choose_a_menu_item_by_its_marked_letter()
 	assert_equal(1, paste, "for the second");
 }
 
-// A dimmed item says nothing of why - that is the toolbar's bubble - so a reason neither widens nor
-// heightens it, and it is still not chosen.
-static void should_not_say_why_a_menu_item_is_dimmed()
+// A dimmed item is only dimmed: the menu is no taller or wider for why, which a bubble beside the menu says once the
+// pointer rests on the item, and which is read with the row. A dimmed item is still not chosen.
+static void should_say_why_a_menu_item_is_dimmed()
 {
 	auto invoked = 0;
 	const auto convert = menu_command("Convert", invoked);
@@ -2289,21 +2563,65 @@ static void should_not_say_why_a_menu_item_is_dimmed()
 
 	test_menu_host host;
 	core::recti shown;
-	host.drive = [&host, &shown](ui::menu_session& session)
+	core::recti row_bounds;
+	std::string drawn;
+	ui::menu_row_state described;
+	auto bubbled = false;
+	auto beside = false;
+	core::recti anchor;
+	std::string said;
+	host.drive = [&](ui::menu_session& session)
 	{
-		shown = host.popups.back().first->bounds;
+		const auto frame = host.popups.back().first;
+		shown = frame->bounds;
+		ui::test::fake_draw_context draw({0, 0, 800, 600});
+		const auto popup = host.popups.back().second.lock();
+		if (popup) popup->on_window_paint(draw);
+		drawn = draw.drawn_text();
+		described = session.levels().front().rows.front();
+		row_bounds = described.bounds.offset(shown.top_left());
+		if (popup)
+		{
+			popup->on_pointer_move({.loc = described.bounds.center(), .captured = false});
+			std::this_thread::sleep_for(ui::command_tooltips::delay + std::chrono::milliseconds{50});
+			popup->tick();
+		}
+		bubbled = frame->bubble && frame->bubble->visible;
+		said.clear();
+		if (bubbled)
+		{
+			beside = frame->bubble->beside;
+			anchor = frame->bubble->anchor;
+			if (frame->bubble->content)
+				frame->bubble->content->visit_children([&said](const ui::element_ptr& child)
+				{
+					if (const auto text = std::dynamic_pointer_cast<ui::text_element_base>(child)) said += text->text();
+				});
+		}
 		session.key_down(platform::keys::DOWN, {});
 		session.key_down(platform::keys::RETURN, {});
 	};
 
 	ui::track_drawn_menu(host, {100, 100, 140, 120}, {0, 0, 800, 600}, {convert});
 	const auto plain = shown;
+	assert_equal(true, described.reason.empty(), "with no reason given, a dimmed item says none");
+	assert_equal(false, bubbled, "nor shows a bubble");
 
-	convert->disabled_reason = "Only photos can be converted, and nothing chosen is a photo";
+	convert->disabled_reason = std::string(100, 'x');
 	ui::track_drawn_menu(host, {100, 100, 140, 120}, {0, 0, 800, 600}, {convert});
-	assert_equal(plain.width(), shown.width(), "a reason does not widen the menu");
-	assert_equal(plain.height(), shown.height(), "or make the dimmed item taller");
-	assert_equal(0, invoked, "and the item is still not chosen");
+	assert_equal(true, drawn.find("xxxx") == std::string::npos, "with one, the menu does not draw it");
+	assert_equal(true, shown == plain, "and is no taller or wider for it");
+	assert_equal_strict(convert->disabled_reason, described.reason, "it is read with the row");
+	assert_equal(true, bubbled, "and shown once the pointer rests on the item");
+	assert_equal_strict(convert->disabled_reason, said, "the reason alone, as the name is on the row");
+	assert_equal(true, anchor == row_bounds && beside, "beside the item, clear of the rows");
+	assert_equal(0, invoked, "a dimmed item is still not chosen");
+
+	convert->enable = true;
+	ui::track_drawn_menu(host, {100, 100, 140, 120}, {0, 0, 800, 600}, {convert});
+	assert_equal(false, bubbled, "an item not dimmed shows nothing of a reason it keeps");
+	assert_equal(true, described.reason.empty(), "nor reads it");
+	assert_equal(1, invoked, "and is chosen");
 }
 
 // Content its owner draws takes a row of the menu, laid out across it, and is passed over by the keyboard
@@ -2322,7 +2640,7 @@ static void should_show_content_in_a_menu_without_choosing_it()
 	{
 		shown = host.popups.back().first->bounds;
 		const auto popup = host.popups.back().second.lock();
-		popup->on_mouse_left_button_up({20, 20}, {});
+		popup->on_pointer_up({.loc = {20, 20}});
 		assert_equal(false, session.done(), "a click on the content chooses nothing");
 		session.key_down(platform::keys::DOWN, {});
 		session.key_down(platform::keys::RETURN, {});
@@ -2348,11 +2666,11 @@ static void should_describe_an_open_menu_where_its_popups_show_it()
 	const auto clipboard = std::make_shared<ui::command>();
 	clipboard->buttons = {menu_command("&Cut", cut), menu_command("&Copy", copy)};
 	const auto open_command = menu_command("&Open...", open);
-	open_command->keyboard_accelerator_text = "Ctrl+O";
+	open_command->accelerator_text = "Ctrl+O";
 	open_command->checked = true;
 	const auto dimmed = menu_command("Dimmed", dimmed_runs);
 	dimmed->enable = false;
-	const auto more = std::make_shared<ui::command>("&More", std::any{}, nullptr, false);
+	const auto more = std::make_shared<ui::command>(ui::command{.text = "&More"});
 	more->menu = [&deep]
 	{
 		return std::vector<ui::command_ptr>{menu_command("Deep", deep)};
@@ -2393,8 +2711,8 @@ static void should_describe_an_open_menu_where_its_popups_show_it()
 
 		const auto root = host.popups.front().second.lock();
 		const auto more_at = first.rows[4].bounds.center();
-		root->on_mouse_move(more_at, false);
-		root->on_mouse_left_button_down(more_at, {});
+		root->on_pointer_move({.loc = more_at, .captured = false});
+		root->on_pointer_down({.loc = more_at});
 		levels = session.levels();
 		assert_equal(2_z, levels.size(), "a press where the submenu's item shows opens it");
 		assert_equal(true, levels[0].rows[4].selected, "lighting the item");
@@ -2403,9 +2721,9 @@ static void should_describe_an_open_menu_where_its_popups_show_it()
 
 		const auto nested = host.popups.back().second.lock();
 		const auto deep_at = levels[1].rows.front().bounds.center();
-		nested->on_mouse_move(deep_at, false);
-		nested->on_mouse_left_button_down(deep_at, {});
-		nested->on_mouse_left_button_up(deep_at, {});
+		nested->on_pointer_move({.loc = deep_at, .captured = false});
+		nested->on_pointer_down({.loc = deep_at});
+		nested->on_pointer_up({.loc = deep_at});
 	};
 
 	ui::track_drawn_menu(host, {100, 100, 140, 120}, {0, 0, 800, 600}, commands);
@@ -2425,8 +2743,8 @@ static void should_lay_out_controls_as_elements()
 {
 	test_host host;
 	auto pressed = 0;
-	const auto ok = ui::make_button(icon_index{}, "OK", {}, [&pressed] { ++pressed; }, true);
-	const auto cancel = ui::make_button(icon_index{}, "Cancel", {}, {}, false);
+	const auto ok = ui::detail::make_button(icon_index{}, "OK", {}, [&pressed] { ++pressed; }, true);
+	const auto cancel = ui::detail::make_button(icon_index{}, "Cancel", {}, {}, false);
 	const auto ok_extent = ok->measure(host.fixed, 400);
 	const auto cancel_extent = cancel->measure(host.fixed, 400);
 
@@ -2474,16 +2792,16 @@ static void should_lay_out_controls_as_elements()
 // for the focus it takes it once a window finds it in its tree.
 static void should_make_controls_apart_from_any_window()
 {
-	const auto button = ui::make_button("Save", {}, true);
-	const auto edit = ui::make_edit({}, "draft", {});
+	const auto button = ui::detail::make_button(icon_index{}, "Save", {}, {}, true);
+	const auto edit = ui::detail::make_edit({}, "draft", {});
 
 	test_host host;
 	const auto placed = host.create_button(icon_index{}, "Save", {}, {}, true);
 	assert_equal(true, button->measure(host.fixed, 400) == placed->measure(host.fixed, 400),
 	             "a button measures as one in a window does");
 
-	edit->window_text("kept");
-	assert_equal("kept"s, edit->window_text(), "an edit holds its text");
+	edit->text("kept");
+	assert_equal("kept"s, edit->text(), "an edit holds its text");
 
 	edit->focus();
 	assert_equal(false, edit->has_focus(), "no window, no focus");
@@ -2498,7 +2816,7 @@ static void should_disable_the_controls_a_disabled_element_holds()
 {
 	test_host host;
 	auto pressed = 0;
-	const auto button = ui::make_button(icon_index{}, "Go", {}, [&pressed] { ++pressed; }, false);
+	const auto button = ui::detail::make_button(icon_index{}, "Go", {}, [&pressed] { ++pressed; }, false);
 	const auto panel = std::make_shared<ui::elements>();
 	panel->add(button);
 	host.add(panel);
@@ -2521,8 +2839,8 @@ static void should_disable_the_controls_a_disabled_element_holds()
 static void should_tab_in_the_order_of_the_tree()
 {
 	test_host host;
-	const auto second = ui::make_edit({}, "second", {});
-	const auto first = ui::make_edit({}, "first", {});
+	const auto second = ui::detail::make_edit({}, "second", {});
+	const auto first = ui::detail::make_edit({}, "first", {});
 	const auto column = std::make_shared<ui::elements>();
 	column->add(first);
 	column->add(second);
@@ -2542,7 +2860,7 @@ static void should_tab_in_the_order_of_the_tree()
 static void should_give_the_keyboard_back_to_the_frame_when_its_control_goes()
 {
 	test_host host;
-	auto edit = ui::make_edit({}, "template", {});
+	auto edit = ui::detail::make_edit({}, "template", {});
 	host.add(edit);
 	host.place(edit, {0, 0, 100, 20}, true);
 	host.take_keyboard_focus();
@@ -2565,7 +2883,7 @@ static void should_give_the_keyboard_back_to_the_frame_when_its_control_goes()
 static void should_give_the_keyboard_back_to_the_frame_when_its_control_is_disabled()
 {
 	test_host host;
-	const auto edit = ui::make_edit({}, "name", {});
+	const auto edit = ui::detail::make_edit({}, "name", {});
 	const auto panel = std::make_shared<ui::elements>();
 	panel->add(edit);
 	host.add(panel);
@@ -2589,7 +2907,7 @@ static void should_give_the_keyboard_back_to_the_frame_when_its_control_is_disab
 static void should_give_the_frame_the_keyboard_from_its_control()
 {
 	test_host host;
-	const auto edit = ui::make_edit({}, "name", {});
+	const auto edit = ui::detail::make_edit({}, "name", {});
 	host.add(edit);
 	host.place(edit, {0, 0, 100, 20}, true);
 	host.take_keyboard_focus();
@@ -2654,6 +2972,9 @@ static void should_place_a_bubble_beside_what_it_points_at()
 
 	const auto edge = ui::place_bubble({100, 40}, {980, 400, 1000, 420}, -1, false, work);
 	assert_equal(work.right, edge.bounds.right, "the whole popup, including its shadow, fits");
+	assert_equal(990, edge.focus.x, "clamping the popup does not change what the arrow aims at");
+	const auto offset = ui::place_bubble({100, 40}, anchor, 8, false, work);
+	assert_equal(anchor.left + 8, offset.focus.x, "an explicit arrow offset is relative to the anchor");
 
 	const core::recti secondary{-1280, -240, -780, 100};
 	const auto oversized = ui::place_bubble({2400, 1300}, {-810, 75, -780, 105}, -1, true, secondary);
@@ -2727,7 +3048,7 @@ static void should_draw_every_control_into_the_software_canvas()
 
 	for (const auto& [c, r] : placed) host.place(c, r, true);
 	edit->focus();
-	slider->set_pos(5);
+	slider->value(5);
 
 	ctx->begin_draw(extent, render::default_font_size, {});
 	ctx->clear(core::color(0x00202020, 1.0f));
@@ -2794,7 +3115,7 @@ static void should_draw_the_slider_handle_apart_from_the_panel_it_is_on()
 		painted_canvas canvas(host, {200, 40}, colors);
 		const auto slider = host.create_slider(0, 10, {});
 		host.place(slider, {0, 0, 200, 40}, true);
-		slider->set_pos(5);
+		slider->value(5);
 		canvas.paint(host);
 
 		const auto background = painted_canvas::rgb(colors.background);
@@ -2858,7 +3179,8 @@ static void should_leave_a_multi_line_edit_where_the_wheel_scrolled_it()
 	};
 	const auto first = top();
 
-	assert_equal(true, host.input->wheel({50, 50}, -120, {}), "the wheel scrolls the edit with the focus");
+	assert_equal(true, host.input->wheel({.loc = {50, 50}, .delta = -120}),
+	             "the wheel scrolls the edit with the focus");
 	const auto scrolled = top();
 	assert_equal(true, scrolled < first, "its text moving up from the caret");
 	canvas.paint(host);
@@ -2867,8 +3189,65 @@ static void should_leave_a_multi_line_edit_where_the_wheel_scrolled_it()
 	assert_equal(first, top(), "until typing brings the caret back into view");
 }
 
+// An application's own palette replaces the one the platform installed, whole.
+static void should_install_an_applications_own_palette()
+{
+	const auto installed = ui::style::colors;
+	auto own = installed;
+	own.menu_background = installed.menu_background ^ 0x00ffffffu;
+	own.toolbar_background = installed.toolbar_background ^ 0x00ffffffu;
+
+	ui::style::set_palette(own);
+	const auto menu = ui::style::colors.menu_background;
+	const auto toolbar = ui::style::colors.toolbar_background;
+	ui::style::set_palette(installed);
+
+	assert_equal(own.menu_background, menu, "the menu background is the application's");
+	assert_equal(own.toolbar_background, toolbar, "and so is the toolbar's");
+	assert_equal(installed.menu_background, ui::style::colors.menu_background, "until it puts the first back");
+}
+
+// An edit's field is the palette's as it is drawn, so an application that installs another - light to dark - changes
+// the fields it has already made. An edit kept the field it was made with, and under a dark palette showed its white
+// text on it.
+static void should_draw_an_edits_field_in_the_palette_installed_after_it()
+{
+	test_host host;
+	painted_canvas canvas(host, {200, 40}, {0x00808080, 0x00f0f0f0, 0x00c08040});
+	const auto installed = ui::style::colors;
+	const auto edit = host.create_edit({}, {}, {});
+	host.place(edit, {0, 0, 200, 30}, true);
+
+	auto dark = installed;
+	dark.edit_background = ui::style::dark_edit_background;
+	dark.edit_text = ui::style::dark_edit_text;
+	ui::style::set_palette(dark);
+	canvas.paint(host);
+	const auto dark_field = canvas.pixel(100, 15);
+
+	ui::style::set_palette(installed);
+	canvas.paint(host);
+	const auto installed_field = canvas.pixel(100, 15);
+
+	constexpr core::color32 pinned = 0x00336699;
+	edit->set_background(pinned);
+	ui::style::set_palette(dark);
+	canvas.paint(host);
+	const auto pinned_field = canvas.pixel(100, 15);
+	ui::style::set_palette(installed);
+
+	assert_equal(painted_canvas::rgb(ui::style::dark_edit_background), dark_field,
+	             "an edit made under one palette draws its field in the one installed after it");
+	assert_equal(painted_canvas::rgb(installed.edit_background), installed_field,
+	             "and in the first again once that is back");
+	assert_equal(painted_canvas::rgb(pinned), pinned_field, "while a colour the application pins stays");
+}
+
 void register_render_controls_tests(test_registry& tests)
 {
+	tests.add("Should install an application's own palette"s, should_install_an_applications_own_palette);
+	tests.add("Should draw an edit's field in the palette installed after it"s,
+	          should_draw_an_edits_field_in_the_palette_installed_after_it);
 	tests.add("Should edit single-line text"s, should_edit_single_line_text);
 	tests.add("Should keep line breaks in multi-line text"s, should_keep_line_breaks_in_multi_line_text);
 	tests.add("Should edit a segmented date"s, should_edit_a_segmented_date);
@@ -2887,11 +3266,13 @@ void register_render_controls_tests(test_registry& tests)
 	          should_hit_test_the_last_trailing_spelling_character);
 	tests.add("Should offer spelling suggestions over a misspelled word"s,
 	          should_offer_spelling_suggestions_over_a_misspelled_word);
+	tests.add("Should show a suggestion's ampersand as it is"s, should_show_a_suggestion_s_ampersand_as_it_is);
 	tests.add("Should shape edit text once per change"s, should_shape_edit_text_once_per_change);
 	tests.add("Should scroll a list of suggestions to what the keys choose"s,
 	          should_scroll_a_list_of_suggestions_to_what_the_keys_choose);
 	tests.add("Should list a typed path's folders on a worker"s, should_list_a_typed_path_s_folders_on_a_worker);
 	tests.add("Should take the keys of an open list first"s, should_take_the_keys_of_an_open_list_first);
+	tests.add("Should complete the word before the caret"s, should_complete_the_word_before_the_caret);
 	tests.add("Should scroll a multi-line edit with the wheel and its scrollbar"s,
 	          should_scroll_a_multi_line_edit_with_the_wheel_and_its_scrollbar);
 	tests.add("Should show the text a multi-line edit is given from its first line"s,
@@ -2905,6 +3286,9 @@ void register_render_controls_tests(test_registry& tests)
 	          should_press_the_default_button_and_close_on_escape_in_a_dialog);
 	tests.add("Should press a dialog button with the key its label marks"s,
 	          should_press_a_dialog_button_with_the_key_its_label_marks);
+	tests.add("Should mark a letter inside a word by Windows' rule"s,
+	          should_mark_a_letter_inside_a_word_by_windows_rule);
+	tests.add("Should centre a short push button's name"s, should_centre_a_short_push_button_s_name);
 	tests.add("Should check one radio button in its group"s, should_check_one_radio_button_in_its_group);
 	tests.add("Should report slider changes while dragging and once released"s,
 	          should_report_slider_changes_while_dragging_and_once_released);
@@ -2933,7 +3317,9 @@ void register_render_controls_tests(test_registry& tests)
 	tests.add("Should choose from a row of buttons in a menu"s, should_choose_from_a_row_of_buttons_in_a_menu);
 	tests.add("Should draw a row of buttons as a command bar does"s,
 	          should_draw_a_row_of_buttons_as_a_command_bar_does);
-	tests.add("Should not say why a menu item is dimmed"s, should_not_say_why_a_menu_item_is_dimmed);
+	tests.add("Should show a row button's tooltip once the pointer rests"s,
+	          should_show_a_row_button_s_tooltip_once_the_pointer_rests);
+	tests.add("Should say why a menu item is dimmed"s, should_say_why_a_menu_item_is_dimmed);
 	tests.add("Should choose a menu item by its marked letter"s, should_choose_a_menu_item_by_its_marked_letter);
 	tests.add("Should show content in a menu without choosing it"s, should_show_content_in_a_menu_without_choosing_it);
 	tests.add("Should describe an open menu where its popups show it"s,

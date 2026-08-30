@@ -51,7 +51,7 @@ platform::web_response platform::send_request(const web_host_ptr& host, const we
 	native.query = req.query;
 	native.headers = req.headers;
 	native.form_data = req.form_data;
-	native.verb = req.verb == web_request_verb::GET ? os::web_request_verb::GET : os::web_request_verb::POST;
+	native.verb = req.verb == web_request_verb::get ? os::web_request_verb::get : os::web_request_verb::post;
 
 	// An attachment that cannot be read is left off rather than failing the request, so what goes with
 	// it - a crash report's text - still goes. Files are named as the OS takes them, with the \\?\
@@ -95,5 +95,6 @@ platform::web_response platform::send_request(const web_host_ptr& host, const we
 	result.body = std::move(response.body);
 	result.content_type = std::move(response.content_type);
 	result.status_code = response.status_code;
+	result.url = std::move(response.url);
 	return result;
 }

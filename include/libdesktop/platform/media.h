@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "libdesktop/core.h"
+
 namespace platform
 {
 	///////////////////////////////////////////////////////////////////////////////////////////////
@@ -90,23 +92,30 @@ namespace platform
 	public:
 		virtual ~audio_output() = default;
 
+		// The endpoint it plays on, which create_audio_output takes to open it again.
 		virtual std::string id() = 0;
 		virtual audio_output_format format() = 0;
+		// Seconds of audio played since the last reset. It never runs backwards and stands still while stopped.
 		virtual double time() const = 0;
 		virtual bool is_stopped() const = 0;
+		// The device is gone, and a caller makes another output.
 		virtual bool is_device_lost() const = 0;
 
+		// Empties what is queued, stops the output and takes time() back to zero.
 		virtual void reset() = 0;
 		virtual void start() = 0;
 		virtual void stop() = 0;
-		virtual void wait_for_buffer(const core::thread_event& wake_event, uint32_t timeout_ms) = 0;
+		// Returns when there is room to write, when wake_event is signalled, or after timeout; max() waits for one of
+		// those as long as it takes.
+		virtual void wait_for_buffer(const core::thread_event& wake_event, std::chrono::milliseconds timeout) = 0;
 		// Queues as many whole frames from the front of samples, interleaved in the endpoint's format,
 		// as it has room for, and answers how many bytes it took.
 		virtual size_t write(core::cspan samples) = 0;
 		// Queues a short run of silence so an underrun plays silence instead of looping
 		// the last buffer (used to keep the tail clean at end of stream).
 		virtual void write_silence() = 0;
-		virtual void volume(double x) = 0;
+		// The gain, from 0 for silence to 1 for full, as every sound and stream takes it; outside that, the nearer.
+		virtual void set_volume(float gain) = 0;
 	};
 
 	using audio_output_ptr = std::shared_ptr<audio_output>;
@@ -135,7 +144,7 @@ namespace platform
 	using sound_buffer_ptr = std::shared_ptr<sound_buffer>;
 
 	// The default output engine. A missing endpoint is reported by false and leaves creation returning
-	// null; Linux has no platform audio endpoint yet.
+	// null.
 	bool sound_init();
 	void sound_shutdown();
 
@@ -147,6 +156,9 @@ namespace platform
 
 		[[nodiscard]] virtual int queued_blocks() const = 0;
 		[[nodiscard]] virtual bool can_write() const = 0;
+		// Returns when there is room for a block, when wake_event is signalled, or after timeout, as an audio output's
+		// does for a thread that feeds it; max() waits for one of those as long as it takes.
+		virtual void wait_for_buffer(const core::thread_event& wake_event, std::chrono::milliseconds timeout) = 0;
 		virtual bool write(std::span<const int16_t> samples) = 0;
 		virtual void set_volume(float gain) = 0;
 		virtual void stop() = 0;

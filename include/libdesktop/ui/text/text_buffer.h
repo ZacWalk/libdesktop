@@ -36,38 +36,38 @@ namespace ui
 
 	struct undo_step
 	{
-		::ui::text_selection _selection;
-		undo_action _action = undo_action::insert;
-		std::string _text;
+		::ui::text_selection selection;
+		undo_action action = undo_action::insert;
+		std::string text;
 
 		undo_step() = default;
 
-		undo_step(const ::ui::text_location& location, const char& c, const undo_action action) :
-			_selection(location, location), _action(action), _text(1, c)
+		undo_step(const ::ui::text_location& location, const char& c, const undo_action kind) :
+			selection(location, location), action(kind), text(1, c)
 		{
 		}
 
-		undo_step(const ::ui::text_selection& selection, std::string text, const undo_action action) :
-			_selection(selection), _action(action), _text(std::move(text))
+		undo_step(const ::ui::text_selection& range, std::string words, const undo_action kind) :
+			selection(range), action(kind), text(std::move(words))
 		{
 		}
 
-		undo_step(const ::ui::text_selection& selection, const std::string_view text, const undo_action action) :
-			_selection(selection), _action(action), _text(text)
+		undo_step(const ::ui::text_selection& range, const std::string_view words, const undo_action kind) :
+			selection(range), action(kind), text(words)
 		{
 		}
 
-		[[nodiscard]] bool is_insert() const { return _action == undo_action::insert; }
-		[[nodiscard]] bool is_erase() const { return _action == undo_action::erase; }
-		[[nodiscard]] bool is_single_char() const { return _text.size() == 1; }
+		[[nodiscard]] bool is_insert() const { return action == undo_action::insert; }
+		[[nodiscard]] bool is_erase() const { return action == undo_action::erase; }
+		[[nodiscard]] bool is_single_char() const { return text.size() == 1; }
 
 		// For a single-char step, compute the position just past the inserted character.
 		// Newline -> (0, y+1), other char -> (x+1, y).
 		[[nodiscard]] ::ui::text_location char_end_location() const
 		{
-			assert(!_text.empty());
-			if (_text[0] == '\n') return ::ui::text_location(0, _selection._start.y + 1);
-			return ::ui::text_location(_selection._start.x + 1, _selection._start.y);
+			assert(!text.empty());
+			if (text[0] == '\n') return ::ui::text_location(0, selection.start.y + 1);
+			return ::ui::text_location(selection.start.x + 1, selection.start.y);
 		}
 	};
 

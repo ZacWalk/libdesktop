@@ -62,14 +62,14 @@ static void should_answer_hit_tests_on_the_maximize_toolbar_button_as_the_captio
 
 static void should_gate_native_bubble_alpha_steps()
 {
-	const auto restore_animations = render::animations_enabled;
-	const core::scope_exit restore_scope([restore_animations] { render::animations_enabled = restore_animations; });
+	const auto restore_animations = render::animations_enabled();
+	const core::scope_exit restore_scope([restore_animations] { render::enable_animations(restore_animations); });
 
-	render::animations_enabled = true;
+	render::enable_animations(true);
 	assert_equal(72, ui::fade_alpha_step(0, 255), "enabled fade advances toward visible");
 	assert_equal(0, ui::fade_alpha_step(1, 0), "enabled fade snaps the terminal hidden alpha");
 
-	render::animations_enabled = false;
+	render::enable_animations(false);
 	auto alpha = 0;
 	alpha = ui::gated_fade_alpha_step(alpha, 255);
 	assert_equal(255, alpha, "disabled show snaps visible");
@@ -178,7 +178,7 @@ static void should_upload_a_wide_picture_as_a_sixteen_bit_texture()
 	constexpr core::sizei dims = {8, 4};
 	constexpr std::array<uint16_t, 4> texel{0x1234, 0xabcd, 0x0101, 0x8000};
 	const auto picture = std::make_shared<core::surface>();
-	assert_equal(true, picture->alloc(dims, core::texture_format::RGBA16) != nullptr, "a wide picture");
+	assert_equal(true, picture->alloc(dims, core::pixel_format::rgba16) != nullptr, "a wide picture");
 
 	for (auto y = 0; y < dims.cy; ++y)
 	{
@@ -191,11 +191,11 @@ static void should_upload_a_wide_picture_as_a_sixteen_bit_texture()
 		assert_equal(true,
 		             texture->update(core::const_surface_ptr(picture)) == render::texture_update_result::tex_created,
 		             "the wide picture makes a texture");
-		assert_equal(true, texture->format() == core::texture_format::RGBA16, "of its own format");
+		assert_equal(true, texture->format() == core::pixel_format::rgba16, "of its own format");
 		assert_equal(true, texture->has_alpha(), "which carries alpha");
 	}
 
-	const auto kept = f->texture_pool->take(dims, core::texture_format::RGBA16);
+	const auto kept = f->texture_pool->take(dims, core::pixel_format::rgba16);
 	assert_equal(true, kept.texture != nullptr, "released, the texture is kept");
 	if (!kept.texture) return;
 
@@ -234,21 +234,21 @@ static void should_overwrite_a_recycled_texture_with_the_new_picture()
 	{
 		const auto first = d3d11_create_texture(f);
 		assert_equal(true,
-		             first->update(dims, core::texture_format::ARGB, core::orientation::top_left,
+		             first->update(dims, core::pixel_format::bgra8, core::orientation::top_left,
 		                           reinterpret_cast<const uint8_t*>(first_picture.data()), stride,
 		                           bytes) == render::texture_update_result::tex_created,
 		             "the first picture makes a texture");
 	}
 
 	assert_equal(1_z, f->texture_pool->size(), "which is kept when it is released");
-	auto kept = f->texture_pool->take(dims, core::texture_format::ARGB);
+	auto kept = f->texture_pool->take(dims, core::pixel_format::bgra8);
 	const auto first_texture = kept.texture;
 	f->texture_pool->give(std::move(kept));
 
 	{
 		const auto second = d3d11_create_texture(f);
 		assert_equal(true,
-		             second->update(dims, core::texture_format::ARGB, core::orientation::top_left,
+		             second->update(dims, core::pixel_format::bgra8, core::orientation::top_left,
 		                            reinterpret_cast<const uint8_t*>(second_picture.data()), stride,
 		                            bytes) == render::texture_update_result::tex_created,
 		             "a texture taken from the pool is new to its caller");
@@ -258,7 +258,7 @@ static void should_overwrite_a_recycled_texture_with_the_new_picture()
 	assert_equal(1ull, render::gpu_perf.textures_created.load() - created_before, "one texture was made");
 	assert_equal(1ull, render::gpu_perf.textures_reused.load() - reused_before, "and one reused");
 
-	const auto returned = f->texture_pool->take(dims, core::texture_format::ARGB);
+	const auto returned = f->texture_pool->take(dims, core::pixel_format::bgra8);
 	assert_equal(true, returned.texture == first_texture, "the second picture was drawn into the first texture");
 	assert_equal(true, returned.texture && texture_holds(device.Get(), context.Get(), returned.texture.Get(), green),
 	             "and holds the new picture, not the old one");
@@ -289,7 +289,7 @@ public:
 	bool scale_surface(const render::video_frame&, const core::surface_ptr& surface_out) override
 	{
 		++*frames;
-		return surface_out->alloc(32, 16, core::texture_format::RGB) != nullptr;
+		return surface_out->alloc(32, 16, core::pixel_format::bgrx8) != nullptr;
 	}
 };
 
@@ -308,7 +308,7 @@ static std::shared_ptr<fake_video_frame> make_prepared_video_frame(const core::s
 {
 	auto frame = std::make_shared<fake_video_frame>();
 	const auto picture = std::make_shared<core::surface>();
-	picture->alloc(dimensions, core::texture_format::RGB);
+	picture->alloc(dimensions, core::pixel_format::bgrx8);
 	frame->prepared = picture;
 	return frame;
 }

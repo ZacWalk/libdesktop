@@ -10,8 +10,15 @@
 
 #pragma once
 
+#include "libdesktop/core/path.h"
+
+#include <string>
+#include <string_view>
+
 namespace core
 {
+	using namespace std::literals;
+
 	class item_selector
 	{
 		folder_path _root;

@@ -16,7 +16,14 @@ namespace platform
 	using namespace std::literals;
 }
 #include "libdesktop/platform/environment.h"
-#include "libdesktop/platform/services.h"
+#include "libdesktop/platform/messages.h"
+#include "libdesktop/platform/system.h"
+#include "libdesktop/platform/locale.h"
+#include "libdesktop/platform/threads.h"
+#include "libdesktop/platform/settings.h"
+#include "libdesktop/platform/drives.h"
+#include "libdesktop/platform/clipboard.h"
+#include "libdesktop/platform/crash.h"
 #include "libdesktop/platform/file.h"
 #include "libdesktop/platform/input.h"
 #include "libdesktop/platform/app.h"

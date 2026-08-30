@@ -23,48 +23,6 @@ namespace
 		return char_width > 0 ? std::max(1, width / char_width) : 1;
 	}
 
-	template <typename AdvanceFn>
-	void calc_word_breaks_into(std::vector<int>& breaks, const std::string_view text, const int max_columns,
-	                           AdvanceFn&& char_advance)
-	{
-		breaks.clear();
-		const auto len = static_cast<int>(text.size());
-		int column = 0;
-		int last_break = -1;
-		int columns_at_break = 0;
-
-		for (int i = 0; i < len; ++i)
-		{
-			const auto advance = char_advance(i, column);
-
-			if (text[i] == ' ' || text[i] == '\t')
-			{
-				last_break = i + 1;
-				columns_at_break = column + advance;
-			}
-
-			if (column > 0 && column + advance > max_columns)
-			{
-				if (last_break > (breaks.empty() ? 0 : breaks.back()))
-				{
-					breaks.push_back(last_break);
-					column = column - columns_at_break + advance;
-				}
-				else
-				{
-					breaks.push_back(i);
-					column = advance;
-				}
-				last_break = -1;
-				columns_at_break = 0;
-			}
-			else
-			{
-				column += advance;
-			}
-		}
-	}
-
 	core::sizei measured_font(render::measure_context& measure, const render::font_face face)
 	{
 		const auto metrics = render::metrics(measure, face);
@@ -158,6 +116,7 @@ namespace ui
 
 	void markdown_view::layout()
 	{
+		mark_wrap_dirty_all();
 		_wrap_dirty_all = false;
 		_wrap_dirty_first = _wrap_dirty_last = -1;
 
@@ -178,7 +137,7 @@ namespace ui
 		_lines.assign(line_count, line_metrics{});
 
 		const auto base_height = std::max(1, _font_extent.cy);
-		const auto available_width = std::max(1, _view_extent.cx - left_pad() - right_pad());
+		const auto available_width = std::max(1, client_rect().width() - left_pad() - right_pad());
 		const auto table_columns = safe_columns(available_width, _font_extent.cx);
 		const auto line_padding = base_height / 4;
 
@@ -350,51 +309,51 @@ namespace ui
 		else if (top < _scroll_offset.y) set_scroll_pixel(top);
 	}
 
-	void markdown_view::on_mouse_down(const core::pointi point, const platform::key_state keys)
+	void markdown_view::on_pointer_down(const platform::pointer_event& e)
 	{
-		_press_point = point;
-		const auto [table, column] = divider_at(point);
-		if (table >= 0 && _column_drag.begin(_tables[table].sizing, column, point.x / std::max(1, _font_extent.cx)))
+		_press_point = e.loc;
+		const auto [table, column] = divider_at(e.loc);
+		if (table >= 0 && _column_drag.begin(_tables[table].sizing, column, e.loc.x / std::max(1, _font_extent.cx)))
 		{
 			_resizing_table = table;
 			take_focus(false);
 			if (host()) host()->capture_pointer(true);
 			return;
 		}
-		read_only_doc_view::on_mouse_down(point, keys);
+		read_only_doc_view::on_pointer_down({.loc = e.loc, .keys = e.keys});
 	}
 
-	void markdown_view::on_mouse_up(const core::pointi point, const platform::key_state keys)
+	void markdown_view::on_pointer_up(const platform::pointer_event& e)
 	{
 		if (_column_drag.active())
 		{
-			if (_column_drag.update(_tables[_resizing_table].sizing, point.x / std::max(1, _font_extent.cx)))
+			if (_column_drag.update(_tables[_resizing_table].sizing, e.loc.x / std::max(1, _font_extent.cx)))
 				columns_changed();
 			_column_drag.finish();
 			_resizing_table = -1;
 			if (host()) host()->capture_pointer(false);
 			return;
 		}
-		const auto on_scrollbar = _vscroll._tracking || _hscroll._tracking;
+		const auto on_scrollbar = _vscroll.tracking || _hscroll.tracking || on_vertical_scrollbar(e.loc);
 		const auto slop = std::max(2, _font_extent.cx / 2);
-		const auto moved = std::abs(point.x - _press_point.x) > slop || std::abs(point.y - _press_point.y) > slop;
+		const auto moved = std::abs(e.loc.x - _press_point.x) > slop || std::abs(e.loc.y - _press_point.y) > slop;
 
-		read_only_doc_view::on_mouse_up(point, keys);
+		read_only_doc_view::on_pointer_up({.loc = e.loc, .keys = e.keys});
 
 		if (!_on_link || on_scrollbar || moved || !_doc || _doc->has_selection()) return;
-		if (const auto target = link_at(point); !target.empty()) _on_link(target);
+		if (const auto target = link_at(e.loc); !target.empty()) _on_link(target);
 	}
 
-	void markdown_view::on_mouse_move(const core::pointi point, const bool captured)
+	void markdown_view::on_pointer_move(const platform::pointer_event& e)
 	{
 		if (_column_drag.active())
 		{
-			if (!captured) cancel_column_drag();
-			else if (_column_drag.update(_tables[_resizing_table].sizing, point.x / std::max(1, _font_extent.cx)))
+			if (!e.captured) cancel_column_drag();
+			else if (_column_drag.update(_tables[_resizing_table].sizing, e.loc.x / std::max(1, _font_extent.cx)))
 				columns_changed();
 			return;
 		}
-		read_only_doc_view::on_mouse_move(point, captured);
+		read_only_doc_view::on_pointer_move({.loc = e.loc, .captured = e.captured});
 	}
 
 	platform::cursor markdown_view::cursor_at(const core::pointi point) const
@@ -403,7 +362,7 @@ namespace ui
 		if (_on_link && !_drag_selection)
 		{
 			const auto scrollbar = scrollbar_rect();
-			if (!_vscroll.hit_test(point, scrollbar) && !_hscroll.hit_test(point, scrollbar) && !link_at(point).empty())
+			if (!on_vertical_scrollbar(point) && !_hscroll.hit_test(point, scrollbar) && !link_at(point).empty())
 				return platform::cursor::hand_up;
 		}
 
@@ -446,7 +405,7 @@ namespace ui
 			}
 		}
 
-		_vscroll.draw(draw, scrollbar_rect(), _theme);
+		draw_vertical_scrollbar(draw);
 		draw_message_bar(draw);
 	}
 
@@ -457,7 +416,7 @@ namespace ui
 
 	int markdown_view::right_pad() const
 	{
-		return _vscroll.thumb_thickness() + 2 * _vscroll.edge_margin();
+		return minimap_width() > 0 ? _font_extent.cx : _vscroll.thumb_thickness() + 2 * _vscroll.edge_margin();
 	}
 
 	int markdown_view::laid_out_lines() const
@@ -476,6 +435,7 @@ namespace ui
 
 		const auto count = laid_out_lines();
 		if (count <= 0) return {};
+		if (on_text && on_vertical_scrollbar(point)) return {};
 
 		text_location location{0, client_to_line(point)};
 		const auto& metrics = _lines[location.y];
@@ -497,7 +457,7 @@ namespace ui
 		const auto row_left = left_pad() + indent * metrics.char_width;
 		const auto column = std::max(0, (point.x - row_left) / metrics.char_width);
 
-		location.x = metrics.table >= 0 ? (point.x < _view_extent.cx / 2 ? 0 : line_size)
+		location.x = metrics.table >= 0 ? (point.x < client_rect().width() / 2 ? 0 : line_size)
 		                                : offset_at_column(line_view, row_start, row_end, column);
 
 		if (on_text)
@@ -622,9 +582,35 @@ namespace ui
 		{
 			int end = i + 1;
 			while (end < len && _byte_style[end] == _byte_style[i]) ++end;
-			_style_runs.push_back({i, end - i, static_cast<text_style>(_byte_style[i])});
+			_style_runs.push_back({i, static_cast<text_style>(_byte_style[i])});
 			i = end;
 		}
+	}
+
+	std::span<const text_block> markdown_view::minimap_highlight(const int line, const std::string_view text) const
+	{
+		if (line >= laid_out_lines()) return {};
+		const auto& metrics = _lines[line];
+		if (metrics.table >= 0)
+		{
+			const auto& table = _tables[metrics.table];
+			const auto ink = line == table.start_line       ? text_style::md_bold
+			                 : line == table.separator_line ? text_style::md_marker
+			                                                : text_style::normal_text;
+			_style_runs.clear();
+			_style_runs.push_back({0, ink});
+			if (line == table.separator_line) return _style_runs;
+			for (auto i = text.find('|'); i != std::string_view::npos; i = text.find('|', i + 1))
+			{
+				_style_runs.push_back({static_cast<int>(i), text_style::md_marker});
+				_style_runs.push_back({static_cast<int>(i + 1), ink});
+			}
+			return _style_runs;
+		}
+		auto in_fence = metrics.in_fence;
+		md::parse_source_line(text, in_fence, _source_line);
+		build_style_runs(text, _source_line, metrics.heading);
+		return _style_runs;
 	}
 
 	void markdown_view::build_text_runs(const std::string_view text, const text_style base_style,
@@ -721,8 +707,8 @@ namespace ui
 				if (at.y == line_index) return std::clamp(at.x, 0, length);
 				return 0;
 			};
-			selection_begin = edge(selection._start);
-			selection_end = edge(selection._end);
+			selection_begin = edge(selection.start);
+			selection_end = edge(selection.end);
 		}
 
 		const auto breaks = markdown_line_breaks(line_index);
@@ -737,12 +723,13 @@ namespace ui
 			const core::recti rect(row_left, y, right, y + metrics.row_height);
 			core::pointi origin(rect.left, rect.top);
 
-			for (const auto& run : _style_runs)
+			for (size_t i = 0; i < _style_runs.size(); ++i)
 			{
-				const auto run_end = run.start + run.length;
-				if (run_end <= row_start || run.start >= row_end) continue;
+				const auto& run = _style_runs[i];
+				const auto run_end = i + 1 < _style_runs.size() ? _style_runs[i + 1].pos : length;
+				if (run_end <= row_start || run.pos >= row_end) continue;
 
-				const auto from = std::max(run.start, row_start);
+				const auto from = std::max(run.pos, row_start);
 				const auto part = text.substr(from, std::min(run_end, row_end) - from);
 				build_text_runs(part, run.style, _theme.style_color(run.style));
 
@@ -835,7 +822,7 @@ namespace ui
 
 	std::pair<int, int> markdown_view::divider_at(const core::pointi point) const
 	{
-		if (_vscroll.hit_test(point, scrollbar_rect())) return {-1, -1};
+		if (on_vertical_scrollbar(point)) return {-1, -1};
 		for (int i = 0; i < static_cast<int>(_tables.size()); ++i)
 		{
 			const auto& table = _tables[i];
@@ -853,6 +840,7 @@ namespace ui
 	void markdown_view::columns_changed()
 	{
 		layout();
+		recalc_vert_scrollbar();
 		invalidate();
 		_host.invalidate_view();
 	}
@@ -875,9 +863,9 @@ namespace ui
 		read_only_doc_view::on_capture_lost();
 	}
 
-	void markdown_view::on_double_click(const core::pointi point, const platform::key_state keys)
+	void markdown_view::on_double_click(const platform::pointer_event& e)
 	{
-		const auto [table, column] = divider_at(point);
+		const auto [table, column] = divider_at(e.loc);
 		if (column >= 0)
 		{
 			_column_drag.finish();
@@ -886,7 +874,7 @@ namespace ui
 			if (_tables[table].sizing.fit(column)) columns_changed();
 			return;
 		}
-		read_only_doc_view::on_double_click(point, keys);
+		read_only_doc_view::on_double_click({.loc = e.loc, .keys = e.keys});
 	}
 
 	bool markdown_view::on_key(const char32_t key, const platform::key_state keys)

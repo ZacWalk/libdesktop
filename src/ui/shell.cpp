@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: The simple application, its realtime loop and keys, and the canvas and surface elements.
+// Purpose: The simple application, its realtime loop and keys, its agent mode, and the canvas and surface elements.
 
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/shell.h"
@@ -56,19 +56,27 @@ bool ui::key_input::released(const char32_t key) const
 	return key < key_count && _released[key];
 }
 
-ui::step_clock::step_clock(const double steps_per_second, const int max_steps) : _max_steps(std::max(1, max_steps))
+ui::step_pacer::step_pacer(const double steps_per_second, const int max_steps) : _max_steps(std::max(1, max_steps))
 {
 	rate(steps_per_second);
 }
 
-void ui::step_clock::rate(const double steps_per_second)
+void ui::step_pacer::rate(const double steps_per_second)
 {
-	// A clock with no rate steps once a second rather than dividing by nothing; the shell runs none.
+	// A pacer with no rate steps once a second rather than dividing by nothing; the shell runs none.
 	_step = steps_per_second > 0.0 ? 1.0 / steps_per_second : 1.0;
 }
 
-int ui::step_clock::advance(const double elapsed)
+void ui::step_pacer::pace_by(platform::audio_stream_ptr stream)
 {
+	_stream = std::move(stream);
+	_pending = 0.0;
+}
+
+int ui::step_pacer::due(const double elapsed)
+{
+	if (_stream) return _stream->can_write() ? 1 : 0;
+
 	_pending += std::max(0.0, elapsed);
 
 	// A step is due a hair before rounding says it is, so a clock that ticks exactly a step at a time never
@@ -88,7 +96,16 @@ int ui::step_clock::advance(const double elapsed)
 	return steps;
 }
 
-ui::shell::shell(shell_options options) : _options(std::move(options)), _clock(_options.steps_per_second)
+std::chrono::milliseconds ui::step_pacer::wait() const
+{
+	// A stream makes room a block at a time, at a pace the pacer cannot see, so it is asked again shortly.
+	if (_stream) return std::chrono::milliseconds(1);
+	// The same hair as due allows, so a wait of exactly a few milliseconds does not round up to one more.
+	return std::chrono::ceil<std::chrono::milliseconds>(
+		std::chrono::duration<double>(std::max(0.0, _step - _pending - 1e-9)));
+}
+
+ui::shell::shell(shell_options options) : _options(std::move(options)), _pacer(_options.steps_per_second)
 {
 }
 
@@ -96,7 +113,36 @@ void ui::shell::step_rate(const double steps_per_second)
 {
 	if (steps_per_second <= 0.0 || _options.steps_per_second <= 0.0) return;
 	_options.steps_per_second = steps_per_second;
-	_clock.rate(steps_per_second);
+	_pacer.rate(steps_per_second);
+}
+
+void ui::shell::pace_by(platform::audio_stream_ptr stream)
+{
+	_pacer.pace_by(std::move(stream));
+}
+
+void ui::shell::pause(const bool paused)
+{
+	if (_paused == paused) return;
+	_paused = paused;
+	_pacer.restart();
+	if (!paused) _keys.next_step();
+}
+
+int ui::shell::run_steps(const int count, const std::function<bool(int step)>& script)
+{
+	auto run = 0;
+
+	while (run < count && !_quitting && platform::pump_events())
+	{
+		if (script && !script(run)) break;
+		step(_pacer.step_seconds());
+		_keys.next_step();
+		++run;
+		present();
+	}
+
+	return run;
 }
 
 void ui::shell::quit(const int code)
@@ -139,7 +185,7 @@ bool ui::shell::init(const std::string_view command_line)
 	};
 
 	frame_style style;
-	style.drawn_caption = false;
+	style.drawn_caption = _options.drawn_caption;
 	style.can_focus = true;
 	style.can_drop = _options.accepts_drops;
 	style.offscreen = _options.offscreen;
@@ -166,12 +212,13 @@ bool ui::shell::init(const std::string_view command_line)
 		return false;
 	}
 
-	_frame->window_text(_options.title.empty() ? std::string(core::app_name()) : _options.title);
+	_frame->title(_options.title.empty() ? std::string(core::app_name()) : _options.title);
 
 	// Made once the window is, which no one sees before init returns, so they can read its scale.
-	_menus = make_menus();
+	auto menus = make_menus();
 	_content = make_content();
-	if (!_menus.empty()) _root->add(make_menu_bar(_menus));
+	if (!menus.empty()) _root->add(make_menu_bar(menus));
+	_commands.add_menus(std::move(menus));
 
 	if (_content)
 	{
@@ -187,42 +234,89 @@ bool ui::shell::init(const std::string_view command_line)
 
 		if (!window.is_empty() && !screen.is_empty())
 		{
-			_frame->window_bounds(core::center_rect(window.extent(), screen), false);
+			// The size asked for, though no larger than the work area, in its middle.
+			const core::sizei extent{std::min(window.width(), screen.width()),
+			                         std::min(window.height(), screen.height())};
+			_frame->window_bounds(core::center_rect(extent, screen), false);
 		}
 	}
 
 	_frame->layout();
-	return start(command_line);
+	if (!start(command_line)) return false;
+	if (_agent) _agent->started();
+	return true;
+}
+
+bool ui::shell::serve_agent(const std::string_view command_line)
+{
+	_agent = agent_host::from_command_line(*this, command_line);
+	if (!_agent) return false;
+	if (_agent->is_console()) return true;
+
+	// A window nobody sees is drawn by the software renderer, whose pictures a screenshot captures, and remembers no
+	// place on the desktop.
+	if (_agent->options().presence != agent_presence::visible)
+	{
+		_options.offscreen = true;
+		_options.gpu = false;
+	}
+
+	return false;
+}
+
+int ui::shell::run_console_mode()
+{
+	return _agent ? _agent->run_tool_once() : 0;
+}
+
+std::vector<ui::agent_command> ui::shell::agent_commands()
+{
+	return agent_commands_of(_commands);
+}
+
+void ui::shell::agent_targets(agent_walk& walk)
+{
+	const agent_region region{.scope = "window", .frame = frame()};
+	walk.host(region, *this);
+	if (!_content || !_content->is_visible()) return;
+
+	agent_target content;
+	content.kind = "content";
+	content.label = "content";
+	content.bounds = content_bounds();
+	walk.target(region, std::move(content));
 }
 
 int ui::shell::main_loop()
 {
-	auto previous = platform::monotonic_seconds();
+	auto previous = core::now();
 
 	while (platform::pump_events())
 	{
-		const auto now = platform::monotonic_seconds();
+		const auto now = core::now();
 		const auto elapsed = now - previous;
 		previous = now;
 
-		// Nothing is stepped while nothing can be seen, unless the application runs on; the time is not caught up
-		// after.
-		if (_minimized && !_options.run_minimized)
+		// Nothing is stepped while nothing can be seen, unless the application runs on, or while it is paused; the
+		// time is not caught up after.
+		const auto standing = _minimized && !_options.run_minimized;
+		if (standing || _paused)
 		{
-			std::this_thread::sleep_for(50ms);
+			_pacer.restart();
+			std::this_thread::sleep_for(standing ? 50ms : 15ms);
 			continue;
 		}
 
-		const auto steps = _clock.advance(elapsed);
+		const auto steps = _pacer.due(elapsed);
 
 		for (auto i = 0; i < steps && !_quitting; ++i)
 		{
-			step(_clock.step_seconds());
+			step(_pacer.step_seconds());
 			_keys.next_step();
 		}
 
 		if (steps > 0 && !_minimized) present();
-		else std::this_thread::sleep_for(std::chrono::duration<double>(std::min(_clock.until_next(), 0.002)));
+		else if (steps == 0) std::this_thread::sleep_for(std::min(_pacer.wait(), std::chrono::milliseconds(2)));
 	}
 
 	return _exit_code;
@@ -238,7 +332,7 @@ void ui::shell::save_placement()
 	if (_frame && _options.remember_placement && !_options.offscreen)
 	{
 		auto store = platform::settings();
-		if (store) _frame->save_window_position(store);
+		if (store) _frame->save_placement(store);
 	}
 }
 
@@ -264,7 +358,7 @@ void ui::shell::final_exit()
 	_frame.reset();
 	_root.reset();
 	_content.reset();
-	_menus.clear();
+	_commands = {};
 }
 
 bool ui::shell::key_down(const char32_t c, const platform::key_state keys)
@@ -275,7 +369,7 @@ bool ui::shell::key_down(const char32_t c, const platform::key_state keys)
 	// A game's held key does not repeat its menu command: a toggle would flicker.
 	if (keys.repeat && accelerated && owns_loop()) return true;
 
-	if (dispatch_accelerator(_menus, c, keys))
+	if (_commands.key(c, keys))
 	{
 		if (code < _accelerated.size()) _accelerated[code] = true;
 		return true;
@@ -336,26 +430,26 @@ void ui::shell::on_window_layout(render::measure_context& mc, const core::sizei 
 	if (_root) _root->layout(mc, core::recti(extent));
 }
 
-void ui::shell::on_mouse_move(const core::pointi loc, const bool is_tracking)
+void ui::shell::on_pointer_move(const platform::pointer_event& e)
 {
 	// Over content with nothing under the pointer to answer it, a move changes nothing on screen: the element host
 	// would test again and paint the whole window for each one.
-	if (!is_tracking && !_tracking && !_active_controller && !_controller_invalid && _tooltip_bounds.is_empty())
+	if (!e.captured && !_tracking && !_active_controller && !_controller_invalid && _tooltip_bounds.is_empty())
 	{
-		hit_test_context ctx{loc, core::recti(_extent)};
+		hit_test_context ctx{e.loc, core::recti(_extent)};
 
-		if (!controller_from_location(loc, ctx))
+		if (!controller_from_location(e.loc, ctx))
 		{
-			update_tracking(loc, false);
+			update_tracking(e.loc, false);
 			update_cursor();
 			return;
 		}
 	}
 
-	element_host::on_mouse_move(loc, is_tracking);
+	element_host::on_pointer_move({.loc = e.loc, .captured = e.captured});
 }
 
-void ui::shell::on_mouse_leave(const core::pointi loc)
+void ui::shell::on_pointer_leave(const platform::pointer_event& e)
 {
 	// With nothing under the pointer as it went, nothing on screen changes for its going.
 	if (!_tracking && !_active_controller && _tooltip_bounds.is_empty())
@@ -364,7 +458,7 @@ void ui::shell::on_mouse_leave(const core::pointi loc)
 		return;
 	}
 
-	element_host::on_mouse_leave(loc);
+	element_host::on_pointer_leave({.loc = e.loc});
 }
 
 void ui::shell::on_window_paint(render::draw_context& dc)
@@ -373,13 +467,11 @@ void ui::shell::on_window_paint(render::draw_context& dc)
 	if (_root) _root->render(dc, {});
 }
 
-void ui::shell::on_mouse_wheel(const core::pointi loc, const int delta, const platform::key_state, bool& was_handled)
+bool ui::shell::on_wheel(const platform::wheel_event& e)
 {
-	if (_root && _root->wheel(loc, {}, delta))
-	{
-		was_handled = true;
-		frame()->invalidate();
-	}
+	if (e.axis != platform::wheel_axis::vertical || !_root || !_root->wheel(e.loc, {}, e.delta)) return false;
+	frame()->invalidate();
+	return true;
 }
 
 void ui::shell::visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit)
@@ -389,12 +481,26 @@ void ui::shell::visit_elements(const std::function<void(const element_ptr&, core
 
 void ui::shell::activate(const bool is_active)
 {
-	if (!is_active) _keys.release_all();
+	if (is_active) return;
+	_keys.release_all();
+	_commands.cancel();
+	// A tooltip goes with the window's turn in front, as the pointer may never come back to take it away.
+	_tooltips.hover(window(), nullptr, {});
 }
 
 void ui::shell::focus_changed(const bool has_focus, const control_ptr& /*child*/)
 {
 	if (!has_focus) _keys.release_all();
+}
+
+void ui::shell::command_hover(const command_ptr& c, const core::recti window_bounds)
+{
+	_tooltips.hover(window(), c, window_bounds);
+}
+
+void ui::shell::tick()
+{
+	_tooltips.tick();
 }
 
 ui::canvas_element::canvas_element(draw_function draw) :
@@ -469,6 +575,17 @@ void ui::surface_element::present(const core::const_surface_ptr& picture, const 
 	frame->invalidate(bounds);
 }
 
+bool ui::surface_element::present(const core::surface_view& picture, const frame_ptr& frame)
+{
+	// The copy is written over in place while only the element holds it; one held elsewhere is left as it is.
+	const auto held_elsewhere = _copy && _copy.use_count() > (_picture == _copy ? 2 : 1);
+	const auto target = !_copy || held_elsewhere ? std::make_shared<core::surface>() : _copy;
+	if (!target->assign(picture)) return false;
+	_copy = target;
+	present(_copy, frame);
+	return true;
+}
+
 core::recti ui::surface_element::picture_bounds() const
 {
 	return _drawn;
@@ -514,6 +631,14 @@ void ui::surface_element::render(render::draw_context& dc, const core::pointi el
 
 		_texture_extent = _picture->dimensions();
 		_uploaded = _generation;
+	}
+
+	if (_placed)
+	{
+		_drawn = _placed->offset(element_offset);
+		const render::scoped_clip clip(dc, area);
+		dc.draw_texture(_texture, _drawn, 1.0f, _style.sampler);
+		return;
 	}
 
 	_drawn = fit_picture(_picture->dimensions(), area, _style.whole_multiples, _style.pixel_aspect);

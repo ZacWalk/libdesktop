@@ -277,7 +277,7 @@ namespace
 		                    "loopback::header_value(server.last(), \"X-Test\") == \"1\"");
 
 		os::web_request posted;
-		posted.verb = os::web_request_verb::POST;
+		posted.verb = os::web_request_verb::post;
 		posted.path = "/body";
 		posted.body = "raw body";
 		posted.headers = {{"Content-Type", "text/plain"}, {"Content-Length", "8"}};
@@ -289,7 +289,7 @@ namespace
 		const auto upload_path = temp_path("upload.ZIP");
 		write_file(upload_path, std::string_view("PK\x03\x04zip", 7));
 		os::web_request upload;
-		upload.verb = os::web_request_verb::POST;
+		upload.verb = os::web_request_verb::post;
 		upload.path = "/upload";
 		upload.form_data = {{"k", "v"}};
 		upload.file_form_data_name = "ff";
@@ -380,7 +380,7 @@ namespace
 		             "os::send_request(host, injected).error == os::web_response_error::invalid_request");
 
 		os::web_request mismatched;
-		mismatched.verb = os::web_request_verb::POST;
+		mismatched.verb = os::web_request_verb::post;
 		mismatched.path = "/body";
 		mismatched.body = "raw body";
 		mismatched.headers = {{"Content-Length", "3"}};
@@ -518,7 +518,7 @@ namespace
 			assert_equal(true, (!device.name.empty()), "!device.name.empty()");
 		}
 
-		output->volume(0.0);
+		output->set_volume(0.0f);
 		const auto format = output->format();
 		assert_equal(true, (format.sample_rate > 0), "format.sample_rate > 0");
 		assert_equal(true, (format.channels > 0), "format.channels > 0");

@@ -4,6 +4,7 @@
 #include "libdesktop/core/base64.h"
 #include "libdesktop/core/kdtree.h"
 #include "libdesktop/core/simd.h"
+#include "libdesktop/version.h"
 #include "test.h"
 
 #include <clocale>
@@ -197,6 +198,26 @@ static void should_parse_files_directly_under_the_root()
 	reused.un_pack(std::string(root.text()));
 	assert_equal(root.text(), reused.folder().text(), "folder-only unpack keeps the folder");
 	assert_equal(true, reused.name().is_empty(), "folder-only unpack clears a stale name");
+}
+
+// A folder held as a file path is that folder with no name: folder() is the folder itself, which is how applications
+// keep a folder in a list of files - and moving or renaming the item then acts on that folder, never on its parent.
+// The folder's text names it within its parent instead.
+static void should_hold_a_folder_as_a_file_path()
+{
+	const auto text = core::windows_path_semantics ? "c:\\work\\apps" : "/work/apps";
+	const auto held = core::file_path(core::folder_path(text));
+
+	assert_equal(text, held.folder().text(), "folder() is the folder itself");
+	assert_equal(true, held.name().is_empty(), "with no name");
+
+	const auto named = core::file_path(text);
+	assert_equal("apps", named.name(), "its text names it");
+	assert_equal(core::windows_path_semantics ? "c:\\work" : "/work", named.folder().text(), "within its parent");
+
+	const auto root = core::file_path(core::folder_path(core::windows_path_semantics ? "c:\\" : "/"));
+	assert_equal(true, root.name().is_empty(), "a root has no name");
+	assert_equal(core::windows_path_semantics ? "c:\\" : "/", root.folder().text(), "and is its folder");
 }
 
 static void should_adopt_vector_bytes_without_copying()
@@ -860,8 +881,67 @@ static void should_bucket_performance_latency()
 	assert_equal(1, static_cast<int>(counters.over_100ms.load()), "hundred millisecond stalls are counted");
 }
 
+static void should_know_the_application_by_its_id()
+{
+	const std::string name(core::app_name());
+	const core::scope_exit restore([&name]
+	{
+		core::set_app_name(name);
+		core::set_app_id({});
+	});
+
+	core::set_app_name("Some-App");
+	assert_equal_strict("some-app"sv, core::app_id(), "the file stem until one is set");
+
+	core::set_app_id("org.example.Some-App");
+	assert_equal_strict("org.example.Some-App"sv, core::app_id(), "the ID as set, in its own case");
+	assert_equal_strict("some-app"sv, core::app_file_stem(), "the files are still named from the name");
+	assert_equal_strict("Some-App"sv, core::app_name(), "and the name is the same");
+
+	core::set_app_name("Renamed");
+	assert_equal_strict("org.example.Some-App"sv, core::app_id(), "a rename leaves a set ID alone");
+
+	core::set_app_id({});
+	assert_equal_strict("renamed"sv, core::app_id(), "an empty ID gives the stem back, and it follows the name");
+}
+
+// An application compares the parts of the version in #if, so they are numbers the preprocessor reads.
+#if !(LIBDESKTOP_VERSION_MAJOR >= 0 && LIBDESKTOP_VERSION_MINOR >= 0 && LIBDESKTOP_VERSION_PATCH >= 0)
+#error The parts of the libdesktop version are not numbers the preprocessor can compare
+#endif
+
+// The build makes version.h from the version CMakeLists.txt's project() gives.
+static void should_give_the_version_it_was_built_as()
+{
+	assert_equal_strict(std::string(LIBDESKTOP_TESTS_PROJECT_VERSION), std::string(LIBDESKTOP_VERSION_STRING),
+	                    "the version is the project's");
+	assert_equal_strict(std::string(LIBDESKTOP_VERSION_STRING),
+	                    std::format("{}.{}.{}", LIBDESKTOP_VERSION_MAJOR, LIBDESKTOP_VERSION_MINOR,
+	                                LIBDESKTOP_VERSION_PATCH),
+	                    "and its parts spell it");
+}
+
+static void should_leave_the_account_out_of_text_that_leaves_the_machine()
+{
+	assert_equal_strict("C:\\Users\\%user%\\Pictures\\a.jpg",
+	                    core::scrub_user_identity("C:\\Users\\zac\\Pictures\\a.jpg"), "a Windows profile folder");
+	assert_equal_strict("/mnt/c/Users/%user%/a.jpg", core::scrub_user_identity("/mnt/c/Users/zac/a.jpg"),
+	                    "a Windows profile seen from Linux");
+	assert_equal_strict("/home/%user%/.local/share/app", core::scrub_user_identity("/home/zac/.local/share/app"),
+	                    "a Linux home folder");
+	assert_equal_strict("/var/home/%user%/Pictures", core::scrub_user_identity("/var/home/zac/Pictures"),
+	                    "one where the system keeps homes under /var");
+	assert_equal_strict("/home/%user%/a and /home/%user%/b", core::scrub_user_identity("/home/zac/a and /home/zac/b"),
+	                    "every one in the text");
+	assert_equal_strict("/home//a", core::scrub_user_identity("/home//a"),
+	                    "though a folder with no account after it is left");
+	assert_equal_strict("/opt/app/home", core::scrub_user_identity("/opt/app/home"),
+	                    "and so is what only has home in it");
+}
+
 void register_render_surface_tests(test_registry& tests);
 void register_mcp_tests(test_registry& tests);
+void register_core_fuzzy_tests(test_registry& tests);
 
 void register_core_system_tests(test_registry& tests)
 {
@@ -869,6 +949,7 @@ void register_core_system_tests(test_registry& tests)
 	tests.add("Should detect utf16 either way round"s, should_detect_utf16_either_way_round);
 	tests.add("Should cancel superseded tokens"s, should_cancel_superseded_tokens);
 	tests.add("Should parse root child paths"s, should_parse_files_directly_under_the_root);
+	tests.add("Should hold a folder as a file path"s, should_hold_a_folder_as_a_file_path);
 	tests.add("Should adopt vector bytes without copying"s, should_adopt_vector_bytes_without_copying);
 	tests.add("Should intern strings"s, should_intern_strings);
 	tests.add("Should round-trip base64"s, should_round_trip_base64);
@@ -896,6 +977,10 @@ void register_core_system_tests(test_registry& tests)
 	tests.add("Should weigh longitude by latitude when finding the closest"s,
 	          should_weigh_longitude_by_latitude_when_finding_the_closest);
 	tests.add("Should bucket performance latency"s, should_bucket_performance_latency);
+	tests.add("Should know the application by its ID"s, should_know_the_application_by_its_id);
+	tests.add("Should leave the account out of text that leaves the machine"s,
+	          should_leave_the_account_out_of_text_that_leaves_the_machine);
+	tests.add("Should give the version it was built as"s, should_give_the_version_it_was_built_as);
 }
 
 int main(const int argc, char* argv[])
@@ -915,5 +1000,6 @@ int main(const int argc, char* argv[])
 	register_core_system_tests(all);
 	register_render_surface_tests(all);
 	register_mcp_tests(all);
+	register_core_fuzzy_tests(all);
 	return run_registered_tests(all, argc, argv, [] { return std::vector<std::string>{}; });
 }

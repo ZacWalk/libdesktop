@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Shell locks, tray publication, and unavailable-platform shell contracts.
+// Purpose: Shell locks, tray publication, whether a drive can be ejected, and unavailable-platform shell contracts.
 
 #include "libdesktop/platform.h"
 #include "test.h"
@@ -100,15 +100,95 @@ namespace
 		assert_equal(true, !checker || checker->available(), "Windows checker is available when returned");
 #else
 		assert_equal(true, checker == nullptr, "Linux checker is unavailable");
-		const auto receiver = platform::receive_instance_requests("test", [](auto) { return true; });
-		assert_equal(true, receiver.receiver == nullptr && !receiver.already_running && !receiver.error.empty(),
-		             "Linux does not claim an instance receiver");
-		const auto request = platform::send_instance_request("test", {});
-		assert_equal(true, request.status == platform::instance_request_status::unavailable && !request.error.empty(),
-		             "Linux does not report a successful handoff");
 #endif
 		assert_equal(false, platform::begin_file_drag(nullptr, {}), "empty file drag does not start");
 		assert_equal(0, platform::show_choice(nullptr, {}), "empty choice is cancelled");
+	}
+
+	// scan_drives lists removable drives on both platforms, so only this answer keeps an application from offering
+	// to eject one where eject cannot. Windows is never asked to eject a drive here: what is no drive is refused first.
+	void should_answer_whether_a_drive_can_be_ejected()
+	{
+#ifdef _WIN32
+		assert_equal(true, platform::can_eject(), "Windows ejects a removable drive");
+		assert_equal(false, platform::eject(core::folder_path("not a drive")), "what is no drive is never ejected");
+#else
+		assert_equal(false, platform::can_eject(), "Linux has no eject to offer");
+		assert_equal(false, platform::eject(core::folder_path("/media/zac/DISK")), "and its stand-in fails");
+#endif
+	}
+
+	// Each of these commands does nothing where its stand-in answers, so the query alone keeps it out of an interface.
+	void should_answer_which_shell_commands_can_work()
+	{
+#ifdef _WIN32
+		constexpr auto expected = true;
+#else
+		constexpr auto expected = false;
+#endif
+		assert_equal(expected, platform::can_print(), "printing");
+		assert_equal(expected, platform::can_set_desktop_wallpaper(), "the desktop background");
+		assert_equal(expected, platform::can_show_file_properties(), "the properties sheet");
+		assert_equal(expected, platform::can_scan(), "scanning");
+		assert_equal(expected, platform::can_send_mail(), "a mail draft");
+#ifndef _WIN32
+		assert_equal(false, platform::scan(core::folder_path("/tmp")).success, "the scan stand-in fails");
+		assert_equal(true, platform::send_mail({}, {}, {}, {}) == platform::mail_result::failed,
+		             "the mail stand-in fails");
+#endif
+	}
+
+	// The words a delete's question uses for where it sends what it deletes.
+	void should_name_the_wastebasket()
+	{
+		const auto windows = platform::environment().family == platform::os_family::windows;
+		assert_equal(windows ? "Recycle Bin"s : "Trash"s, std::string(platform::wastebasket_name()),
+		             "the system's own name for it");
+	}
+
+	// The theme an application follows: Linux reports no high contrast, and a high-contrast theme's colours are the
+	// system's own, which keep text apart from what it is drawn on.
+	void should_report_the_desktop_appearance()
+	{
+		const auto appearance = platform::system_appearance();
+		if (platform::environment().family != platform::os_family::windows)
+			assert_equal(false, appearance.high_contrast, "Linux reports no high contrast");
+		assert_equal(true,
+		             platform::system_color_value(platform::system_color::highlight) !=
+		                 platform::system_color_value(platform::system_color::highlight_text),
+		             "highlighted text stands apart from its highlight");
+		assert_equal(true,
+		             platform::system_color_value(platform::system_color::window) !=
+		                 platform::system_color_value(platform::system_color::window_text),
+		             "and a window's text from the window");
+		assert_equal(true,
+		             platform::system_color_value(platform::system_color::button_face) !=
+		                 platform::system_color_value(platform::system_color::button_text),
+		             "and a button's from the button");
+	}
+
+	// An environment variable is read as UTF-8, and one that is not set, or no name at all, answers none.
+	void should_read_environment_variables()
+	{
+		const auto path = platform::environment_variable("PATH");
+		assert_equal(true, path.has_value() && !path->empty(), "the search path is set");
+		assert_equal(false, platform::environment_variable("LIBDESKTOP_TEST_VARIABLE_NOBODY_SETS").has_value(),
+		             "a variable nobody set is not");
+		assert_equal(false, platform::environment_variable("").has_value(), "nor is a variable without a name");
+		assert_equal(false, platform::environment_variable("PATH=").has_value(), "nor one whose name holds '='");
+	}
+
+	// Whether the session is locked is the system's to say, and it says the same each time it is asked while nothing
+	// changes. Where no X11 session is there to ask, Linux answers that it is not.
+	void should_answer_whether_the_screen_is_locked()
+	{
+		const auto first = platform::is_screen_locked();
+		assert_equal(first, platform::is_screen_locked(), "the answer holds while nothing changes");
+		const auto session = platform::environment_variable("XDG_SESSION_TYPE").value_or("");
+		const auto display = platform::environment_variable("DISPLAY").value_or("");
+		if (platform::environment().family != platform::os_family::windows &&
+		    (session == "wayland" || (session.empty() && display.empty())))
+			assert_equal(false, first, "without an X11 session to ask, the screen is not locked");
 	}
 }
 
@@ -118,4 +198,10 @@ void register_platform_shell_tests(test_registry& tests)
 	tests.add("Should hold instance lock until release"s, should_hold_instance_lock_until_release);
 	tests.add("Should distinguish system events"s, should_distinguish_system_events);
 	tests.add("Should report unavailable shell services honestly"s, should_report_unavailable_shell_services_honestly);
+	tests.add("Should answer whether a drive can be ejected"s, should_answer_whether_a_drive_can_be_ejected);
+	tests.add("Should answer which shell commands can work"s, should_answer_which_shell_commands_can_work);
+	tests.add("Should name the wastebasket"s, should_name_the_wastebasket);
+	tests.add("Should report the desktop appearance"s, should_report_the_desktop_appearance);
+	tests.add("Should read environment variables"s, should_read_environment_variables);
+	tests.add("Should answer whether the screen is locked"s, should_answer_whether_the_screen_is_locked);
 }

@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "libdesktop"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/libdesktop"
+abstract: >-
+  libdesktop is a C++20 platform layer for desktop applications on Windows and
+  Linux, in four static libraries, each built on the one before: core (strings,
+  paths, geometry, colours and pixel surfaces), platform (operating system
+  services and the application loop), render (drawing backends) and ui (frames,
+  controls, menus and text views). An application links the highest one it uses.
+keywords:
+  - "C++20"
+  - "desktop applications"
+  - "GUI"
+  - "user interface"
+  - "rendering"
+  - "cross-platform"
+license: MPL-2.0

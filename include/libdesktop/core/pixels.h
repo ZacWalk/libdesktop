@@ -9,82 +9,98 @@
 
 #pragma once
 
+#include "libdesktop/core/geometry.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <format>
+#include <memory>
+#include <new>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
 namespace core
 {
+	using namespace std::literals;
+
 	class context;
-	class image;
 	class surface;
 	using surface_ptr = std::shared_ptr<surface>;
 	using const_surface_ptr = std::shared_ptr<const surface>;
-	using image_ptr = std::shared_ptr<image>;
-	using const_image_ptr = std::shared_ptr<const image>;
-	enum class image_format
-	{
-		Unknown = 0,
-		JPEG,
-		PNG,
-		WEBP,
-		JXL,
-		AVIF,
-	};
 
-	enum class texture_format
+	// How pixels lie in memory, numbered as libfiles and libmug number their pixel formats, so a view's format
+	// crosses between them with a cast (view_as).
+	enum class pixel_format : uint8_t
 	{
-		None,
-		RGB,
-		ARGB,
-		NV12,
-		P010,
+		// Four bytes a pixel: blue, green, red, then a byte that carries no colour - Direct3D's B8G8R8X8. A pixel read
+		// as a uint32_t is 0x00RRGGBB.
+		bgrx8 = 0,
+		// Planar 4:2:0 YCbCr: rows of luma, then a row of interleaved Cb and Cr for every two of them.
+		nv12 = 1,
+		// Four bytes a pixel: blue, green, red and straight alpha - Direct3D's B8G8R8A8. A pixel read as a uint32_t is
+		// 0xAARRGGBB.
+		bgra8 = 2,
 		// Sixteen bits a channel, for a picture with more precision than a byte holds: red, green, blue and
 		// a fourth channel in that memory order, as Direct3D's R16G16B16A16 and the codecs' 16-bit RGBA
-		// store them. RGBX16 is opaque, its fourth channel always 65535; RGBA16's is straight alpha.
-		RGBX16,
-		RGBA16,
+		// store them. rgbx16 is opaque, its fourth channel always 65535; rgba16's is straight alpha.
+		rgbx16 = 3,
+		rgba16 = 4,
+		// 5 is libfiles' and libmug's gray8, one plane of luma, which no surface holds.
+		// nv12 at ten bits a sample, each in the high bits of sixteen.
+		p010 = 6,
+		// No pixels: an empty surface's, and a format no surface holds.
+		none = 255,
 	};
 
 	// True when one pixel is four contiguous bytes, so a software reader may walk the surface as
 	// colour values. NV12 and P010 are planar: their luma plane read as packed pixels is grey and
 	// tiles, which is a defect that looks like a bad projection rather than like a wrong format.
-	constexpr bool is_packed(const texture_format format) noexcept
+	constexpr bool is_packed(const pixel_format format) noexcept
 	{
-		return format == texture_format::RGB || format == texture_format::ARGB;
+		return format == pixel_format::bgrx8 || format == pixel_format::bgra8;
 	}
 
 	// True when one pixel is four 16-bit channels, red first.
-	constexpr bool is_wide(const texture_format format) noexcept
+	constexpr bool is_wide(const pixel_format format) noexcept
 	{
-		return format == texture_format::RGBX16 || format == texture_format::RGBA16;
+		return format == pixel_format::rgbx16 || format == pixel_format::rgba16;
 	}
 
 	// True when the fourth channel is alpha rather than padding.
-	constexpr bool has_alpha(const texture_format format) noexcept
+	constexpr bool has_alpha(const pixel_format format) noexcept
 	{
-		return format == texture_format::ARGB || format == texture_format::RGBA16;
+		return format == pixel_format::bgra8 || format == pixel_format::rgba16;
 	}
 
 	// The bytes one pixel of a packed or wide format takes; for a planar one, its luma sample's.
-	constexpr int bytes_per_pixel(const texture_format format) noexcept
+	constexpr int bytes_per_pixel(const pixel_format format) noexcept
 	{
 		switch (format)
 		{
-		case texture_format::NV12: return 1;
-		case texture_format::P010: return 2;
-		case texture_format::RGBX16:
-		case texture_format::RGBA16: return 8;
+		case pixel_format::nv12: return 1;
+		case pixel_format::p010: return 2;
+		case pixel_format::rgbx16:
+		case pixel_format::rgba16: return 8;
 		default: return 4;
 		}
 	}
 
 	// The format at the other precision: a byte a channel for a wide one, sixteen bits for a packed one,
 	// keeping whether the fourth channel is alpha.
-	constexpr texture_format wide_format(const texture_format format) noexcept
+	constexpr pixel_format wide_format(const pixel_format format) noexcept
 	{
-		return has_alpha(format) ? texture_format::RGBA16 : texture_format::RGBX16;
+		return has_alpha(format) ? pixel_format::rgba16 : pixel_format::rgbx16;
 	}
 
-	constexpr texture_format packed_format(const texture_format format) noexcept
+	constexpr pixel_format packed_format(const pixel_format format) noexcept
 	{
-		return has_alpha(format) ? texture_format::ARGB : texture_format::RGB;
+		return has_alpha(format) ? pixel_format::bgra8 : pixel_format::bgrx8;
 	}
 	// Selects the YUV->RGB conversion applied to NV12/P010 textures. A single value
 	// encodes both the colour matrix (BT.601/709/2020) and the signal range: the
@@ -542,6 +558,101 @@ namespace core
 
 	using tone_map_lut_ptr = std::shared_ptr<const tone_map_lut>;
 
+	// A surface's pixels as a reader that does not know core::surface takes them - a codec, a detector: rows stride
+	// bytes apart, a planar picture's chroma plane after its luma rows. Its layout fields match the sibling image
+	// views for view_as and view_of. The desktop view can also carry a planar colour description. It borrows the
+	// memory it names, which must outlive it.
+	struct surface_view
+	{
+		const uint8_t* pixels = nullptr;
+		// Bytes from one row to the next - of luma, for a planar picture.
+		std::ptrdiff_t stride = 0;
+		int width = 0;
+		int height = 0;
+		pixel_format format = pixel_format::none;
+		// NV12 and P010: samples coded at video's limited range rather than full range, as the colour space says.
+		bool limited_range = false;
+		core::orientation orientation = core::orientation::top_left;
+		// NV12 and P010: the chroma plane, half as many rows of interleaved Cb and Cr, chroma_stride bytes apart.
+		// Null for a packed or wide picture, and where the plane follows the luma rows at their stride.
+		const uint8_t* chroma = nullptr;
+		std::ptrdiff_t chroma_stride = 0;
+		// If not supplied, planar pixels use BT.601 in the range above.
+		std::optional<core::color_space> yuv_space{};
+		core::chroma_siting siting = core::chroma_siting::center;
+	};
+
+	// A view of surface_view's shape - libfiles' and libmug's image_view - with its members under the same names, its
+	// format and orientation numbered alike.
+	template <class View>
+	concept view_shaped = requires(View v) {
+		v.pixels;
+		v.stride;
+		v.width;
+		v.height;
+		v.format;
+		v.limited_range;
+		v.orientation;
+		v.chroma;
+		v.chroma_stride;
+	};
+
+	// A view as another library's view of the same shape - libfiles::image_view for its encoders, libmug::image_view
+	// for its detector - member by member, the format and the orientation cast. Their planar views assume BT.601:
+	// a different matrix returns an empty view rather than silently relabeling it.
+	template <view_shaped View> constexpr View view_as(const surface_view& v) noexcept
+	{
+		if constexpr (std::is_same_v<View, surface_view>) return v;
+		if ((v.format == pixel_format::nv12 || v.format == pixel_format::p010) && v.yuv_space &&
+		    *v.yuv_space != color_space::rec601_limited && *v.yuv_space != color_space::rec601_full)
+			return {};
+		View result{};
+		result.pixels = v.pixels;
+		result.stride = v.stride;
+		result.width = v.width;
+		result.height = v.height;
+		result.format = static_cast<decltype(result.format)>(v.format);
+		result.limited_range = v.yuv_space ? *v.yuv_space == color_space::rec601_limited : v.limited_range;
+		result.orientation = static_cast<decltype(result.orientation)>(v.orientation);
+		result.chroma = v.chroma;
+		result.chroma_stride = v.chroma_stride;
+		return result;
+	}
+
+	// Another library's view as a surface_view - rows libfiles decoded, a frame a codec wrote - for surface::assign to
+	// copy. A format no surface holds, gray8, keeps its number, which assign refuses.
+	template <view_shaped View> constexpr surface_view view_of(const View& v) noexcept
+	{
+		if constexpr (std::is_same_v<View, surface_view>) return v;
+		surface_view result;
+		result.pixels = v.pixels;
+		result.stride = v.stride;
+		result.width = v.width;
+		result.height = v.height;
+		result.format = static_cast<pixel_format>(v.format);
+		result.limited_range = v.limited_range;
+		result.orientation = static_cast<core::orientation>(v.orientation);
+		result.chroma = v.chroma;
+		result.chroma_stride = v.chroma_stride;
+		return result;
+	}
+
+	// Rows of packed 32-bit pixels another holds - an emulator's frame, a chart's raster - as a view: bgrx8 is
+	// 0x00RRGGBB read as a uint32_t, bgra8 0xAARRGGBB. Rows are width pixels apart unless stride, in bytes, says
+	// otherwise.
+	inline surface_view packed_view(const uint32_t* pixels, const int width, const int height,
+	                                const pixel_format format = pixel_format::bgrx8,
+	                                const std::ptrdiff_t stride = 0) noexcept
+	{
+		surface_view result;
+		result.pixels = reinterpret_cast<const uint8_t*>(pixels);
+		result.stride = stride > 0 ? stride : static_cast<std::ptrdiff_t>(width) * 4;
+		result.width = width;
+		result.height = height;
+		result.format = format;
+		return result;
+	}
+
 	class surface final : public std::enable_shared_from_this<surface>
 	{
 		sizei _dimensions;
@@ -549,7 +660,7 @@ namespace core
 		size_t _size = 0;
 		double _time = 0.0;
 		std::unique_ptr<uint8_t, core::free_delete> _pixels;
-		texture_format _format = texture_format::None;
+		pixel_format _format = pixel_format::none;
 		core::orientation _orientation = core::orientation::top_left;
 		core::color_space _cs = core::color_space::rec601_limited;
 		core::chroma_siting _chroma = core::chroma_siting::center;
@@ -558,7 +669,7 @@ namespace core
 		// Packed and wide surfaces hold pixels a software reader can address one by one. A planar one holds
 		// luma rows and then chroma rows, narrower than its pixels would be, so walking it as pixels runs
 		// past the end of its block.
-		static bool has_addressable_pixels(const texture_format fmt) noexcept { return is_packed(fmt) || is_wide(fmt); }
+		static bool has_addressable_pixels(const pixel_format fmt) noexcept { return is_packed(fmt) || is_wide(fmt); }
 
 	public:
 		surface() noexcept = default;
@@ -578,7 +689,7 @@ namespace core
 			_cs = core::color_space::rec601_limited;
 			_chroma = core::chroma_siting::center;
 			_tone_map.reset();
-			_format = texture_format::None;
+			_format = pixel_format::none;
 			_time = 0.0;
 			_orientation = core::orientation::top_left;
 		}
@@ -597,11 +708,11 @@ namespace core
 
 		size_t stride() const noexcept { return _stride; }
 
-		texture_format format() const noexcept { return _format; }
+		pixel_format format() const noexcept { return _format; }
 
 		double time() const noexcept { return _time; }
 
-		const core::orientation orientation() const noexcept { return _orientation; }
+		core::orientation orientation() const noexcept { return _orientation; }
 
 		void orientation(const core::orientation ori) noexcept { _orientation = ori; }
 
@@ -623,6 +734,31 @@ namespace core
 
 		const uint8_t* pixels() const noexcept { return _pixels.get(); }
 
+		// The pixels as a surface_view: for NV12 and P010, with the chroma plane that follows the luma rows at their
+		// stride, and the range the colour space codes.
+		surface_view view() const noexcept
+		{
+			surface_view v;
+			v.pixels = _pixels.get();
+			v.stride = static_cast<std::ptrdiff_t>(_stride);
+			v.width = _dimensions.cx;
+			v.height = _dimensions.cy;
+			v.format = _format;
+			v.orientation = _orientation;
+
+			if (_pixels && (_format == pixel_format::nv12 || _format == pixel_format::p010))
+			{
+				v.limited_range = _cs == core::color_space::rec601_limited ||
+				                  _cs == core::color_space::rec709_limited || _cs == core::color_space::rec2020_limited;
+				v.chroma = _pixels.get() + _stride * static_cast<size_t>(_dimensions.cy);
+				v.chroma_stride = v.stride;
+				v.yuv_space = _cs;
+				v.siting = _chroma;
+			}
+
+			return v;
+		}
+
 		const uint8_t* pixels_line(const int y) const noexcept
 		{
 			core::assert_true(y < _dimensions.cy);
@@ -635,15 +771,22 @@ namespace core
 			return _pixels.get() + y * _stride;
 		}
 
-		uint8_t* alloc(const sizei s, const texture_format fmt, const core::orientation ori = orientation::top_left,
+		uint8_t* alloc(const sizei s, const pixel_format fmt, const core::orientation ori = orientation::top_left,
 		               const double time = 0.0)
 		{
 			return alloc(s.cx, s.cy, fmt, ori, time);
 		}
 
-		static int calc_bytes_per_pixel(const texture_format fmt) { return is_wide(fmt) ? 8 : 4; }
+		static int calc_bytes_per_pixel(const pixel_format fmt) { return is_wide(fmt) ? 8 : 4; }
 
-		uint8_t* alloc(const int cx, const int cy, const texture_format fmt,
+		// Copies a picture another holds - an emulator's frame, a chart's raster, rows a decoder wrote - into the
+		// surface, allocated to its size and format, with its orientation and planar colour description.
+		// False, the surface unchanged, for a view with
+		// no pixels, a size of zero, a stride shorter than a row, a planar picture of an odd size, a format no surface
+		// holds, or a view of the surface's own pixels.
+		bool assign(const surface_view& v);
+
+		uint8_t* alloc(const int cx, const int cy, const pixel_format fmt,
 		               const core::orientation ori = orientation::top_left, const double time = 0.0)
 		{
 			if (cx < 1 || cy < 1)
@@ -656,7 +799,7 @@ namespace core
 
 			// NV12/P010 are planar 4:2:0: a full-resolution luma plane followed by a
 			// half-height interleaved chroma plane, so the buffer is 1.5x the luma size.
-			const auto is_yuv = fmt == texture_format::NV12 || fmt == texture_format::P010;
+			const auto is_yuv = fmt == pixel_format::nv12 || fmt == pixel_format::p010;
 			const auto bytes_per_luma = bytes_per_pixel(fmt);
 
 			_stride = calc_stride(cx, bytes_per_luma);
@@ -678,7 +821,7 @@ namespace core
 
 		void copy(const surface& s, const recti r)
 		{
-			if (s.format() == texture_format::NV12 || s.format() == texture_format::P010 || r.left < 0 || r.top < 0 ||
+			if (s.format() == pixel_format::nv12 || s.format() == pixel_format::p010 || r.left < 0 || r.top < 0 ||
 			    r.right > s._dimensions.cx || r.bottom > s._dimensions.cy || r.width() < 1 || r.height() < 1)
 			{
 				throw app_exception("invalid surface crop"s);
@@ -724,6 +867,9 @@ namespace core
 		}
 
 		void swap_rb();
+		// An ARGB surface's colours scaled by their alpha, and back: what averaging pixels needs, so the colour a
+		// transparent pixel happens to hold does not bleed into its neighbours.
+		void premultiply_alpha();
 		void unpremultiply_alpha();
 
 		// A wide surface takes and gives the colour as a packed one holds it, blue in the low byte, each
@@ -740,7 +886,7 @@ namespace core
 				p[0] = static_cast<uint16_t>((0xffu & c >> 16) * 257u);
 				p[1] = static_cast<uint16_t>((0xffu & c >> 8) * 257u);
 				p[2] = static_cast<uint16_t>((0xffu & c) * 257u);
-				p[3] = _format == texture_format::RGBA16 ? static_cast<uint16_t>((0xffu & c >> 24) * 257u) : 0xffffu;
+				p[3] = _format == pixel_format::rgba16 ? static_cast<uint16_t>((0xffu & c >> 24) * 257u) : 0xffffu;
 				return;
 			}
 
@@ -775,86 +921,6 @@ namespace core
 		pixel_difference_result pixel_difference(const const_surface_ptr& image) const;
 	};
 
-	class image final : public std::enable_shared_from_this<image>
-	{
-		core::blob _data;
-		sizei _dimensions;
-		image_format _format = image_format::Unknown;
-		mutable core::orientation _orientation = core::orientation::top_left;
-
-	public:
-		image() noexcept = default;
-		~image() noexcept = default;
-
-		// Images are only ever owned through const_image_ptr; a copy would deep-copy the encoded blob.
-		image(const image&) = delete;
-		image& operator=(const image&) = delete;
-		image(image&&) noexcept = default;
-		image& operator=(image&&) noexcept = default;
-
-		image(core::blob&& data, const sizei d, const image_format f, const core::orientation orientation) noexcept :
-			_data(std::move(data)), _dimensions(d), _format(f), _orientation(orientation)
-		{
-		}
-
-		// Not noexcept: the copy can be large, and its std::bad_alloc must reach the caller's catch
-		// rather than terminate the process.
-		image(const core::cspan data, const sizei d, const image_format f, const core::orientation orientation) :
-			_data(data.begin(), data.end()), _dimensions(d), _format(f), _orientation(orientation)
-		{
-		}
-
-		friend bool operator==(const image& lhs, const image& rhs)
-		{
-			return lhs._data == rhs._data && lhs._dimensions == rhs._dimensions;
-		}
-
-		friend bool operator!=(const image& lhs, const image& rhs) { return !(lhs == rhs); }
-
-		bool empty() const
-		{
-			return _format == image_format::Unknown || _data.empty() || _dimensions.cx == 0 || _dimensions.cy == 0;
-		}
-
-		const sizei dimensions() const noexcept { return _dimensions; }
-
-		image_format format() const { return _format; }
-
-		uint32_t width() const noexcept { return _dimensions.cx; }
-
-		uint32_t height() const noexcept { return _dimensions.cy; }
-
-		core::orientation orientation() const noexcept { return _orientation; }
-
-		void orientation(const core::orientation ori) const noexcept { _orientation = ori; }
-
-		const core::blob& data() const noexcept { return _data; }
-
-		void clear() noexcept
-		{
-			_data.clear();
-			_dimensions.cx = 0;
-			_dimensions.cy = 0;
-		}
-
-		std::string_view extension() const
-		{
-			switch (_format)
-			{
-			case image_format::JPEG: return "jpg";
-			case image_format::PNG: return "png";
-			case image_format::WEBP: return "webp";
-			case image_format::JXL: return "jxl";
-			case image_format::AVIF: return "avif";
-			case image_format::Unknown: break;
-			default: break;
-			}
-
-			core::assert_true(false); // Unknown extension
-			return "x";
-		}
-	};
-
 	inline bool is_empty(const const_surface_ptr& s)
 	{
 		return s == nullptr || s->empty();
@@ -863,21 +929,6 @@ namespace core
 	inline bool is_valid(const const_surface_ptr& s)
 	{
 		return !is_empty(s);
-	}
-
-	inline bool is_empty(const const_image_ptr& i)
-	{
-		return i == nullptr || i->empty();
-	}
-
-	inline bool is_valid(const const_image_ptr& s)
-	{
-		return !is_empty(s);
-	}
-
-	inline bool is_jpeg(const const_image_ptr& i)
-	{
-		return i != nullptr && i->format() == image_format::JPEG;
 	}
 
 	class color
@@ -999,16 +1050,16 @@ namespace core
 	{
 		return fabs(x) <= color::color_epsilon;
 	}
-	constexpr std::string_view to_string(const texture_format format)
+	constexpr std::string_view to_string(const pixel_format format)
 	{
 		switch (format)
 		{
-		case texture_format::ARGB: return "ARGB";
-		case texture_format::P010: return "p010";
-		case texture_format::NV12: return "NV12";
-		case texture_format::RGB: return "RGB";
-		case texture_format::RGBX16: return "RGBX16";
-		case texture_format::RGBA16: return "RGBA16";
+		case pixel_format::bgra8: return "ARGB";
+		case pixel_format::p010: return "p010";
+		case pixel_format::nv12: return "NV12";
+		case pixel_format::bgrx8: return "RGB";
+		case pixel_format::rgbx16: return "RGBX16";
+		case pixel_format::rgba16: return "RGBA16";
 		default: break;
 		}
 

@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Headless render, host, and clipboard fakes for UI model tests.
+// Purpose: Headless render, host, window and clipboard fakes for UI model tests.
 
 #pragma once
 
@@ -290,11 +290,24 @@ namespace ui::test
 			return created ? render::texture_update_result::tex_created : render::texture_update_result::tex_updated;
 		}
 
-		render::texture_update_result update(const core::sizei dims, const core::texture_format format,
-		                                     const core::orientation orientation, const uint8_t*, size_t,
-		                                     size_t) override
+		render::texture_update_result update(const core::sizei dims, const core::pixel_format format,
+		                                     const core::orientation orientation, const uint8_t* pixels,
+		                                     const size_t stride, const size_t size) override
 		{
 			const auto created = dims != _dimensions;
+			surface.reset();
+			if (pixels && !dims.is_empty() && format == core::pixel_format::bgra8)
+			{
+				const auto width = static_cast<size_t>(dims.cx) * sizeof(core::color32);
+				if (stride < width || size / stride < static_cast<size_t>(dims.cy))
+					return render::texture_update_result::failed;
+				auto copy = std::make_shared<core::surface>();
+				auto* const destination = copy->alloc(dims, format, orientation);
+				if (!destination) return render::texture_update_result::failed;
+				for (auto y = 0; y < dims.cy; ++y)
+					std::copy_n(pixels + y * stride, width, destination + y * copy->stride());
+				surface = std::move(copy);
+			}
 			_dimensions = dims;
 			_format = format;
 			_orientation = orientation;
@@ -392,8 +405,8 @@ namespace ui::test
 		core::recti caret;
 		bool caret_timer_active = false;
 		bool caret_timer_on = false;
-		uint32_t caret_timer_interval = 0;
-		uint32_t caret_interval = 0;
+		std::chrono::milliseconds caret_timer_interval{};
+		std::chrono::milliseconds caret_interval{};
 		core::recti tracked_menu_bounds;
 		std::vector<command_ptr> tracked_menu;
 		std::vector<command_ptr> last_menu;
@@ -452,10 +465,10 @@ namespace ui::test
 			text_input_active = text_input_enabled = active;
 			text_input_caret = caret = caret_bounds;
 		}
-		void caret_timer(const bool on, const uint32_t interval_ms) override
+		void caret_timer(const bool on, const std::chrono::milliseconds interval) override
 		{
 			caret_timer_active = caret_timer_on = on;
-			caret_timer_interval = caret_interval = interval_ms;
+			caret_timer_interval = caret_interval = interval;
 		}
 		bool is_dialog() const override { return dialog; }
 		void close(const bool cancel) override
@@ -484,5 +497,108 @@ namespace ui::test
 			if (!readable) return std::nullopt;
 			return clipboard;
 		}
+	};
+
+	// A window with none behind it, for a test of what an application composes: it lays a tree out at its extent,
+	// finds the controls in it as a frame finds them, and gives them the pointer, the wheel and the keys a frame gives
+	// them. A control that asks for a layout has one, and a menu one drops down is kept, its commands for the test to
+	// choose from.
+	class fake_window final : public control_host
+	{
+		class tree_host final : public frame_host
+		{
+		public:
+			element_ptr root;
+
+			void on_window_layout(render::measure_context&, core::sizei, bool) override {}
+			void on_window_paint(render::draw_context&) override {}
+
+			void visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit) override
+			{
+				if (root) visit(root, {});
+			}
+		};
+
+		std::shared_ptr<tree_host> _tree = std::make_shared<tree_host>();
+
+	public:
+		fake_measure_context measure_context;
+		input_manager_ptr input = std::make_shared<input_manager>(this);
+		core::sizei extent;
+		bool keyboard = false;
+		int layouts = 0;
+		std::vector<core::recti> invalidated;
+		std::vector<std::vector<command_ptr>> menus;
+
+		explicit fake_window(element_ptr tree_root, const core::sizei window_extent = {640, 480}) :
+			extent(window_extent)
+		{
+			_tree->root = std::move(tree_root);
+			layout();
+		}
+
+		~fake_window() override { input->detach(); }
+
+		fake_window(const fake_window&) = delete;
+		fake_window& operator=(const fake_window&) = delete;
+
+		[[nodiscard]] const element_ptr& root() const { return _tree->root; }
+
+		// Lays the tree out at the window's extent, and finds its controls where they now are.
+		void layout()
+		{
+			++layouts;
+			if (_tree->root) _tree->root->layout(measure_context, core::recti(extent));
+			input->layout();
+		}
+
+		// The tree, drawn as a frame draws its host's.
+		void paint(render::draw_context& dc) const
+		{
+			input->refresh();
+			if (_tree->root && _tree->root->is_visible()) _tree->root->render(dc, {});
+		}
+
+		void click(const core::pointi loc, const platform::key_state keys = {}) const
+		{
+			input->pointer_down({.loc = loc, .keys = keys});
+			input->pointer_up({.loc = loc, .keys = keys});
+		}
+
+		void middle_click(const core::pointi loc) const
+		{
+			input->pointer_down({.loc = loc, .button = platform::pointer_button::middle});
+			input->pointer_up({.loc = loc, .button = platform::pointer_button::middle});
+		}
+
+		bool wheel(const core::pointi loc, const int delta) const { return input->wheel({.loc = loc, .delta = delta}); }
+		bool key(const char32_t key_code, const platform::key_state keys = {}) const
+		{
+			return input->key_down(key_code, keys);
+		}
+		bool type(const std::string_view text) const { return input->text_input(text); }
+
+		render::measure_context* measure() override { return &measure_context; }
+		void invalidate(const core::recti bounds) override { invalidated.push_back(bounds); }
+		bool has_keyboard_focus() const override { return keyboard; }
+
+		void take_keyboard_focus() override
+		{
+			if (keyboard) return;
+			keyboard = true;
+			input->keyboard_focus(true);
+		}
+
+		void capture_pointer(bool) override {}
+		void set_cursor(platform::cursor) override {}
+		core::pointi client_to_screen(const core::pointi loc) const override { return loc; }
+		void track_menu(core::recti, const std::vector<command_ptr>& commands) override { menus.push_back(commands); }
+		frame_ptr create_popup(const frame_host_weak_ptr&, const render::color_style&) override { return nullptr; }
+		std::shared_ptr<frame_host> listener() const override { return _tree; }
+		void text_input(bool, core::recti) override {}
+		void caret_timer(bool, std::chrono::milliseconds) override {}
+		bool is_dialog() const override { return false; }
+		void close(bool) override {}
+		void invalidate_layout() override { layout(); }
 	};
 }

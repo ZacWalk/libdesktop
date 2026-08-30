@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "libdesktop/core.h"
+
 namespace platform
 {
 	struct process_options
@@ -44,7 +46,8 @@ namespace platform
 
 	using child_process_ptr = std::unique_ptr<child_process>;
 
-	// Every callback is delivered on the UI thread, and none fires after the process is destroyed.
+	// Callbacks reach the UI thread, with exit after both streams have been drained. A descendant keeping an
+	// inherited stream open does not hold up the exit notification. None fires after the process is destroyed.
 	struct child_process_callbacks
 	{
 		std::function<void(std::string_view)> on_stdout_line;
@@ -57,6 +60,11 @@ namespace platform
 
 	// Searches PATH without falling back to the current directory.
 	core::file_path find_executable(std::string_view name);
+
+	// The file name a program called name is kept under, for finding it in a folder: on Windows an .exe image, the
+	// extension added where the name has none and nothing where it names another kind of file; elsewhere the name as
+	// it is, since any file may be a program.
+	std::string executable_file_name(std::string_view name);
 
 	// Quotes an argument according to the Windows command-line parser rules.
 	std::string quote_command_arg(std::string_view arg);

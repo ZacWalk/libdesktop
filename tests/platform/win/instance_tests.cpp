@@ -74,19 +74,19 @@ namespace
 			return true;
 		});
 		assert_equal(true, listener.receiver != nullptr && listener.error.empty(), "receiver owns its name");
-		const auto duplicate = platform::receive_instance_requests(name, [](auto) { return true; });
+		const auto duplicate = platform::receive_instance_requests(name, [](const auto&) { return true; });
 		assert_equal(true, duplicate.already_running && !duplicate.receiver && duplicate.error.empty(),
 		             "a concurrent receiver cannot take the name");
-		auto other = platform::receive_instance_requests(name + "-other", [](auto) { return false; });
+		auto other = platform::receive_instance_requests(name + "-other", [](const auto&) { return false; });
 		assert_equal(true, other.receiver != nullptr, "another profile is independent");
 		assert_equal(0u, send_from_child(name, true), "another process receives acceptance");
 		assert_equal(true, received == requested_files(), "spaces, Unicode and file order survive marshalling");
 		assert_equal(true, owner_thread == handler_thread, "the receiver's UI thread owns acceptance");
 		listener.receiver.reset();
-		const auto missing = platform::send_instance_request(name, {}, 0);
+		const auto missing = platform::send_instance_request(name, {}, std::chrono::milliseconds::zero());
 		assert_equal(true, missing.status == platform::instance_request_status::not_running,
 		             "destruction removes the receiver");
-		auto reacquired = platform::receive_instance_requests(name, [](auto) { return true; });
+		auto reacquired = platform::receive_instance_requests(name, [](const auto&) { return true; });
 		assert_equal(true, reacquired.receiver != nullptr, "destruction releases the claim");
 	}
 
@@ -94,7 +94,7 @@ namespace
 	{
 		const auto name = receiver_name();
 		auto calls = 0;
-		auto listener = platform::receive_instance_requests(name, [&](auto)
+		auto listener = platform::receive_instance_requests(name, [&](const auto&)
 		{
 			++calls;
 			return false;
@@ -115,7 +115,7 @@ namespace
 		                 platform::instance_request_status::failed,
 		             "the request has a bounded file count");
 		assert_equal(1, calls, "invalid requests do not invoke application code");
-		const auto bad_name = platform::receive_instance_requests("bad/name", [](auto) { return true; });
+		const auto bad_name = platform::receive_instance_requests("bad/name", [](const auto&) { return true; });
 		assert_equal(true, !bad_name.receiver && !bad_name.error.empty(), "invalid names report failure");
 	}
 
@@ -123,7 +123,7 @@ namespace
 	{
 		const auto name = receiver_name();
 		auto calls = 0;
-		auto listener = platform::receive_instance_requests(name, [&](auto)
+		auto listener = platform::receive_instance_requests(name, [&](const auto&)
 		{
 			++calls;
 			return true;
@@ -171,7 +171,7 @@ namespace
 	{
 		const auto name = receiver_name();
 		auto calls = 0;
-		auto listener = platform::receive_instance_requests(name, [&](auto)
+		auto listener = platform::receive_instance_requests(name, [&](const auto&)
 		{
 			++calls;
 			return true;
@@ -179,7 +179,8 @@ namespace
 		assert_equal(true, listener.receiver != nullptr, "receiver starts");
 		platform::instance_request_result result;
 		// The receiving thread joins rather than pumping, so a send cannot be dispatched before its timeout.
-		std::thread sender([&] { result = platform::send_instance_request(name, requested_files(), 50); });
+		std::thread sender([&]
+		{ result = platform::send_instance_request(name, requested_files(), std::chrono::milliseconds{50}); });
 		sender.join();
 		assert_equal(true, result.status == platform::instance_request_status::timed_out && !result.error.empty(),
 		             "an unresponsive receiver cannot hang the launcher");

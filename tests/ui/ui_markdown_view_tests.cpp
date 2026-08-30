@@ -89,6 +89,43 @@ namespace
 		assert_equal(static_cast<int>(buffer->size()), 2, "selection does not edit buffer");
 	}
 
+	void test_markdown_view_maps_preview_syntax()
+	{
+		ui::test::recording_view_host host;
+		const ui::view_theme theme;
+		markdown_probe view(host, theme);
+		view.show_minimap(true);
+		std::string text = "# Title\n[link](https://example.test)\n```\nfenced\n```\n";
+		for (auto i = 0; i < 80; ++i) text += "ordinary text here\n";
+		const auto buffer = show_markdown(view, host, text, {480, 160});
+		ui::test::recording_draw_context draw({0, 0, 480, 160});
+		view.paint(draw, false);
+		assert_equal(1_z, draw.textures.size(), "the Markdown preview also shows a minimap");
+		if (draw.textures.empty() || !draw.textures.front().texture->surface) return;
+		const auto& map = draw.textures.front();
+		const auto color_present = [&](const ui::text_style style)
+		{
+			const auto color = ui::scroll_map::pixel_color(theme.map_color(style));
+			const auto& surface = *map.texture->surface;
+			for (auto y = 0; y < surface.dimensions().cy; ++y)
+			{
+				const auto* row = reinterpret_cast<const core::color32*>(surface.pixels() + y * surface.stride());
+				if (const auto* end = row + surface.dimensions().cx; std::find(row, end, color) != end)
+					return true;
+			}
+			return false;
+		};
+		assert_equal(true, color_present(ui::text_style::md_heading1), "the overview uses the preview's heading ink");
+		assert_equal(true, color_present(ui::text_style::md_link_text), "link text keeps its own ink");
+		assert_equal(true, color_present(ui::text_style::md_code), "fenced code has the preview's code ink");
+		const auto point = core::pointi(map.bounds.center().x, map.bounds.bottom - 1);
+		const auto caret = buffer->cursor_pos();
+		view.on_pointer_down({.loc = point});
+		view.on_pointer_up({.loc = point});
+		assert_equal(true, view.scroll_offset().y > 0 && buffer->cursor_pos() == caret,
+		             "clicking the preview's map scrolls without affecting its text");
+	}
+
 	void test_markdown_view_paints_markup()
 	{
 		ui::test::recording_view_host host;
@@ -140,27 +177,27 @@ namespace
 		view.set_link_handler([&](const std::string_view target) { followed = target; });
 		assert_equal(true, view.has_link_handler(), "link handler is installed");
 
-		view.on_mouse_down(link_point, {});
-		view.on_mouse_up(link_point, {});
+		view.on_pointer_down({.loc = link_point});
+		view.on_pointer_up({.loc = link_point});
 		assert_equal_strict("https://example.invalid/x", followed, "click invokes link handler");
 
 		followed.clear();
-		view.on_mouse_down(plain_point, {});
-		view.on_mouse_up(link_point, {});
+		view.on_pointer_down({.loc = plain_point});
+		view.on_pointer_up({.loc = link_point});
 		assert_equal_strict("", followed, "moved press is a drag");
 
 		followed.clear();
 		view.set_selection(ui::text_selection{});
-		view.on_mouse_down(plain_point, {});
-		view.on_mouse_move(link_point, true);
-		view.on_mouse_up(link_point, {});
+		view.on_pointer_down({.loc = plain_point});
+		view.on_pointer_move({.loc = link_point, .captured = true});
+		view.on_pointer_up({.loc = link_point});
 		assert_equal(true, view.has_current_selection(), "drag selects text");
 		assert_equal_strict("", followed, "selection drag does not follow link");
 
 		followed.clear();
 		view.set_selection(ui::text_selection{});
-		view.on_mouse_down({link_point.x, link_point.y + 5000}, {});
-		view.on_mouse_up({link_point.x, link_point.y + 5000}, {});
+		view.on_pointer_down({.loc = {link_point.x, link_point.y + 5000}});
+		view.on_pointer_up({.loc = {link_point.x, link_point.y + 5000}});
 		assert_equal_strict("", followed, "empty space below has no link");
 		assert_equal_strict("", view.link_at({5000, link_point.y}), "empty space beside text has no link");
 	}
@@ -243,25 +280,25 @@ namespace
 		const auto x = view.left_pad() + (widths[0] + 3) * view.font_extent().cx;
 		const auto y = view.text_to_client({0, 0}).y + 2;
 		assert_equal(true, view.cursor_at({x, y}) == platform::cursor::left_right, "table divider cursor");
-		view.on_mouse_down({x, y}, {});
-		view.on_mouse_move({x + 24, y + 500}, true);
+		view.on_pointer_down({.loc = {x, y}});
+		view.on_pointer_move({.loc = {x + 24, y + 500}, .captured = true});
 		assert_equal(widths[0] + 3, view._tables.front().col_widths[0], "captured header resize changes cells");
 		assert_equal(false, buffer->has_selection(), "resizing is not text selection");
 		assert_equal_strict(source, buffer->str(), "resizing never edits Markdown source");
 		assert_equal(true, view.on_key(platform::keys::ESCAPE, {}), "Escape consumes the resize");
 		assert_equal(widths[0], view._tables.front().col_widths[0], "Escape restores the table");
-		view.on_mouse_up({x + 24, y}, {});
+		view.on_pointer_up({.loc = {x + 24, y}});
 		assert_equal(widths[0], view._tables.front().col_widths[0], "release cannot restart cancelled drag");
-		view.on_mouse_down({x, y}, {});
-		view.on_mouse_move({x + 16, y}, true);
-		view.on_mouse_up({x + 16, y}, {});
+		view.on_pointer_down({.loc = {x, y}});
+		view.on_pointer_move({.loc = {x + 16, y}, .captured = true});
+		view.on_pointer_up({.loc = {x + 16, y}});
 		view.layout();
 		assert_equal(widths[0] + 2, view._tables.front().col_widths[0], "size survives document relayout");
-		view.on_double_click({x + 16, y}, {});
+		view.on_double_click({.loc = {x + 16, y}});
 		assert_equal(widths[0], view._tables.front().col_widths[0], "double click fits content");
-		view.on_mouse_down({x, y}, {});
-		view.on_mouse_move({x + 32, y}, true);
-		view.on_mouse_move({x + 32, y}, false);
+		view.on_pointer_down({.loc = {x, y}});
+		view.on_pointer_move({.loc = {x + 32, y}, .captured = true});
+		view.on_pointer_move({.loc = {x + 32, y}, .captured = false});
 		assert_equal(widths[0], view._tables.front().col_widths[0], "capture loss restores the width");
 	}
 
@@ -395,6 +432,7 @@ void register_ui_markdown_view_tests(test_registry& tests)
 {
 	tests.add(std::string("Should lay out Markdown source"), test_markdown_view_layout);
 	tests.add(std::string("Should select Markdown source"), test_markdown_view_selects_source);
+	tests.add(std::string("Should map Markdown preview syntax"), test_markdown_view_maps_preview_syntax);
 	tests.add(std::string("Should paint Markdown markup"), test_markdown_view_paints_markup);
 	tests.add(std::string("Should activate Markdown links"), test_markdown_view_links);
 	tests.add(std::string("Should report Markdown link occurrences"), test_markdown_view_reports_which_link_was_hit);
