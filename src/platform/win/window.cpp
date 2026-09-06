@@ -13,6 +13,7 @@
 #include "../tasks_internal.h"
 #include "../threads_internal.h"
 #include "../window_metrics.h"
+#include "uia_internal.h"
 
 #include <Dbt.h>
 #include <dwmapi.h>
@@ -32,7 +33,7 @@
 #define GET_Y_LPARAM(lp) static_cast<int>(static_cast<short>(HIWORD(lp)))
 #endif
 
-extern std::weak_ptr<platform::app> g_platform_app;
+extern platform::app* g_platform_app;
 extern std::atomic_bool number_format_invalid;
 extern void dispatch_frame_tick_if_due();
 
@@ -252,16 +253,13 @@ namespace
 		                : core::sizei{std::max<LONG>(0, rect.right), std::max<LONG>(0, rect.bottom)};
 	}
 
-	std::shared_ptr<platform::app> active_app();
+	platform::app* active_app();
 
-	class win_window final :
-		public platform::window,
-		public IDropTarget,
-		public std::enable_shared_from_this<win_window>
+	class win_window final : public platform::window, public IDropTarget
 	{
 	public:
 		platform::window_options _options;
-		std::weak_ptr<platform::window_events> _events;
+		platform::window_events& _events;
 		HWND _hwnd = nullptr;
 		HCURSOR _cursor = nullptr;
 		uint32_t _disable_count = 0;
@@ -280,17 +278,24 @@ namespace
 		core::pointi _pan_start;
 		ComPtr<IDataObject> _drag_data;
 		double _scale = 1.0;
+		double _resize_scale = 1.0;
+		bool _accepts_drops = false;
 		bool _caption_tracked = false;
 		// The window asked for the pointer and has not let go of it: losing it now is someone else's doing.
 		bool _capturing = false;
+		platform::accessibility_provider* _accessibility = nullptr;
+		platform::win_detail::uia_window_bridge* _uia_bridge = nullptr;
 
-		win_window(const platform::window_options& options, std::weak_ptr<platform::window_events> events) :
-			_options(options), _events(std::move(events)), _cursor(cursor_for(platform::cursor::normal))
+		win_window(const platform::window_options& options, platform::window_events& events) :
+			platform::window(platform::window_backend::win32), _options(options), _events(events),
+			_cursor(cursor_for(platform::cursor::normal)), _resize_scale(options.resize_scale()),
+			_accepts_drops(options.accepts_drops())
 		{
 		}
 
 		~win_window() override
 		{
+			platform::win_detail::detach_uia_bridge(_uia_bridge);
 			if (_hwnd && IsWindow(_hwnd))
 			{
 				SetWindowLongPtrW(_hwnd, GWLP_USERDATA, 0);
@@ -299,18 +304,26 @@ namespace
 			_hwnd = nullptr;
 		}
 
-		std::shared_ptr<platform::window_events> events() const { return _events.lock(); }
+		void set_accessibility_provider(platform::accessibility_provider* const provider) override
+		{
+			_accessibility = provider;
+			if (!provider) platform::win_detail::detach_uia_bridge(_uia_bridge);
+		}
 
-		bool is_child() const { return _options.kind == platform::window_kind::child; }
+		platform::window_events* events() const { return &_events; }
 
-		bool is_drawn_caption() const { return _options.drawn_caption && !is_child(); }
+		bool is_child() const { return _options.kind() == platform::window_kind::child; }
+
+		bool is_drawn_caption() const { return _options.drawn_caption() && !is_child(); }
 
 		win_window* root_window()
 		{
 			auto* result = this;
 			while (result->is_child() && result->_options.parent)
 			{
-				auto* parent = dynamic_cast<win_window*>(result->_options.parent);
+				auto* parent = result->_options.parent->backend() == platform::window_backend::win32
+				                   ? static_cast<win_window*>(result->_options.parent)
+				                   : nullptr;
 				if (!parent || parent == result) break;
 				result = parent;
 			}
@@ -335,6 +348,12 @@ namespace
 		void handle_dpi_changed(LPARAM lparam, WPARAM wparam);
 		void handle_char(wchar_t value);
 		void handle_gesture(LPARAM lparam);
+		LRESULT handle_nc_calc_size(WPARAM wparam, LPARAM lparam);
+		LRESULT handle_get_min_max_info(LPARAM lparam, bool& handled) const;
+		LRESULT handle_keyboard_message(UINT message, WPARAM wparam, LPARAM lparam, bool& handled);
+		LRESULT handle_pointer_message(UINT message, WPARAM wparam, LPARAM lparam, bool& handled);
+		LRESULT handle_system_message(UINT message, WPARAM wparam, LPARAM lparam, bool& handled);
+		LRESULT handle_ime_composition(LPARAM lparam);
 		LRESULT paint();
 		LRESULT message(UINT message, WPARAM wparam, LPARAM lparam);
 
@@ -349,7 +368,7 @@ namespace
 		STDMETHODIMP DragLeave() override;
 		STDMETHODIMP Drop(IDataObject* object, DWORD state, POINTL point, DWORD* effect) override;
 
-		std::any native_handle() const override;
+		platform::native_window_handle native_handle() const override;
 		platform::window_kind kind() const override;
 		platform::window* root() override;
 		void destroy() override;
@@ -388,7 +407,7 @@ namespace
 		bool is_hidden_from_desktop() const override;
 		platform::window_placement placement() const override;
 		void set_dark_caption(bool dark) override;
-		bool post_key(char32_t key, bool down, bool repeat) override;
+		bool post_key(platform::key k, bool down, bool repeat) override;
 		bool post_pointer(platform::pointer_action action, platform::pointer_button button, core::pointi loc) override;
 		bool post_focus(bool focused) override;
 
@@ -397,12 +416,13 @@ namespace
 		WPARAM _posted_buttons = 0;
 	};
 
-	std::vector<std::weak_ptr<win_window>> app_windows;
+	// The application's windows, by handle: one destroyed since is passed over.
+	std::vector<HWND> app_windows;
 
 	void win_window::created()
 	{
 		_scale = window_dpi(_hwnd) / 96.0;
-		if (_options.kind == platform::window_kind::app)
+		if (_options.kind() == platform::window_kind::app)
 		{
 			set_app_wnd(_hwnd);
 			if (resources.app_icon_64)
@@ -412,20 +432,20 @@ namespace
 			WTSRegisterSessionNotification(_hwnd, NOTIFY_FOR_THIS_SESSION);
 			update_composition();
 		}
-		if (auto e = events()) e->created(*this);
+		if (auto e = events()) e->on_event(platform::window_created_event{this});
 	}
 
 	void win_window::destroyed()
 	{
-		if (_options.kind == platform::window_kind::app)
+		if (_options.kind() == platform::window_kind::app)
 		{
 			WTSUnRegisterSessionNotification(_hwnd);
 			if (app_wnd() == _hwnd) set_app_wnd(nullptr);
 		}
 		if (_ime_caret) DestroyCaret();
 		_ime_caret = false;
-		if (_options.accepts_drops) RevokeDragDrop(_hwnd);
-		if (auto e = events()) e->destroyed();
+		if (_accepts_drops) RevokeDragDrop(_hwnd);
+		if (auto e = events()) e->on_event(platform::window_destroyed_event{});
 	}
 
 	void win_window::update_composition()
@@ -537,9 +557,9 @@ namespace
 
 	LRESULT win_window::resize_hit(const core::pointi loc) const
 	{
-		if (!is_drawn_caption() || _full_screen || !_options.resizable || is_maximized()) return HTCLIENT;
+		if (!is_drawn_caption() || _full_screen || !_options.resizable() || is_maximized()) return HTCLIENT;
 		using enum platform::detail::resize_edge;
-		switch (platform::detail::resize_edge_at(client_extent(), loc, _scale * std::max(1.0, _options.resize_scale)))
+		switch (platform::detail::resize_edge_at(client_extent(), loc, _scale * std::max(1.0, _resize_scale)))
 		{
 		case left: return HTLEFT;
 		case right: return HTRIGHT;
@@ -556,7 +576,7 @@ namespace
 
 	LRESULT win_window::nonclient_hit(const LPARAM lparam)
 	{
-		if (_options.layered) return HTTRANSPARENT;
+		if (_options.layered()) return HTTRANSPARENT;
 		POINT screen{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
 		POINT root_client = screen;
 		auto* root = root_window();
@@ -617,8 +637,10 @@ namespace
 			}
 			if (auto e = events())
 			{
-				if (hit) e->caption_button(platform::caption_button_action::hover, loc);
-				else if (_caption_tracked) e->caption_button(platform::caption_button_action::leave, loc);
+				if (hit)
+					e->on_event(platform::window_caption_button_event{platform::caption_button_action::hover, loc});
+				else if (_caption_tracked)
+					e->on_event(platform::window_caption_button_event{platform::caption_button_action::leave, loc});
 			}
 			_caption_tracked = hit;
 			return 0;
@@ -628,7 +650,8 @@ namespace
 			_nonclient_tracking = false;
 			if (_caption_tracked)
 			{
-				if (auto e = events()) e->caption_button(platform::caption_button_action::leave, {});
+				if (auto e = events())
+					e->on_event(platform::window_caption_button_event{platform::caption_button_action::leave, {}});
 			}
 			_caption_tracked = false;
 			return 0;
@@ -636,7 +659,8 @@ namespace
 		if ((message == WM_NCLBUTTONDOWN || message == WM_NCLBUTTONDBLCLK) && wparam == HTMAXBUTTON)
 		{
 			caption_point(lparam, loc);
-			if (auto e = events()) e->caption_button(platform::caption_button_action::press, loc);
+			if (auto e = events())
+				e->on_event(platform::window_caption_button_event{platform::caption_button_action::press, loc});
 			_caption_tracked = true;
 			handled = true;
 			return 0;
@@ -644,7 +668,8 @@ namespace
 		if (message == WM_NCLBUTTONUP && (_caption_tracked || wparam == HTMAXBUTTON))
 		{
 			const auto over = caption_point(lparam, loc);
-			if (auto e = events()) e->caption_button(platform::caption_button_action::release, loc);
+			if (auto e = events())
+				e->on_event(platform::window_caption_button_event{platform::caption_button_action::release, loc});
 			// Released over the button, it stays lit, so it is still tracked for the leave that puts the light out.
 			_caption_tracked = over;
 			if (over && !_nonclient_tracking)
@@ -660,16 +685,16 @@ namespace
 
 	void win_window::send_system_event(const platform::os_event_type event)
 	{
-		if (auto e = events()) e->system_event(event);
+		if (auto e = events()) e->on_event(platform::window_system_event{event});
 	}
 
 	void win_window::handle_dpi_changed(const LPARAM lparam, const WPARAM wparam)
 	{
 		_scale = std::max<UINT>(1u, LOWORD(wparam)) / 96.0;
-		if (auto e = events()) e->scale_changed(_scale);
+		if (auto e = events()) e->on_event(platform::window_scale_event{_scale});
 		// A popup keeps its owner's size, and a presentation the monitor's it fills, whatever the new scale suggests.
-		if (lparam && _options.kind != platform::window_kind::popup &&
-		    _options.kind != platform::window_kind::presentation)
+		if (lparam && _options.kind() != platform::window_kind::popup &&
+		    _options.kind() != platform::window_kind::presentation)
 		{
 			const auto suggested = reinterpret_cast<const RECT*>(lparam);
 			SetWindowPos(_hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
@@ -701,7 +726,8 @@ namespace
 		}
 		if (!text.empty())
 		{
-			if (auto e = events()) e->text(core::utf16_to_utf8(text));
+			const auto utf8 = core::utf16_to_utf8(text);
+			if (auto e = events()) e->on_event(platform::window_text_event{utf8});
 		}
 	}
 	void win_window::handle_gesture(const LPARAM lparam)
@@ -717,9 +743,10 @@ namespace
 			if (info.dwFlags & GF_BEGIN) _pan_start = loc;
 			if (auto e = events())
 			{
-				if (info.dwFlags & GF_BEGIN) e->pan_start(loc);
-				else if (info.dwFlags & GF_END) e->pan_end(_pan_start, loc);
-				else e->pan(_pan_start, loc);
+				const auto phase = (info.dwFlags & GF_BEGIN) ? platform::gesture_phase::begin
+				                   : (info.dwFlags & GF_END) ? platform::gesture_phase::end
+				                                             : platform::gesture_phase::update;
+				e->on_event(platform::gesture_event{platform::pan_gesture{phase, _pan_start, loc}});
 			}
 			CloseGestureInfoHandle(gesture);
 			return;
@@ -729,7 +756,7 @@ namespace
 			if (info.dwFlags & GF_BEGIN)
 			{
 				_zoom_distance = info.ullArguments;
-				if (auto e = events()) e->pinch(loc, 0, true);
+				if (auto e = events()) e->on_event(platform::gesture_event{platform::pinch_gesture{loc, 0, true}});
 			}
 			else if (_zoom_distance && info.ullArguments)
 			{
@@ -737,7 +764,8 @@ namespace
 					std::log(static_cast<double>(info.ullArguments) / static_cast<double>(_zoom_distance)) * 480.0);
 				if (delta)
 				{
-					if (auto e = events()) e->pinch(loc, delta, false);
+					if (auto e = events())
+						e->on_event(platform::gesture_event{platform::pinch_gesture{loc, delta, false}});
 				}
 				_zoom_distance = info.ullArguments;
 			}
@@ -754,7 +782,7 @@ namespace
 		const auto dc = BeginPaint(_hwnd, &ps);
 		if (dc)
 		{
-			if (_options.container)
+			if (_options.container())
 			{
 				const auto c = _options.background;
 				const auto brush = CreateSolidBrush(RGB(core::get_r(c), core::get_g(c), core::get_b(c)));
@@ -763,20 +791,356 @@ namespace
 			}
 			else if (auto e = events())
 			{
-				e->paint(rect_from(ps.rcPaint));
+				e->on_event(platform::window_paint_event{rect_from(ps.rcPaint)});
 			}
 			EndPaint(_hwnd, &ps);
 		}
 		return 0;
 	}
 
+	LRESULT win_window::handle_nc_calc_size(const WPARAM wparam, const LPARAM lparam)
+	{
+		if (!is_drawn_caption()) return DefWindowProcW(_hwnd, WM_NCCALCSIZE, wparam, lparam);
+		if (_first_nccalc)
+		{
+			_first_nccalc = false;
+			return DefWindowProcW(_hwnd, WM_NCCALCSIZE, wparam, lparam);
+		}
+		if (!wparam || !lparam) return DefWindowProcW(_hwnd, WM_NCCALCSIZE, wparam, lparam);
+
+		auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+		RECT* client = &params->rgrc[0];
+		auto monitor = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONULL);
+		if (!monitor) monitor = MonitorFromRect(client, MONITOR_DEFAULTTONULL);
+		if (!monitor) return 0;
+
+		if (!_full_screen && IsZoomed(_hwnd))
+		{
+			MONITORINFO info{sizeof(info)};
+			if (GetMonitorInfoW(monitor, &info)) *client = info.rcWork;
+			constexpr int auto_hide_taskbar_thickness = 2;
+			if (monitor_has_autohide_taskbar(monitor, ABE_LEFT)) client->left += auto_hide_taskbar_thickness;
+			if (monitor_has_autohide_taskbar(monitor, ABE_TOP)) client->top += auto_hide_taskbar_thickness;
+			if (monitor_has_autohide_taskbar(monitor, ABE_RIGHT)) client->right -= auto_hide_taskbar_thickness;
+			if (monitor_has_autohide_taskbar(monitor, ABE_BOTTOM)) client->bottom -= auto_hide_taskbar_thickness;
+		}
+
+		const auto& old_client = params->rgrc[2];
+		const auto changed = client->right - client->left != old_client.right - old_client.left ||
+		                     client->bottom - client->top != old_client.bottom - old_client.top;
+		// Returning WVR_REDRAW instead of DefWindowProc keeps the drawn caption's normal window
+		// entirely client-area and prevents stale pixels being copied during resize.
+		return changed ? WVR_REDRAW : 0;
+	}
+
+	LRESULT win_window::handle_get_min_max_info(const LPARAM lparam, bool& handled) const
+	{
+		if (!lparam || (_options.minimum_client().cx <= 0 && _options.minimum_client().cy <= 0 &&
+		                _options.kind() != platform::window_kind::app))
+			return 0;
+
+		const auto style = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_STYLE));
+		const auto ex_style = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_EXSTYLE));
+		const auto minimum = _options.kind() == platform::window_kind::app &&
+		                             _options.minimum_client().cx == 0 && _options.minimum_client().cy == 0
+		                         ? core::sizei{640, 320}
+		                         : _options.minimum_client();
+		RECT r{0, 0, std::max(0, minimum.cx), std::max(0, minimum.cy)};
+		AdjustWindowRectEx(&r, style, FALSE, ex_style);
+		auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+		info->ptMinTrackSize.x = std::max<LONG>(info->ptMinTrackSize.x, static_cast<LONG>(r.right - r.left));
+		info->ptMinTrackSize.y = std::max<LONG>(info->ptMinTrackSize.y, static_cast<LONG>(r.bottom - r.top));
+		handled = true;
+		return 0;
+	}
+
+	LRESULT win_window::handle_keyboard_message(const UINT message, const WPARAM wparam, const LPARAM lparam,
+	                                            bool& handled)
+	{
+		switch (message)
+		{
+		case WM_KEYDOWN:
+		case WM_SYSKEYDOWN:
+		{
+			handled = true;
+			const auto system = message == WM_SYSKEYDOWN;
+			const auto e = events();
+			auto keys = platform::current_key_state();
+			// Bit 30 is the key's previous state: down already means the keyboard is repeating it.
+			keys.repeat = (lparam & (LPARAM{1} << 30)) != 0;
+			keys.alt_graph = types_with_alt_graph(wparam, lparam);
+			if (e && e->on_event(platform::window_key_down_event{static_cast<platform::key>(wparam), keys, system}))
+				return 0;
+			// Translation is deliberately delayed until after the events have declined the key.
+			// The application loop therefore must not call TranslateMessage for platform windows.
+			MSG translated{};
+			translated.hwnd = _hwnd;
+			translated.message = message;
+			translated.wParam = wparam;
+			translated.lParam = lparam;
+			TranslateMessage(&translated);
+			return DefWindowProcW(_hwnd, message, wparam, lparam);
+		}
+		case WM_KEYUP:
+		case WM_SYSKEYUP:
+		{
+			handled = true;
+			const auto system = message == WM_SYSKEYUP;
+			const auto e = events();
+			const auto consumed =
+				e && e->on_event(platform::window_key_up_event{static_cast<platform::key>(wparam),
+				                                               platform::current_key_state(), system});
+			return consumed ? 0 : DefWindowProcW(_hwnd, message, wparam, lparam);
+		}
+		case WM_CHAR:
+			handled = true;
+			handle_char(static_cast<wchar_t>(wparam));
+			return 0;
+		case WM_SYSCHAR:
+			handled = true;
+			return DefWindowProcW(_hwnd, message, wparam, lparam);
+		default: return 0;
+		}
+	}
+
+	LRESULT win_window::handle_pointer_message(const UINT message, const WPARAM wparam, const LPARAM lparam,
+	                                           bool& handled)
+	{
+		switch (message)
+		{
+		case WM_MOUSEMOVE:
+			handled = true;
+			track_mouse_leave(_hwnd);
+			if (auto e = events())
+				e->on_event(platform::window_pointer_event{platform::pointer_action::move,
+				                                           platform::pointer_button::left,
+				                                           {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)},
+				                                           pointer_keys(message, wparam)});
+			return 0;
+		case WM_MOUSELEAVE:
+			handled = true;
+			if (auto e = events())
+				e->on_event(platform::window_pointer_event{platform::pointer_action::leave});
+			return 0;
+		case WM_LBUTTONDOWN:
+		case WM_MBUTTONDOWN:
+		case WM_RBUTTONDOWN:
+		case WM_XBUTTONDOWN:
+			handled = true;
+			if (const auto button = button_for(message, wparam))
+			{
+				if (auto e = events())
+					e->on_event(platform::window_pointer_event{platform::pointer_action::down, *button,
+					                                           {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)},
+					                                           pointer_keys(message, wparam)});
+			}
+			return message == WM_XBUTTONDOWN ? TRUE : 0;
+		case WM_LBUTTONUP:
+		case WM_MBUTTONUP:
+		case WM_RBUTTONUP:
+		case WM_XBUTTONUP:
+			handled = true;
+			if (const auto button = button_for(message, wparam); button && events())
+				events()->on_event(platform::window_pointer_event{platform::pointer_action::up, *button,
+				                                                  {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)},
+				                                                  pointer_keys(message, wparam)});
+			// Let DefWindowProc synthesize WM_CONTEXTMENU for a mouse right-button release.
+			if (message == WM_RBUTTONUP) return DefWindowProcW(_hwnd, message, wparam, lparam);
+			return message == WM_XBUTTONUP ? TRUE : 0;
+		case WM_LBUTTONDBLCLK:
+		case WM_MBUTTONDBLCLK:
+		case WM_RBUTTONDBLCLK:
+		case WM_XBUTTONDBLCLK:
+			handled = true;
+			if (const auto button = button_for(message, wparam))
+			{
+				const auto extra = static_cast<ULONG_PTR>(GetMessageExtraInfo());
+				const auto touch = (extra & 0xffffff00u) == 0xff515700u && (extra & 0x80u) != 0;
+				if (touch)
+				{
+					if (auto e = events(); e && e->on_event(platform::gesture_event{platform::double_tap_gesture{
+													{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}}}))
+						return 0;
+				}
+				if (auto e = events())
+					e->on_event(platform::window_pointer_event{platform::pointer_action::double_click, *button,
+					                                           {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)},
+					                                           pointer_keys(message, wparam)});
+			}
+			return message == WM_XBUTTONDBLCLK ? TRUE : 0;
+		case WM_MOUSEWHEEL:
+		case WM_MOUSEHWHEEL:
+		case wm_pointer_wheel:
+		case wm_pointer_hwheel:
+		{
+			handled = true;
+			POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+			ScreenToClient(_hwnd, &point);
+			const auto axis = message == WM_MOUSEHWHEEL || message == wm_pointer_hwheel
+			                      ? platform::wheel_axis::horizontal
+			                      : platform::wheel_axis::vertical;
+			const auto delta = static_cast<short>(HIWORD(wparam));
+			const auto e = events();
+			if (e && e->on_event(platform::window_wheel_event{{point.x, point.y},
+			                                                  delta,
+			                                                  axis,
+			                                                  pointer_keys(message, wparam)}))
+				return 0;
+			if (axis == platform::wheel_axis::vertical && GetParent(_hwnd))
+				return SendMessageW(GetParent(_hwnd), message, wparam, lparam);
+			return DefWindowProcW(_hwnd, message, wparam, lparam);
+		}
+		default: return 0;
+		}
+	}
+
+	LRESULT win_window::handle_system_message(const UINT message, const WPARAM wparam, const LPARAM lparam,
+	                                          bool& handled)
+	{
+		switch (message)
+		{
+		case WM_WTSSESSION_CHANGE:
+			handled = true;
+			if (_options.kind() == platform::window_kind::app && wparam == WTS_SESSION_LOCK)
+				send_system_event(platform::os_event_type::screen_locked);
+			else if (_options.kind() == platform::window_kind::app && wparam == WTS_SESSION_UNLOCK)
+				send_system_event(platform::os_event_type::screen_unlocked);
+			return 0;
+		case WM_POWERBROADCAST:
+			handled = true;
+			if (_options.kind() == platform::window_kind::app)
+			{
+				if (wparam == PBT_APMSUSPEND) send_system_event(platform::os_event_type::system_suspending);
+				else if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND)
+					send_system_event(platform::os_event_type::system_resumed);
+			}
+			return TRUE;
+		case WM_QUERYENDSESSION:
+			if (_options.kind() == platform::window_kind::app)
+			{
+				handled = true;
+				send_system_event(platform::os_event_type::session_ending);
+				if (lparam & ENDSESSION_CRITICAL) return TRUE;
+				const auto app = active_app();
+				return !app || app->can_exit();
+			}
+			return 0;
+		case WM_ENDSESSION:
+			handled = true;
+			if (_options.kind() == platform::window_kind::app && wparam)
+			{
+				send_system_event(platform::os_event_type::session_ending);
+				platform::detail::set_closing(true);
+				platform::detail::event_exit.set();
+				platform::detail::process_closing();
+				platform::close_log();
+			}
+			return 0;
+		case WM_SETTINGCHANGE:
+			handled = true;
+			if (_options.kind() == platform::window_kind::app)
+			{
+				number_format_invalid = true;
+				send_system_event(platform::os_event_type::options_changed);
+			}
+			return 0;
+		case WM_DEVICECHANGE:
+			handled = true;
+			if (_options.kind() == platform::window_kind::app && wparam == DBT_DEVNODES_CHANGED)
+				send_system_event(platform::os_event_type::system_device_change);
+			return 1;
+		default: return 0;
+		}
+	}
+
+	LRESULT win_window::handle_ime_composition(const LPARAM lparam)
+	{
+		const auto e = events();
+		if (!e) return DefWindowProcW(_hwnd, WM_IME_COMPOSITION, 0, lparam);
+		if (lparam == 0)
+		{
+			e->on_event(platform::window_text_editing_event{{}, 0, 0});
+			return 0;
+		}
+		const auto himc = ImmGetContext(_hwnd);
+		if (!himc) return DefWindowProcW(_hwnd, WM_IME_COMPOSITION, 0, lparam);
+
+		const auto read_wide = [&](const DWORD index) -> std::wstring
+		{
+			const auto bytes = ImmGetCompositionStringW(himc, index, nullptr, 0);
+			if (bytes <= 0) return {};
+			std::wstring wide(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+			const auto read = ImmGetCompositionStringW(himc, index, wide.data(), static_cast<DWORD>(bytes));
+			if (read <= 0) return {};
+			wide.resize(static_cast<size_t>(read) / sizeof(wchar_t));
+			return wide;
+		};
+
+		bool handled = false;
+		if (lparam & GCS_RESULTSTR)
+		{
+			e->on_event(platform::window_text_editing_event{{}, 0, 0});
+			if (const auto wide = read_wide(GCS_RESULTSTR); !wide.empty())
+			{
+				const auto utf8 = platform::utf16_to_utf8(wide);
+				if (!utf8.empty()) e->on_event(platform::window_text_event{utf8});
+			}
+			handled = true;
+		}
+		if (lparam & GCS_COMPSTR)
+		{
+			const auto wide = read_wide(GCS_COMPSTR);
+			const auto utf8 = wide.empty() ? std::string{} : platform::utf16_to_utf8(wide);
+			int start = 0;
+			int length = 0;
+			if (!wide.empty())
+			{
+				const auto utf16_to_cp = [&](const LONG u16) -> int
+				{
+					int cp = 0;
+					const auto limit = std::min(wide.size(), static_cast<size_t>(std::max<LONG>(0, u16)));
+					for (size_t i = 0; i < limit; ++i)
+						if (!core::is_trail_surrogate(wide[i])) ++cp;
+					return cp;
+				};
+				if (const auto cursor_pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0); cursor_pos >= 0)
+					start = utf16_to_cp(cursor_pos);
+
+				const auto attr_bytes = ImmGetCompositionStringW(himc, GCS_COMPATTR, nullptr, 0);
+				if (attr_bytes > 0)
+				{
+					std::vector<uint8_t> attrs(static_cast<size_t>(attr_bytes));
+					if (ImmGetCompositionStringW(himc, GCS_COMPATTR, attrs.data(), static_cast<DWORD>(attr_bytes)) > 0)
+					{
+						size_t target_begin = attrs.size();
+						size_t target_end = 0;
+						for (size_t i = 0; i < attrs.size(); ++i)
+						{
+							if (attrs[i] != ATTR_TARGET_CONVERTED && attrs[i] != ATTR_TARGET_NOTCONVERTED) continue;
+							if (target_begin == attrs.size()) target_begin = i;
+							target_end = i + 1;
+						}
+						if (target_begin < target_end)
+						{
+							start = utf16_to_cp(static_cast<LONG>(target_begin));
+							length = utf16_to_cp(static_cast<LONG>(target_end)) - start;
+						}
+					}
+				}
+			}
+			e->on_event(platform::window_text_editing_event{utf8, start, length});
+			handled = true;
+		}
+		ImmReleaseContext(_hwnd, himc);
+		return handled ? 0 : DefWindowProcW(_hwnd, WM_IME_COMPOSITION, 0, lparam);
+	}
+
 	LRESULT win_window::message(const UINT message, const WPARAM wparam, const LPARAM lparam)
 	{
-		const auto keep_alive = weak_from_this().lock();
 		bool caption_handled = false;
 		if (is_drawn_caption() &&
-		    (message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE ||
-		     message == WM_NCLBUTTONDOWN || message == WM_NCLBUTTONDBLCLK || message == WM_NCLBUTTONUP))
+		    (message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE || message == WM_NCLBUTTONDOWN ||
+		     message == WM_NCLBUTTONDBLCLK || message == WM_NCLBUTTONUP))
 		{
 			const auto result = caption_message(message, wparam, lparam, caption_handled);
 			if (caption_handled) return result;
@@ -784,11 +1148,26 @@ namespace
 				return DefWindowProcW(_hwnd, message, wparam, lparam);
 		}
 
+		bool handled = false;
+		if (const auto r = handle_pointer_message(message, wparam, lparam, handled); handled) return r;
+		if (const auto r = handle_keyboard_message(message, wparam, lparam, handled); handled) return r;
+		if (const auto r = handle_system_message(message, wparam, lparam, handled); handled) return r;
+
 		switch (message)
 		{
 		case WM_NCCREATE: return DefWindowProcW(_hwnd, message, wparam, lparam);
 		case WM_CREATE: created(); return DefWindowProcW(_hwnd, message, wparam, lparam);
+		case WM_GETOBJECT:
+			if (_accessibility)
+			{
+				if (const auto res = platform::win_detail::handle_uia_get_object(_hwnd, wparam, lparam, _accessibility,
+				                                                                 _uia_bridge);
+				    res != 0)
+					return res;
+			}
+			return DefWindowProcW(_hwnd, message, wparam, lparam);
 		case WM_DESTROY:
+			platform::win_detail::detach_uia_bridge(_uia_bridge);
 			KillTimer(_hwnd, 0);
 			destroyed();
 			return DefWindowProcW(_hwnd, message, wparam, lparam);
@@ -808,7 +1187,9 @@ namespace
 			update_region();
 			const auto minimized = wparam == SIZE_MINIMIZED;
 			if (auto e = events())
-				e->size_changed({static_cast<int>(LOWORD(lparam)), static_cast<int>(HIWORD(lparam))}, minimized);
+				e->on_event(
+					platform::window_size_event{{static_cast<int>(LOWORD(lparam)), static_cast<int>(HIWORD(lparam))},
+				                                minimized});
 			if (!minimized && LOWORD(lparam) != 0 && HIWORD(lparam) != 0)
 			{
 				InvalidateRect(_hwnd, nullptr, FALSE);
@@ -825,69 +1206,42 @@ namespace
 			}
 			return DefWindowProcW(_hwnd, message, wparam, lparam);
 		case WM_MOUSEACTIVATE:
-			if (_options.menu || !_options.can_focus || _options.layered || _options.offscreen) return MA_NOACTIVATE;
+			if (_options.menu() || !_options.can_focus() || _options.layered() || _options.offscreen)
+				return MA_NOACTIVATE;
 			return DefWindowProcW(_hwnd, message, wparam, lparam);
 		case WM_ACTIVATE:
 		{
 			const auto result = DefWindowProcW(_hwnd, message, wparam, lparam);
-			if (auto e = events()) e->activated(wparam == WA_ACTIVE || wparam == WA_CLICKACTIVE);
+			if (auto e = events())
+				e->on_event(platform::window_activated_event{wparam == WA_ACTIVE || wparam == WA_CLICKACTIVE});
 			return result;
 		}
 		case WM_SETFOCUS:
-			if (auto e = events()) e->focus_changed(true);
+			if (auto e = events()) e->on_event(platform::window_focus_event{true});
 			return 0;
 		case WM_KILLFOCUS:
 			if (_ime_caret) DestroyCaret();
 			_ime_caret = false;
 			_zoom_distance = 0;
-			if (auto e = events()) e->focus_changed(false);
+			if (auto e = events()) e->on_event(platform::window_focus_event{false});
 			return 0;
-		case WM_KEYDOWN:
-		case WM_SYSKEYDOWN:
-		{
-			const auto system = message == WM_SYSKEYDOWN;
-			const auto e = events();
-			auto keys = platform::current_key_state();
-			// Bit 30 is the key's previous state: down already means the keyboard is repeating it.
-			keys.repeat = (lparam & (LPARAM{1} << 30)) != 0;
-			keys.alt_graph = types_with_alt_graph(wparam, lparam);
-			const auto handled = e && e->key_down(static_cast<char32_t>(wparam), keys, system);
-			if (handled) return 0;
-			// Translation is deliberately delayed until after the events have declined the key.
-			// The application loop therefore must not call TranslateMessage for platform windows.
-			MSG translated{};
-			translated.hwnd = _hwnd;
-			translated.message = message;
-			translated.wParam = wparam;
-			translated.lParam = lparam;
-			TranslateMessage(&translated);
-			return DefWindowProcW(_hwnd, message, wparam, lparam);
-		}
-		case WM_KEYUP:
-		case WM_SYSKEYUP:
-		{
-			const auto system = message == WM_SYSKEYUP;
-			const auto e = events();
-			const auto handled = e && e->key_up(static_cast<char32_t>(wparam), platform::current_key_state(), system);
-			return handled ? 0 : DefWindowProcW(_hwnd, message, wparam, lparam);
-		}
-		case WM_CHAR: handle_char(static_cast<wchar_t>(wparam)); return 0;
-		case WM_SYSCHAR: return DefWindowProcW(_hwnd, message, wparam, lparam);
 		case WM_CLOSE:
-			if (auto e = events()) e->close_requested();
+			if (auto e = events()) e->on_event(platform::window_close_event{});
 			return 0;
 		case WM_CONTEXTMENU:
 		{
 			const auto from_keyboard = lparam == static_cast<LPARAM>(-1);
 			if (auto e = events())
 			{
-				if (from_keyboard) e->context_menu({-1, -1}, true);
-				else e->context_menu({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}, false);
+				if (from_keyboard) e->on_event(platform::window_context_menu_event{{-1, -1}, true});
+				else
+					e->on_event(
+						platform::window_context_menu_event{{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}, false});
 			}
 			return 0;
 		}
 		case WM_CANCELMODE:
-			if (auto e = events()) e->cancel_mode();
+			if (auto e = events()) e->on_event(platform::window_cancel_mode_event{});
 			return DefWindowProcW(_hwnd, message, wparam, lparam);
 		case WM_CAPTURECHANGED:
 			// lParam names the window taking the pointer. One this window did not give up itself - to the system,
@@ -895,85 +1249,11 @@ namespace
 			if (_capturing && reinterpret_cast<HWND>(lparam) != _hwnd)
 			{
 				_capturing = false;
-				if (auto e = events()) e->cancel_mode();
+				if (auto e = events()) e->on_event(platform::window_cancel_mode_event{});
 			}
 			return DefWindowProcW(_hwnd, message, wparam, lparam);
-		case WM_MOUSEMOVE:
-			track_mouse_leave(_hwnd);
-			if (auto e = events())
-				e->pointer_move({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}, pointer_keys(message, wparam));
-			return 0;
-		case WM_MOUSELEAVE:
-			if (auto e = events()) e->pointer_leave();
-			return 0;
-		case WM_LBUTTONDOWN:
-		case WM_MBUTTONDOWN:
-		case WM_RBUTTONDOWN:
-		case WM_XBUTTONDOWN:
-		{
-			const auto button = button_for(message, wparam);
-			if (button)
-			{
-				if (auto e = events())
-					e->pointer_down(*button, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)},
-					                pointer_keys(message, wparam));
-			}
-			return message == WM_XBUTTONDOWN ? TRUE : 0;
-		}
-		case WM_LBUTTONUP:
-		case WM_MBUTTONUP:
-		case WM_RBUTTONUP:
-		case WM_XBUTTONUP:
-		{
-			const auto button = button_for(message, wparam);
-			if (button && events())
-				events()->pointer_up(*button, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)},
-				                     pointer_keys(message, wparam));
-			// Let DefWindowProc synthesize WM_CONTEXTMENU for a mouse right-button release.
-			if (message == WM_RBUTTONUP) return DefWindowProcW(_hwnd, message, wparam, lparam);
-			return message == WM_XBUTTONUP ? TRUE : 0;
-		}
-		case WM_LBUTTONDBLCLK:
-		case WM_MBUTTONDBLCLK:
-		case WM_RBUTTONDBLCLK:
-		case WM_XBUTTONDBLCLK:
-		{
-			const auto button = button_for(message, wparam);
-			if (button)
-			{
-				const auto extra = static_cast<ULONG_PTR>(GetMessageExtraInfo());
-				const auto touch = (extra & 0xffffff00u) == 0xff515700u && (extra & 0x80u) != 0;
-				if (touch)
-				{
-					if (auto e = events(); e && e->touch_double_tap({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}))
-						return 0;
-				}
-				if (auto e = events())
-					e->double_click(*button, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)},
-					                pointer_keys(message, wparam));
-			}
-			return message == WM_XBUTTONDBLCLK ? TRUE : 0;
-		}
-		case WM_MOUSEWHEEL:
-		case WM_MOUSEHWHEEL:
-		case wm_pointer_wheel:
-		case wm_pointer_hwheel:
-		{
-			POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-			ScreenToClient(_hwnd, &point);
-			const auto axis = message == WM_MOUSEHWHEEL || message == wm_pointer_hwheel
-			                      ? platform::wheel_axis::horizontal
-			                      : platform::wheel_axis::vertical;
-			const auto delta = static_cast<short>(HIWORD(wparam));
-			const auto e = events();
-			const auto handled = e && e->wheel({point.x, point.y}, delta, axis, pointer_keys(message, wparam));
-			if (handled) return 0;
-			if (axis == platform::wheel_axis::vertical && GetParent(_hwnd))
-				return SendMessageW(GetParent(_hwnd), message, wparam, lparam);
-			return DefWindowProcW(_hwnd, message, wparam, lparam);
-		}
 		case WM_GESTURENOTIFY:
-			if (_options.kind == platform::window_kind::app || _options.kind == platform::window_kind::dialog)
+			if (_options.kind() == platform::window_kind::app || _options.kind() == platform::window_kind::dialog)
 				return DefWindowProcW(_hwnd, message, wparam, lparam);
 			{
 				constexpr auto wanted = GC_PAN_WITH_SINGLE_FINGER_VERTICALLY | GC_PAN_WITH_SINGLE_FINGER_HORIZONTALLY;
@@ -982,55 +1262,23 @@ namespace
 				return DefWindowProcW(_hwnd, message, wparam, lparam);
 			}
 		case WM_GESTURE:
-			if (_options.kind == platform::window_kind::app || _options.kind == platform::window_kind::dialog)
+			if (_options.kind() == platform::window_kind::app || _options.kind() == platform::window_kind::dialog)
 				return DefWindowProcW(_hwnd, message, wparam, lparam);
 			handle_gesture(lparam);
 			return 0;
 		case WM_TIMER:
-			if (_options.kind == platform::window_kind::app && wparam == platform_activity_timer_id)
+			if (_options.kind() == platform::window_kind::app && wparam == platform_activity_timer_id)
 			{
 				dispatch_frame_tick_if_due();
 				return 0;
 			}
-			if (auto e = events()) e->timer(static_cast<uint32_t>(wparam));
+			if (auto e = events()) e->on_event(platform::window_timer_event{static_cast<uint32_t>(wparam)});
 			return 0;
 		case WM_NCHITTEST: return nonclient_hit(lparam);
 		case WM_NCACTIVATE:
 			if (is_drawn_caption()) return DefWindowProcW(_hwnd, message, wparam, static_cast<LPARAM>(-1));
 			return DefWindowProcW(_hwnd, message, wparam, lparam);
-		case WM_NCCALCSIZE:
-		{
-			if (!is_drawn_caption()) return DefWindowProcW(_hwnd, message, wparam, lparam);
-			if (_first_nccalc)
-			{
-				_first_nccalc = false;
-				return DefWindowProcW(_hwnd, message, wparam, lparam);
-			}
-			if (!wparam || !lparam) return DefWindowProcW(_hwnd, message, wparam, lparam);
-			auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
-			RECT* client = &params->rgrc[0];
-			auto monitor = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONULL);
-			if (!monitor) monitor = MonitorFromRect(client, MONITOR_DEFAULTTONULL);
-			if (!monitor) return 0;
-
-			if (!_full_screen && IsZoomed(_hwnd))
-			{
-				MONITORINFO info{sizeof(info)};
-				if (GetMonitorInfoW(monitor, &info)) *client = info.rcWork;
-				constexpr int auto_hide_taskbar_thickness = 2;
-				if (monitor_has_autohide_taskbar(monitor, ABE_LEFT)) client->left += auto_hide_taskbar_thickness;
-				if (monitor_has_autohide_taskbar(monitor, ABE_TOP)) client->top += auto_hide_taskbar_thickness;
-				if (monitor_has_autohide_taskbar(monitor, ABE_RIGHT)) client->right -= auto_hide_taskbar_thickness;
-				if (monitor_has_autohide_taskbar(monitor, ABE_BOTTOM)) client->bottom -= auto_hide_taskbar_thickness;
-			}
-
-			const auto& old_client = params->rgrc[2];
-			const auto changed = client->right - client->left != old_client.right - old_client.left ||
-			                     client->bottom - client->top != old_client.bottom - old_client.top;
-			// Returning WVR_REDRAW instead of DefWindowProc keeps the drawn caption's normal window
-			// entirely client-area and prevents stale pixels being copied during resize.
-			return changed ? WVR_REDRAW : 0;
-		}
+		case WM_NCCALCSIZE: return handle_nc_calc_size(wparam, lparam);
 		case WM_NCPAINT:
 			if (is_drawn_caption() && !_composition) return 0;
 			return DefWindowProcW(_hwnd, message, wparam, lparam);
@@ -1042,68 +1290,15 @@ namespace
 			if (is_drawn_caption()) update_composition();
 			return 0;
 		case WM_GETMINMAXINFO:
-			if (lparam && (_options.minimum_client.cx > 0 || _options.minimum_client.cy > 0 ||
-			               _options.kind == platform::window_kind::app))
-			{
-				const auto style = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_STYLE));
-				const auto ex_style = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_EXSTYLE));
-				const auto minimum = _options.kind == platform::window_kind::app && _options.minimum_client.cx == 0 &&
-				                             _options.minimum_client.cy == 0
-				                         ? core::sizei{640, 320}
-				                         : _options.minimum_client;
-				RECT r{0, 0, std::max(0, minimum.cx), std::max(0, minimum.cy)};
-				AdjustWindowRectEx(&r, style, FALSE, ex_style);
-				auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-				info->ptMinTrackSize.x = std::max<LONG>(info->ptMinTrackSize.x, static_cast<LONG>(r.right - r.left));
-				info->ptMinTrackSize.y = std::max<LONG>(info->ptMinTrackSize.y, static_cast<LONG>(r.bottom - r.top));
-				return 0;
-			}
+			if (const auto r = handle_get_min_max_info(lparam, handled); handled) return r;
 			break;
-		case WM_WTSSESSION_CHANGE:
-			if (_options.kind == platform::window_kind::app && wparam == WTS_SESSION_LOCK)
-				send_system_event(platform::os_event_type::screen_locked);
-			else if (_options.kind == platform::window_kind::app && wparam == WTS_SESSION_UNLOCK)
-				send_system_event(platform::os_event_type::screen_unlocked);
-			return 0;
-		case WM_POWERBROADCAST:
-			if (_options.kind == platform::window_kind::app)
-			{
-				if (wparam == PBT_APMSUSPEND) send_system_event(platform::os_event_type::system_suspending);
-				else if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND)
-					send_system_event(platform::os_event_type::system_resumed);
-			}
-			return TRUE;
-		case WM_QUERYENDSESSION:
-			if (_options.kind == platform::window_kind::app)
-			{
-				send_system_event(platform::os_event_type::session_ending);
-				if (lparam & ENDSESSION_CRITICAL) return TRUE;
-				const auto app = active_app();
-				return !app || app->can_exit();
-			}
-			break;
-		case WM_ENDSESSION:
-			if (_options.kind == platform::window_kind::app && wparam)
-			{
-				send_system_event(platform::os_event_type::session_ending);
-				platform::detail::set_closing(true);
-				platform::detail::event_exit.set();
-				platform::detail::process_closing();
-				platform::close_log();
-			}
-			return 0;
-		case WM_SETTINGCHANGE:
-			if (_options.kind == platform::window_kind::app)
-			{
-				number_format_invalid = true;
-				send_system_event(platform::os_event_type::options_changed);
-			}
-			return 0;
-		case WM_DEVICECHANGE:
-			if (_options.kind == platform::window_kind::app && wparam == DBT_DEVNODES_CHANGED)
-				send_system_event(platform::os_event_type::system_device_change);
-			return 1;
-		case WM_IME_SETCONTEXT: return DefWindowProcW(_hwnd, message, wparam, lparam);
+		case WM_IME_SETCONTEXT:
+			// Suppress Windows' floating composition popup because ui::edit and ui::doc_view paint preedit inline.
+			return DefWindowProcW(_hwnd, message, wparam, lparam & ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW));
+		case WM_IME_COMPOSITION: return handle_ime_composition(lparam);
+		case WM_IME_ENDCOMPOSITION:
+			if (const auto e = events()) e->on_event(platform::window_text_editing_event{{}, 0, 0});
+			return DefWindowProcW(_hwnd, message, wparam, lparam);
 		default: break;
 		}
 		return DefWindowProcW(_hwnd, message, wparam, lparam);
@@ -1181,7 +1376,7 @@ namespace
 	STDMETHODIMP win_window::DragLeave()
 	{
 		_drag_data.Reset();
-		if (auto e = events()) e->drag_leave();
+		if (auto e = events()) e->on_event(platform::window_drag_leave_event{});
 		return S_OK;
 	}
 
@@ -1196,13 +1391,13 @@ namespace
 		else if (effect) *effect = DROPEFFECT_NONE;
 		return S_OK;
 	}
-	std::any win_window::native_handle() const
+	platform::native_window_handle win_window::native_handle() const
 	{
-		return _hwnd;
+		return {platform::native_window_kind::win32, _hwnd};
 	}
 	platform::window_kind win_window::kind() const
 	{
-		return _options.kind;
+		return _options.kind();
 	}
 	platform::window* win_window::root()
 	{
@@ -1211,6 +1406,8 @@ namespace
 
 	void win_window::destroy()
 	{
+		// What hears the window go may let go of it there, which then lasts until this returns.
+		const platform::dispatch_scope dispatching;
 		if (_hwnd) DestroyWindow(_hwnd);
 	}
 
@@ -1264,7 +1461,7 @@ namespace
 			UpdateWindow(_hwnd);
 			return;
 		}
-		ShowWindow(_hwnd, _options.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE);
+		ShowWindow(_hwnd, _options.maximized() ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE);
 	}
 
 	bool win_window::is_visible() const
@@ -1358,7 +1555,7 @@ namespace
 
 	void win_window::set_resize_scale(const double scale)
 	{
-		_options.resize_scale = scale;
+		_resize_scale = scale;
 	}
 
 	void win_window::invalidate(const core::recti value)
@@ -1573,18 +1770,19 @@ namespace
 		RedrawWindow(_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
 	}
 
-	bool win_window::post_key(const char32_t key, const bool down, const bool repeat)
+	bool win_window::post_key(const platform::key k, const bool down, const bool repeat)
 	{
-		if (!_hwnd || key == 0 || key > 0xff) return false;
-		const auto vk = static_cast<UINT>(key);
+		const auto code = std::to_underlying(k);
+		if (!_hwnd || code == 0 || code > 0xff) return false;
+		const auto vk = static_cast<UINT>(code);
 		const auto is_alt = vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU;
 		if (is_alt) _posted_alt = down;
 		// With Alt held every key is a system key, as F10 is alone; the context bit says Alt is down.
 		const auto system = is_alt || _posted_alt || vk == VK_F10;
 		const auto message = down ? (system ? WM_SYSKEYDOWN : WM_KEYDOWN) : (system ? WM_SYSKEYUP : WM_KEYUP);
 		const auto extended = (vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_INSERT || vk == VK_DELETE ||
-		                      vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN ||
-		                      vk == VK_APPS || vk == VK_DIVIDE || vk == VK_NUMLOCK || vk == VK_SNAPSHOT;
+		                      vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS ||
+		                      vk == VK_DIVIDE || vk == VK_NUMLOCK || vk == VK_SNAPSHOT;
 		auto flags = LPARAM{1} | static_cast<LPARAM>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) & 0xff) << 16;
 		if (extended) flags |= LPARAM{1} << 24;
 		if (_posted_alt) flags |= LPARAM{1} << 29;
@@ -1659,13 +1857,14 @@ namespace
 		return _hwnd && PostMessageW(_hwnd, focused ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0) != FALSE;
 	}
 
-	std::shared_ptr<platform::app> active_app()
+	platform::app* active_app()
 	{
-		return ::g_platform_app.lock();
+		return ::g_platform_app;
 	}
 
 	LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 	{
+		const platform::dispatch_scope dispatching;
 		if (message == WM_NCCREATE)
 		{
 			const auto create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
@@ -1699,47 +1898,72 @@ namespace
 	HWND parent_handle(const platform::window_options& options)
 	{
 		if (!options.parent) return nullptr;
-		const auto handle = options.parent->native_handle();
-		if (const auto value = std::any_cast<HWND>(&handle)) return *value;
-		return nullptr;
+		return options.parent->native_handle().as<HWND>(platform::native_window_kind::win32);
+	}
+
+	std::wstring app_window_class_name(const bool app_class)
+	{
+		std::wstring prefix = app_class ? L"LIBDESKTOP_MAIN" : L"LIBDESKTOP_FRAME";
+		const auto stem = core::app_file_stem();
+		if (stem.empty()) return prefix;
+
+		std::string suffix;
+		suffix.reserve(stem.size());
+		for (const unsigned char c : stem)
+		{
+			if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+				suffix.push_back(static_cast<char>(c));
+		}
+
+		if (suffix.empty()) return prefix;
+		return prefix + L"_" + core::utf8_to_utf16(suffix);
 	}
 
 	bool create_native(win_window& window)
 	{
 		resources.init();
-		const auto app_class = window._options.kind == platform::window_kind::app;
-		const auto class_name = app_class ? L"LIBDESKTOP_MAIN" : L"LIBDESKTOP_FRAME";
-		if (!register_window_class(class_name, app_class ? resources.app_icon_32 : nullptr)) return false;
+		const auto kind = window._options.kind();
+		const auto app_class = kind == platform::window_kind::app;
+		const auto class_name = app_window_class_name(app_class);
+		if (!register_window_class(class_name.c_str(), app_class ? resources.app_icon_32 : nullptr)) return false;
 
 		DWORD style = 0;
 		DWORD ex_style = 0;
-		if (app_class)
+		std::visit(core::overloaded{
+					   [&](const platform::app_window_spec& s)
 		{
 			style = WS_CAPTION | WS_OVERLAPPED | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_SYSMENU;
-			if (window._options.resizable) style |= WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+			if (s.resizable) style |= WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 			ex_style = WS_EX_WINDOWEDGE | WS_EX_APPWINDOW;
-		}
-		else if (window._options.kind == platform::window_kind::dialog)
+		},
+					   [&](const platform::dialog_window_spec& s)
 		{
 			style = WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_POPUP;
-			if (!window._options.can_focus || window._options.layered) ex_style |= WS_EX_NOACTIVATE;
-			if (window._options.layered) ex_style |= WS_EX_LAYERED;
-		}
-		else if (window._options.kind == platform::window_kind::presentation)
+			if (!s.can_focus || s.layered) ex_style |= WS_EX_NOACTIVATE;
+			if (s.layered) ex_style |= WS_EX_LAYERED;
+		},
+					   [&](const platform::presentation_window_spec&)
 		{
 			// Never the foreground window, and no taskbar button: it shows what the application's window shows.
 			style = WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_POPUP;
 			ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-		}
-		else
+		},
+					   [&](const platform::popup_window_spec& s)
 		{
-			style = window._options.kind == platform::window_kind::child && !window._options.layered ? WS_CHILD
-			                                                                                         : WS_POPUP;
-			if (window._options.can_focus && !window._options.menu) style |= WS_TABSTOP;
-			if (window._options.menu || !window._options.can_focus || window._options.layered)
-				ex_style |= WS_EX_NOACTIVATE;
-			if (window._options.layered) ex_style |= WS_EX_LAYERED;
-		}
+			style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+			if (s.can_focus && !s.menu) style |= WS_TABSTOP;
+			if (s.menu || !s.can_focus || s.layered) ex_style |= WS_EX_NOACTIVATE;
+			if (s.layered) ex_style |= WS_EX_LAYERED;
+		},
+					   [&](const platform::child_window_spec& s)
+		{
+			style = (!s.layered ? WS_CHILD : WS_POPUP) | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+			if (s.can_focus) style |= WS_TABSTOP;
+			if (!s.can_focus || s.layered) ex_style |= WS_EX_NOACTIVATE;
+			if (s.layered) ex_style |= WS_EX_LAYERED;
+		},
+				   },
+		           window._options.spec);
 
 		if (window._options.offscreen) ex_style = (ex_style & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
@@ -1752,7 +1976,7 @@ namespace
 		int cy = bounds.height();
 		if (bounds.is_empty())
 		{
-			if (window._options.kind == platform::window_kind::child)
+			if (kind == platform::window_kind::child)
 			{
 				x = 0;
 				y = 0;
@@ -1776,12 +2000,12 @@ namespace
 		}
 		const auto instance = get_resource_instance ? get_resource_instance : GetModuleHandleW(nullptr);
 		const auto title = core::utf8_to_utf16(window._options.title);
-		const auto created = CreateWindowExW(ex_style, class_name, title.c_str(), style, x, y, cx, cy, parent, nullptr,
-		                                     instance, &window);
+		const auto created = CreateWindowExW(ex_style, class_name.c_str(), title.c_str(), style, x, y, cx, cy, parent,
+		                                     nullptr, instance, &window);
 		if (!created) return false;
 		// Cloaked before it is ever shown: the shell never shows an offscreen window, while it paints, is composed and
 		// is captured as a window on the desktop is - which a window put beyond every monitor is not.
-		if (window._options.offscreen && window._options.kind != platform::window_kind::child)
+		if (window._options.offscreen && kind != platform::window_kind::child)
 		{
 			const BOOL cloak = TRUE;
 			DwmSetWindowAttribute(created, DWMWA_CLOAK, &cloak, sizeof(cloak));
@@ -1795,7 +2019,7 @@ namespace
 			{
 				int left = current.left;
 				int top = current.top;
-				if (window._options.kind == platform::window_kind::child && parent)
+				if (kind == platform::window_kind::child && parent)
 				{
 					POINT point{left, top};
 					ScreenToClient(parent, &point);
@@ -1808,20 +2032,19 @@ namespace
 				SetWindowPos(created, insert_after, left, top, size.cx, size.cy, flags);
 			}
 		}
-		if (window._options.accepts_drops && FAILED(RegisterDragDrop(created, &window)))
-			window._options.accepts_drops = false;
-		if (app_class) app_windows.emplace_back(window.weak_from_this());
+		if (window._accepts_drops && FAILED(RegisterDragDrop(created, &window))) window._accepts_drops = false;
+		if (app_class) app_windows.push_back(created);
 		window.show(window._options.offscreen ? true : window._options.visible);
 		return true;
 	}
 
 	void show_native_app_windows()
 	{
-		std::erase_if(app_windows, [](const auto& weak) { return weak.expired(); });
-		for (const auto& weak : app_windows)
+		std::erase_if(app_windows, [](const HWND hwnd) { return !IsWindow(hwnd); });
+		for (const auto hwnd : app_windows)
 		{
-			const auto window = weak.lock();
-			if (!window || !window->_hwnd || !IsWindow(window->_hwnd)) continue;
+			auto* const window = reinterpret_cast<win_window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+			if (!window || !window->_hwnd) continue;
 			if (window->_options.offscreen)
 			{
 				window->show(true);
@@ -1830,7 +2053,7 @@ namespace
 			{
 				// A window restored maximized stays hidden until ShowWindow maximizes it, so it is never
 				// seen at its restored size first.
-				const auto maximized = window->_options.maximized;
+				const auto maximized = window->_options.maximized();
 				SetWindowPos(window->_hwnd, nullptr, 0, 0, 0, 0,
 				             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED |
 				                 (maximized ? 0 : SWP_SHOWWINDOW));
@@ -1857,7 +2080,9 @@ namespace
 		pending_moves.reserve(moves.size());
 		for (const auto& move : moves)
 		{
-			auto* window = dynamic_cast<win_window*>(move.target);
+			auto* window = move.target && move.target->backend() == platform::window_backend::win32
+			                   ? static_cast<win_window*>(move.target)
+			                   : nullptr;
 			if (!window || !window->_hwnd || !IsWindow(window->_hwnd)) continue;
 			const auto old_bounds = window->bounds();
 			const auto was_visible = window->is_visible();
@@ -1918,7 +2143,7 @@ namespace
 
 bool platform::child_windows()
 {
-	return true;
+	return false;
 }
 
 void show_app_windows()
@@ -1931,12 +2156,12 @@ void platform::defer_window_moves(const std::span<const platform::window_move> m
 	defer_native_window_moves(moves);
 }
 
-platform::window_ptr platform::create_window(const window_options& options, std::weak_ptr<window_events> events)
+platform::window_ptr platform::create_window(const window_options& options, window_events& events)
 {
 	if (!platform::is_ui_thread()) return nullptr;
 	try
 	{
-		auto result = std::make_shared<win_window>(options, std::move(events));
+		auto result = std::make_unique<win_window>(options, events);
 		if (!create_native(*result)) return nullptr;
 		return result;
 	}
@@ -2024,8 +2249,11 @@ std::vector<platform::monitor> platform::monitors()
 		if (GetMonitorInfoW(handle, &info))
 		{
 			auto& listed = *reinterpret_cast<listing*>(data);
-			listed.monitors.push_back(
-				{rect_from(info.rcMonitor), rect_from(info.rcWork), (info.dwFlags & MONITORINFOF_PRIMARY) != 0, {}, {}});
+			listed.monitors.push_back({rect_from(info.rcMonitor),
+			                           rect_from(info.rcWork),
+			                           (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+			                           {},
+			                           {}});
 			listed.views.emplace_back(info.szDevice);
 		}
 		return TRUE;
@@ -2166,18 +2394,21 @@ namespace
 			return in_maximize(loc) ? platform::hit_region::maximize_button : platform::hit_region::client;
 		}
 
-		void caption_button(const platform::caption_button_action action, const core::pointi loc) override
+		bool on_event(const platform::window_event& event) override
 		{
-			switch (action)
+			return platform::dispatch_window_event(event, [this](const platform::window_caption_button_event& e)
 			{
-			case platform::caption_button_action::hover: _hover = in_maximize(loc) ? 1 : 0; break;
-			case platform::caption_button_action::leave: _hover = 0; break;
-			case platform::caption_button_action::press: _pressed = in_maximize(loc); break;
-			case platform::caption_button_action::release:
-				if (_pressed && in_maximize(loc)) ++_invocations;
-				_pressed = false;
-				break;
-			}
+				switch (e.action)
+				{
+				case platform::caption_button_action::hover: _hover = in_maximize(e.loc) ? 1 : 0; break;
+				case platform::caption_button_action::leave: _hover = 0; break;
+				case platform::caption_button_action::press: _pressed = in_maximize(e.loc); break;
+				case platform::caption_button_action::release:
+					if (_pressed && in_maximize(e.loc)) ++_invocations;
+					_pressed = false;
+					break;
+				}
+			});
 		}
 
 		int hover() const { return _hover; }
@@ -2188,19 +2419,17 @@ namespace
 platform::caption_button_probe platform::probe_toolbar_caption_button()
 {
 	caption_button_probe result;
-	const auto events = std::make_shared<caption_probe_events>();
+	caption_probe_events events;
 	window_options options;
-	options.kind = window_kind::app;
+	options.spec = app_window_spec{.drawn_caption = true, .resizable = true};
 	options.bounds = {0, 0, 400, 200};
-	options.drawn_caption = true;
-	options.resizable = true;
 	options.visible = false;
 
 	const auto window = create_window(options, events);
 	if (!window) return result;
 
 	result.offered = window->presents_caption_button();
-	const auto native = std::any_cast<HWND>(window->native_handle());
+	const auto native = window->native_handle().as<HWND>(platform::native_window_kind::win32);
 	const auto screen_point = [native](const core::pointi client)
 	{
 		POINT point{client.x, client.y};
@@ -2219,13 +2448,13 @@ platform::caption_button_probe platform::probe_toolbar_caption_button()
 	{
 		const auto point = screen_point({120, 30});
 		SendMessageW(native, WM_NCMOUSEMOVE, HTMAXBUTTON, point);
-		result.hovered_id = events->hover();
+		result.hovered_id = events.hover();
 		SendMessageW(native, WM_NCLBUTTONDOWN, HTMAXBUTTON, point);
 		SendMessageW(native, WM_NCLBUTTONUP, HTMAXBUTTON, point);
 		result.maximize_id = 1;
-		result.invocations = events->invocations();
+		result.invocations = events.invocations();
 		SendMessageW(native, WM_NCMOUSELEAVE, 0, 0);
-		result.hover_after_leave = events->hover();
+		result.hover_after_leave = events.hover();
 	}
 
 	const auto style = GetWindowLongPtrW(native, GWL_STYLE);
@@ -2239,10 +2468,9 @@ platform::caption_button_probe platform::probe_toolbar_caption_button()
 	return result;
 }
 
-core::surface_ptr platform::capture_window_surface(const std::any& window_handle)
+core::surface_ptr platform::capture_window_surface(const native_window_handle window_handle)
 {
-	const auto* const handle = std::any_cast<HWND>(&window_handle);
-	const auto hwnd = handle ? *handle : nullptr;
+	const auto hwnd = window_handle.as<HWND>(native_window_kind::win32);
 	RECT bounds{};
 	if (!hwnd || !GetWindowRect(hwnd, &bounds)) return nullptr;
 
@@ -2305,7 +2533,7 @@ core::surface_ptr platform::capture_window_surface(const std::any& window_handle
 	if (!copied) return failed("GetDIBits");
 	for (auto y = 0; y < height; ++y)
 	{
-		memcpy_s(surface->pixels_line(y), surface->stride(), bitmap_pixels.data() + y * row_bytes, row_bytes);
+		std::memcpy(surface->pixels_line(y), bitmap_pixels.data() + y * row_bytes, row_bytes);
 		auto* pixels = std::bit_cast<core::color32*>(surface->pixels_line(y));
 		for (auto x = 0; x < width; ++x) pixels[x] |= 0xff000000u;
 	}

@@ -6,7 +6,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""A Model Context Protocol client for the agent mode of libdesktop's applications (docs/agent.md), with nothing but
+"""A Model Context Protocol client for the agent mode of libdesktop's applications (docs/mcp.md), with nothing but
 the standard library: it starts an application with -mcp, makes the handshake, calls its tools and saves the pictures
 they answer with - a PNG compressed again, its pixels the same (optimize_png) - as a module a test imports, or from the
 command line:
@@ -517,6 +517,24 @@ class Session:
         return code
 
 
+def server_config(exe, name=None, client="copilot", allow=None, ui=None, args=()):
+    """A JSON snippet registering this application as a stdio MCP server for VS Code (.vscode/mcp.json under
+    'servers'), Copilot CLI (~/.copilot/mcp-config.json under 'mcpServers'), or Claude Desktop / Cursor."""
+    resolved = os.path.abspath(exe)
+    server_name = name or os.path.splitext(os.path.basename(resolved))[0].lower()
+    argv = ["-mcp"]
+    if ui:
+        argv.append(f"-mcp-ui:{ui}")
+    if allow:
+        argv.append(f"-mcp-allow:{allow}")
+    argv += list(args)
+    if client == "vscode":
+        return {"servers": {server_name: {"type": "stdio", "command": resolved, "args": argv}}}
+    if client == "claude":
+        return {"mcpServers": {server_name: {"command": resolved, "args": argv}}}
+    return {"mcpServers": {server_name: {"type": "stdio", "command": resolved, "args": argv}}}
+
+
 def repack(paths):
     """Compresses PNG files again in place, as a screenshot is when it is saved."""
     for path in paths:
@@ -549,6 +567,9 @@ def main(argv=None):
     parser.add_argument("--save", help="where to save the pictures the calls answer with")
     parser.add_argument("--no-optimize", action="store_true", help="save PNGs as the application encoded them")
     parser.add_argument("--repack", nargs="+", metavar="PNG", help="compress these PNG files again, in place")
+    parser.add_argument("--config", choices=["copilot", "vscode", "claude"],
+                        help="print a JSON snippet registering --exe as an MCP server, without starting it")
+    parser.add_argument("--name", help="server name for --config; the executable's stem by default")
     parser.add_argument("--list", action="store_true", help="list the tools the session offers")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds each call may take")
     parser.add_argument("--stderr", help="a file to keep what the application writes to stderr")
@@ -559,6 +580,10 @@ def main(argv=None):
         return repack(options.repack)
     if not options.exe:
         parser.error("--exe names the application, unless --repack is given")
+    if options.config:
+        print(json.dumps(server_config(options.exe, name=options.name, client=options.config, allow=options.allow,
+                                       ui=options.ui, args=options.args), indent=2))
+        return 0
 
     allow = options.allow
     if allow is None and any(c[0] == "screenshot" for c in options.call):

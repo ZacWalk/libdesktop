@@ -18,4 +18,4 @@
 bool x11_server_reachable();
 
 // The application that makes the check, in the event loop the platform runs.
-std::shared_ptr<platform::app> make_x11_guard_check();
+std::unique_ptr<platform::app> make_x11_guard_check();

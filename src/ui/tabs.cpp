@@ -10,7 +10,9 @@
 // under its strip.
 
 #include "libdesktop/ui.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/list_selection.h"
+#include "libdesktop/ui/tab_view.h"
 #include "libdesktop/ui/text/table_layout.h"
 #include "controls_internal.h"
 
@@ -267,51 +269,6 @@ namespace ui
 
 		bool can_focus() const override { return enabled && _styles.takes_keyboard; }
 
-		void on_placed(render::measure_context& mc) override
-		{
-			_arranged = false;
-			arrange(mc);
-		}
-
-		void scale_changed() override { _arranged = false; }
-
-		bool on_key(const char32_t key, const platform::key_state keys) override
-		{
-			if (keys.alt || count() == 0) return false;
-
-			if (keys.control)
-			{
-				if (key == platform::keys::TAB) return step_round(keys.shift ? -1 : 1);
-				if (key == platform::keys::NEXT) return step_round(1);
-				if (key == platform::keys::PRIOR) return step_round(-1);
-				return false;
-			}
-
-			// The arrows go round from one end to the other, as a radio group's do.
-			if (key == platform::keys::LEFT || key == platform::keys::RIGHT)
-			{
-				if (!step_round(key == platform::keys::LEFT ? -1 : 1)) choose(0);
-				return true;
-			}
-
-			if (key == platform::keys::HOME || key == platform::keys::END)
-			{
-				choose(step_list_cursor(_selected, count(), key, 1, true));
-				return true;
-			}
-
-			return false;
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			if (e.captured) return;
-			const auto h = hit_at(e.loc);
-			set_hot(h.tab, h.close ? h.tab : -1, h.add);
-		}
-
-		void on_pointer_leave(const platform::pointer_event& /*e*/) override { set_hot(-1, -1, false); }
-
 		// A middle click on a tab closes it, where the strip's tabs close.
 		bool takes(const platform::pointer_event& e) const override
 		{
@@ -319,56 +276,96 @@ namespace ui
 			return e.button == platform::pointer_button::middle && _styles.closable && hit_at(e.loc).tab >= 0;
 		}
 
-		void on_pointer_down(const platform::pointer_event& e) override
+		bool on_event(const control_event& event) override
 		{
-			const auto h = hit_at(e.loc);
-			if (e.button == platform::pointer_button::middle)
+			return ui::dispatch(
+				event,
+				[this](const placed_event& e)
 			{
-				_middle_pressed = h.tab;
-				return;
-			}
+				_arranged = false;
+				arrange(e.mc());
+			}, [this](const scale_changed_event&) { _arranged = false; },
+				[this](const key_event& e) -> bool
+			{
+				if (e.keys.alt || e.keys.meta || count() == 0) return false;
 
-			if (h.add)
-			{
-				_pressed_add = true;
-				invalidate();
-			}
-			else if (h.close)
-			{
-				_pressed_close = h.tab;
-				invalidate();
-			}
-			else if (h.tab >= 0)
-			{
-				choose(h.tab);
-			}
-		}
+				if (e.keys.control)
+				{
+					if (e.key == platform::key::tab) return step_round(e.keys.shift ? -1 : 1);
+					if (e.key == platform::key::page_down) return step_round(1);
+					if (e.key == platform::key::page_up) return step_round(-1);
+					return false;
+				}
 
-		// A close button or the add button acts on a release over the one pressed, as a push button does.
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (e.button == platform::pointer_button::middle)
+				// The arrows go round from one end to the other, as a radio group's do.
+				if (e.key == platform::key::left || e.key == platform::key::right)
+				{
+					if (!step_round(e.key == platform::key::left ? -1 : 1)) choose(0);
+					return true;
+				}
+
+				if (e.key == platform::key::home || e.key == platform::key::end)
+				{
+					choose(step_list_cursor(_selected, count(), e.key, 1, true));
+					return true;
+				}
+
+				return false;
+			},
+				[this](const pointer_move_event& e)
+			{
+				if (e.captured) return;
+				const auto h = hit_at(e.loc);
+				set_hot(h.tab, h.close ? h.tab : -1, h.add);
+			}, [this](const pointer_leave_event&) { set_hot(-1, -1, false); },
+				[this](const pointer_down_event& e)
 			{
 				const auto h = hit_at(e.loc);
-				if (std::exchange(_middle_pressed, -1) == h.tab) ask_to_close(h.tab);
-				return;
-			}
+				if (e.button == platform::pointer_button::middle)
+				{
+					_middle_pressed = h.tab;
+					return;
+				}
 
-			const auto pressed_close = std::exchange(_pressed_close, -1);
-			const auto pressed_add = std::exchange(_pressed_add, false);
-			if (pressed_close < 0 && !pressed_add) return;
-			invalidate();
+				if (h.add)
+				{
+					_pressed_add = true;
+					invalidate();
+				}
+				else if (h.close)
+				{
+					_pressed_close = h.tab;
+					invalidate();
+				}
+				else if (h.tab >= 0)
+				{
+					choose(h.tab);
+				}
+			},
+				// A close button or the add button acts on a release over the one pressed, as a push button does.
+				[this](const pointer_up_event& e)
+			{
+				if (e.button == platform::pointer_button::middle)
+				{
+					const auto h = hit_at(e.loc);
+					if (std::exchange(_middle_pressed, -1) == h.tab) ask_to_close(h.tab);
+					return;
+				}
 
-			const auto h = hit_at(e.loc);
-			if (pressed_close >= 0 && h.close && h.tab == pressed_close) ask_to_close(pressed_close);
-			else if (pressed_add && h.add) ask_to_add();
-		}
+				const auto pressed_close = std::exchange(_pressed_close, -1);
+				const auto pressed_add = std::exchange(_pressed_add, false);
+				if (pressed_close < 0 && !pressed_add) return;
+				invalidate();
 
-		void on_capture_lost() override
-		{
-			_pressed_close = -1;
-			_pressed_add = false;
-			invalidate();
+				const auto h = hit_at(e.loc);
+				if (pressed_close >= 0 && h.close && h.tab == pressed_close) ask_to_close(pressed_close);
+				else if (pressed_add && h.add) ask_to_add();
+			}, [this](const capture_lost_event&)
+			{
+				_pressed_close = -1;
+				_pressed_add = false;
+				invalidate();
+			});
 		}
 
 		void paint(render::draw_context& dc, const bool focused) const override
@@ -497,13 +494,13 @@ namespace ui
 		}
 	};
 
-	class drawn_tab_view final : public tab_view, public std::enable_shared_from_this<drawn_tab_view>
+	class drawn_tab_view final : public tab_view
 	{
 	public:
 		std::vector<tab_page> _pages;
 		int _selected = -1;
 		tab_events _events;
-		std::shared_ptr<drawn_tab_strip> _strip;
+		std::unique_ptr<drawn_tab_strip> _strip;
 
 		drawn_tab_view()
 		{
@@ -517,30 +514,29 @@ namespace ui
 			_events = std::move(events);
 			_selected = _pages.empty() ? -1 : std::clamp(selected, 0, count() - 1);
 
-			const auto weak = weak_from_this();
 			tab_events strip_events;
-			strip_events.selected = [weak](const int index)
+			strip_events.selected = [this](const int index)
 			{
-				if (const auto self = weak.lock()) self->show(index, true);
+				show(index, true);
 			};
-			strip_events.close = [weak](const int index)
+			strip_events.close = [this](const int index)
 			{
-				if (const auto self = weak.lock()) self->ask_to_close(index);
+				ask_to_close(index);
 			};
-			strip_events.add = [weak]
+			strip_events.add = [this]
 			{
-				if (const auto self = weak.lock(); self && self->_events.add) self->_events.add();
+				if (_events.add) _events.add();
 			};
 
-			_strip = std::make_shared<drawn_tab_strip>(titles(), _selected, std::move(strip_events), styles);
+			_strip = std::make_unique<drawn_tab_strip>(titles(), _selected, std::move(strip_events), styles);
 			show_selected();
 		}
 
 		[[nodiscard]] int count() const { return static_cast<int>(_pages.size()); }
 
-		[[nodiscard]] element_ptr content(const int index) const
+		[[nodiscard]] element* content(const int index) const
 		{
-			return index >= 0 && index < count() ? _pages[static_cast<size_t>(index)].content : element_ptr{};
+			return index >= 0 && index < count() ? _pages[static_cast<size_t>(index)].content.get() : nullptr;
 		}
 
 		[[nodiscard]] std::vector<std::string> titles() const
@@ -558,16 +554,16 @@ namespace ui
 		}
 
 		// Whether the control with the keyboard is on a page.
-		[[nodiscard]] bool holds_keyboard(const element_ptr& page) const
+		[[nodiscard]] bool holds_keyboard(element* const page) const
 		{
-			const auto in = _strip->input();
-			const auto focused = in ? in->focused() : control_ptr{};
+			auto* const in = _strip->input();
+			auto* const focused = in ? in->focused() : nullptr;
 			if (!page || !focused) return false;
 
 			auto found = false;
-			walk_tree(page, {}, true, [&found, &focused](element& e, core::pointi, bool, bool)
+			walk_tree(*page, {}, true, [&found, focused](element& e, core::pointi, bool, bool)
 			{
-				if (&e == focused.get()) found = true;
+				if (&e == focused) found = true;
 			});
 			return found;
 		}
@@ -666,16 +662,16 @@ namespace ui
 			}
 		}
 
-		void visit_children(const std::function<void(const element_ptr&)>& visit) const override
+		void visit_children(core::function_ref<void(element&)> visit) const override
 		{
-			visit(_strip);
+			if (_strip) visit(*_strip);
 			for (const auto& p : _pages)
-				if (p.content) visit(p.content);
+				if (p.content) visit(*p.content);
 		}
 
 		void dispatch_event(const element_event& event) override
 		{
-			visit_children([&event](const element_ptr& c) { c->dispatch_event(event); });
+			visit_children([&event](element& c) { c.dispatch_event(event); });
 		}
 
 		void hover(interaction_context& ic) override
@@ -690,12 +686,12 @@ namespace ui
 				shown->tooltip(hover, loc, element_offset);
 		}
 
-		bool key_from_within(const char32_t key, const platform::key_state keys) override
+		bool key_from_within(const platform::key key, const platform::key_state keys) override
 		{
-			if (!keys.control || keys.alt) return false;
-			if (key == platform::keys::TAB) return _strip->step_round(keys.shift ? -1 : 1);
-			if (key == platform::keys::NEXT) return _strip->step_round(1);
-			if (key == platform::keys::PRIOR) return _strip->step_round(-1);
+			if (!keys.control || keys.alt || keys.meta) return false;
+			if (key == platform::key::tab) return _strip->step_round(keys.shift ? -1 : 1);
+			if (key == platform::key::page_down) return _strip->step_round(1);
+			if (key == platform::key::page_up) return _strip->step_round(-1);
 			return false;
 		}
 	};
@@ -784,7 +780,7 @@ size_t ui::tab_view::size() const
 	return static_cast<const drawn_tab_view*>(this)->_pages.size();
 }
 
-ui::element_ptr ui::tab_view::page(const int index) const
+ui::element* ui::tab_view::page(const int index) const
 {
 	return static_cast<const drawn_tab_view*>(this)->content(index);
 }
@@ -804,21 +800,21 @@ void ui::tab_view::title(const int index, const std::string_view text)
 	static_cast<drawn_tab_view*>(this)->title(index, text);
 }
 
-ui::tab_strip_ptr ui::tab_view::strip() const
+ui::tab_strip* ui::tab_view::strip() const
 {
-	return static_cast<const drawn_tab_view*>(this)->_strip;
+	return static_cast<const drawn_tab_view*>(this)->_strip.get();
 }
 
 ui::tab_strip_ptr ui::make_tab_strip(std::vector<std::string> titles, const int selected, tab_events events,
                                      const tab_styles& styles)
 {
-	return std::make_shared<drawn_tab_strip>(std::move(titles), selected, std::move(events), styles);
+	return std::make_unique<drawn_tab_strip>(std::move(titles), selected, std::move(events), styles);
 }
 
 ui::tab_view_ptr ui::detail::make_tab_view(std::vector<tab_page> pages, const int selected, tab_events events,
                                            const tab_styles& styles)
 {
-	auto view = std::make_shared<drawn_tab_view>();
+	auto view = std::make_unique<drawn_tab_view>();
 	view->init(std::move(pages), selected, std::move(events), styles);
 	return view;
 }

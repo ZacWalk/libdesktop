@@ -15,7 +15,7 @@
 #include "libdesktop/core/base64.h"
 
 // An INI file named for the application, in a folder made where it is missing.
-class setting_file_ini final : public platform::setting_file
+class setting_file_ini final
 {
 	os::ini_store_ptr _store;
 	bool _root_created = false;
@@ -42,44 +42,42 @@ public:
 		_initialization_failed = !_store;
 	}
 
-	bool root_created() const override { return _root_created; }
+	bool root_created() const { return _root_created; }
 
-protected:
-	bool store_u32(const std::string_view section, const std::string_view name, const uint32_t v) override
+	bool store_u32(const std::string_view section, const std::string_view name, const uint32_t v)
 	{
 		return store_text(section, name, core::to_string(v));
 	}
 
-	bool store_u64(const std::string_view section, const std::string_view name, const uint64_t v) override
+	bool store_u64(const std::string_view section, const std::string_view name, const uint64_t v)
 	{
 		return store_text(section, name, core::to_string(v));
 	}
 
-	bool store_text(const std::string_view section, const std::string_view name, const std::string_view v) override
+	bool store_text(const std::string_view section, const std::string_view name, const std::string_view v)
 	{
 		if (_initialization_failed || !_store) return false;
 		return _store->write(section, name, std::format("\"{}\"", os::escape_ini_value(v)));
 	}
 
-	bool store_bytes(const std::string_view section, const std::string_view name,
-	                 const std::span<const uint8_t> v) override
+	bool store_bytes(const std::string_view section, const std::string_view name, const std::span<const uint8_t> v)
 	{
 		return store_text(section, name, base64_encode(v.data(), v.size()));
 	}
 
-	bool load_u32(const std::string_view section, const std::string_view name, uint32_t& v) const override
+	bool load_u32(const std::string_view section, const std::string_view name, uint32_t& v) const
 	{
 		std::string text;
 		return load_text(section, name, text) && platform::detail::ini_number(text, v);
 	}
 
-	bool load_u64(const std::string_view section, const std::string_view name, uint64_t& v) const override
+	bool load_u64(const std::string_view section, const std::string_view name, uint64_t& v) const
 	{
 		std::string text;
 		return load_text(section, name, text) && platform::detail::ini_number(text, v);
 	}
 
-	bool load_text(const std::string_view section, const std::string_view name, std::string& v) const override
+	bool load_text(const std::string_view section, const std::string_view name, std::string& v) const
 	{
 		if (_initialization_failed || !_store) return false;
 		const auto raw = _store->read(section, name);
@@ -88,7 +86,7 @@ protected:
 		return true;
 	}
 
-	bool load_bytes(const std::string_view section, const std::string_view name, std::vector<uint8_t>& v) const override
+	bool load_bytes(const std::string_view section, const std::string_view name, std::vector<uint8_t>& v) const
 	{
 		std::string encoded;
 		if (!load_text(section, name, encoded)) return false;
@@ -97,9 +95,59 @@ protected:
 	}
 };
 
-platform::setting_file_ptr platform::create_ini_file_settings(const core::folder_path folder)
+struct platform::detail::ini_backend::state final
 {
-	return std::make_shared<setting_file_ini>(folder);
+	setting_file_ini inner;
+	explicit state(const core::folder_path folder) : inner(folder) {}
+};
+
+platform::detail::ini_backend::ini_backend(const core::folder_path folder) : _state(std::make_unique<state>(folder))
+{
+}
+platform::detail::ini_backend::~ini_backend() = default;
+bool platform::detail::ini_backend::root_created() const
+{
+	return _state->inner.root_created();
+}
+bool platform::detail::ini_backend::store_u32(const std::string_view section, const std::string_view name,
+                                              const uint32_t v)
+{
+	return _state->inner.store_u32(section, name, v);
+}
+bool platform::detail::ini_backend::store_u64(const std::string_view section, const std::string_view name,
+                                              const uint64_t v)
+{
+	return _state->inner.store_u64(section, name, v);
+}
+bool platform::detail::ini_backend::store_text(const std::string_view section, const std::string_view name,
+                                               const std::string_view v)
+{
+	return _state->inner.store_text(section, name, v);
+}
+bool platform::detail::ini_backend::store_bytes(const std::string_view section, const std::string_view name,
+                                                const std::span<const uint8_t> v)
+{
+	return _state->inner.store_bytes(section, name, v);
+}
+bool platform::detail::ini_backend::load_u32(const std::string_view section, const std::string_view name,
+                                             uint32_t& v) const
+{
+	return _state->inner.load_u32(section, name, v);
+}
+bool platform::detail::ini_backend::load_u64(const std::string_view section, const std::string_view name,
+                                             uint64_t& v) const
+{
+	return _state->inner.load_u64(section, name, v);
+}
+bool platform::detail::ini_backend::load_text(const std::string_view section, const std::string_view name,
+                                              std::string& v) const
+{
+	return _state->inner.load_text(section, name, v);
+}
+bool platform::detail::ini_backend::load_bytes(const std::string_view section, const std::string_view name,
+                                               std::vector<uint8_t>& v) const
+{
+	return _state->inner.load_bytes(section, name, v);
 }
 
 static std::string app_registry_key()
@@ -144,7 +192,7 @@ platform::setting_file_ptr platform::detail::default_settings()
 #endif
 }
 
-class setting_file_impl : public platform::setting_file
+class setting_file_impl final
 {
 	mutable core::hash_map<std::string, HKEY__*> _keys;
 	HKEY _root_key = nullptr;
@@ -158,7 +206,7 @@ public:
 
 	~setting_file_impl() { close(); }
 
-	bool root_created() const override { return _root_created; }
+	bool root_created() const { return _root_created; }
 
 	HKEY Key(const std::string_view section_in) const
 	{
@@ -211,7 +259,7 @@ public:
 		return result == ERROR_SUCCESS ? result_key : nullptr;
 	}
 
-	bool load_u32(const std::string_view section, const std::string_view name, uint32_t& v) const override
+	bool load_u32(const std::string_view section, const std::string_view name, uint32_t& v) const
 	{
 		uint32_t value = 0;
 		DWORD dwType = 0;
@@ -223,7 +271,7 @@ public:
 		return true;
 	}
 
-	bool load_u64(const std::string_view section, const std::string_view name, uint64_t& v) const override
+	bool load_u64(const std::string_view section, const std::string_view name, uint64_t& v) const
 	{
 		uint64_t value = 0;
 		DWORD dwType = 0;
@@ -235,7 +283,7 @@ public:
 		return true;
 	}
 
-	bool load_text(const std::string_view section, const std::string_view name, std::string& v) const override
+	bool load_text(const std::string_view section, const std::string_view name, std::string& v) const
 	{
 		DWORD alloc_len = 0;
 		DWORD type = 0;
@@ -260,7 +308,7 @@ public:
 		return false;
 	}
 
-	bool load_bytes(const std::string_view section, const std::string_view name, std::vector<uint8_t>& v) const override
+	bool load_bytes(const std::string_view section, const std::string_view name, std::vector<uint8_t>& v) const
 	{
 		const auto key = Key(section);
 		const auto nameW = core::utf8_to_utf16(name);
@@ -280,19 +328,19 @@ public:
 		return true;
 	}
 
-	bool store_u32(const std::string_view section, const std::string_view name, const uint32_t v) override
+	bool store_u32(const std::string_view section, const std::string_view name, const uint32_t v)
 	{
 		return ERROR_SUCCESS == RegSetValueEx(Key(section), core::utf8_to_utf16(name).c_str(), 0, REG_DWORD,
 		                                      std::bit_cast<const uint8_t*>(&v), sizeof(uint32_t));
 	}
 
-	bool store_u64(const std::string_view section, const std::string_view name, const uint64_t v) override
+	bool store_u64(const std::string_view section, const std::string_view name, const uint64_t v)
 	{
 		return ERROR_SUCCESS == RegSetValueEx(Key(section), core::utf8_to_utf16(name).c_str(), 0, REG_QWORD,
 		                                      std::bit_cast<const uint8_t*>(&v), sizeof(uint64_t));
 	}
 
-	bool store_text(const std::string_view section, const std::string_view name, const std::string_view v) override
+	bool store_text(const std::string_view section, const std::string_view name, const std::string_view v)
 	{
 		const auto w = core::utf8_to_utf16(v);
 		return ERROR_SUCCESS == RegSetValueEx(Key(section), core::utf8_to_utf16(name).c_str(), 0, REG_SZ,
@@ -300,8 +348,7 @@ public:
 		                                      static_cast<uint32_t>((w.size() + 1) * sizeof(wchar_t)));
 	}
 
-	bool store_bytes(const std::string_view section, const std::string_view name,
-	                 const std::span<const uint8_t> v) override
+	bool store_bytes(const std::string_view section, const std::string_view name, const std::span<const uint8_t> v)
 	{
 		if (v.size() > MAXDWORD) return false;
 		return ERROR_SUCCESS == RegSetValueEx(Key(section), core::utf8_to_utf16(name).c_str(), 0, REG_BINARY, v.data(),
@@ -309,12 +356,63 @@ public:
 	}
 };
 
+struct platform::detail::registry_backend::state final
+{
+	setting_file_impl inner;
+	explicit state(const std::string_view root_key) : inner(root_key) {}
+};
+
+platform::detail::registry_backend::registry_backend(const std::string_view root_key) :
+	_state(std::make_unique<state>(root_key))
+{
+}
+platform::detail::registry_backend::~registry_backend() = default;
+bool platform::detail::registry_backend::root_created() const
+{
+	return _state->inner.root_created();
+}
+bool platform::detail::registry_backend::store_u32(const std::string_view section, const std::string_view name,
+                                                   const uint32_t v)
+{
+	return _state->inner.store_u32(section, name, v);
+}
+bool platform::detail::registry_backend::store_u64(const std::string_view section, const std::string_view name,
+                                                   const uint64_t v)
+{
+	return _state->inner.store_u64(section, name, v);
+}
+bool platform::detail::registry_backend::store_text(const std::string_view section, const std::string_view name,
+                                                    const std::string_view v)
+{
+	return _state->inner.store_text(section, name, v);
+}
+bool platform::detail::registry_backend::store_bytes(const std::string_view section, const std::string_view name,
+                                                     const std::span<const uint8_t> v)
+{
+	return _state->inner.store_bytes(section, name, v);
+}
+bool platform::detail::registry_backend::load_u32(const std::string_view section, const std::string_view name,
+                                                  uint32_t& v) const
+{
+	return _state->inner.load_u32(section, name, v);
+}
+bool platform::detail::registry_backend::load_u64(const std::string_view section, const std::string_view name,
+                                                  uint64_t& v) const
+{
+	return _state->inner.load_u64(section, name, v);
+}
+bool platform::detail::registry_backend::load_text(const std::string_view section, const std::string_view name,
+                                                   std::string& v) const
+{
+	return _state->inner.load_text(section, name, v);
+}
+bool platform::detail::registry_backend::load_bytes(const std::string_view section, const std::string_view name,
+                                                    std::vector<uint8_t>& v) const
+{
+	return _state->inner.load_bytes(section, name, v);
+}
+
 platform::setting_file_ptr platform::create_registry_settings()
 {
 	return create_registry_settings(app_registry_key());
-}
-
-platform::setting_file_ptr platform::create_registry_settings(const std::string_view root_key)
-{
-	return std::make_shared<setting_file_impl>(root_key);
 }

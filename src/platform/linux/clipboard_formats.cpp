@@ -101,7 +101,7 @@ std::string platform::linux_detail::file_uri_from_path(const std::string_view pa
 	for (const auto c : path)
 	{
 		const auto is_plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-		                      allowed.find(c) != std::string_view::npos;
+		                      allowed.contains(c);
 
 		if (is_plain)
 		{
@@ -225,6 +225,16 @@ platform::sys::copied_files platform::linux_detail::files_in(const file_formats&
 	result.paths = parse_uri_list(formats.uri_list);
 	result.cut = !result.paths.empty() && !formats.kde_cut.empty() && formats.kde_cut.front() == '1';
 	return result;
+}
+
+std::optional<bool> platform::sys::set_native_clipboard_files(bool, std::span<const std::string>)
+{
+	return std::nullopt;
+}
+
+std::optional<platform::sys::copied_files> platform::sys::get_native_clipboard_files()
+{
+	return std::nullopt;
 }
 
 std::span<const std::string_view> platform::sys::file_formats()

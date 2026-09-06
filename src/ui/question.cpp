@@ -146,18 +146,15 @@ ui::question_dialog::question_dialog(question asked) : _question(std::move(asked
 
 ui::question_dialog::~question_dialog() = default;
 
-void ui::question_dialog::attach(const dialog_frame_ptr& frame)
+void ui::question_dialog::attached()
 {
-	_frame = frame;
 	_shown = true;
-	_frame->title(_question.title);
+	frame().title(_question.title);
 	build();
 }
 
 void ui::question_dialog::build()
 {
-	const auto weak = weak_from_this();
-
 	_root = make_container(flex_direction::column);
 	_root->flex_container.padding = {20, 16};
 	_root->flex_container.gap = {0, 12};
@@ -168,31 +165,33 @@ void ui::question_dialog::build()
 
 	if (has_icon || !heading.empty())
 	{
-		_header = make_container(flex_direction::row, flex_align::center);
-		_header->flex_container.gap = {icon_gap, 0};
-		_header->flex.shrink = 0;
-		if (has_icon) _header->add(std::make_shared<question_icon>(_question.icon));
+		auto header = make_container(flex_direction::row, flex_align::center);
+		header->flex_container.gap = {icon_gap, 0};
+		header->flex.shrink = 0;
+		if (has_icon) header->add(std::make_unique<question_icon>(_question.icon));
 
 		if (!heading.empty())
 		{
-			auto text = std::make_shared<text_element>(heading, render::font_face::title, render::text_style::multiline,
+			auto text = std::make_unique<text_element>(heading, render::font_face::title, render::text_style::multiline,
 			                                           flex_item::grow);
 			text->flex.shrink = 1;
-			_header->add(text);
+			header->add(std::move(text));
 		}
 
-		_root->add(_header);
+		_header = header.get();
+		_root->add(std::move(header));
 	}
 
 	// Under the heading's text rather than the icon, as the system's task dialog has it.
 	if (!_question.message.empty())
 	{
-		_message = std::make_shared<dialog_message>(_theme, _question.message, has_icon ? icon_size + icon_gap : 0);
-		_message->flex.shrink = 1;
-		_root->add(_message);
+		auto message = std::make_unique<dialog_message>(_theme, _question.message, has_icon ? icon_size + icon_gap : 0);
+		message->flex.shrink = 1;
+		_message = message.get();
+		_root->add(std::move(message));
 	}
 
-	const auto buttons = make_container(flex_direction::row, flex_align::center);
+	auto buttons = make_container(flex_direction::row, flex_align::center);
 	buttons->flex_container.gap = {8, 8};
 	buttons->flex_container.justify = flex_justify::end;
 	buttons->flex_container.wrap = flex_wrap::wrap;
@@ -200,27 +199,26 @@ void ui::question_dialog::build()
 
 	for (const auto& [id, label] : _question.buttons)
 	{
-		auto b = push_button(label, [weak, id]
-		{
-			if (const auto self = weak.lock()) self->choose(id);
-		}, id == _question.default_id ? button_role::primary : button_role::normal);
+		// The buttons are the dialog's own, so they go before it does.
+		auto b = push_button(label, [this, id] { choose(id); },
+		                     id == _question.default_id ? button_role::primary : button_role::normal);
 		b->room = {24, 0};
 		b->flex.shrink = 0;
-		buttons->add(b);
-		_buttons.emplace_back(id, std::move(b));
+		_buttons.emplace_back(id, b.get());
+		buttons->add(std::move(b));
 	}
 
-	_root->add(buttons);
+	_root->add(std::move(buttons));
 }
 
 void ui::question_dialog::choose(const int id)
 {
 	_answer = id;
 	_answered = true;
-	if (_frame) _frame->close(false);
+	frame().close(false);
 }
 
-ui::button_ptr ui::question_dialog::button_for(const int id) const
+ui::button* ui::question_dialog::button_for(const int id) const
 {
 	for (const auto& [button_id, b] : _buttons)
 		if (button_id == id) return b;
@@ -250,40 +248,40 @@ void ui::question_dialog::on_window_paint(render::draw_context& dc)
 	if (_root) _root->render(dc, {});
 }
 
-void ui::question_dialog::on_window_destroy()
+bool ui::question_dialog::on_event(const frame_event& event)
 {
-	_frame.reset();
-}
-
-bool ui::question_dialog::key_down(const char32_t key, const platform::key_state keys)
-{
-	if (keys.alt || keys.control) return false;
-
-	// Page Up and Page Down scroll a message too long to show whole.
-	if (_message && (key == platform::keys::PRIOR || key == platform::keys::NEXT))
-		return _message->page(key == platform::keys::NEXT);
-
-	// The arrows move the keyboard along the buttons, round from one end to the other, as the system's dialogs do.
-	const auto forward = key == platform::keys::RIGHT || key == platform::keys::DOWN;
-	if (!forward && key != platform::keys::LEFT && key != platform::keys::UP) return false;
-
-	std::vector<button_ptr> usable;
-	for (const auto& [id, b] : _buttons)
-		if (b->can_focus()) usable.push_back(b);
-	if (usable.empty()) return false;
-
-	const auto count = usable.size();
-	const auto at = std::ranges::find_if(usable, [](const button_ptr& b) { return b->has_focus(); });
-	auto next = size_t{0};
-
-	if (at != usable.end())
+	return ui::dispatch(event, [this](const key_event& e) -> bool
 	{
-		const auto index = static_cast<size_t>(at - usable.begin());
-		next = forward ? (index + 1) % count : (index + count - 1) % count;
-	}
+		const auto key = e.key;
+		const auto keys = e.keys;
+		if (keys.has_command_modifier()) return false;
 
-	usable[next]->focus();
-	return true;
+		// Page Up and Page Down scroll a message too long to show whole.
+		if (_message && (key == platform::key::page_up || key == platform::key::page_down))
+			return _message->page(key == platform::key::page_down);
+
+		// The arrows move the keyboard along the buttons, round from one end to the other, as the system's dialogs do.
+		const auto forward = key == platform::key::right || key == platform::key::down;
+		if (!forward && key != platform::key::left && key != platform::key::up) return false;
+
+		std::vector<button*> usable;
+		for (const auto& [id, b] : _buttons)
+			if (b->can_focus()) usable.push_back(b);
+		if (usable.empty()) return false;
+
+		const auto count = usable.size();
+		const auto at = std::ranges::find_if(usable, [](const button* const b) { return b->has_focus(); });
+		auto next = size_t{0};
+
+		if (at != usable.end())
+		{
+			const auto index = static_cast<size_t>(at - usable.begin());
+			next = forward ? (index + 1) % count : (index + count - 1) % count;
+		}
+
+		usable[next]->focus();
+		return true;
+	});
 }
 
 // The dialog has no caption, so the band its heading is in is the ground it is moved by.
@@ -292,26 +290,26 @@ bool ui::question_dialog::is_caption_area(const core::pointi loc) const
 	return _header && loc.y < _header->bounds.bottom;
 }
 
-void ui::question_dialog::visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit)
+void ui::question_dialog::visit_elements(core::function_ref<void(element&, core::pointi)> visit)
 {
-	if (_root) visit(_root, {});
+	if (_root) visit(*_root, {});
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Asking it, and the entry points
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-std::optional<int> ui::ask_question(const frame_ptr& parent, question asked)
+std::optional<int> ui::ask_question(ui::frame& parent, question asked)
 {
 	if (asked.buttons.empty()) return std::nullopt;
 
-	const auto dialog = std::make_shared<question_dialog>(std::move(asked));
+	question_dialog dialog(std::move(asked));
 	show_dialog(parent, dialog, {question_width, 0});
-	if (!dialog->shown()) return std::nullopt;
-	return dialog->answer();
+	if (!dialog.shown()) return std::nullopt;
+	return dialog.answer();
 }
 
-platform::message_box_result ui::show_message_box(const frame_ptr& parent, const std::string_view text,
+platform::message_box_result ui::show_message_box(ui::frame& parent, const std::string_view text,
                                                   const std::string_view title, const platform::message_box_style style)
 {
 	using result = platform::message_box_result;
@@ -358,7 +356,7 @@ platform::message_box_result ui::show_message_box(const frame_ptr& parent, const
 	return answer ? static_cast<result>(*answer) : result::none;
 }
 
-int ui::show_choice(const frame_ptr& parent, const platform::choice_definition& definition)
+int ui::show_choice(ui::frame& parent, const platform::choice_definition& definition)
 {
 	question asked;
 	asked.title = definition.title;
@@ -372,12 +370,12 @@ int ui::show_choice(const frame_ptr& parent, const platform::choice_definition& 
 	return ask_question(parent, std::move(asked)).value_or(0);
 }
 
-void ui::install_message_boxes(std::function<frame_ptr(platform::window* owner)> parent_of)
+void ui::install_message_boxes(std::function<ui::frame*(platform::window* owner)> parent_of)
 {
 	// A window can be made on the UI thread alone, which is where the question is asked; one that cannot be shown is
 	// logged with what it would have said.
 	const auto parent = [parent_of = std::move(parent_of)](platform::window* owner,
-	                                                       const std::string_view what) -> frame_ptr
+	                                                       const std::string_view what) -> ui::frame*
 	{
 		if (!platform::is_ui_thread())
 		{
@@ -395,13 +393,14 @@ void ui::install_message_boxes(std::function<frame_ptr(platform::window* owner)>
 	boxes.message_box = [parent](platform::window* owner, const std::string_view text, const std::string_view title,
 	                             const platform::message_box_style style)
 	{
-		return ui::show_message_box(parent(owner, text), text, title, style);
+		auto* const over = parent(owner, text);
+		return over ? ui::show_message_box(*over, text, title, style) : platform::message_box_result::none;
 	};
 
 	boxes.show_choice = [parent](platform::window* owner, const platform::choice_definition& definition)
 	{
-		return ui::show_choice(parent(owner, definition.heading.empty() ? definition.title : definition.heading),
-		                       definition);
+		auto* const over = parent(owner, definition.heading.empty() ? definition.title : definition.heading);
+		return over ? ui::show_choice(*over, definition) : 0;
 	};
 
 	platform::set_message_boxes(std::move(boxes));

@@ -21,9 +21,13 @@ namespace ui
 	class csv_view : public read_only_doc_view
 	{
 	public:
-		csv_view(view_host& host, const view_theme& theme, view_context* context = nullptr,
-		         text_clipboard* clipboard = nullptr);
-		csv_view(const view_theme& theme, view_context* context = nullptr, text_clipboard* clipboard = nullptr);
+		csv_view(view_host& host, const view_theme& theme, view_context& context = view_context::none(),
+		         text_clipboard& clipboard = text_clipboard::system());
+		csv_view(const view_theme& theme, view_context& context = view_context::none(),
+		         text_clipboard& clipboard = text_clipboard::system());
+		// The theme outlives the view, so a temporary one is refused.
+		template <class... Rest> csv_view(view_host&, const view_theme&&, Rest&&...) = delete;
+		template <class... Rest> csv_view(const view_theme&&, Rest&&...) = delete;
 		~csv_view() override;
 
 		[[nodiscard]] bool allows_drag_selection() const override { return true; }
@@ -32,14 +36,9 @@ namespace ui
 		void set_buffer(const text_buffer_ptr& document, highlight_fn highlight) override;
 		void recalc_vert_scrollbar() override;
 		void layout() override;
+		using doc_view::layout;
 		[[nodiscard]] text_location client_to_text(const core::pointi& point) const override;
-		void on_pointer_down(const platform::pointer_event& /*e*/) override;
-		void on_pointer_move(const platform::pointer_event& /*e*/) override;
-		void on_pointer_up(const platform::pointer_event& /*e*/) override;
-		void on_double_click(const platform::pointer_event& /*e*/) override;
-		bool on_key(char32_t key, platform::key_state keys) override;
-		void on_focus(bool focused, bool select_all) override;
-		void on_capture_lost() override;
+		bool on_event(const control_event& e) override;
 		platform::cursor cursor_at(core::pointi point) const override;
 
 	protected:

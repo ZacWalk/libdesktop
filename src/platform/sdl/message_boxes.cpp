@@ -28,10 +28,7 @@ namespace
 
 	SDL_Window* native_owner(platform::window* owner)
 	{
-		if (!owner) return nullptr;
-		const auto handle = owner->native_handle();
-		if (const auto value = std::any_cast<SDL_Window*>(&handle)) return *value;
-		return nullptr;
+		return owner ? owner->native_handle().as<SDL_Window*>(platform::native_window_kind::sdl) : nullptr;
 	}
 
 	SDL_MessageBoxFlags message_box_flags(const platform::message_box_icon icon)

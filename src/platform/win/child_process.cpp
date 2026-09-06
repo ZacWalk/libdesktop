@@ -53,9 +53,17 @@ namespace
 		return result;
 	}
 
+	struct wide_iless
+	{
+		bool operator()(const std::wstring& a, const std::wstring& b) const noexcept
+		{
+			return _wcsicmp(a.c_str(), b.c_str()) < 0;
+		}
+	};
+
 	bool make_environment(const std::vector<std::string>& overrides, std::vector<wchar_t>& block)
 	{
-		std::map<std::wstring, std::wstring> values;
+		std::map<std::wstring, std::wstring, wide_iless> values;
 		if (auto* raw = GetEnvironmentStringsW())
 		{
 			for (auto* item = raw; *item; item += wcslen(item) + 1)
@@ -71,8 +79,7 @@ namespace
 		for (const auto& override_value : overrides)
 		{
 			const auto equal = override_value.find('=');
-			if (equal == std::string::npos || equal == 0 || override_value.find('\0') != std::string::npos)
-				return false;
+			if (equal == std::string::npos || equal == 0 || override_value.contains('\0')) return false;
 			values[core::utf8_to_utf16(override_value.substr(0, equal))] = core::utf8_to_utf16(
 				override_value.substr(equal + 1));
 		}
@@ -87,28 +94,74 @@ namespace
 		return true;
 	}
 
+	core::file_path find_executable_in_path(const std::string_view name, const std::wstring& search_path)
+	{
+		if (name.empty() || search_path.empty()) return {};
+		const auto wide_name = core::utf8_to_utf16(name);
+		const auto try_path = [&](const std::wstring& candidate) -> core::file_path
+		{
+			std::wstring result(MAX_PATH * 2, L'\0');
+			const auto length = SearchPathW(search_path.c_str(), candidate.c_str(), nullptr,
+			                                static_cast<DWORD>(result.size()), result.data(), nullptr);
+			if (!length || length >= result.size()) return {};
+			result.resize(length);
+			return core::file_path(core::utf16_to_utf8(result));
+		};
+
+		const auto slash = name.find_last_of("\\/");
+		const auto tail = slash == std::string_view::npos ? name : name.substr(slash + 1);
+		if (tail.contains('.')) return try_path(wide_name);
+		auto extensions = environment_value(L"PATHEXT");
+		if (extensions.empty()) extensions = L".COM;.EXE;.BAT;.CMD";
+		for (size_t pos = 0; pos < extensions.size();)
+		{
+			const auto end = extensions.find(L';', pos);
+			const auto extension = extensions.substr(pos, end == std::wstring::npos ? end : end - pos);
+			if (!extension.empty())
+				if (auto result = try_path(wide_name + extension); !result.is_empty()) return result;
+			if (end == std::wstring::npos) break;
+			pos = end + 1;
+		}
+		return {};
+	}
+
 	bool create_pipe(HANDLE& parent, HANDLE& child, const bool parent_writes)
 	{
 		SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
-		HANDLE read = nullptr;
-		HANDLE write = nullptr;
-		if (!CreatePipe(&read, &write, &attributes, 0)) return false;
 		if (parent_writes)
 		{
+			HANDLE read = nullptr;
+			HANDLE write = nullptr;
+			if (!CreatePipe(&read, &write, &attributes, 0)) return false;
 			parent = write;
 			child = read;
+			if (!SetHandleInformation(parent, HANDLE_FLAG_INHERIT, 0))
+			{
+				close_handle(parent);
+				close_handle(child);
+				return false;
+			}
+			return true;
 		}
-		else
+
+		// Parent-read pipes use FILE_FLAG_OVERLAPPED so stdout and stderr can be multiplexed on one event wait without
+		// polling or spawning two dedicated reader threads per child process.
+		static std::atomic_uint64_t pipe_serial{0};
+		const auto pipe_name = std::format(L"\\\\.\\pipe\\libdesktop-proc-{}-{}", GetCurrentProcessId(), ++pipe_serial);
+		HANDLE read = CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+		                               PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 65536, 0, nullptr);
+		if (read == INVALID_HANDLE_VALUE) return false;
+
+		HANDLE write = CreateFileW(pipe_name.c_str(), GENERIC_WRITE, 0, &attributes, OPEN_EXISTING,
+		                           FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (write == INVALID_HANDLE_VALUE)
 		{
-			parent = read;
-			child = write;
-		}
-		if (!SetHandleInformation(parent, HANDLE_FLAG_INHERIT, 0))
-		{
-			close_handle(parent);
-			close_handle(child);
+			CloseHandle(read);
 			return false;
 		}
+
+		parent = read;
+		child = write;
 		return true;
 	}
 
@@ -153,38 +206,7 @@ namespace platform
 	core::file_path find_executable(const std::string_view name)
 	{
 		if (name.empty()) return {};
-		const auto read_environment = [](const wchar_t* variable)
-		{
-			return environment_value(variable);
-		};
-		const auto search_path = read_environment(L"PATH");
-		if (search_path.empty()) return {};
-		const auto wide_name = core::utf8_to_utf16(name);
-		const auto try_path = [&](const std::wstring& candidate) -> core::file_path
-		{
-			std::wstring result(MAX_PATH * 2, L'\0');
-			const auto length = SearchPathW(search_path.c_str(), candidate.c_str(), nullptr,
-			                                static_cast<DWORD>(result.size()), result.data(), nullptr);
-			if (!length || length >= result.size()) return {};
-			result.resize(length);
-			return core::file_path(core::utf16_to_utf8(result));
-		};
-
-		const auto slash = name.find_last_of("\\/");
-		const auto tail = slash == std::string_view::npos ? name : name.substr(slash + 1);
-		if (tail.find('.') != std::string_view::npos) return try_path(wide_name);
-		auto extensions = read_environment(L"PATHEXT");
-		if (extensions.empty()) extensions = L".COM;.EXE;.BAT;.CMD";
-		for (size_t pos = 0; pos < extensions.size();)
-		{
-			const auto end = extensions.find(L';', pos);
-			const auto extension = extensions.substr(pos, end == std::wstring::npos ? end : end - pos);
-			if (!extension.empty())
-				if (auto result = try_path(wide_name + extension); !result.is_empty()) return result;
-			if (end == std::wstring::npos) break;
-			pos = end + 1;
-		}
-		return {};
+		return find_executable_in_path(name, environment_value(L"PATH"));
 	}
 
 	std::string executable_file_name(const std::string_view name)
@@ -199,14 +221,23 @@ namespace platform
 
 	process_ptr process_spawn(const process_options& options)
 	{
-		if (options.exe.empty() || options.exe.find('\0') != std::string::npos ||
-		    options.cwd.find('\0') != std::string::npos ||
-		    std::any_of(options.args.begin(), options.args.end(),
-		                [](const auto& arg) { return arg.find('\0') != std::string::npos; }))
+		if (options.exe.empty() || options.exe.contains('\0') || options.cwd.contains('\0') ||
+		    std::ranges::any_of(options.args, [](const auto& arg) { return arg.contains('\0'); }))
 			return {};
 
 		auto executable = options.exe;
-		if (executable.find_first_of("\\/") == std::string::npos) executable = find_executable(executable).str();
+		if (executable.find_first_of("\\/") == std::string::npos)
+		{
+			std::wstring override_path;
+			for (const auto& entry : options.env)
+			{
+				const auto eq = entry.find('=');
+				if (eq == 4 && core::icmp(std::string_view(entry).substr(0, 4), "PATH") == 0)
+					override_path = core::utf8_to_utf16(entry.substr(5));
+			}
+			executable = !override_path.empty() ? find_executable_in_path(executable, override_path).str()
+			                                    : find_executable(executable).str();
+		}
 		if (executable.empty()) return {};
 
 		const auto extension = core::to_lower(core::file_path(executable).extension());
@@ -216,8 +247,7 @@ namespace platform
 		if (batch)
 		{
 			if (has_shell_metacharacter(executable) ||
-			    std::any_of(options.args.begin(), options.args.end(),
-			                [](const auto& arg) { return has_shell_metacharacter(arg); }))
+			    std::ranges::any_of(options.args, [](const auto& arg) { return has_shell_metacharacter(arg); }))
 				return {};
 			application = environment_value(L"ComSpec");
 			if (application.empty())
@@ -305,36 +335,50 @@ namespace platform
 	static size_t read_pipe(const process& owner, pipe_state& pipe, char* const buffer, const size_t bytes,
 	                        const bool stop_at_exit)
 	{
-		std::lock_guard lock(pipe.mutex);
+		std::scoped_lock lock(pipe.mutex);
 		if (!buffer || !bytes || pipe.eof || !pipe.handle || owner.cancelled) return 0;
 		auto wanted = static_cast<DWORD>(std::min<size_t>(bytes, UINT32_MAX));
-		if (stop_at_exit)
+		HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!ev)
 		{
-			bool exited = false;
-			for (;;)
+			pipe.eof = true;
+			return 0;
+		}
+		const core::scope_exit close_ev([ev] { CloseHandle(ev); });
+
+		OVERLAPPED ov{};
+		ov.hEvent = ev;
+		DWORD read = 0;
+		if (ReadFile(pipe.handle, buffer, wanted, &read, &ov))
+		{
+			if (read == 0) pipe.eof = true;
+			return read;
+		}
+		const auto err = GetLastError();
+		if (err != ERROR_IO_PENDING)
+		{
+			pipe.eof = true;
+			return 0;
+		}
+
+		if (stop_at_exit && owner.child)
+		{
+			HANDLE handles[2] = {ev, owner.child};
+			const auto w = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+			if (w == WAIT_OBJECT_0 + 1)
 			{
-				DWORD available = 0;
-				if (owner.cancelled ||
-				    !PeekNamedPipe(pipe.handle, nullptr, 0, nullptr, &available, nullptr))
-				{
-					pipe.eof = true;
-					return 0;
-				}
-				if (available)
-				{
-					wanted = std::min(wanted, available);
-					break;
-				}
-				if (exited)
-				{
-					pipe.eof = true;
-					return 0;
-				}
-				exited = WaitForSingleObject(owner.child, 20) != WAIT_TIMEOUT;
+				CancelIoEx(pipe.handle, &ov);
+				if (GetOverlappedResult(pipe.handle, &ov, &read, TRUE) && read > 0) return read;
+				pipe.eof = true;
+				return 0;
 			}
 		}
-		DWORD read = 0;
-		if (!ReadFile(pipe.handle, buffer, wanted, &read, nullptr) || !read)
+		else
+		{
+			WaitForSingleObject(ev, INFINITE);
+		}
+
+		if (!GetOverlappedResult(pipe.handle, &ov, &read, FALSE) || read == 0)
 		{
 			pipe.eof = true;
 			return 0;
@@ -355,7 +399,7 @@ namespace platform
 	bool process_write(const process_ptr& owner, const std::string_view text)
 	{
 		if (!owner) return false;
-		std::lock_guard lock(owner->input_mutex);
+		std::scoped_lock lock(owner->input_mutex);
 		if (!owner->input || owner->cancelled) return false;
 		size_t offset = 0;
 		while (offset < text.size())
@@ -373,7 +417,7 @@ namespace platform
 	void process_close_input(const process_ptr& owner)
 	{
 		if (!owner) return;
-		std::lock_guard lock(owner->input_mutex);
+		std::scoped_lock lock(owner->input_mutex);
 		close_handle(owner->input);
 	}
 
@@ -393,10 +437,155 @@ namespace platform
 	}
 }
 
-size_t platform::detail::read_child_output(const process_ptr& owner, const bool error_stream, char* const buffer,
-                                           const size_t bytes)
+void platform::detail::pump_child_output(
+	const process_ptr& owner, const core::function_ref<void(bool error_stream, std::string_view chunk)> on_chunk,
+	const std::atomic_bool& cancelled)
 {
-	return owner ? read_pipe(*owner, error_stream ? owner->error : owner->output, buffer, bytes, true) : 0;
+	if (!owner) return;
+
+	struct stream_reader
+	{
+		HANDLE pipe = nullptr;
+		HANDLE event = nullptr;
+		OVERLAPPED ov{};
+		std::array<char, 4096> buf{};
+		bool pending = false;
+		bool eof = false;
+		bool is_err = false;
+	};
+
+	std::array<stream_reader, 2> readers;
+	readers[0].pipe = owner->output.handle;
+	readers[0].is_err = false;
+	readers[1].pipe = owner->error.handle;
+	readers[1].is_err = true;
+
+	for (auto& r : readers)
+	{
+		if (!r.pipe)
+		{
+			r.eof = true;
+			continue;
+		}
+		r.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!r.event) r.eof = true;
+	}
+
+	const core::scope_exit cleanup([&]
+	{
+		for (auto& r : readers)
+		{
+			if (r.pending && r.pipe)
+			{
+				CancelIoEx(r.pipe, &r.ov);
+				DWORD ignored = 0;
+				GetOverlappedResult(r.pipe, &r.ov, &ignored, TRUE);
+				r.pending = false;
+			}
+			if (r.event) CloseHandle(r.event);
+		}
+	});
+
+	const auto start_read = [&](stream_reader& r)
+	{
+		while (!r.eof && !r.pending && !cancelled.load() && !owner->cancelled)
+		{
+			ResetEvent(r.event);
+			r.ov = {};
+			r.ov.hEvent = r.event;
+			DWORD got = 0;
+			if (ReadFile(r.pipe, r.buf.data(), static_cast<DWORD>(r.buf.size()), &got, &r.ov))
+			{
+				if (got == 0)
+				{
+					r.eof = true;
+					return;
+				}
+				on_chunk(r.is_err, std::string_view(r.buf.data(), got));
+				continue;
+			}
+			const auto err = GetLastError();
+			if (err == ERROR_IO_PENDING)
+			{
+				r.pending = true;
+				return;
+			}
+			r.eof = true;
+			return;
+		}
+	};
+
+	for (auto& r : readers) start_read(r);
+
+	bool child_exited = false;
+	while (!cancelled.load() && !owner->cancelled && (!readers[0].eof || !readers[1].eof))
+	{
+		HANDLE wait_handles[3]{};
+		int map_index[3]{-1, -1, -1};
+		DWORD count = 0;
+
+		for (int i = 0; i < 2; ++i)
+		{
+			if (readers[i].pending)
+			{
+				wait_handles[count] = readers[i].event;
+				map_index[count] = i;
+				++count;
+			}
+		}
+
+		if (count == 0) break;
+
+		if (!child_exited && owner->child)
+		{
+			wait_handles[count] = owner->child;
+			map_index[count] = 2;
+			++count;
+		}
+
+		// Once the child has exited, give any already-buffered bytes a brief drain window then stop even if a
+		// descendant kept an inherited write handle open.
+		const DWORD timeout = child_exited ? 20u : INFINITE;
+		const auto res = WaitForMultipleObjects(count, wait_handles, FALSE, timeout);
+
+		if (res == WAIT_TIMEOUT)
+		{
+			for (auto& r : readers)
+			{
+				if (r.pending)
+				{
+					CancelIoEx(r.pipe, &r.ov);
+					DWORD got = 0;
+					if (GetOverlappedResult(r.pipe, &r.ov, &got, TRUE) && got > 0)
+						on_chunk(r.is_err, std::string_view(r.buf.data(), got));
+					r.pending = false;
+				}
+				r.eof = true;
+			}
+			break;
+		}
+
+		if (res < WAIT_OBJECT_0 || res >= WAIT_OBJECT_0 + count) break;
+		const int which = map_index[res - WAIT_OBJECT_0];
+		if (which == 2)
+		{
+			child_exited = true;
+			continue;
+		}
+
+		auto& r = readers[which];
+		r.pending = false;
+		DWORD got = 0;
+		if (GetOverlappedResult(r.pipe, &r.ov, &got, FALSE) && got > 0)
+		{
+			on_chunk(r.is_err, std::string_view(r.buf.data(), got));
+			start_read(r);
+		}
+		else
+		{
+			r.eof = true;
+		}
+	}
 }
 
 int platform::detail::process_exit_code(const process_ptr& owner)

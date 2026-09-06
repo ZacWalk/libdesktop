@@ -360,77 +360,258 @@ core::recti render::polygon::bounds(const std::span<const core::pointd> outline,
 	        clamp(std::ceil(max_y + reach))};
 }
 
+namespace
+{
+	struct scan_edge
+	{
+		double x0, y0, y1, dxdy;
+		int direction;
+	};
+
+	inline int clamp_scan_coord(const double v) noexcept
+	{
+		return static_cast<int>(std::clamp(v, -1e9, 1e9));
+	}
+
+	inline void sort_crossings(std::vector<std::pair<double, int>>& crossings)
+	{
+		const auto n = crossings.size();
+		if (n == 2)
+		{
+			if (crossings[0].first > crossings[1].first) std::swap(crossings[0], crossings[1]);
+			return;
+		}
+		for (size_t i = 1; i < n; ++i)
+		{
+			const auto key = crossings[i];
+			auto j = i;
+			while (j > 0 && crossings[j - 1].first > key.first)
+			{
+				crossings[j] = crossings[j - 1];
+				--j;
+			}
+			crossings[j] = key;
+		}
+	}
+
+	template <typename Emit>
+	inline void walk_nonzero_spans(const std::vector<std::pair<double, int>>& crossings, Emit&& emit)
+	{
+		auto winding = 0;
+		auto span_start = 0.0;
+		for (const auto& [x, direction] : crossings)
+		{
+			const auto before = winding;
+			winding += direction;
+			if (before == 0 && winding != 0)
+			{
+				span_start = x;
+				continue;
+			}
+			if (before == 0 || winding != 0) continue;
+			emit(span_start, x);
+		}
+	}
+
+	core::recti collect_contour_edges(const std::span<const core::pointd> points,
+	                                  const std::span<const uint32_t> ends, const double clip_top,
+	                                  const double clip_bottom, std::vector<scan_edge>& edges)
+	{
+		edges.clear();
+		auto min_x = std::numeric_limits<double>::max();
+		auto min_y = std::numeric_limits<double>::max();
+		auto max_x = std::numeric_limits<double>::lowest();
+		auto max_y = std::numeric_limits<double>::lowest();
+		uint32_t begin = 0;
+
+		for (const auto end : ends)
+		{
+			if (end > points.size() || end < begin + 3)
+			{
+				begin = end;
+				continue;
+			}
+
+			for (auto i = begin; i < end; ++i)
+			{
+				auto a = points[i];
+				auto b = points[i + 1 < end ? i + 1 : begin];
+				if (!std::isfinite(a.X) || !std::isfinite(a.Y) || !std::isfinite(b.X) || !std::isfinite(b.Y)) continue;
+				if (a.Y == b.Y) continue;
+
+				auto direction = 1;
+				if (a.Y > b.Y)
+				{
+					std::swap(a, b);
+					direction = -1;
+				}
+				if (b.Y <= clip_top || a.Y >= clip_bottom) continue;
+
+				min_x = std::min(min_x, std::min(a.X, b.X));
+				min_y = std::min(min_y, a.Y);
+				max_x = std::max(max_x, std::max(a.X, b.X));
+				max_y = std::max(max_y, b.Y);
+				edges.push_back({a.X, a.Y, b.Y, (b.X - a.X) / (b.Y - a.Y), direction});
+			}
+			begin = end;
+		}
+
+		if (edges.empty()) return {};
+		return core::recti(clamp_scan_coord(std::floor(min_x)), clamp_scan_coord(std::floor(min_y)),
+		                   clamp_scan_coord(std::ceil(max_x)) + 1, clamp_scan_coord(std::ceil(max_y)) + 1);
+	}
+
+	void advance_active_edges(const std::vector<scan_edge>& edges, size_t& next_edge, std::vector<size_t>& active,
+	                          const double sample_y)
+	{
+		while (next_edge < edges.size() && edges[next_edge].y0 <= sample_y) active.push_back(next_edge++);
+		std::erase_if(active, [&](const size_t e) { return edges[e].y1 <= sample_y; });
+	}
+
+	template <typename EmitSpan>
+	void sample_smooth_steady(const std::vector<scan_edge>& edges, const std::vector<size_t>& active,
+	                          const double first_sample_y, const int samples, const float weight,
+	                          std::vector<double>& cur_x, std::vector<double>& step_x,
+	                          std::vector<std::pair<double, int>>& crossings, EmitSpan&& emit_span)
+	{
+		const auto count_active = active.size();
+		if (count_active < 2) return;
+
+		if (count_active == 2)
+		{
+			const auto& e0 = edges[active[0]];
+			const auto& e1 = edges[active[1]];
+			if (e0.direction + e1.direction != 0) return;
+
+			auto x0 = e0.x0 + (first_sample_y - e0.y0) * e0.dxdy;
+			auto x1 = e1.x0 + (first_sample_y - e1.y0) * e1.dxdy;
+			const auto dx0 = e0.dxdy * static_cast<double>(weight);
+			const auto dx1 = e1.dxdy * static_cast<double>(weight);
+			for (auto s = 0; s < samples; ++s, x0 += dx0, x1 += dx1)
+			{
+				if (x0 <= x1) emit_span(x0, x1);
+				else emit_span(x1, x0);
+			}
+			return;
+		}
+
+		cur_x.resize(count_active);
+		step_x.resize(count_active);
+		for (size_t i = 0; i < count_active; ++i)
+		{
+			const auto& ed = edges[active[i]];
+			cur_x[i] = ed.x0 + (first_sample_y - ed.y0) * ed.dxdy;
+			step_x[i] = ed.dxdy * static_cast<double>(weight);
+		}
+
+		for (auto s = 0; s < samples; ++s)
+		{
+			crossings.clear();
+			for (size_t i = 0; i < count_active; ++i)
+			{
+				crossings.emplace_back(cur_x[i], edges[active[i]].direction);
+				cur_x[i] += step_x[i];
+			}
+			sort_crossings(crossings);
+			walk_nonzero_spans(crossings, emit_span);
+		}
+	}
+
+	template <typename EmitSpan>
+	void sample_smooth_row(const int y, const int samples, const float weight, const std::vector<scan_edge>& edges,
+	                       size_t& next_edge, std::vector<size_t>& active, std::vector<double>& cur_x,
+	                       std::vector<double>& step_x, std::vector<std::pair<double, int>>& crossings,
+	                       EmitSpan&& emit_span)
+	{
+		const auto y_bot = static_cast<double>(y + 1);
+		const auto first_sample_y = static_cast<double>(y) + 0.5 / samples;
+		advance_active_edges(edges, next_edge, active, first_sample_y);
+
+		auto steady = next_edge >= edges.size() || edges[next_edge].y0 >= y_bot;
+		if (steady)
+		{
+			steady = std::ranges::none_of(active, [&](const size_t e) { return edges[e].y1 < y_bot; });
+		}
+
+		if (steady)
+		{
+			sample_smooth_steady(edges, active, first_sample_y, samples, weight, cur_x, step_x, crossings, emit_span);
+			return;
+		}
+
+		for (auto s = 0; s < samples; ++s)
+		{
+			const auto sample_y = y + (s + 0.5) / samples;
+			if (s > 0) advance_active_edges(edges, next_edge, active, sample_y);
+
+			crossings.clear();
+			for (const auto e : active)
+			{
+				const auto& ed = edges[e];
+				crossings.emplace_back(ed.x0 + (sample_y - ed.y0) * ed.dxdy, ed.direction);
+			}
+			if (crossings.size() < 2) continue;
+			sort_crossings(crossings);
+			walk_nonzero_spans(crossings, emit_span);
+		}
+	}
+
+	void sample_crisp_row(const int y, const core::recti area, const std::vector<scan_edge>& edges, size_t& next_edge,
+	                      std::vector<size_t>& active, std::vector<std::pair<double, int>>& crossings,
+	                      std::vector<float>& coverage, int& touched_left, int& touched_right)
+	{
+		const auto sample_y = y + 0.5;
+		advance_active_edges(edges, next_edge, active, sample_y);
+
+		crossings.clear();
+		for (const auto e : active)
+		{
+			const auto& ed = edges[e];
+			crossings.emplace_back(ed.x0 + (sample_y - ed.y0) * ed.dxdy, ed.direction);
+		}
+		if (crossings.size() < 2) return;
+
+		sort_crossings(crossings);
+		walk_nonzero_spans(crossings, [&](const double span_start, const double span_end)
+		{
+			// A centre on the span's left edge is inside, one on its right edge is not.
+			const auto first = std::max(area.left, clamp_scan_coord(std::ceil(span_start - 0.5)));
+			const auto last = std::min(area.right, clamp_scan_coord(std::ceil(span_end - 0.5)));
+			for (auto px = first; px < last; ++px) coverage[px - area.left] = 1.0f;
+			if (first < last)
+			{
+				touched_left = std::min(touched_left, first);
+				touched_right = std::max(touched_right, last);
+			}
+		});
+	}
+}
+
 void render::software_canvas::fill_contours(const std::span<const core::pointd> points,
                                             const std::span<const uint32_t> ends, const paint& fill,
                                             const bool smooth) const
 {
 	if (!fill.is_visible() || points.size() < 3) return;
 
-	struct edge
-	{
-		double x0, y0, y1, dxdy;
-		int direction;
-	};
-
-	thread_local std::vector<edge> edges;
+	thread_local std::vector<scan_edge> edges;
 	thread_local std::vector<size_t> active;
 	thread_local std::vector<std::pair<double, int>> crossings;
 	thread_local std::vector<float> coverage;
 	// How many sample lines cross each pixel whole, as the differences between neighbours: a span adds one
 	// where its whole pixels begin and takes it away where they end, so a long span costs two writes.
 	thread_local std::vector<int> whole_runs;
-	edges.clear();
+	thread_local std::vector<uint16_t> alphas;
+	thread_local std::vector<double> step_x;
+	thread_local std::vector<double> cur_x;
 
-	auto min_x = std::numeric_limits<double>::max();
-	auto min_y = std::numeric_limits<double>::max();
-	auto max_x = std::numeric_limits<double>::lowest();
-	auto max_y = std::numeric_limits<double>::lowest();
-	uint32_t begin = 0;
-
-	for (const auto end : ends)
-	{
-		if (end > points.size() || end < begin + 3)
-		{
-			begin = end;
-			continue;
-		}
-
-		for (auto i = begin; i < end; ++i)
-		{
-			auto a = points[i];
-			auto b = points[i + 1 < end ? i + 1 : begin];
-			if (!std::isfinite(a.X) || !std::isfinite(a.Y) || !std::isfinite(b.X) || !std::isfinite(b.Y)) continue;
-
-			min_x = std::min(min_x, a.X);
-			min_y = std::min(min_y, a.Y);
-			max_x = std::max(max_x, a.X);
-			max_y = std::max(max_y, a.Y);
-			if (a.Y == b.Y) continue;
-
-			auto direction = 1;
-			if (a.Y > b.Y)
-			{
-				std::swap(a, b);
-				direction = -1;
-			}
-
-			edges.push_back({a.X, a.Y, b.Y, (b.X - a.X) / (b.Y - a.Y), direction});
-		}
-
-		begin = end;
-	}
-
+	const auto bounds = collect_contour_edges(points, ends, static_cast<double>(_clip.top),
+	                                          static_cast<double>(_clip.bottom), edges);
 	if (edges.empty()) return;
 
-	const auto limit = [](const double v)
-	{
-		return static_cast<int>(std::clamp(v, -1e9, 1e9));
-	};
-	const auto area = clamp_to_clip(core::recti(limit(std::floor(min_x)), limit(std::floor(min_y)),
-	                                            limit(std::ceil(max_x)) + 1, limit(std::ceil(max_y)) + 1));
+	const auto area = clamp_to_clip(bounds);
 	if (area.is_empty()) return;
 
-	std::ranges::sort(edges, {}, &edge::y0);
+	std::ranges::sort(edges, {}, &scan_edge::y0);
 	active.clear();
 	coverage.assign(static_cast<size_t>(area.width()), 0.0f);
 	whole_runs.assign(static_cast<size_t>(area.width()) + 1, 0);
@@ -439,69 +620,26 @@ void render::software_canvas::fill_contours(const std::span<const core::pointd> 
 	// Smooth samples sixteen lines a row and takes each one's coverage exactly across; crisp samples the centre.
 	const auto samples = smooth ? 16 : 1;
 	const auto weight = 1.0f / static_cast<float>(samples);
-	const auto solid = fill.kind == paint_kind::solid ? fill.color : core::color{};
+	const auto solid_opt = fill.solid_color();
+	const auto solid = solid_opt.value_or(core::color{});
 	// An opaque colour over a whole pixel replaces it, as blend_over would.
-	const auto opaque_solid = fill.kind == paint_kind::solid && solid.a >= 1.0f;
+	const auto opaque_solid = solid_opt.has_value() && solid.a >= 1.0f;
 	const uint8_t solid_pixel[4] = {to_byte(solid.b), to_byte(solid.g), to_byte(solid.r), 255};
-	const auto kernel_blend = fill.kind == paint_kind::solid && _opaque;
+	const auto kernel_blend = solid_opt.has_value() && _opaque;
 	const auto solid_lanes = raster::make_solid(solid.r, solid.g, solid.b, solid.a);
-	thread_local std::vector<uint16_t> alphas;
 
 	for (auto y = area.top; y < area.bottom; ++y)
 	{
 		auto touched_left = area.right;
 		auto touched_right = area.left;
 
-		for (auto s = 0; s < samples; ++s)
+		if (smooth)
 		{
-			const auto sample_y = y + (s + 0.5) / samples;
-
-			while (next_edge < edges.size() && edges[next_edge].y0 <= sample_y) active.push_back(next_edge++);
-			std::erase_if(active, [&](const size_t e) { return edges[e].y1 <= sample_y; });
-
-			crossings.clear();
-			for (const auto e : active)
+			auto emit_smooth_span = [&](const double span_start, const double span_end)
 			{
-				const auto& ed = edges[e];
-				crossings.emplace_back(ed.x0 + (sample_y - ed.y0) * ed.dxdy, ed.direction);
-			}
-
-			if (crossings.size() < 2) continue;
-			std::ranges::sort(crossings, {}, &std::pair<double, int>::first);
-
-			auto winding = 0;
-			auto span_start = 0.0;
-
-			for (const auto& [x, direction] : crossings)
-			{
-				const auto before = winding;
-				winding += direction;
-
-				if (before == 0 && winding != 0)
-				{
-					span_start = x;
-					continue;
-				}
-
-				if (before == 0 || winding != 0) continue;
-
-				if (!smooth)
-				{
-					// A centre on the span's left edge is inside, one on its right edge is not.
-					const auto first = std::max(area.left, limit(std::ceil(span_start - 0.5)));
-					const auto last = std::min(area.right, limit(std::ceil(x - 0.5)));
-					for (auto px = first; px < last; ++px) coverage[px - area.left] = 1.0f;
-					if (first < last)
-					{
-						touched_left = std::min(touched_left, first);
-						touched_right = std::max(touched_right, last);
-					}
-					continue;
-				}
-
 				const auto x0 = std::max(span_start, static_cast<double>(area.left));
-				const auto x1 = std::min(x, static_cast<double>(area.right));
-				if (x1 <= x0) continue;
+				const auto x1 = std::min(span_end, static_cast<double>(area.right));
+				if (x1 <= x0) return;
 
 				const auto first = static_cast<int>(std::floor(x0));
 				const auto last = static_cast<int>(std::floor(x1));
@@ -511,11 +649,9 @@ void render::software_canvas::fill_contours(const std::span<const core::pointd> 
 				if (first == last)
 				{
 					coverage[first - area.left] += static_cast<float>(x1 - x0) * weight;
-					continue;
+					return;
 				}
 
-				// The line crosses the pixels between its ends whole, and the first too when it enters at that
-				// pixel's left edge - as it does where a tile clips it - so a tile counts what the whole canvas does.
 				auto whole = first;
 				if (x0 > first)
 				{
@@ -525,7 +661,14 @@ void render::software_canvas::fill_contours(const std::span<const core::pointd> 
 				++whole_runs[whole - area.left];
 				--whole_runs[last - area.left];
 				if (last < area.right) coverage[last - area.left] += static_cast<float>(x1 - last) * weight;
-			}
+			};
+
+			sample_smooth_row(y, samples, weight, edges, next_edge, active, cur_x, step_x, crossings,
+			                  emit_smooth_span);
+		}
+		else
+		{
+			sample_crisp_row(y, area, edges, next_edge, active, crossings, coverage, touched_left, touched_right);
 		}
 
 		if (touched_left >= touched_right) continue;
@@ -574,7 +717,7 @@ void render::software_canvas::fill_contours(const std::span<const core::pointd> 
 				continue;
 			}
 
-			const auto c = fill.kind == paint_kind::solid ? solid : fill.at(fill.position({x + 0.5, y + 0.5}));
+			const auto c = solid_opt ? solid : fill.at(fill.position({x + 0.5, y + 0.5}));
 			blend_over(p, c, covered, _opaque);
 		}
 

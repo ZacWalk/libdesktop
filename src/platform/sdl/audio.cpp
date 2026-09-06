@@ -278,6 +278,8 @@ namespace
 		}
 
 	public:
+		sdl_audio_output() noexcept : platform::audio_output(platform::audio_backend::sdl) {}
+
 		~sdl_audio_output() override
 		{
 			if (_registered)
@@ -509,6 +511,10 @@ namespace platform::sdl_detail
 		auto& audio = audio_system::get();
 		const std::lock_guard lock(audio.mutex);
 		audio.closed = false;
+#ifdef __APPLE__
+		// macOS expects SDL subsystem initialization on the main thread rather than lazily from a worker.
+		audio.start();
+#endif
 	}
 
 	void end_audio()
@@ -535,7 +541,9 @@ namespace platform::sdl_detail
 
 	SDL_AudioStream* test_audio_stream(const platform::audio_output& output)
 	{
-		const auto* const sdl = dynamic_cast<const sdl_audio_output*>(&output);
+		const auto* const sdl = output.backend() == platform::audio_backend::sdl
+		                            ? static_cast<const sdl_audio_output*>(&output)
+		                            : nullptr;
 		return sdl ? sdl->test_stream() : nullptr;
 	}
 }

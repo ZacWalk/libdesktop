@@ -2,7 +2,7 @@
 
 #include "libdesktop/render.h"
 #include "libdesktop/render/software.h"
-#include "libdesktop/render/win32.h"
+#include "win/internal.h"
 #include "test.h"
 
 using namespace std::literals;
@@ -587,10 +587,224 @@ static void should_dither_only_what_the_target_cannot_hold()
 	             std::format("and both are used, half and half ({} and {})", lower, upper));
 }
 
+// A bgrx8 picture whose unused X byte is zero (as JPEG decoders and face crops leave it) drawn minified
+// past 2x must still render opaque and non-black on Direct3D, never losing its pixels to a cross-format
+// copy when generating mipmaps.
+static void should_draw_minified_bgrx8_without_alpha_byte()
+{
+	constexpr core::sizei source{96, 96};
+	constexpr core::sizei extent{24, 24};
+	const auto picture = std::make_shared<core::surface>();
+	picture->alloc(source, core::pixel_format::bgrx8);
+	for (auto y = 0; y < source.cy; ++y)
+	{
+		auto* const row = picture->pixels_line(y);
+		for (auto x = 0; x < source.cx; ++x)
+		{
+			row[x * 4 + 0] = 40;
+			row[x * 4 + 1] = 80;
+			row[x * 4 + 2] = 200;
+			row[x * 4 + 3] = 0;
+		}
+	}
+
+	const auto drawn = draw_picture_on_direct3d(picture, extent, render::texture_sampler::bilinear);
+	assert_equal(true, drawn != nullptr, "a WARP device draws the minified bgrx8 picture");
+	if (!drawn) return;
+	const auto pixel = drawn->get_pixel(extent.cx / 2, extent.cy / 2);
+	assert_equal(true, std::abs(red_of(pixel) - 200) <= 2,
+	             std::format("minified bgrx8 keeps its red channel ({})", red_of(pixel)));
+}
+
+// Audio visualizer bars draw both their lit glass body and their soft outer shadow, even with the
+// outer shadow cells bypassing the body bevel/glint branch in audio_vis_ps.hlsl.
+static void should_draw_audio_bars_with_body_and_shadow()
+{
+	constexpr core::sizei extent{64, 64};
+	const auto gpu = render::test_draw_d3d11(extent, [](render::draw_context& dc)
+	{
+		dc.clear(core::color(0.0f, 0.0f, 0.0f, 1.0f));
+		const auto verts = dc.create_vertices();
+		const render::vertex_rect bars[] = {{{20, 12, 36, 52}, core::color(0.2f, 0.8f, 0.9f, 1.0f)}};
+		verts->update_bars(bars);
+		dc.draw_vertices(verts);
+	});
+
+	assert_equal(true, gpu != nullptr, "a WARP device draws the visualizer bar");
+	if (!gpu) return;
+	const auto center = gpu->get_pixel(28, 32);
+	const auto shadow = gpu->get_pixel(39, 34);
+	const auto outside = gpu->get_pixel(2, 2);
+	assert_equal(true, ((center >> 8) & 0xff) > 100, "bar body renders brightly lit");
+	assert_equal(true, ((shadow >> 8) & 0xff) > 0 && ((shadow >> 8) & 0xff) < ((center >> 8) & 0xff),
+	             "outer shadow cell renders softer tinted shadow");
+	assert_equal(0u, outside & 0xffffffu, "pixels beyond shadow reach stay clear");
+}
+
+// Disjoint partial-damage redraws (such as top-left logo + right-side visualizer or video) must update
+// both regions, preserve untouched panes in between, and cull clipped atoms outside the dirty rects.
+static void should_cull_untouched_panes_on_disjoint_damage_redraw()
+{
+	constexpr core::sizei extent{200, 120};
+	const core::recti logo_rect{4, 4, 24, 24};
+	const core::recti sidebar_rect{4, 30, 56, 116};
+	const core::recti items_rect{60, 30, 128, 116};
+	const core::recti vis_rect{132, 30, 196, 116};
+
+	render::texture_ptr logo_tex;
+	render::vertices_ptr vis_verts;
+	uint64_t draws_before_redraw = 0;
+	uint64_t draws_after_full = 0;
+	uint64_t draws_after_partial = 0;
+
+	const auto make_solid = [](const uint8_t r, const uint8_t g, const uint8_t b)
+	{
+		auto s = std::make_shared<core::surface>();
+		s->alloc({16, 16}, core::pixel_format::bgrx8);
+		for (auto y = 0; y < 16; ++y)
+		{
+			auto* const row = s->pixels_line(y);
+			for (auto x = 0; x < 16; ++x)
+			{
+				row[x * 4 + 0] = b;
+				row[x * 4 + 1] = g;
+				row[x * 4 + 2] = r;
+				row[x * 4 + 3] = 255;
+			}
+		}
+		return s;
+	};
+
+	const auto gpu = render::test_redraw_d3d11(extent,
+	                                           [&](render::draw_context& dc)
+	{
+		draws_before_redraw = render::gpu_perf.draws.load();
+		dc.clear(core::color(0.0f, 0.0f, 0.0f, 1.0f));
+
+		// Top-left logo texture.
+		{
+			const render::scoped_clip clip(dc, logo_rect);
+			logo_tex = dc.create_texture();
+			logo_tex->update(make_solid(200, 20, 20));
+			dc.draw_texture(logo_tex, logo_rect, 1.0f);
+		}
+
+		// Clipped sidebar and 16 clipped item thumbnails in the middle (must be culled on partial redraw).
+		{
+			const render::scoped_clip clip(dc, sidebar_rect);
+			dc.draw_rect(sidebar_rect, core::color(0.15f, 0.15f, 0.8f, 1.0f));
+		}
+		for (int i = 0; i < 16; ++i)
+		{
+			const core::recti tile{items_rect.left + (i % 4) * 16, items_rect.top + (i / 4) * 20,
+			                       items_rect.left + (i % 4) * 16 + 14, items_rect.top + (i / 4) * 20 + 18};
+			const render::scoped_clip clip(dc, tile);
+			const auto t = dc.create_texture();
+			t->update(make_solid(30, 180, 40));
+			dc.draw_texture(t, tile, 1.0f);
+		}
+
+		// Right-side audio visualizer panel.
+		{
+			const render::scoped_clip clip(dc, vis_rect);
+			dc.draw_rect(vis_rect, core::color(0.05f, 0.05f, 0.05f, 1.0f));
+			vis_verts = dc.create_vertices();
+			const render::vertex_rect bars[] = {{{146, 50, 182, 100}, core::color(0.9f, 0.2f, 0.2f, 1.0f)}};
+			vis_verts->update_bars(bars);
+			dc.draw_vertices(vis_verts);
+		}
+	}, [&](render::draw_context_device& dc)
+	{
+		draws_after_full = render::gpu_perf.draws.load();
+		// Update logo to green and visualizer bar to bright blue, then redraw ONLY those two disjoint rects.
+		logo_tex->update(make_solid(20, 220, 30));
+		const render::vertex_rect bars[] = {{{146, 50, 182, 100}, core::color(0.1f, 0.4f, 1.0f, 1.0f)}};
+		vis_verts->update_bars(bars);
+		const core::recti rects[] = {logo_rect, vis_rect};
+		dc.reset_damage_rects(rects);
+	});
+	draws_after_partial = render::gpu_perf.draws.load();
+
+	assert_equal(true, gpu != nullptr, "a WARP device draws and redraws the multi-pane scene");
+	if (!gpu) return;
+
+	const auto full_draws = draws_after_full - draws_before_redraw;
+	const auto partial_draws = draws_after_partial - draws_after_full;
+	assert_equal(true, full_draws >= 18, std::format("full frame drew all panes ({})", full_draws));
+	assert_equal(true, partial_draws <= 6,
+	             std::format("disjoint 2-rect redraw culled sidebar and all 16 thumbnails ({} draws vs {} full)",
+	                         partial_draws, full_draws));
+
+	// Both updated disjoint regions show their new colours; untouched middle panes kept their prior pixels.
+	const auto logo_px = gpu->get_pixel(12, 12);
+	const auto sidebar_px = gpu->get_pixel(20, 60);
+	const auto item_px = gpu->get_pixel(items_rect.left + 6, items_rect.top + 6);
+	const auto vis_px = gpu->get_pixel(164, 75);
+	assert_equal(true, ((logo_px >> 8) & 0xff) > 180 && ((logo_px >> 16) & 0xff) < 60,
+	             "top-left logo updated to green");
+	assert_equal(true, (sidebar_px & 0xff) > 160, "untouched sidebar kept its blue fill");
+	assert_equal(true, ((item_px >> 8) & 0xff) > 150, "untouched item thumbnail kept its green fill");
+	assert_equal(true, (vis_px & 0xff) > 150 && ((vis_px >> 16) & 0xff) < 120, "right-side visualizer updated to blue");
+}
+
+// Alternating font faces (dialog, title, code) share one A8 glyph atlas so consecutive text draws in the
+// same clip region merge into a single draw call and never upload the RGB texture-transform constant buffer.
+static void should_batch_multiple_font_faces_without_cbuffer_uploads()
+{
+	constexpr core::sizei extent{200, 96};
+	uint64_t draws_before = 0;
+	uint64_t cbuf_before = 0;
+	uint64_t textures_before = 0;
+
+	const auto gpu = render::test_draw_d3d11(extent, [&](render::draw_context& dc)
+	{
+		dc.clear(core::color(0.0f, 0.0f, 0.0f, 1.0f));
+		draws_before = render::gpu_perf.draws.load();
+		cbuf_before = render::gpu_perf.cbuffer_uploads.load();
+		textures_before = render::gpu_perf.textures_created.load();
+
+		const core::color white(1.0f, 1.0f, 1.0f, 1.0f);
+		dc.draw_text("Hello", {4, 4, 196, 28}, render::font_face::dialog, render::text_style::single_line, white, {});
+		dc.draw_text("Title", {4, 30, 196, 60}, render::font_face::title, render::text_style::single_line, white, {});
+		dc.draw_text("0x42", {4, 62, 196, 90}, render::font_face::code, render::text_style::single_line, white, {});
+	});
+
+	assert_equal(true, gpu != nullptr, "a WARP device draws mixed font faces");
+	if (!gpu) return;
+
+	const auto draws = render::gpu_perf.draws.load() - draws_before;
+	const auto cbuf_uploads = render::gpu_perf.cbuffer_uploads.load() - cbuf_before;
+	const auto atlases = render::gpu_perf.textures_created.load() - textures_before;
+
+	// 1 solid clear quad + 1 merged font atom covering all three font faces.
+	assert_equal(2ull, draws, std::format("all three font faces merged into one text draw ({} total draws)", draws));
+	assert_equal(0ull, cbuf_uploads, "text draws upload no RGB transform constant buffer");
+	assert_equal(1ull, atlases, "all three font faces share a single A8 glyph atlas texture");
+
+	// Verify pixels were actually lit in each of the three rows.
+	auto row_lit = [&](const int y0, const int y1)
+	{
+		int lit = 0;
+		for (int y = y0; y < y1; ++y)
+			for (int x = 4; x < 196; ++x)
+				if ((gpu->get_pixel(x, y) & 0xffffffu) != 0u) ++lit;
+		return lit;
+	};
+	assert_equal(true, row_lit(4, 28) > 20, "dialog row rendered glyphs");
+	assert_equal(true, row_lit(30, 60) > 20, "title row rendered glyphs");
+	assert_equal(true, row_lit(62, 90) > 20, "code row rendered glyphs");
+}
+
 void register_render_win_tests(test_registry& tests)
 {
 	tests.add("Should read chroma where it is sited"s, should_read_chroma_where_it_is_sited);
 	tests.add("Should average a picture drawn small"s, should_average_a_picture_drawn_small);
+	tests.add("Should draw minified bgrx8 without alpha byte"s, should_draw_minified_bgrx8_without_alpha_byte);
+	tests.add("Should draw audio bars with body and shadow"s, should_draw_audio_bars_with_body_and_shadow);
+	tests.add("Should cull untouched panes on disjoint damage redraw"s,
+	          should_cull_untouched_panes_on_disjoint_damage_redraw);
+	tests.add("Should batch multiple font faces without cbuffer uploads"s,
+	          should_batch_multiple_font_faces_without_cbuffer_uploads);
 	tests.add("Should dither only what the target cannot hold"s, should_dither_only_what_the_target_cannot_hold);
 	tests.add("Should draw polygons on Direct3D as the software renderer does"s,
 	          should_draw_polygons_on_direct3d_as_the_software_renderer_does);

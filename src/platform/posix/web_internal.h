@@ -22,7 +22,7 @@ namespace platform::posix_detail
 
 	// What download_and_verify does once it has a host, into a folder of the caller's choosing.
 	void download_and_verify_to(const web_host_ptr& host, std::string_view file_name, const core::folder_path& folder,
-	                            const std::function<void(core::file_path)>& complete);
+	                            core::function_ref<void(core::file_path)> complete);
 
 	// A transfer that does not connect within `connect_seconds`, or moves no data for `stall_seconds`, ends.
 	// Zero restores the defaults.

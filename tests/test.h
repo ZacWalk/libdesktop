@@ -114,6 +114,16 @@ inline void assert_equal(const uint64_t expected, const uint64_t actual, const s
 	assert_equal(core::to_string(expected), core::to_string(actual), name, message, loc);
 }
 
+#if defined(__APPLE__)
+// On macOS LP64, size_t is `unsigned long` while uint64_t is `unsigned long long`.
+inline void assert_equal(const size_t expected, const size_t actual, const std::string_view name = {},
+                         const std::string_view message = {},
+                         const std::source_location& loc = std::source_location::current())
+{
+	assert_equal(core::to_string(expected), core::to_string(actual), name, message, loc);
+}
+#endif
+
 inline void assert_equal(const bool expected, const bool actual, const std::string_view name = {},
                          const std::string_view message = {},
                          const std::source_location& loc = std::source_location::current())
@@ -204,6 +214,7 @@ int run_registered_tests(Registry& all, const int argc, char* argv[], Cleanup cl
 			++failed;
 			std::printf("FAIL  %s: %s\n", name.c_str(), failure.c_str());
 		}
+		std::fflush(stdout);
 	}
 
 	for (const auto& error : cleanup())

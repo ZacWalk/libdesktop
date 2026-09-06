@@ -9,17 +9,17 @@
 // offers as an alternative is the only one here: what settings() (../settings.cpp) starts from, in app data.
 
 #include "libdesktop/platform.h"
-#include "libdesktop/platform/linux.h"
+#include "libdesktop/platform/posix.h"
 #include "../settings_internal.h"
-
 #include "libdesktop/core/base64.h"
 
 #include <fcntl.h>
+#include <fstream>
 #include <unistd.h>
 
 namespace
 {
-	platform::linux_settings_test_failure settings_test_failure = platform::linux_settings_test_failure::none;
+	platform::posix_settings_test_failure settings_test_failure = platform::posix_settings_test_failure::none;
 	int settings_save_count = 0;
 
 	// An INI line cannot hold a line break, so each is stored as DLE and a letter, and DLE itself as
@@ -105,7 +105,7 @@ namespace
 
 	// Values are held in memory and the whole file is rewritten on change: it is a few kilobytes,
 	// and a full rewrite cannot leave a half-updated section behind.
-	class ini_settings final : public platform::setting_file
+	class ini_settings final
 	{
 	public:
 		explicit ini_settings(core::folder_path folder) :
@@ -117,20 +117,19 @@ namespace
 			load();
 		}
 
-		bool root_created() const override { return _root_created; }
+		bool root_created() const { return _root_created; }
 
-	protected:
-		bool store_u32(const std::string_view section, const std::string_view name, const uint32_t v) override
+		bool store_u32(const std::string_view section, const std::string_view name, const uint32_t v)
 		{
 			return store_text(section, name, core::to_string(v));
 		}
 
-		bool store_u64(const std::string_view section, const std::string_view name, const uint64_t v) override
+		bool store_u64(const std::string_view section, const std::string_view name, const uint64_t v)
 		{
 			return store_text(section, name, core::to_string(v));
 		}
 
-		bool store_text(const std::string_view section, const std::string_view name, const std::string_view v) override
+		bool store_text(const std::string_view section, const std::string_view name, const std::string_view v)
 		{
 			// The process's one store is written from several threads - the crash guards from a decoder's - and
 			// each call here changes the whole file, so they are taken one at a time, as the Windows store does.
@@ -148,25 +147,24 @@ namespace
 			return true;
 		}
 
-		bool store_bytes(const std::string_view section, const std::string_view name,
-		                 const std::span<const uint8_t> v) override
+		bool store_bytes(const std::string_view section, const std::string_view name, const std::span<const uint8_t> v)
 		{
 			return store_text(section, name, base64_encode(v.data(), v.size()));
 		}
 
-		bool load_u32(const std::string_view section, const std::string_view name, uint32_t& v) const override
+		bool load_u32(const std::string_view section, const std::string_view name, uint32_t& v) const
 		{
 			std::string text;
 			return load_text(section, name, text) && platform::detail::ini_number(text, v);
 		}
 
-		bool load_u64(const std::string_view section, const std::string_view name, uint64_t& v) const override
+		bool load_u64(const std::string_view section, const std::string_view name, uint64_t& v) const
 		{
 			std::string text;
 			return load_text(section, name, text) && platform::detail::ini_number(text, v);
 		}
 
-		bool load_text(const std::string_view section, const std::string_view name, std::string& v) const override
+		bool load_text(const std::string_view section, const std::string_view name, std::string& v) const
 		{
 			std::lock_guard lock(_mutex);
 			const auto found = _values.find(key_of(section, name));
@@ -175,8 +173,7 @@ namespace
 			return true;
 		}
 
-		bool load_bytes(const std::string_view section, const std::string_view name,
-		                std::vector<uint8_t>& v) const override
+		bool load_bytes(const std::string_view section, const std::string_view name, std::vector<uint8_t>& v) const
 		{
 			std::string text;
 			if (!load_text(section, name, text)) return false;
@@ -243,7 +240,7 @@ namespace
 			if (!stage_file.has_value()) return false;
 			const auto [stage, fd] = *stage_file;
 
-			if (settings_test_failure == platform::linux_settings_test_failure::after_open)
+			if (settings_test_failure == platform::posix_settings_test_failure::after_open)
 			{
 				::close(fd);
 				platform::delete_file(stage);
@@ -252,7 +249,7 @@ namespace
 
 			const auto wrote = write_all(fd, text);
 
-			if (!wrote || settings_test_failure == platform::linux_settings_test_failure::after_write)
+			if (!wrote || settings_test_failure == platform::posix_settings_test_failure::after_write)
 			{
 				::close(fd);
 				platform::delete_file(stage);
@@ -265,13 +262,13 @@ namespace
 				return false;
 			}
 
-			if (settings_test_failure == platform::linux_settings_test_failure::before_replace)
+			if (settings_test_failure == platform::posix_settings_test_failure::before_replace)
 			{
 				platform::delete_file(stage);
 				return false;
 			}
 
-			if (platform::test_linux_before_settings_replace) platform::test_linux_before_settings_replace();
+			if (platform::test_posix_before_settings_replace) platform::test_posix_before_settings_replace();
 
 			const auto replaced = platform::replace_file(_path, stage);
 			if (replaced.failed()) platform::delete_file(stage);
@@ -285,9 +282,59 @@ namespace
 	};
 }
 
-platform::setting_file_ptr platform::create_ini_file_settings(const core::folder_path folder)
+struct platform::detail::ini_backend::state final
 {
-	return std::make_shared<ini_settings>(folder);
+	ini_settings inner;
+	explicit state(const core::folder_path folder) : inner(folder) {}
+};
+
+platform::detail::ini_backend::ini_backend(const core::folder_path folder) : _state(std::make_unique<state>(folder))
+{
+}
+platform::detail::ini_backend::~ini_backend() = default;
+bool platform::detail::ini_backend::root_created() const
+{
+	return _state->inner.root_created();
+}
+bool platform::detail::ini_backend::store_u32(const std::string_view section, const std::string_view name,
+                                              const uint32_t v)
+{
+	return _state->inner.store_u32(section, name, v);
+}
+bool platform::detail::ini_backend::store_u64(const std::string_view section, const std::string_view name,
+                                              const uint64_t v)
+{
+	return _state->inner.store_u64(section, name, v);
+}
+bool platform::detail::ini_backend::store_text(const std::string_view section, const std::string_view name,
+                                               const std::string_view v)
+{
+	return _state->inner.store_text(section, name, v);
+}
+bool platform::detail::ini_backend::store_bytes(const std::string_view section, const std::string_view name,
+                                                const std::span<const uint8_t> v)
+{
+	return _state->inner.store_bytes(section, name, v);
+}
+bool platform::detail::ini_backend::load_u32(const std::string_view section, const std::string_view name,
+                                             uint32_t& v) const
+{
+	return _state->inner.load_u32(section, name, v);
+}
+bool platform::detail::ini_backend::load_u64(const std::string_view section, const std::string_view name,
+                                             uint64_t& v) const
+{
+	return _state->inner.load_u64(section, name, v);
+}
+bool platform::detail::ini_backend::load_text(const std::string_view section, const std::string_view name,
+                                              std::string& v) const
+{
+	return _state->inner.load_text(section, name, v);
+}
+bool platform::detail::ini_backend::load_bytes(const std::string_view section, const std::string_view name,
+                                               std::vector<uint8_t>& v) const
+{
+	return _state->inner.load_bytes(section, name, v);
 }
 
 platform::setting_file_ptr platform::detail::default_settings()
@@ -295,19 +342,19 @@ platform::setting_file_ptr platform::detail::default_settings()
 	return create_ini_file_settings(known_path(known_folder::app_data));
 }
 
-void platform::test_linux_settings_failure(const linux_settings_test_failure failure)
+void platform::test_posix_settings_failure(const posix_settings_test_failure failure)
 {
 	settings_test_failure = failure;
 }
 
-int platform::test_linux_settings_save_count()
+int platform::test_posix_settings_save_count()
 {
 	return settings_save_count;
 }
 
-void platform::test_linux_reset_settings_save_count()
+void platform::test_posix_reset_settings_save_count()
 {
 	settings_save_count = 0;
 }
 
-std::function<void()> platform::test_linux_before_settings_replace;
+std::function<void()> platform::test_posix_before_settings_replace;

@@ -136,7 +136,7 @@ namespace ui
 
 	// Where a picker is, what it lists and what is chosen, with no window: the dialog shows it and tells it what the
 	// user did. A folder is read off the UI thread, so a newer visit discards the answer to an older one.
-	class picker_model : public std::enable_shared_from_this<picker_model>
+	class picker_model
 	{
 	public:
 		picker_model(picker_options options, picker_io io);
@@ -278,6 +278,8 @@ namespace ui
 		std::vector<core::folder_path> _candidates;
 		size_t _next_candidate = 0;
 		bool _starting = false;
+		// What is read off the UI thread answers only while the model is there to hear it.
+		platform::ui_scope _scope;
 	};
 
 	class picker_list;
@@ -287,17 +289,17 @@ namespace ui
 	{
 		picker_io io = system_picker_io();
 		// Asks, over `parent`, whether to replace the file called name.
-		std::function<bool(const frame_ptr& parent, const std::string& name)> confirm_replace;
+		std::function<bool(ui::frame& parent, const std::string& name)> confirm_replace;
 	};
 
 	// The question confirm_replace asks where it is given none: whether to replace the file called name, with Cancel the
 	// answer Enter and Escape give. True where the user chose to replace it.
-	bool ask_to_replace(const frame_ptr& parent, const std::string& name);
+	bool ask_to_replace(ui::frame& parent, const std::string& name);
 
 	// The picker's dialog: a title; the path, which can be typed or pasted; the places beside the folder's rows;
 	// a filter box over them that narrows as it is typed in; the file type, and for a save the name; and the buttons.
 	// Every control is in the tree its host offers, so the keyboard, an agent and a test reach each.
-	class file_picker final : public dialog_host, public std::enable_shared_from_this<file_picker>
+	class file_picker final : public dialog_host_of<file_picker>
 	{
 	public:
 		file_picker(picker_options options, std::string title, picker_services services = {});
@@ -311,19 +313,16 @@ namespace ui
 		[[nodiscard]] core::recti row_bounds(size_t shown_index) const;
 
 		// dialog_host
-		void attach(const dialog_frame_ptr& frame) override;
-		void focus_initial() override;
-		[[nodiscard]] bool accepted() const override { return _accepted; }
+		void attached();
+		void focus_initial();
+		[[nodiscard]] bool accepted() const { return _accepted; }
 
 		// frame_host
 		void on_window_layout(render::measure_context& mc, core::sizei extent, bool is_minimized) override;
 		void on_window_paint(render::draw_context& dc) override;
-		void on_window_destroy() override;
-		bool key_down(char32_t key, platform::key_state keys) override;
-		// The files' selection shows as active while the filter box, which moves it, has the keyboard.
-		void focus_changed(bool has_focus, const control_ptr& child) override;
+		bool on_event(const frame_event& e) override;
 		bool is_caption_area(core::pointi loc) const override;
-		void visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit) override;
+		void visit_elements(core::function_ref<void(element&, core::pointi)> visit) override;
 
 	private:
 		void build();
@@ -338,24 +337,23 @@ namespace ui
 		void activate_place();
 		void typed_in_list(std::string_view text);
 		void show_filter_menu();
-		bool filter_key(char32_t key, platform::key_state keys);
-		bool path_key(char32_t key, platform::key_state keys);
+		bool filter_key(platform::key key, platform::key_state keys);
+		bool path_key(platform::key key, platform::key_state keys);
 
 		picker_services _services;
-		std::shared_ptr<picker_model> _model;
+		std::unique_ptr<picker_model> _model;
 		std::string _title;
 		view_theme _theme;
-		dialog_frame_ptr _frame;
 		elements_ptr _root;
-		std::shared_ptr<text_element> _heading;
-		std::shared_ptr<text_element> _status;
-		edit_ptr _path;
-		edit_ptr _filter;
-		edit_ptr _name;
-		button_ptr _up;
-		button_ptr _type;
-		std::shared_ptr<picker_list> _places;
-		std::shared_ptr<picker_list> _files;
+		text_element* _heading = nullptr;
+		text_element* _status = nullptr;
+		edit* _path = nullptr;
+		edit* _filter = nullptr;
+		edit* _name = nullptr;
+		button* _up = nullptr;
+		button* _type = nullptr;
+		picker_list* _places = nullptr;
+		picker_list* _files = nullptr;
 		core::sizei _extent;
 		uint64_t _shown_version = 0;
 		std::string _shown_folder;
@@ -367,16 +365,16 @@ namespace ui
 
 	// The pickers platform's prompts answer with, for a frame to put the dialog over. Each leaves what it was given
 	// as it was unless the user chose.
-	bool pick_folder(const frame_ptr& parent, core::folder_path& path, std::string_view title,
+	bool pick_folder(ui::frame& parent, core::folder_path& path, std::string_view title,
 	                 const picker_services& services = {});
-	bool pick_open_paths(const frame_ptr& parent, std::vector<core::file_path>& paths,
+	bool pick_open_paths(ui::frame& parent, std::vector<core::file_path>& paths,
 	                     const std::vector<platform::file_dialog_filter>& filters, bool allow_multiple,
 	                     std::string_view title, const picker_services& services = {});
-	bool pick_save_path(const frame_ptr& parent, core::file_path& path,
+	bool pick_save_path(ui::frame& parent, core::file_path& path,
 	                    const std::vector<platform::file_dialog_filter>& filters, std::string_view title,
 	                    const picker_services& services = {});
 
-	// Installs these as platform's pickers. parent_of names the frame a picker is shown over, given the window the
+	// Installs these as platform's pickers. parent_of finds the frame a picker is shown over, given the window the
 	// prompt named - null where it named none - and null where there is none; the pickers answer false then.
-	void install_file_pickers(std::function<frame_ptr(platform::window* owner)> parent_of);
+	void install_file_pickers(std::function<ui::frame*(platform::window* owner)> parent_of);
 }

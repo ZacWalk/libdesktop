@@ -16,19 +16,27 @@
 
 #include <condition_variable>
 #include <cstdio>
-#include <sched.h>
 #include <sys/mman.h>
 
 namespace
 {
+	// Bit 0: exclusive writer held.
+	// Bit 1: at least one thread waiting in atomic::wait.
+	// Bits 2..15: queued writers waiting for exclusive ownership (prevents continuous readers starving writers).
+	// Bits 16+: active shared reader count.
+	constexpr uintptr_t lock_writer_bit = 1u;
+	constexpr uintptr_t lock_waiter_bit = 2u;
+	constexpr uintptr_t lock_writer_wait_step = 4u;
+	constexpr uintptr_t lock_writer_wait_mask = uintptr_t{0x3FFFu} << 2;
+	constexpr uintptr_t lock_reader_step = uintptr_t{1u} << 16;
+	constexpr uintptr_t lock_reader_mask = ~(lock_reader_step - 1u);
 
-	constexpr uintptr_t lock_writer_bit = 1;
-	constexpr uintptr_t lock_reader_step = 2;
-
-	std::atomic_ref<uintptr_t> lock_state(const uintptr_t& cs)
-	{
-		return std::atomic_ref<uintptr_t>(const_cast<uintptr_t&>(cs));
-	}
+	constexpr int mmap_reserve_flags =
+#ifdef MAP_NORESERVE
+		MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#else
+		MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
 }
 
 std::atomic<size_t> core::static_memory_usage = 0;
@@ -69,6 +77,7 @@ void core::thread_event::set() const noexcept
 
 	if (state->manual_reset) state->cv.notify_all();
 	else state->cv.notify_one();
+	core::detail::event_wait_hub::get().notify();
 }
 
 void core::thread_event::reset() const noexcept
@@ -90,7 +99,7 @@ void* core::memory_pool::alloc(const size_t size)
 
 		while (want >= block_size)
 		{
-			auto* const p = ::mmap(nullptr, want, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+			auto* const p = ::mmap(nullptr, want, PROT_NONE, mmap_reserve_flags, -1, 0);
 
 			if (p != MAP_FAILED)
 			{
@@ -123,55 +132,106 @@ void* core::memory_pool::alloc(const size_t size)
 
 void core::mutex::ex_lock() const
 {
-	auto state = lock_state(_cs);
-	uintptr_t expected = 0;
-
-	while (
-		!state.compare_exchange_weak(expected, lock_writer_bit, std::memory_order_acquire, std::memory_order_relaxed))
+	// Uncontended fast path: no writer held, no readers, no writers already queued.
+	auto current = _cs.load(std::memory_order_relaxed);
+	if ((current & (lock_writer_bit | lock_reader_mask | lock_writer_wait_mask)) == 0 &&
+	    _cs.compare_exchange_weak(current, current | lock_writer_bit, std::memory_order_acquire,
+	                              std::memory_order_relaxed))
 	{
-		expected = 0;
-		::sched_yield();
+		return;
+	}
+
+	// Register as a waiting writer so newly arriving readers yield until queued writers complete.
+	current = _cs.fetch_add(lock_writer_wait_step, std::memory_order_relaxed) + lock_writer_wait_step;
+
+	for (;;)
+	{
+		if ((current & (lock_writer_bit | lock_reader_mask)) == 0)
+		{
+			const auto next = (current - lock_writer_wait_step) | lock_writer_bit;
+			if (_cs.compare_exchange_weak(current, next, std::memory_order_acquire, std::memory_order_relaxed))
+			{
+				return;
+			}
+			continue;
+		}
+
+		if ((current & lock_waiter_bit) == 0)
+		{
+			if (!_cs.compare_exchange_weak(current, current | lock_waiter_bit, std::memory_order_relaxed,
+			                               std::memory_order_relaxed))
+			{
+				continue;
+			}
+			current |= lock_waiter_bit;
+		}
+
+		_cs.wait(current, std::memory_order_relaxed);
+		current = _cs.load(std::memory_order_relaxed);
 	}
 }
 
 void core::mutex::ex_unlock() const
 {
-	lock_state(_cs).store(0, std::memory_order_release);
+	const auto prev = _cs.fetch_and(~(lock_writer_bit | lock_waiter_bit), std::memory_order_release);
+	if ((prev & lock_waiter_bit) != 0) _cs.notify_all();
 }
 
 bool core::mutex::try_ex_lock() const
 {
-	auto state = lock_state(_cs);
-	uintptr_t expected = 0;
-	return state.compare_exchange_strong(expected, lock_writer_bit, std::memory_order_acquire,
-	                                     std::memory_order_relaxed);
+	auto current = _cs.load(std::memory_order_relaxed);
+
+	while ((current & (lock_writer_bit | lock_reader_mask)) == 0)
+	{
+		if (_cs.compare_exchange_weak(current, current | lock_writer_bit, std::memory_order_acquire,
+		                              std::memory_order_relaxed))
+		{
+			return true;
+		}
+	}
+
+	return false;
 }
 
 void core::mutex::sh_lock() const
 {
-	auto state = lock_state(_cs);
+	auto current = _cs.load(std::memory_order_relaxed);
 
 	for (;;)
 	{
-		auto current = state.load(std::memory_order_relaxed);
-
-		if ((current & lock_writer_bit) != 0)
+		if ((current & (lock_writer_bit | lock_writer_wait_mask)) == 0)
 		{
-			::sched_yield();
+			if (_cs.compare_exchange_weak(current, current + lock_reader_step, std::memory_order_acquire,
+			                              std::memory_order_relaxed))
+			{
+				return;
+			}
 			continue;
 		}
 
-		if (state.compare_exchange_weak(current, current + lock_reader_step, std::memory_order_acquire,
-		                                std::memory_order_relaxed))
+		if ((current & lock_waiter_bit) == 0)
 		{
-			return;
+			if (!_cs.compare_exchange_weak(current, current | lock_waiter_bit, std::memory_order_relaxed,
+			                               std::memory_order_relaxed))
+			{
+				continue;
+			}
+			current |= lock_waiter_bit;
 		}
+
+		_cs.wait(current, std::memory_order_relaxed);
+		current = _cs.load(std::memory_order_relaxed);
 	}
 }
 
 void core::mutex::sh_unlock() const
 {
-	lock_state(_cs).fetch_sub(lock_reader_step, std::memory_order_release);
+	const auto prev = _cs.fetch_sub(lock_reader_step, std::memory_order_release);
+	if ((prev & lock_reader_mask) == lock_reader_step && (prev & lock_waiter_bit) != 0)
+	{
+		_cs.fetch_and(~lock_waiter_bit, std::memory_order_relaxed);
+		_cs.notify_all();
+	}
 }
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -235,7 +295,7 @@ void core::debug_output(const std::string_view message)
 
 void core::debug_output(const std::string& message)
 {
-	trace(std::string_view(message));
+	debug_output(std::string_view(message));
 }
 
 void core::set_thread_description(const std::string_view name)
@@ -255,26 +315,59 @@ core::date_t core::utc_now()
 	                    static_cast<uint64_t>(ns) / 100u);
 }
 
+namespace
+{
+	// Howard Hinnant's proleptic Gregorian calendar conversions (days since 1970-01-01). Avoids Darwin's timegm
+	// failing on pre-1900 years and guarantees identical behaviour across every POSIX platform for 1601..30827.
+	constexpr int64_t days_from_civil(int64_t y, const unsigned m, const unsigned d) noexcept
+	{
+		y -= m <= 2;
+		const int64_t era = (y >= 0 ? y : y - 399) / 400;
+		const auto yoe = static_cast<unsigned>(y - era * 400);
+		const unsigned doy = (153u * (m + (m > 2 ? -3u : 9u)) + 2u) / 5u + d - 1u;
+		const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+		return era * 146097 + static_cast<int64_t>(doe) - 719468;
+	}
+
+	constexpr core::day_t civil_from_days(int64_t z, const int hour, const int minute, const int second) noexcept
+	{
+		z += 719468;
+		const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+		const auto doe = static_cast<unsigned>(z - era * 146097);
+		const unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+		const int64_t y = static_cast<int64_t>(yoe) + era * 400;
+		const unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+		const unsigned mp = (5u * doy + 2u) / 153u;
+		const unsigned d = doy - (153u * mp + 2u) / 5u + 1u;
+		const unsigned m = mp + (mp < 10u ? 3u : -9u);
+		return {static_cast<int>(y + (m <= 2u)), static_cast<int>(m), static_cast<int>(d), hour, minute, second};
+	}
+}
+
 core::day_t core::to_date(const uint64_t ts)
 {
 	const auto seconds = static_cast<int64_t>(ts / core::detail::ft_ticks_per_second) -
 	                     static_cast<int64_t>(core::detail::ft_epoch_to_unix_seconds);
-	auto when = static_cast<time_t>(seconds);
-	tm parts = {};
-	if (::gmtime_r(&when, &parts) == nullptr) return {};
-
-	return {parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec};
+	constexpr int64_t seconds_per_day = 86400;
+	int64_t days = seconds / seconds_per_day;
+	int64_t rem = seconds % seconds_per_day;
+	if (rem < 0)
+	{
+		rem += seconds_per_day;
+		--days;
+	}
+	const int hour = static_cast<int>(rem / 3600);
+	const int minute = static_cast<int>((rem % 3600) / 60);
+	const int second = static_cast<int>(rem % 60);
+	return civil_from_days(days, hour, minute, second);
 }
 
 uint64_t core::from_date(const core::day_t& day)
 {
 	// The fields are checked as the Windows backend's SystemTimeToFileTime checks them, so that a date
 	// out of range - a thirteenth month, the 31st of April, the "0000:00:00 00:00:00" a camera writes
-	// for no date - is no date on either platform. timegm would roll it into some other day instead,
-	// and a year before 1601 wraps through the conversion below into garbage. As on Windows, each
-	// field is held in 16 bits and a month or day of 0 reads as 1.
-	static_assert(sizeof(time_t) >= 8, "a validated date converts without failing only with a 64-bit time_t");
-
+	// for no date - is no date on either platform. As on Windows, each field is held in 16 bits and a
+	// month or day of 0 reads as 1.
 	const auto year = static_cast<uint16_t>(day.year);
 	auto month = static_cast<uint16_t>(day.month);
 	auto day_of_month = static_cast<uint16_t>(day.day);
@@ -291,18 +384,9 @@ uint64_t core::from_date(const core::day_t& day)
 	const auto leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
 	if (day_of_month > days_in_month[month - 1] + (month == 2 && leap ? 1 : 0)) return 0;
 
-	tm parts = {};
-	parts.tm_year = year - 1900;
-	parts.tm_mon = month - 1;
-	parts.tm_mday = day_of_month;
-	parts.tm_hour = hour;
-	parts.tm_min = minute;
-	parts.tm_sec = second;
-	parts.tm_isdst = 0;
-
-	// Before 1970 the seconds are negative, and the unsigned arithmetic below still lands on the right
-	// tick: every date that passed the checks lies after FILETIME's epoch.
-	const auto seconds = ::timegm(&parts);
+	const int64_t days = days_from_civil(year, month, day_of_month);
+	const int64_t seconds = days * 86400 + static_cast<int64_t>(hour) * 3600 + static_cast<int64_t>(minute) * 60 +
+	                        static_cast<int64_t>(second);
 	return (static_cast<uint64_t>(seconds) + core::detail::ft_epoch_to_unix_seconds) *
 	       core::detail::ft_ticks_per_second;
 }

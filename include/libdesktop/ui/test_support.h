@@ -9,12 +9,15 @@
 
 #pragma once
 
-#include "libdesktop/ui/controls.h"
+#include "libdesktop/ui/app.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/text/clipboard.h"
 #include "libdesktop/ui/text/view_host.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -26,6 +29,89 @@
 
 namespace ui::test
 {
+	struct grid_metrics;
+
+	// Lightweight text_layout backed by grid_metrics so ui::text_element / link_element measure and record text in
+	// headless fake/recording contexts.
+	class fake_text_layout final : public render::text_layout
+	{
+	public:
+		int char_width = 8;
+		int char_height = 16;
+		render::font_face font = render::font_face::dialog;
+		std::string text;
+		render::text_style style = render::text_style::single_line;
+
+		fake_text_layout(const int cw, const int ch, const render::font_face f) noexcept :
+			render::text_layout(render::resource_backend::recording), char_width(cw), char_height(ch), font(f)
+		{
+		}
+
+		void update(const std::string_view value, const render::text_style s) override
+		{
+			text.assign(value);
+			style = s;
+		}
+
+		core::sizei measure_text(const int cx, const int /*cy*/) override
+		{
+			int count = 0;
+			int lines = 1;
+			int cur = 0;
+			int maxLine = 0;
+			const std::string_view sv(text);
+			for (auto it = sv.begin(); it != sv.end();)
+			{
+				const auto before = it;
+				const auto ch = core::pop_utf8_char(it, sv.end());
+				if (it == before) break;
+				if (ch == '\n')
+				{
+					maxLine = (std::max)(maxLine, cur);
+					cur = 0;
+					++lines;
+				}
+				else
+				{
+					++cur;
+					++count;
+				}
+			}
+			maxLine = (std::max)(maxLine, cur);
+			const int rawW = maxLine * char_width;
+			const bool multi = style == render::text_style::multiline || style == render::text_style::multiline_center;
+			if (multi && cx > 0 && rawW > cx)
+			{
+				const int perLine = (std::max)(1, cx / (std::max)(1, char_width));
+				const int wrapped = (std::max)(lines, (count + perLine - 1) / perLine);
+				return {cx, wrapped * char_height};
+			}
+			return {cx > 0 ? (std::min)(rawW, cx) : rawW, lines * char_height};
+		}
+
+		std::vector<int> offset_xs(const std::span<const size_t> utf8_offsets, const int /*cx*/,
+		                           const int /*cy*/) override
+		{
+			std::vector<int> xs;
+			xs.reserve(utf8_offsets.size());
+			const std::string_view sv(text);
+			for (const auto off : utf8_offsets)
+			{
+				const auto capped = (std::min)(off, sv.size());
+				int cp = 0;
+				for (auto it = sv.begin(), end = sv.begin() + static_cast<std::ptrdiff_t>(capped); it < end;)
+				{
+					const auto before = it;
+					(void)core::pop_utf8_char(it, end);
+					if (it == before) break;
+					++cp;
+				}
+				xs.push_back(cp * char_width);
+			}
+			return xs;
+		}
+	};
+
 	// A fixed character cell keeps layout tests independent of the installed font.
 	struct grid_metrics
 	{
@@ -49,6 +135,17 @@ namespace ui::test
 		{
 			return {codepoint_count(text) * char_width, char_height};
 		}
+
+		core::sizei measure_text(const std::string_view text, render::font_face, render::text_style, int, int = 0) const
+		{
+			return measure(text);
+		}
+		int text_line_height(render::font_face) const { return char_height; }
+		int text_baseline(render::font_face) const { return core::mul_div(char_height, 4, 5); }
+		render::text_layout_ptr create_text_layout(const render::font_face font) const
+		{
+			return std::make_shared<fake_text_layout>(char_width, char_height, font);
+		}
 	};
 
 	class fake_measure_context : public render::measure_context
@@ -56,21 +153,15 @@ namespace ui::test
 	public:
 		grid_metrics metrics;
 
-		fake_measure_context() = default;
-		explicit fake_measure_context(const grid_metrics m) : metrics(m) {}
+		fake_measure_context() { bind_measure(metrics); }
+		explicit fake_measure_context(const grid_metrics m) : metrics(m) { bind_measure(metrics); }
 
-		core::sizei measure_text(std::string_view text, render::font_face, render::text_style, int, int = 0) override
+		core::sizei measure_text(const std::string_view text, render::font_face, render::text_style, int, int = 0) const
 		{
 			return metrics.measure(text);
 		}
 
-		[[nodiscard]] core::sizei measure_text(std::string_view text, render::font_face, render::text_style, int,
-		                                       int = 0) const
-		{
-			return metrics.measure(text);
-		}
-
-		[[nodiscard]] core::sizei measure_text(std::string_view text, render::font_face) const
+		[[nodiscard]] core::sizei measure_text(const std::string_view text, render::font_face) const
 		{
 			return metrics.measure(text);
 		}
@@ -80,9 +171,12 @@ namespace ui::test
 			return {metrics.char_width, metrics.char_height};
 		}
 
-		int text_line_height(render::font_face) override { return metrics.char_height; }
 		[[nodiscard]] int text_line_height(render::font_face) const { return metrics.char_height; }
-		render::text_layout_ptr create_text_layout(render::font_face) override { return nullptr; }
+		[[nodiscard]] int text_baseline(render::font_face) const { return core::mul_div(metrics.char_height, 4, 5); }
+		render::text_layout_ptr create_text_layout(const render::font_face font) const
+		{
+			return metrics.create_text_layout(font);
+		}
 	};
 
 	// Records drawing instead of requiring a window or graphics device.
@@ -143,8 +237,13 @@ namespace ui::test
 		std::vector<ellipse_draw> ellipses;
 		std::vector<polygon_draw> polygons;
 
-		fake_draw_context() : _clip(0, 0, 1024, 768) {}
-		explicit fake_draw_context(const core::recti clip) : _clip(clip) {}
+		fake_draw_context() : fake_draw_context(core::recti(0, 0, 1024, 768)) {}
+		explicit fake_draw_context(const core::recti clip)
+		{
+			reset_clip(clip);
+			bind_measure(metrics);
+			set_command_observer(this, &fake_draw_context::observe_command);
+		}
 
 		void reset()
 		{
@@ -154,6 +253,7 @@ namespace ui::test
 			polylines.clear();
 			ellipses.clear();
 			polygons.clear();
+			clear_commands();
 			_clip_stack.clear();
 		}
 
@@ -164,112 +264,93 @@ namespace ui::test
 			return result;
 		}
 
-		void clear(const core::color color) override { fills.push_back({_clip, color}); }
-		void draw_rounded_rect(const core::recti bounds, const core::color color, int) override
-		{
-			fills.push_back({bounds, color});
-		}
-		void draw_rect(const core::recti bounds, const core::color color) override { fills.push_back({bounds, color}); }
-		void draw_polygon(const std::span<const core::pointd> outline, const render::polygon_style& style) override
-		{
-			polygons.push_back({std::vector<core::pointd>(outline.begin(), outline.end()), style});
-		}
-
-		void draw_text(const std::string_view text, const core::recti bounds, const render::font_face font,
-		               render::text_style, const core::color color, const core::color background) override
-		{
-			texts.push_back({bounds.left, bounds.top, std::string(text), color, background, bounds, font});
-		}
-
-		void draw_text(const std::string_view text, const std::vector<render::text_highlight_t>&,
-		               const core::recti bounds, const render::font_face font, render::text_style,
-		               const core::color color, const core::color background) override
-		{
-			texts.push_back({bounds.left, bounds.top, std::string(text), color, background, bounds, font});
-		}
-
-		void draw_text(const render::text_layout_ptr&, const core::recti bounds, const core::color color,
-		               const core::color background) override
-		{
-			texts.push_back({bounds.left, bounds.top, {}, color, background, bounds, render::font_face::dialog});
-		}
-
-		void draw_border(const core::recti inside, const core::recti outside, const core::color c_inside,
-		                 const core::color c_outside) override
-		{
-			fills.push_back({outside, c_outside});
-			fills.push_back({inside, c_inside});
-		}
-
-		void draw_texture(const render::texture_ptr&, core::recti, float, render::texture_sampler) override {}
-		void draw_texture(const render::texture_ptr&, core::recti, core::recti, float, render::texture_sampler,
-		                  float) override
-		{
-		}
-		void draw_texture(const render::texture_ptr&, const core::quadd&, core::recti, float,
-		                  render::texture_sampler) override
-		{
-		}
-		void draw_texture(const render::texture_ptr&, const core::quadd&, core::recti, float, render::texture_sampler,
-		                  const render::texture_transform&) override
-		{
-		}
-		void draw_vertices(const render::vertices_ptr&) override {}
-
-		core::sizei measure_text(std::string_view text, render::font_face, render::text_style, int, int = 0) override
+		core::sizei measure_text(const std::string_view text, render::font_face, render::text_style, int, int = 0) const
 		{
 			return metrics.measure(text);
 		}
-		core::sizei measure_text(std::string_view text, render::font_face) const { return metrics.measure(text); }
+		core::sizei measure_text(const std::string_view text, render::font_face) const { return metrics.measure(text); }
 		core::sizei measure_char(render::font_face) const { return {metrics.char_width, metrics.char_height}; }
-		int text_line_height(render::font_face) override { return metrics.char_height; }
-		render::texture_ptr create_texture() override { return nullptr; }
-		render::vertices_ptr create_vertices() override { return nullptr; }
-		render::text_layout_ptr create_text_layout(render::font_face) override { return nullptr; }
-
-		core::recti clip_bounds() const override { return _clip; }
-		void clip_bounds(const core::recti bounds) override
+		int text_line_height(render::font_face) const { return metrics.char_height; }
+		int text_baseline(render::font_face) const { return core::mul_div(metrics.char_height, 4, 5); }
+		render::text_layout_ptr create_text_layout(const render::font_face font) const
 		{
-			_clip_stack.push_back(_clip);
-			_clip = bounds;
+			return metrics.create_text_layout(font);
 		}
-		void restore_clip() override
+
+	protected:
+		void record_base_command(const render::draw_list& list, const size_t index)
 		{
-			if (!_clip_stack.empty())
+			const auto& cmd = list.cmds[index];
+			switch (cmd.op)
 			{
-				_clip = _clip_stack.back();
-				_clip_stack.pop_back();
+			case render::draw_op::clear:
+			case render::draw_op::rounded_rect:
+			case render::draw_op::fill_rect: fills.push_back({cmd.p.shape.rect, cmd.p.shape.color}); break;
+			case render::draw_op::polygon:
+			{
+				const auto pts = list.points_of(cmd.p.polygon.first, cmd.p.polygon.count);
+				polygons.push_back({std::vector<core::pointd>(pts.begin(), pts.end()),
+				                    list.polygon_styles[cmd.p.polygon.style_index]});
+				break;
+			}
+			case render::draw_op::text:
+			case render::draw_op::text_highlights:
+				texts.push_back({cmd.p.text.bounds.left, cmd.p.text.bounds.top, std::string(list.text_of(cmd)),
+				                 cmd.p.text.color, cmd.p.text.bg, cmd.p.text.bounds, cmd.font});
+				break;
+			case render::draw_op::text_layout:
+			{
+				std::string layoutText;
+				auto font = render::font_face::dialog;
+				if (cmd.p.layout.layout_index < list.text_layouts.size())
+				{
+					if (const auto* fake =
+					        dynamic_cast<const fake_text_layout*>(list.text_layouts[cmd.p.layout.layout_index].get()))
+					{
+						layoutText = fake->text;
+						font = fake->font;
+					}
+				}
+				texts.push_back({cmd.p.layout.bounds.left, cmd.p.layout.bounds.top, std::move(layoutText),
+				                 cmd.p.layout.color, cmd.p.layout.bg, cmd.p.layout.bounds, font});
+				break;
+			}
+			case render::draw_op::border:
+				fills.push_back({cmd.p.border.outside, cmd.p.border.c_outside});
+				fills.push_back({cmd.p.border.inside, cmd.p.border.c_inside});
+				break;
+			case render::draw_op::line:
+				lines.push_back({cmd.p.line.a, cmd.p.line.b, cmd.p.line.color, cmd.p.line.width});
+				break;
+			case render::draw_op::polyline:
+			{
+				const auto pts = list.points_of(cmd.p.polyline.first, cmd.p.polyline.count);
+				polylines.push_back(
+					{std::vector<core::pointd>(pts.begin(), pts.end()), cmd.p.polyline.color, cmd.p.polyline.width});
+				break;
+			}
+			case render::draw_op::ellipse:
+				ellipses.push_back({cmd.p.shape.rect, cmd.p.shape.color, cmd.p.shape.extra, false});
+				break;
+			case render::draw_op::fill_ellipse:
+				ellipses.push_back({cmd.p.shape.rect, cmd.p.shape.color, 0.0, true});
+				break;
+			default: break;
 			}
 		}
 
-		void draw_line(const core::pointd a, const core::pointd b, const core::color color,
-		               const double width = 1.0) override
-		{
-			lines.push_back({a, b, color, width});
-		}
-		void draw_polyline(const std::span<const core::pointd> points, const core::color color,
-		                   const double width = 1.0) override
-		{
-			polylines.push_back({std::vector<core::pointd>(points.begin(), points.end()), color, width});
-		}
-		void draw_ellipse(const core::recti bounds, const core::color color, const double width = 1.0) override
-		{
-			ellipses.push_back({bounds, color, width, false});
-		}
-		void fill_ellipse(const core::recti bounds, const core::color color) override
-		{
-			ellipses.push_back({bounds, color, 0.0, true});
-		}
-
 	private:
-		core::recti _clip;
-		std::vector<core::recti> _clip_stack;
+		static void observe_command(void* state, const render::draw_list& list, const size_t index)
+		{
+			static_cast<fake_draw_context*>(state)->record_base_command(list, index);
+		}
 	};
 
 	// A texture that keeps what it was last given, for a test of what reaches the screen.
 	class recording_texture final : public render::texture
 	{
 	public:
+		recording_texture() noexcept : render::texture(render::resource_backend::recording) {}
 		core::const_surface_ptr surface;
 		int updates = 0;
 
@@ -330,15 +411,39 @@ namespace ui::test
 
 		std::vector<texture_draw> textures;
 
-		using fake_draw_context::fake_draw_context;
-		using fake_draw_context::draw_texture;
+		recording_draw_context() { init_recording(); }
+		explicit recording_draw_context(const core::recti clip) : fake_draw_context(clip) { init_recording(); }
 
-		render::texture_ptr create_texture() override { return std::make_shared<recording_texture>(); }
-
-		void draw_texture(const render::texture_ptr& texture, const core::recti dst, float,
-		                  render::texture_sampler) override
+	protected:
+		void record_texture_command(const render::draw_list& list, const size_t index)
 		{
-			textures.push_back({std::dynamic_pointer_cast<recording_texture>(texture), dst});
+			record_base_command(list, index);
+			const auto& cmd = list.cmds[index];
+			if (cmd.op == render::draw_op::texture_rect)
+			{
+				textures.push_back({render::resource_cast<recording_texture, render::resource_backend::recording>(
+										list.textures[cmd.p.tex.tex_index]),
+				                    cmd.p.tex.dst});
+			}
+		}
+
+	private:
+		struct texture_factory
+		{
+			render::texture_ptr create_texture() const { return std::make_shared<recording_texture>(); }
+		};
+
+		texture_factory _factory;
+
+		void init_recording()
+		{
+			bind_resources(_factory);
+			set_command_observer(this, &recording_draw_context::observe_recording);
+		}
+
+		static void observe_recording(void* state, const render::draw_list& list, const size_t index)
+		{
+			static_cast<recording_draw_context*>(state)->record_texture_command(list, index);
 		}
 	};
 
@@ -385,7 +490,10 @@ namespace ui::test
 		void invalidate_status() override { ++invalidate_status_count; }
 	};
 
-	class fake_control_host final : public control_host
+	// What a window gives a control, recording what the control asks of it. It offers no tree of elements, so an
+	// input manager over it finds no controls: a test that gives controls keys, text or the pointer through an input
+	// manager uses fake_window, which lays out and offers a tree.
+	class fake_control_host final
 	{
 	public:
 		fake_measure_context measure_context;
@@ -430,48 +538,48 @@ namespace ui::test
 			close_cancel = false;
 		}
 
-		render::measure_context* measure() override { return &measure_context; }
-		void invalidate(const core::recti bounds) override
+		render::measure_context* measure() { return &measure_context; }
+		void invalidate(const core::recti bounds)
 		{
 			invalidated.push_back(bounds);
 			invalidations.push_back(bounds);
 		}
-		bool has_keyboard_focus() const override { return focused || focus; }
-		void take_keyboard_focus() override
+		bool has_keyboard_focus() const { return focused || focus; }
+		void take_keyboard_focus()
 		{
 			focused = focus = true;
 			++focus_count;
 		}
-		void capture_pointer(const bool value) override
+		void capture_pointer(const bool value)
 		{
 			captured = capture = value;
 			++capture_count;
 		}
-		void set_cursor(const platform::cursor value) override { cursor = value; }
-		core::pointi client_to_screen(const core::pointi loc) const override
+		void set_cursor(const platform::cursor value) { cursor = value; }
+		core::pointi client_to_screen(const core::pointi loc) const
 		{
 			return {loc.x + screen_origin.x, loc.y + screen_origin.y};
 		}
-		void track_menu(const core::recti bounds, const std::vector<command_ptr>& commands) override
+		void track_menu(const core::recti bounds, const std::vector<command_ptr>& commands)
 		{
 			tracked_menu_bounds = bounds;
 			tracked_menu = commands;
 			last_menu = commands;
 		}
-		frame_ptr create_popup(const frame_host_weak_ptr&, const render::color_style&) override { return nullptr; }
-		std::shared_ptr<frame_host> listener() const override { return nullptr; }
-		void text_input(const bool active, const core::recti caret_bounds) override
+		frame_ptr create_popup(frame_host&, const render::color_style&) { return nullptr; }
+		frame_host* listener() const { return nullptr; }
+		void text_input(const bool active, const core::recti caret_bounds)
 		{
 			text_input_active = text_input_enabled = active;
 			text_input_caret = caret = caret_bounds;
 		}
-		void caret_timer(const bool on, const std::chrono::milliseconds interval) override
+		void caret_timer(const bool on, const std::chrono::milliseconds interval)
 		{
 			caret_timer_active = caret_timer_on = on;
 			caret_timer_interval = caret_interval = interval;
 		}
-		bool is_dialog() const override { return dialog; }
-		void close(const bool cancel) override
+		bool is_dialog() const { return dialog; }
+		void close(const bool cancel)
 		{
 			closed = true;
 			close_cancel = cancel;
@@ -485,17 +593,21 @@ namespace ui::test
 		bool writable = true;
 		bool readable = true;
 
-		bool set_text(const std::string_view text) override
+		fake_clipboard() noexcept :
+			text_clipboard(this,
+		                   [](void* const state, const std::string_view value)
 		{
-			if (!writable) return false;
-			clipboard.assign(text);
+			auto& self = *static_cast<fake_clipboard*>(state);
+			if (!self.writable) return false;
+			self.clipboard.assign(value);
 			return true;
-		}
-
-		std::optional<std::string> text() override
+		}, [](void* const state) -> std::optional<std::string>
 		{
-			if (!readable) return std::nullopt;
-			return clipboard;
+			const auto& self = *static_cast<const fake_clipboard*>(state);
+			if (!self.readable) return std::nullopt;
+			return self.clipboard;
+		})
+		{
 		}
 	};
 
@@ -503,27 +615,28 @@ namespace ui::test
 	// finds the controls in it as a frame finds them, and gives them the pointer, the wheel and the keys a frame gives
 	// them. A control that asks for a layout has one, and a menu one drops down is kept, its commands for the test to
 	// choose from.
-	class fake_window final : public control_host
+	class fake_window final
 	{
 		class tree_host final : public frame_host
 		{
 		public:
-			element_ptr root;
+			element_ptr owned_root;
+			element* root = nullptr;
 
 			void on_window_layout(render::measure_context&, core::sizei, bool) override {}
 			void on_window_paint(render::draw_context&) override {}
 
-			void visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit) override
+			void visit_elements(core::function_ref<void(element&, core::pointi)> visit) override
 			{
-				if (root) visit(root, {});
+				if (root) visit(*root, {});
 			}
 		};
 
-		std::shared_ptr<tree_host> _tree = std::make_shared<tree_host>();
+		mutable tree_host _tree;
 
 	public:
 		fake_measure_context measure_context;
-		input_manager_ptr input = std::make_shared<input_manager>(this);
+		input_manager_ptr input = std::make_unique<input_manager>(*this);
 		core::sizei extent;
 		bool keyboard = false;
 		int layouts = 0;
@@ -533,22 +646,29 @@ namespace ui::test
 		explicit fake_window(element_ptr tree_root, const core::sizei window_extent = {640, 480}) :
 			extent(window_extent)
 		{
-			_tree->root = std::move(tree_root);
+			_tree.owned_root = std::move(tree_root);
+			_tree.root = _tree.owned_root.get();
 			layout();
 		}
 
-		~fake_window() override { input->detach(); }
+		explicit fake_window(element& tree_root, const core::sizei window_extent = {640, 480}) : extent(window_extent)
+		{
+			_tree.root = &tree_root;
+			layout();
+		}
+
+		~fake_window() { input->detach(); }
 
 		fake_window(const fake_window&) = delete;
 		fake_window& operator=(const fake_window&) = delete;
 
-		[[nodiscard]] const element_ptr& root() const { return _tree->root; }
+		[[nodiscard]] element* root() const { return _tree.root; }
 
 		// Lays the tree out at the window's extent, and finds its controls where they now are.
 		void layout()
 		{
 			++layouts;
-			if (_tree->root) _tree->root->layout(measure_context, core::recti(extent));
+			if (_tree.root) _tree.root->layout(measure_context, core::recti(extent));
 			input->layout();
 		}
 
@@ -556,7 +676,7 @@ namespace ui::test
 		void paint(render::draw_context& dc) const
 		{
 			input->refresh();
-			if (_tree->root && _tree->root->is_visible()) _tree->root->render(dc, {});
+			if (_tree.root && _tree.root->is_visible()) _tree.root->render(dc, {});
 		}
 
 		void click(const core::pointi loc, const platform::key_state keys = {}) const
@@ -572,33 +692,86 @@ namespace ui::test
 		}
 
 		bool wheel(const core::pointi loc, const int delta) const { return input->wheel({.loc = loc, .delta = delta}); }
-		bool key(const char32_t key_code, const platform::key_state keys = {}) const
+		bool key(const platform::key key_code, const platform::key_state keys = {}) const
 		{
 			return input->key_down(key_code, keys);
 		}
 		bool type(const std::string_view text) const { return input->text_input(text); }
 
-		render::measure_context* measure() override { return &measure_context; }
-		void invalidate(const core::recti bounds) override { invalidated.push_back(bounds); }
-		bool has_keyboard_focus() const override { return keyboard; }
+		render::measure_context* measure() { return &measure_context; }
+		void invalidate(const core::recti bounds) { invalidated.push_back(bounds); }
+		bool has_keyboard_focus() const { return keyboard; }
 
-		void take_keyboard_focus() override
+		void take_keyboard_focus()
 		{
 			if (keyboard) return;
 			keyboard = true;
 			input->keyboard_focus(true);
 		}
 
-		void capture_pointer(bool) override {}
-		void set_cursor(platform::cursor) override {}
-		core::pointi client_to_screen(const core::pointi loc) const override { return loc; }
-		void track_menu(core::recti, const std::vector<command_ptr>& commands) override { menus.push_back(commands); }
-		frame_ptr create_popup(const frame_host_weak_ptr&, const render::color_style&) override { return nullptr; }
-		std::shared_ptr<frame_host> listener() const override { return _tree; }
-		void text_input(bool, core::recti) override {}
-		void caret_timer(bool, std::chrono::milliseconds) override {}
-		bool is_dialog() const override { return false; }
-		void close(bool) override {}
-		void invalidate_layout() override { layout(); }
+		void capture_pointer(bool) {}
+		void set_cursor(platform::cursor) {}
+		core::pointi client_to_screen(const core::pointi loc) const { return loc; }
+		void track_menu(core::recti, const std::vector<command_ptr>& commands) { menus.push_back(commands); }
+		frame_ptr create_popup(frame_host&, const render::color_style&) { return nullptr; }
+		frame_host* listener() const { return &_tree; }
+		void text_input(bool, core::recti) {}
+		void caret_timer(bool, std::chrono::milliseconds) {}
+		bool is_dialog() const { return false; }
+		void close(bool) {}
+		void invalidate_layout() { layout(); }
 	};
+
+	// An application that takes nothing itself - no key, no text, no menu - for a test's headless window. Made, as any
+	// ui::app is, it installs libdesktop's palette and starts the session's clock: a test with a palette of its own
+	// installs it after.
+	class fake_app : public app
+	{
+	public:
+		bool init(std::string_view) override { return true; }
+		bool wants_gpu() const override { return false; }
+		bool key_down(platform::key, platform::key_state) override { return false; }
+		bool text_input(std::string_view) override { return false; }
+		ui::focus_mode focus_mode() const override { return ui::focus_mode::none; }
+		void track_menu(frame&, core::recti, const std::vector<command_ptr>&) override {}
+	};
+
+	// What a headless window has been asked, and what it holds: its bounds, whether it shows, is enabled, has the
+	// keyboard and fills the screen, the pointer and its cursor, the system commands it was given, the timers running
+	// by id, and each invalidation in client pixels - the whole window for an empty one - which a test clears to see
+	// what one action invalidates.
+	struct headless_record
+	{
+		core::recti bounds;
+		bool visible = false;
+		bool enabled = true;
+		bool focused = false;
+		bool captured = false;
+		bool destroyed = false;
+		bool full_screen = false;
+		bool text_input = false;
+		core::recti caret;
+		core::pointi pointer;
+		platform::cursor cursor = platform::cursor::normal;
+		std::string title;
+		std::vector<platform::sys_command_type> commands;
+		std::vector<core::recti> invalidated;
+		std::map<uint32_t, std::chrono::milliseconds> timers;
+	};
+
+	// The application's window over a stand-in for the platform's, extent pixels in size, for a test of what an
+	// application composes - panes and their hosts - through the frame layer itself. Its layout measures with
+	// fake_measure_context's grid. Input arrives with ui::send_pointer, ui::send_key and the rest, or as the system would
+	// queue it with ui::post_pointer, ui::post_key and ui::post_focus, which arrive at once, inside the call. Nothing is
+	// drawn: what would be is in the record's invalidated. It draws at a scale of 1, and what it opens - a popup, a menu,
+	// a bubble, a dialog - is a real window, which a test keeps away from. Closed, it asks the application's can_exit
+	// and then quits, as the application's window does, so a test that goes on answers false. host outlives the window,
+	// as an application's does.
+	window_frame_ptr make_headless_window(app& application, frame_host& host, core::sizei extent,
+	                                      const frame_style& style = {});
+	// What the headless window holding frame - the window, or a pane in it - has been asked; std::invalid_argument for
+	// a frame in no headless window.
+	headless_record& record(frame& frame);
+	// Ticks each timer running in the headless window holding frame once, as their intervals passing would.
+	void fire_timers(frame& frame);
 }

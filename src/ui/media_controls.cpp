@@ -27,7 +27,7 @@ namespace ui
 		media_transport_state state;
 		media_transport_events events;
 		media_text text;
-		frame_weak_ptr tooltip_frame;
+		frame_id tooltip_frame = 0;
 		double step = default_media_seek_step;
 	};
 
@@ -94,7 +94,7 @@ namespace ui
 		{
 			auto heading = std::make_shared<command>();
 			heading->text = text;
-			auto label = std::make_shared<text_element>(text, render::font_face::dialog,
+			auto label = std::make_unique<text_element>(text, render::font_face::dialog,
 			                                            render::text_style::single_line, element_options{});
 			label->foreground_color(style::colors.menu_shortcut_text);
 			heading->content = std::move(label);
@@ -195,31 +195,32 @@ namespace ui
 		return track.left + static_cast<int>(std::lround(fraction * track.width()));
 	}
 
-	std::optional<double> scrubber_key_seek(const char32_t key, const platform::key_state keys, const double position,
-	                                        const double start, const double end, const double step)
+	std::optional<double> scrubber_key_seek(const platform::key key, const platform::key_state keys,
+	                                        const double position, const double start, const double end,
+	                                        const double step)
 	{
-		if (keys.alt || !(end > start)) return std::nullopt;
+		if (keys.alt || keys.meta || !(end > start)) return std::nullopt;
 		const auto page = std::max(10.0, (end - start) / 10.0);
 		const auto stride = keys.control ? 1.0 : std::isfinite(step) && step > 0.0 ? step : default_media_seek_step;
 		// With Shift , and . type < and >, and with Ctrl they are no key of the scrubber's.
-		const auto alone = !keys.control && !keys.shift;
+		const auto alone = !keys.has_command_modifier() && !keys.shift;
 		double target{};
 		switch (key)
 		{
-		case platform::keys::LEFT: target = position - stride; break;
-		case platform::keys::RIGHT: target = position + stride; break;
-		case platform::keys::OEM_COMMA:
+		case platform::key::left: target = position - stride; break;
+		case platform::key::right: target = position + stride; break;
+		case platform::key::comma:
 			if (!alone) return std::nullopt;
 			target = position - stride;
 			break;
-		case platform::keys::OEM_PERIOD:
+		case platform::key::period:
 			if (!alone) return std::nullopt;
 			target = position + stride;
 			break;
-		case platform::keys::PRIOR: target = position - page; break;
-		case platform::keys::NEXT: target = position + page; break;
-		case platform::keys::HOME: target = start; break;
-		case platform::keys::END: target = end; break;
+		case platform::key::page_up: target = position - page; break;
+		case platform::key::page_down: target = position + page; break;
+		case platform::key::home: target = start; break;
+		case platform::key::end: target = end; break;
 		default: return std::nullopt;
 		}
 		return std::clamp(std::isfinite(target) ? target : start, start, end);
@@ -262,14 +263,6 @@ namespace ui
 		const auto stacked = width_limit > 0 && width_limit <= _label_width * 3;
 		return {width_limit > 0 ? std::min(width_limit, natural) : natural,
 		        std::max(label.cy * (stacked ? 2 : 1), mc.scroll_width)};
-	}
-
-	void media_scrubber::on_placed(render::measure_context& mc)
-	{
-		// The times either side of the track are as wide as the longest, so the track does not move as they change.
-		_label_width = mc.measure_text("00:00:00", render::font_face::dialog, render::text_style::single_line, 1000)
-		                   .cx +
-		               mc.padding2;
 	}
 
 	void media_scrubber::paint(render::draw_context& dc, const bool focused) const
@@ -328,38 +321,11 @@ namespace ui
 		return enabled && _model->state.can_seek && _model->state.has_length();
 	}
 
-	bool media_scrubber::on_key(const char32_t key, const platform::key_state keys)
-	{
-		if (!can_focus()) return false;
-		// Space plays and pauses, as it does wherever the keyboard is in a player.
-		if (key == platform::keys::SPACE && !keys.control && !keys.alt && !keys.shift)
-		{
-			if (_model->events.play_pause) _model->events.play_pause();
-			return true;
-		}
-		const auto& state = _model->state;
-		const auto target = scrubber_key_seek(key, keys, shown_position(), state.start, state.end, _model->step);
-		if (!target) return false;
-		step_to(*target);
-		return true;
-	}
-
 	void media_scrubber::step_to(const double time)
 	{
 		_model->state.position = time;
 		invalidate();
 		if (_model->events.seek) _model->events.seek(time, false);
-	}
-
-	bool media_scrubber::on_wheel(const platform::wheel_event& e)
-	{
-		// Where the scrubber cannot seek, or a press is dragging the playhead, the wheel is not its.
-		if (!can_focus() || _dragging) return false;
-		const auto notches = platform::accumulate_wheel_steps(_wheel_pending, e.delta);
-		const auto& state = _model->state;
-		if (const auto target = scrubber_wheel_seek(notches, shown_position(), state.start, state.end, _model->step))
-			step_to(*target);
-		return true;
 	}
 
 	void media_scrubber::drag_to(const int x, const bool scrubbing)
@@ -370,67 +336,100 @@ namespace ui
 		if (_model->events.seek) _model->events.seek(_drag_time, scrubbing);
 	}
 
-	void media_scrubber::on_pointer_down(const platform::pointer_event& e)
+	bool media_scrubber::on_event(const control_event& event)
 	{
-		if (!can_focus()) return;
-		_dragging = true;
-		_hover.reset();
-		drag_to(e.loc.x, true);
-		show_bubble(e.loc.x);
-	}
-
-	void media_scrubber::on_pointer_move(const platform::pointer_event& e)
-	{
-		if (_dragging && e.captured)
+		return ui::dispatch(event,
+		                    [this](const placed_event& e)
 		{
+			// The times either side of the track are as wide as the longest, so the track does not move as they change.
+			_label_width =
+				e.mc().measure_text("00:00:00", render::font_face::dialog, render::text_style::single_line, 1000).cx +
+				e.mc().padding2;
+		},
+		                    [this](const key_event& e) -> bool
+		{
+			if (!can_focus()) return false;
+			// Space plays and pauses, as it does wherever the keyboard is in a player.
+			if (e.key == platform::key::space && !e.keys.has_command_modifier() && !e.keys.shift)
+			{
+				if (_model->events.play_pause) _model->events.play_pause();
+				return true;
+			}
+			const auto& state = _model->state;
+			const auto target = scrubber_key_seek(e.key, e.keys, shown_position(), state.start, state.end,
+			                                      _model->step);
+			if (!target) return false;
+			step_to(*target);
+			return true;
+		},
+		                    [this](const wheel_event& e) -> bool
+		{
+			// Where the scrubber cannot seek, or a press is dragging the playhead, the wheel is not its.
+			if (!can_focus() || _dragging) return false;
+			const auto notches = platform::accumulate_wheel_steps(_wheel_pending, e.delta);
+			const auto& state = _model->state;
+			if (const auto target = scrubber_wheel_seek(notches, shown_position(), state.start, state.end,
+			                                            _model->step))
+				step_to(*target);
+			return true;
+		},
+		                    [this](const pointer_down_event& e)
+		{
+			if (!can_focus()) return;
+			_dragging = true;
+			_hover.reset();
 			drag_to(e.loc.x, true);
 			show_bubble(e.loc.x);
-			return;
-		}
-		const auto& state = _model->state;
-		const auto track = parts().track;
-		if (!state.has_length() || track.is_empty() || e.loc.x < track.left || e.loc.x > track.right)
+		},
+		                    [this](const pointer_move_event& e)
 		{
-			if (_hover) on_pointer_leave({});
-			return;
-		}
-		_hover = scrubber_time_at(track, e.loc.x, state.start, state.end);
-		_hover_x = e.loc.x;
-		invalidate();
-		show_bubble(e.loc.x);
-	}
-
-	void media_scrubber::on_pointer_up(const platform::pointer_event& e)
-	{
-		if (!_dragging) return;
-		_dragging = false;
-		// The last frame of a scrub is found exactly, where the drag let go.
-		drag_to(e.loc.x, false);
-		_model->state.position = _drag_time;
-		hide_bubble();
-	}
-
-	void media_scrubber::on_pointer_leave(const platform::pointer_event& /*e*/)
-	{
-		_hover.reset();
-		if (!_dragging) hide_bubble();
-		invalidate();
-	}
-
-	void media_scrubber::on_capture_lost()
-	{
-		hide_bubble();
-		if (!_dragging) return;
-		// The press ends where it had got to, rather than back at the start.
-		_dragging = false;
-		_model->state.position = _drag_time;
-		invalidate();
-		if (_model->events.seek) _model->events.seek(_drag_time, false);
-	}
-
-	void media_scrubber::on_focus(bool, bool)
-	{
-		invalidate();
+			if (_dragging && e.captured)
+			{
+				drag_to(e.loc.x, true);
+				show_bubble(e.loc.x);
+				return;
+			}
+			const auto& state = _model->state;
+			const auto track = parts().track;
+			if (!state.has_length() || track.is_empty() || e.loc.x < track.left || e.loc.x > track.right)
+			{
+				if (_hover)
+				{
+					_hover.reset();
+					if (!_dragging) hide_bubble();
+					invalidate();
+				}
+				return;
+			}
+			_hover = scrubber_time_at(track, e.loc.x, state.start, state.end);
+			_hover_x = e.loc.x;
+			invalidate();
+			show_bubble(e.loc.x);
+		},
+		                    [this](const pointer_up_event& e)
+		{
+			if (!_dragging) return;
+			_dragging = false;
+			// The last frame of a scrub is found exactly, where the drag let go.
+			drag_to(e.loc.x, false);
+			_model->state.position = _drag_time;
+			hide_bubble();
+		},
+		                    [this](const pointer_leave_event&)
+		{
+			_hover.reset();
+			if (!_dragging) hide_bubble();
+			invalidate();
+		}, [this](const capture_lost_event&)
+		{
+			hide_bubble();
+			if (!_dragging) return;
+			// The press ends where it had got to, rather than back at the start.
+			_dragging = false;
+			_model->state.position = _drag_time;
+			invalidate();
+			if (_model->events.seek) _model->events.seek(_drag_time, false);
+		}, [this](const focus_event&) { invalidate(); });
 	}
 
 	void media_scrubber::hide_bubble()
@@ -446,26 +445,26 @@ namespace ui
 	void media_scrubber::show_bubble(const int x)
 	{
 		const auto& state = _model->state;
-		const auto frame = _model->tooltip_frame.lock();
+		auto* const frame = find_frame(_model->tooltip_frame);
 		const auto track = parts().track;
 		if (!frame || !state.has_length() || track.is_empty()) return;
 		const auto time = scrubber_time_at(track, x, state.start, state.end);
-		auto content = std::make_shared<elements>();
+		auto content = std::make_unique<elements>();
 		content->flex_container.direction = flex_direction::column;
 		content->flex_container.align_items = flex_align::center;
 		// While a press drags the playhead the player shows the frames itself.
 		if (_model->events.preview && !_dragging)
 			if (auto picture = _model->events.preview(time))
-				content->add(std::make_shared<media_preview_element>(std::move(picture)));
+				content->add(std::make_unique<media_preview_element>(std::move(picture)));
 		// The nearest second, where the elapsed time beside the track counts whole seconds played.
 		content->add(
-			std::make_shared<text_element>(format_media_time(std::round(time - state.start), state.end - state.start),
+			std::make_unique<text_element>(format_media_time(std::round(time - state.start), state.end - state.start),
 		                                   render::font_face::dialog, render::text_style::single_line_center,
 		                                   element_options{}));
 		// The keys the owner steps through the timeline with, as a hint in the colour hints are drawn in.
 		if (!_model->text.seek_keys.empty())
 		{
-			auto keys = std::make_shared<text_element>(_model->text.seek_keys, render::font_face::dialog,
+			auto keys = std::make_unique<text_element>(_model->text.seek_keys, render::font_face::dialog,
 			                                           render::text_style::single_line_center, element_options{});
 			keys->foreground_color(style::tone_text(style::tone::accent));
 			content->add(std::move(keys));
@@ -474,7 +473,7 @@ namespace ui
 		if (!_bubble) return;
 		// The arrow points at the time under the pointer, given from the track's left edge as a bubble takes it.
 		const auto origin = screen_offset();
-		_bubble->show(content, track.offset(origin), std::clamp(x, track.left, track.right) - track.left,
+		_bubble->show(std::move(content), track.offset(origin), std::clamp(x, track.left, track.right) - track.left,
 		              hover_bubble::default_preferred_size, false);
 	}
 
@@ -523,13 +522,13 @@ namespace ui
 			// Turning the sound up is asking to hear it.
 			if (position > 0 && m->state.muted && m->events.mute) m->events.mute(false);
 		});
-		_scrubber = std::make_shared<media_scrubber>(_model);
+		_scrubber = std::make_unique<media_scrubber>(_model);
 		refresh_commands(false);
 	}
 
 	media_transport_ptr make_media_transport(const media_icons& icons, media_transport_events events, media_text text)
 	{
-		return std::make_shared<media_transport>(icons, std::move(events), std::move(text));
+		return std::make_unique<media_transport>(icons, std::move(events), std::move(text));
 	}
 
 	const media_transport_state& media_transport::state() const
@@ -537,9 +536,9 @@ namespace ui
 		return _model->state;
 	}
 
-	void media_transport::tooltip_frame(const frame_ptr& frame)
+	void media_transport::tooltip_frame(const ui::frame& frame)
 	{
-		_model->tooltip_frame = frame;
+		_model->tooltip_frame = frame.id();
 	}
 
 	void media_transport::seek_step(const double seconds)
@@ -593,7 +592,8 @@ namespace ui
 		_mute->accelerator_text = text.mute_keys;
 		_mute->enable = state.has_audio;
 		_streams->visible = has_stream_choice(state.streams);
-		for (const auto& bar : {_play_bar, _sound_bar, _streams_bar}) bar->update_button_state(resize, true);
+		for (auto* const bar : {_play_bar.get(), _sound_bar.get(), _streams_bar.get()})
+			bar->update_button_state(resize, true);
 	}
 
 	core::sizei media_transport::measure(render::measure_context& mc, const int width_limit) const
@@ -626,7 +626,7 @@ namespace ui
 		                                             (_show_volume ? slider + gap : 0) >=
 		                                         least;
 
-		const auto place = [&mc, this](const control_ptr& control, const core::recti where, const bool shown)
+		const auto place = [&mc](control* const control, const core::recti where, const bool shown)
 		{
 			control->is_visible(shown && !where.is_empty());
 			control->layout(mc, shown ? where : core::recti{});
@@ -640,27 +640,27 @@ namespace ui
 		};
 		auto left = bounds.left;
 		auto right = bounds.right;
-		place(_play_bar, centred(_play_bar, left, left + play), true);
+		place(_play_bar.get(), centred(_play_bar, left, left + play), true);
 		left += play + gap;
 		if (_show_streams)
 		{
-			place(_streams_bar, centred(_streams_bar, right - streams, right), true);
+			place(_streams_bar.get(), centred(_streams_bar, right - streams, right), true);
 			right -= streams + gap;
 		}
-		else place(_streams_bar, {}, false);
+		else place(_streams_bar.get(), {}, false);
 		if (_show_volume)
 		{
-			place(_volume, {right - slider, bounds.top, right, bounds.bottom}, true);
+			place(_volume.get(), {right - slider, bounds.top, right, bounds.bottom}, true);
 			right -= slider + gap;
 		}
-		else place(_volume, {}, false);
+		else place(_volume.get(), {}, false);
 		if (show_sound)
 		{
-			place(_sound_bar, centred(_sound_bar, right - sound, right), true);
+			place(_sound_bar.get(), centred(_sound_bar, right - sound, right), true);
 			right -= sound + gap;
 		}
-		else place(_sound_bar, {}, false);
-		place(_scrubber, {left, bounds.top, std::max(left, right), bounds.bottom}, true);
+		else place(_sound_bar.get(), {}, false);
+		place(_scrubber.get(), {left, bounds.top, std::max(left, right), bounds.bottom}, true);
 	}
 
 	void media_transport::render(render::draw_context& dc, const core::pointi element_offset) const
@@ -668,13 +668,13 @@ namespace ui
 		render_children(dc, element_offset);
 	}
 
-	void media_transport::visit_children(const std::function<void(const element_ptr&)>& visit) const
+	void media_transport::visit_children(core::function_ref<void(element&)> visit) const
 	{
-		visit(_play_bar);
-		visit(_scrubber);
-		visit(_sound_bar);
-		visit(_volume);
-		visit(_streams_bar);
+		if (_play_bar) visit(*_play_bar);
+		if (_scrubber) visit(*_scrubber);
+		if (_sound_bar) visit(*_sound_bar);
+		if (_volume) visit(*_volume);
+		if (_streams_bar) visit(*_streams_bar);
 	}
 
 	struct media_previews::shared

@@ -449,7 +449,7 @@ namespace core::mcp
 		if (is_cancelled() || is_finished() || !_progress) return;
 
 		// Progress only ever goes forward: the protocol requires it to increase with each notification.
-		std::lock_guard lock(_progress_mutex);
+		std::scoped_lock lock(_progress_mutex);
 		if (done <= _last_progress) return;
 		_last_progress = done;
 		_progress(done, total, message);
@@ -500,13 +500,13 @@ namespace core::mcp
 		const auto name = t.name;
 		registered.definition = std::move(t);
 
-		std::lock_guard lock(_mutex);
+		std::scoped_lock lock(_mutex);
 		return _tools.try_emplace(name, std::move(registered)).second;
 	}
 
 	bool server::remove_tool(const std::string_view name)
 	{
-		std::lock_guard lock(_mutex);
+		std::scoped_lock lock(_mutex);
 		const auto found = _tools.find(name);
 		if (found == _tools.end()) return false;
 		_tools.erase(found);
@@ -515,7 +515,7 @@ namespace core::mcp
 
 	std::vector<std::string> server::tool_names() const
 	{
-		std::lock_guard lock(_mutex);
+		std::scoped_lock lock(_mutex);
 		std::vector<std::string> result;
 		result.reserve(_tools.size());
 		for (const auto& [name, t] : _tools) result.emplace_back(name);
@@ -524,14 +524,14 @@ namespace core::mcp
 
 	void server::connect(std::function<void(std::string_view)> send, std::function<void(std::function<void()>)> post)
 	{
-		std::lock_guard lock(_mutex);
+		std::scoped_lock lock(_mutex);
 		_send = std::move(send);
 		_post = std::move(post);
 	}
 
 	size_t server::running_calls() const
 	{
-		std::lock_guard lock(_mutex);
+		std::scoped_lock lock(_mutex);
 		return _calls.size();
 	}
 
@@ -539,7 +539,7 @@ namespace core::mcp
 	{
 		std::map<std::string, call_ptr, std::less<>> calls;
 		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 			_closed = true;
 			calls.swap(_calls);
 		}
@@ -551,13 +551,13 @@ namespace core::mcp
 	{
 		std::function<void(std::string_view)> send;
 		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 			if (_closed) return;
 			send = _send;
 		}
 
 		// One message at a time, whole: two threads answering at once must not interleave their lines.
-		std::lock_guard lock(_send_mutex);
+		std::scoped_lock lock(_send_mutex);
 		if (send) send(message);
 	}
 
@@ -714,7 +714,7 @@ namespace core::mcp
 
 		call_ptr cancelled;
 		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 			const auto found = _calls.find(to_json(*request));
 			if (found == _calls.end()) return;
 			cancelled = found->second;
@@ -760,7 +760,7 @@ namespace core::mcp
 		{
 			std::string tools;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 
 				for (const auto& [name, t] : _tools)
 				{
@@ -803,7 +803,7 @@ namespace core::mcp
 		std::function<void(std::function<void()>)> post;
 		std::string schema_error;
 		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 
 			if (const auto found = _tools.find(name); found != _tools.end())
 			{
@@ -853,7 +853,7 @@ namespace core::mcp
 
 			// A call no longer running was cancelled, or the input closed: it is answered with nothing.
 			{
-				std::lock_guard lock(self->_mutex);
+				std::scoped_lock lock(self->_mutex);
 				const auto found = self->_calls.find(id);
 				if (found == self->_calls.end()) return;
 				self->_calls.erase(found);
@@ -865,7 +865,7 @@ namespace core::mcp
 		const auto c = std::make_shared<call>(std::string(name), *arguments, std::move(progress), std::move(finish));
 		auto accepted = false;
 		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 			if (_closed) return;
 
 			if (_calls.size() < max_running_calls && !_calls.contains(id))

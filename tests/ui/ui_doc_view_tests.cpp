@@ -27,8 +27,6 @@ namespace
 	struct edit_probe : ui::edit_doc_view
 	{
 		using ui::edit_doc_view::edit_doc_view;
-		using ui::edit_doc_view::on_text;
-		using ui::edit_doc_view::on_key;
 		using ui::edit_doc_view::cut_text_to_clipboard;
 	};
 
@@ -113,15 +111,14 @@ namespace
 		buffer->set_text("edit me");
 		view.set_buffer(buffer, {});
 		buffer->select(ui::text_selection(ui::text_location{7, 0}));
-		view.on_text("!");
+		view.send_event(ui::text_event{"!"});
 		assert_equal_strict("edit me!", buffer->str(), "typed text", "editable document view");
-		view.on_key(platform::keys::BACK, {});
+		view.send_event(ui::key_event{platform::key::backspace, {}});
 		assert_equal_strict("edit me", buffer->str(), "backspace", "editable document view");
-		platform::key_state control;
-		control.control = true;
-		view.on_key(U'Z', control);
+		const auto control = platform::key_state::primary_only();
+		view.send_event(ui::key_event{platform::key::z, control});
 		assert_equal_strict("edit me!", buffer->str(), "undo", "editable document view");
-		view.on_key(U'Y', control);
+		view.send_event(ui::key_event{platform::key::y, control});
 		assert_equal_strict("edit me", buffer->str(), "redo", "editable document view");
 	}
 
@@ -139,8 +136,7 @@ namespace
 		ui::test::fake_draw_context draw({0, 0, 400, 320});
 		view.paint(draw, false);
 
-		assert_equal(true, draw.drawn_text().find("visible text") != std::string::npos, "painted text",
-		             "document drawing");
+		assert_equal(true, draw.drawn_text().contains("visible text"), "painted text", "document drawing");
 		assert_equal(true, !draw.fills.empty(), "paint fills", "document drawing");
 	}
 	void should_not_cut_when_the_clipboard_refuses()
@@ -148,7 +144,7 @@ namespace
 		ui::test::recording_view_host host;
 		ui::test::fake_clipboard clipboard;
 		const ui::view_theme theme;
-		edit_probe view(host, theme, nullptr, &clipboard);
+		edit_probe view(host, theme, ui::view_context::none(), clipboard);
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		buffer->set_text("keep me");
 		view.set_buffer(buffer, {});
@@ -167,13 +163,13 @@ namespace
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		buffer->set_text("caret");
 		view.set_buffer(buffer, {});
-		view.on_focus(true, false);
+		view.send_event(ui::focus_event{true, false});
 		const auto caret = view.caret_bounds();
 		assert_equal(true, caret.width() > 0, "caret width", "caret visibility");
 		assert_equal(true, view.caret_visible(), "caret shown", "caret visibility");
-		view.blink();
+		view.send_event(ui::blink_event{});
 		assert_equal(false, view.caret_visible(), "caret blink", "caret visibility");
-		view.on_focus(false, false);
+		view.send_event(ui::focus_event{false, false});
 		assert_equal(true, view.caret_bounds().width() > 0, "caret geometry", "caret location remains stable");
 	}
 
@@ -197,7 +193,7 @@ namespace
 
 		ui::test::fake_draw_context draw({0, 0, 400, 320});
 		view.paint(draw, false);
-		assert_equal(true, draw.drawn_text().find('x') != std::string::npos, "scrolled text remains drawable");
+		assert_equal(true, draw.drawn_text().contains('x'), "scrolled text remains drawable");
 		assert_equal(true, view.text_to_client({200, 0}).x > view.text_to_client({199, 0}).x,
 		             "caret positions remain ordered after scrolling");
 	}
@@ -232,12 +228,78 @@ namespace
 		assert_equal(0, view.scroll_offset().y, "the top goes no further than the top");
 	}
 
+	void should_keep_a_message_line_above_its_line()
+	{
+		for (const auto wrap : {false, true})
+		{
+			const auto mode = wrap ? "wrapped"s : "unwrapped"s;
+			ui::test::recording_view_host host;
+			const ui::view_theme theme;
+			doc_probe view(host, theme);
+			auto buffer = std::make_shared<ui::text_buffer>(host);
+			std::string text;
+			for (auto i = 0; i < 200; ++i) text += std::format("    line {}\n", i);
+			buffer->set_text(text);
+			view.set_buffer(buffer, {});
+			view.set_word_wrap(wrap);
+			ui::test::fake_measure_context measure;
+			layout(view, measure, {400, 320});
+			view.layout();
+			view.recalc_vert_scrollbar();
+			const auto row = view.font_extent().cy;
+			const auto height = view.content_extent().cy;
+
+			view.set_annotations({{.line = 5, .text = "why this line needs a look"}});
+			assert_equal(height + row, view.content_extent().cy, "the message adds a row to the text", mode);
+			assert_equal(2 * row, view.text_to_client({0, 5}).y - view.text_to_client({0, 4}).y,
+			             "the message takes a row above its line", mode);
+			assert_equal(row, view.text_to_client({0, 6}).y - view.text_to_client({0, 5}).y, "and none below it", mode);
+			const auto message = core::pointi{100, view.text_to_client({0, 5}).y - row / 2};
+			const auto under = core::pointi{100, view.text_to_client({0, 5}).y + row / 2};
+			assert_equal(0, view.annotation_at(message), "a point on the message finds it", mode);
+			assert_equal(-1, view.annotation_at(under), "the line under it is text", mode);
+			assert_equal(5, view.text_at(under).y, "hit testing finds the line below the message", mode);
+			assert_equal(6, view.text_at({100, view.text_to_client({0, 6}).y + row / 2}).y, "and the lines after it",
+			             mode);
+
+			ui::test::recording_draw_context draw({0, 0, 400, 320});
+			view.paint(draw, false);
+			assert_equal(true, draw.drawn_text().contains("why this line needs a look"), "the message is drawn", mode);
+
+			buffer->cursor_pos({2, 1});
+			(void)view.send_event(ui::pointer_down_event{{.loc = message}});
+			(void)view.send_event(ui::pointer_up_event{{.loc = message}});
+			assert_equal(1, buffer->cursor_pos().y, "pressing the message leaves the caret where it was", mode);
+
+			view.reveal({0, 150});
+			view.reveal({0, 5});
+			const auto message_top = view.text_to_client({0, 5}).y - row;
+			assert_equal(true, message_top >= 0 && message_top + 2 * row <= 320,
+			             "revealing the line brings its message into sight too", mode);
+
+			host.count_changes.clear();
+			{
+				ui::undo_group group(buffer);
+				(void)buffer->insert_text(group, {0, 0}, "new\nnew\n");
+			}
+			for (const auto& [at, delta] : host.count_changes) view.line_count_changed(at, delta);
+			assert_equal(7, view.annotations().front().line, "lines inserted above move it down with its line", mode);
+			host.count_changes.clear();
+			{
+				ui::undo_group group(buffer);
+				(void)buffer->delete_text(group, ui::text_selection{{0, 6}, {0, 8}});
+			}
+			for (const auto& [at, delta] : host.count_changes) view.line_count_changed(at, delta);
+			assert_equal(true, view.annotations().empty(), "removing its line removes it", mode);
+		}
+	}
+
 	void should_offer_document_context_commands()
 	{
 		ui::test::recording_view_host host;
 		const ui::view_theme theme;
 		ui::test::fake_clipboard clipboard;
-		edit_probe editable(host, theme, nullptr, &clipboard);
+		edit_probe editable(host, theme, ui::view_context::none(), clipboard);
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		buffer->set_text("hello world");
 		editable.set_buffer(buffer, {});
@@ -253,7 +315,7 @@ namespace
 		assert_equal(true, commands[1]->enable, "copy enabled with selection");
 		assert_equal(true, commands[4]->enable, "select-all enabled");
 
-		doc_probe readonly(host, theme, nullptr, &clipboard);
+		doc_probe readonly(host, theme, ui::view_context::none(), clipboard);
 		readonly.set_buffer(buffer, {});
 		readonly.select_all_text();
 		const auto read_only_commands = readonly.default_popup_menu();
@@ -272,27 +334,25 @@ namespace
 		const ui::view_theme theme;
 		ui::test::fake_measure_context mc;
 		core::recti expected;
-		const std::vector<std::shared_ptr<ui::doc_view>> contents{std::make_shared<ui::read_only_doc_view>(host, theme),
-		                                                          std::make_shared<ui::markdown_view>(host, theme),
-		                                                          std::make_shared<ui::hex_view>(host, theme)};
-		for (const auto& content : contents)
+		const auto check_panel = [&](std::unique_ptr<ui::doc_view> content_owned, const bool first)
 		{
+			auto* const content = content_owned.get();
 			auto buffer = std::make_shared<ui::text_buffer>(host);
 			buffer->set_text("document");
 			content->set_buffer(buffer, {});
-			ui::document_panel panel(content);
+			ui::document_panel panel(std::move(content_owned));
 			const auto extent = panel.measure(mc, 300);
 			assert_equal(300, extent.cx, "each document panel fills its column");
 			assert_equal(ui::panel_element::content_padding * 2, extent.cy,
 			             "each document viewport has the same inset");
 			panel.layout(mc, {20, 30, 320, 94});
 			assert_equal(true, content->bounds == core::recti(28, 38, 312, 86), "flex applies the common panel inset");
-			if (content == contents.front()) expected = content->bounds;
+			if (first) expected = content->bounds;
 			else assert_equal(true, expected == content->bounds, "text, Markdown and hex share panel geometry");
 			int visited = 0;
-			panel.visit_children([&](const ui::element_ptr& child)
+			panel.visit_children([&](ui::element& child)
 			{
-				if (child == content) ++visited;
+				if (&child == content) ++visited;
 			});
 			assert_equal(1, visited, "panel exposes document input to the element tree");
 			ui::test::fake_draw_context dc({0, 0, 500, 300});
@@ -306,18 +366,70 @@ namespace
 			             "the document's own panel remains visible independently of overlay background alpha");
 			content->select_all_text();
 			assert_equal_strict("document", content->select_text(), "panel leaves source selection and copy intact");
-		}
+		};
+		check_panel(std::make_unique<ui::read_only_doc_view>(host, theme), true);
+		check_panel(std::make_unique<ui::markdown_view>(host, theme), false);
+		check_panel(std::make_unique<ui::hex_view>(host, theme), false);
 		mc.scale_factor = 2.0;
-		auto content = std::make_shared<ui::read_only_doc_view>(host, theme);
-		ui::document_panel panel(content);
+		auto content_owned = std::make_unique<ui::read_only_doc_view>(host, theme);
+		auto* const content = content_owned.get();
+		ui::document_panel panel(std::move(content_owned));
 		panel.layout(mc, {0, 0, 300, 100});
 		assert_equal(ui::panel_element::content_padding * 2, content->bounds.left, "panel padding scales exactly once");
+	}
+
+	void should_draw_minimap_markers_and_overlay_hook()
+	{
+		struct hook_doc final : ui::doc_view
+		{
+			mutable int overlay_draws = 0;
+			int overlay_clicks = 0;
+			hook_doc(ui::view_host& h, const ui::view_theme& t) : ui::doc_view(h, t) {}
+			void draw_overlay(render::draw_context&, const core::recti&) const override { ++overlay_draws; }
+			bool on_overlay_click(const core::pointi p) override
+			{
+				if (p.y < 18)
+				{
+					++overlay_clicks;
+					return true;
+				}
+				return false;
+			}
+		};
+
+		ui::test::recording_view_host host;
+		const ui::view_theme theme;
+		hook_doc view(host, theme);
+		view.show_minimap(true);
+		auto buffer = std::make_shared<ui::text_buffer>(host);
+		std::string text;
+		for (int i = 0; i < 40; ++i) text += "int line_" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
+		buffer->set_text(text);
+		view.set_buffer(buffer, {});
+		ui::test::fake_measure_context mc;
+		static_cast<ui::control&>(view).layout(mc, {0, 0, 480, 200});
+
+		view.set_minimap_markers({{20, core::rgba(230, 70, 70), 1}, {5, core::rgba(70, 200, 110), 0}});
+		assert_equal(2_z, view.minimap_markers().size(), "stores sorted minimap markers");
+		assert_equal(5, view.minimap_markers()[0].line, "sorts minimap markers by line");
+
+		ui::test::fake_draw_context dc({0, 0, 480, 200});
+		view.paint(dc, true);
+		assert_equal(1, view.overlay_draws, "calls overlay hook on paint");
+		assert_equal(0, view.first_visible_line(), "top visible line starts at 0");
+
+		view.scroll_to_line(15);
+		assert_equal(true, view.first_visible_line() >= 10, "first_visible_line tracks vertical scroll");
+
+		view.send_event(ui::pointer_down_event{{.loc = {80, 8}}});
+		assert_equal(1, view.overlay_clicks, "overlay intercepts click before text selection");
 	}
 }
 
 void register_ui_doc_view_tests(test_registry& tests)
 {
 	tests.add(std::string("Should keep document panels consistent"), should_keep_document_panels_consistent);
+	tests.add("Should draw minimap markers and overlay hook"s, should_draw_minimap_markers_and_overlay_hook);
 	tests.add("Should round-trip document hit testing"s, should_round_trip_document_locations);
 	tests.add("Should wrap without changing document text"s, should_wrap_without_changing_the_buffer);
 	tests.add("Should select and copy document text"s, should_select_and_copy_document_text);
@@ -327,5 +439,6 @@ void register_ui_doc_view_tests(test_registry& tests)
 	tests.add("Should paint document text"s, should_paint_document_text);
 	tests.add("Should keep scrolled text inside its margin"s, should_keep_scrolled_text_inside_its_margin);
 	tests.add("Should reveal a place out of sight in the middle"s, should_reveal_a_place_out_of_sight_in_the_middle);
+	tests.add("Should keep a message line above its line"s, should_keep_a_message_line_above_its_line);
 	tests.add("Should offer document context commands"s, should_offer_document_context_commands);
 }

@@ -1,8 +1,10 @@
 # libdesktop::render
 
 render draws. It binds a device to a `platform::window` and hands whoever paints
-it a draw context - Direct3D 11 or software on Windows, software on Linux - and
-draws into a CPU surface with no window at all. Layout and input are `ui`'s,
+it a non-virtual draw context backed by a flat `render::draw_list` - Direct3D 11
+or software on Windows, and the CPU rasteriser presented through an `SDL_GPU`
+swapchain (Metal on macOS, Vulkan on Linux) or SDL's window surface on Unix -
+and draws into a CPU surface with no window at all. Layout and input are `ui`'s,
 built on it; an application that draws for itself, such as a game, links render
 and implements `platform::window_events`.
 
@@ -13,7 +15,8 @@ render header but `render/software.h` and `render/win32.h`, which are included
 where used. On Windows the build needs the Windows SDK's `fxc` to compile the
 shaders, which are embedded in the library; configuration fails without it. On
 Linux it needs Pango (`pangoft2`), fontconfig and FreeType, through pkg-config,
-and SDL3.
+and SDL3 (`SDL_GPU` enabled). On macOS it uses CoreText/CoreGraphics and SDL3
+(`SDL_GPU` Metal).
 
 ## Headers
 
@@ -21,18 +24,24 @@ Each header's comments are its reference.
 
 | Header | What it holds |
 |---|---|
+| `render/color_adjust.h` | Colour grading (`grade_color`), tone curves (`color_adjust`) and GPU/CPU `texture_transform` |
+| `render/paint.h` | Shape fills (`solid_paint`, `linear_gradient`, `radial_gradient`, `paint`) and `polygon_style` |
+| `render/text_highlights.h` | Highlight spans (`text_highlight_t`), UTF-8 to UTF-16 offset translation and glyph-cluster colour helpers |
 | `render/device.h` | Choosing the renderer (`startup`), the base font size, and `window_device`, which presents what is drawn to a window |
-| `render/context.h` | `measure_context` and `draw_context`, textures and samplers, text layouts and highlights, video frames, vertices, colour adjustment, `draw_surface`, `scoped_clip`, and the hooks an application sets |
+| `render/context.h` | `measure_context`, `draw_list` and `draw_context`, textures and samplers, text layouts, video frames, vertices, `draw_surface`, `scoped_clip`, and the hooks an application sets |
 | `render/text.h` | Font faces and descriptors, metrics, the icon font, styled text rasterised for subtitles |
 | `render/software.h` | The CPU rasterizer: canvas, present targets, the text engine seam, `create_surface_context` |
 | `render/counters.h` | GPU identity and budgets, and what painting, Direct3D and the software renderer cost this session (`ui_perf`, `gpu_perf`, `software_perf`), read out as a performance table's rows, as log lines or as JSON |
 | `render/probes.h` | Glyph fallback, font cache and software present probes, for tests |
-| `render/win32.h` | Semi-public, including `<windows.h>`: Direct3D, DirectWrite and WIC types, the render device and adapter published for a hardware decoder, device-loss classification |
+| `render/win32.h` | Windows Direct3D hardware-decoder interop (`<windows.h>`, `<d3d11_1.h>`, `<dxgi1_3.h>`): the render device and adapter published for a hardware decoder |
 
 ## Drawing on a window
 
 `render::startup(gpu)` chooses the renderer once, before the first device:
-Direct3D 11 where asked for and working, otherwise software.
+Direct3D 11 on Windows where asked for and working, otherwise software; on Linux
+and macOS, asking for the GPU creates an `SDL_GPU` device (Vulkan on Linux,
+Metal on macOS) to present the CPU rasteriser's retained BGRA buffer through a
+vsync swapchain blit, falling back to SDL's window surface when unavailable.
 `ui::create_app_frame` calls it for a `ui` application, asking for the GPU when
 `ui::app::wants_gpu()` does and the `gpu_render` crash guard has not turned it
 off. `create_window_device(window, options)` binds a device to a window: its
@@ -41,8 +50,11 @@ timer events go to the device too. Damage is a hint a backend may exceed, so a
 scene draws the same pixels whatever the damage. `redraw(changed)` presents the
 last scene again without recording it, when only its textures or vertices have
 changed: the software renderer replays just `changed`, a band at a time,
-skipping every command whose bounds miss the band; Direct3D, which redraws a
-whole scene cheaply, draws it all.
+skipping every command whose bounds miss the band; Direct3D clips the clear and
+draws to the union of the last two frames' damage rects and presents that region
+with `IDXGISwapChain1::Present1` whenever it is smaller than three quarters of
+the window, and upgrades minified static RGB textures to hardware mipmaps
+sampled by a fast plain-RGB shader.
 
 The software renderer draws into one buffer as large as the window - the client
 rounded up to 64 pixels, kept until the client outgrows it or falls under half
@@ -58,9 +70,9 @@ at 96 DPI; until set it is `render::default_font_size`, 16.
 
 When the Direct3D device is lost, recovery waits until the call that found it has
 unwound. The application's `system_event` hears `graphics_device_lost` first,
-synchronously on the UI thread, to release what it holds on the GPU; then every
-window device is rebuilt on the software renderer, which draws for the rest of
-the session.
+synchronously on the UI thread, to release what it holds on the GPU; then
+libdesktop attempts up to two spaced GPU device rebuilds before falling back to
+the software renderer for the rest of the session.
 
 ## Contexts
 
@@ -280,7 +292,7 @@ microseconds.
 
 `render::write_counters` writes them all as one JSON object, for a diagnostics
 tool building its answer with `core::json::writer` (`core/json_writer.h`), as
-the agent session's `diagnostics` does ([agent.md](agent.md#the-tools)):
+the agent session's `diagnostics` does ([mcp.md](mcp.md#the-tools)):
 `renderer` (`direct3d` or `software`), `software_kernels`, and objects `ui`,
 `gpu` and `software` of the counters by name, each latency as three counts,
 `<name>_over_16ms`, `_over_50ms` and `_over_100ms`.
@@ -321,23 +333,27 @@ and browsers on Windows choose - Times New Roman, Arial, Consolas, Comic Sans
 MS, Impact, the system's message font for `system-ui`, Segoe UI Emoji and
 Cambria Math - each with a stand-in where it is missing.
 
-On Linux render builds two backend folders, so another system's backend can
-present through SDL with a text engine of its own. In `src/render/sdl/` the
-software renderer rasterises straight into the SDL window's surface where that
-is BGRA and the window is not layered, otherwise into a buffer of its own,
-converting what it presents; either way the changed region goes to the window in
-one update (`window_device.cpp`). In `src/render/pango/` Pango lays text out
-(`text.cpp`) - shaping with HarfBuzz, fallback through fontconfig, glyphs from
-FreeType - by the DirectWrite engine's rules: six text styles, text centred
-vertically in its box, and characters that do not fit trimmed rather than
-ellipsised. A family the system lacks is handed to fontconfig as named, whose
-configuration finishes it - Consolas with a monospace face, Times New Roman with
-a serif one - and ends every list with sans-serif. `font_family_installed` asks
-fontconfig the same way, counting a family installed only when the face it
-matches is one the configuration binds to the family as the same - itself, or a
-metric-compatible face such as Liberation Sans for Arial - never a weakly bound
-substitute; a generic family is the face fontconfig matches for its name. The
-application's icon font is registered with fontconfig.
+On Linux and macOS render builds `src/render/sdl/` beside each system's native
+text engine. In `src/render/sdl/window_device.cpp` the software renderer draws
+into a retained BGRA buffer presented either through an `SDL_GPU` swapchain
+blit (Vulkan on Linux, Metal on macOS) or straight into the SDL window's
+surface where that is BGRA and the window is not layered, converting otherwise;
+either way the changed region goes to the window in one update. On Linux
+`src/render/pango/text.cpp` lays text out - shaping with HarfBuzz, fallback
+through fontconfig, glyphs from FreeType - by the DirectWrite engine's rules:
+six text styles, text centred vertically in its box, and characters that do not
+fit trimmed rather than ellipsised. A family the system lacks is handed to
+fontconfig as named, whose configuration finishes it - Consolas with a
+monospace face, Times New Roman with a serif one - and ends every list with
+sans-serif. `font_family_installed` asks fontconfig the same way, counting a
+family installed only when the face it matches is one the configuration binds
+to the family as the same - itself, or a metric-compatible face such as
+Liberation Sans for Arial - never a weakly bound substitute; a generic family
+is the face fontconfig matches for its name. The application's icon font is
+registered with fontconfig. On macOS `src/render/coretext/text.mm` lays text
+out with CoreText and rasterises 8-bit glyph alpha bitmaps with CoreGraphics,
+caching layouts and glyphs under the same metrics and six-style rules and
+registering the bundled icon font through CoreText font descriptors.
 
 ## Tests
 
@@ -380,4 +396,6 @@ each scene's thousandth frame as a BMP for comparing two builds' pictures.
 ## Known gaps
 
 - `metrics()` gives the line height as `x_height`: no backend measures ink.
-- Linux draws in software only, without animations.
+- Linux and macOS rasterise scenes on the CPU (presented through `SDL_GPU`
+  Vulkan/Metal or SDL surfaces), without GPU shaders or fades
+  (`render::animations_enabled()` is false).

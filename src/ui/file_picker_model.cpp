@@ -331,13 +331,11 @@ void ui::picker_model::start()
 
 	if (_io.read_places)
 	{
-		_io.read_places([weak = weak_from_this()](std::vector<picker_place> places)
+		_io.read_places(_scope.guard([this](std::vector<picker_place> places)
 		{
-			const auto self = weak.lock();
-			if (!self) return;
-			self->_places = std::move(places);
-			self->notify();
-		});
+			_places = std::move(places);
+			notify();
+		}));
 	}
 
 	start_next();
@@ -414,11 +412,10 @@ void ui::picker_model::begin_load(const std::string& path, const bool typed)
 		return;
 	}
 
-	_io.read_location(path, [weak = weak_from_this(), generation, typed, path](picker_location location)
+	_io.read_location(path, _scope.guard([this, generation, typed, path](picker_location location)
 	{
-		const auto self = weak.lock();
-		if (self && self->_generation == generation) self->arrived(std::move(location), typed, path);
-	});
+		if (_generation == generation) arrived(std::move(location), typed, path);
+	}));
 }
 
 void ui::picker_model::arrived(picker_location location, const bool typed, const std::string& path)

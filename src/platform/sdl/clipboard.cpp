@@ -22,7 +22,7 @@
 std::optional<core::file_path> platform::sdl_detail::file_path_from_native(std::string_view path)
 {
 	while (path.size() > 1 && path.back() == '/') path.remove_suffix(1);
-	if (path.empty() || path.front() != '/' || path.find('\0') != std::string_view::npos) return std::nullopt;
+	if (path.empty() || path.front() != '/' || path.contains('\0')) return std::nullopt;
 
 	// core reads either slash as a separator and has one form for a folder, so a path it spells differently is
 	// a path it would send to the wrong place.
@@ -590,7 +590,8 @@ platform::clipboard_data_ptr platform::clipboard()
 
 	const offered_formats offered;
 	auto formats = read_file_formats(offered);
-	const auto named = sys::files_named(formats);
+	const auto native_files = sys::get_native_clipboard_files();
+	const auto named = native_files ? *native_files : sys::files_named(formats);
 
 	std::vector<core::file_path> paths;
 	paths.reserve(named.paths.size());
@@ -636,6 +637,11 @@ bool platform::set_clipboard(const std::vector<core::file_path>& files, const st
 	{
 		core::log("clipboard", "There was nothing to put on the clipboard");
 		return false;
+	}
+
+	if (!paths.empty() && !image)
+	{
+		if (const auto native_result = sys::set_native_clipboard_files(is_move, paths)) return *native_result;
 	}
 
 	auto offer = std::make_unique<clipboard_offer>(std::move(paths), is_move, std::move(image));

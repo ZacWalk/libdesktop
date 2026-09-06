@@ -157,6 +157,19 @@ namespace ui::agent_detail
 
 		return result;
 	}
+	void own_operation(agent_host& host, std::unique_ptr<active_operation> operation)
+	{
+		if (!operation) return;
+		auto& ops = host_access::state(host).operations;
+		std::erase_if(ops, [](const auto& op) { return !op || op->is_done(); });
+		ops.push_back(std::move(operation));
+	}
+
+	void prune_operations(agent_host& host)
+	{
+		auto& ops = host_access::state(host).operations;
+		std::erase_if(ops, [](const auto& op) { return !op || op->is_done(); });
+	}
 }
 
 using ui::agent_detail::join;
@@ -237,7 +250,11 @@ bool ui::agent_command_line::read(const std::string_view part)
 	std::string_view value;
 	if (core::icmp(op, "mcp") == 0) session = true;
 	else if (switch_value(op, "mcp-ui:", value)) ui = value;
-	else if (switch_value(op, "mcp-allow:", value)) allow = value;
+	else if (switch_value(op, "mcp-allow:", value))
+	{
+		if (allow.empty()) allow = value;
+		else if (!value.empty()) allow += "," + std::string(value);
+	}
 	else if (switch_value(op, "tool:", value)) tool = value;
 	else return false;
 	return true;
@@ -294,9 +311,7 @@ std::string ui::tool_arguments_json(const std::string_view input_schema, const s
 		if (type == "integer" || type == "number")
 		{
 			double number = 0;
-			const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), number);
-
-			if (ec != std::errc{} || end != value.data() + value.size())
+			if (!core::parse_floating_point(value, number))
 			{
 				error = std::format("{} is a number, not {}", name, value);
 				return {};
@@ -346,7 +361,7 @@ std::string ui::tool_arguments_json(const std::string_view input_schema, const s
 	return json.str();
 }
 
-bool ui::parse_key_chord(std::string_view chord, char32_t& key, platform::key_state& keys)
+bool ui::parse_key_chord(std::string_view chord, platform::key& key, platform::key_state& keys)
 {
 	for (auto plus = chord.find('+'); plus != std::string_view::npos && plus + 1 < chord.size(); plus = chord.find('+'))
 	{
@@ -354,6 +369,17 @@ bool ui::parse_key_chord(std::string_view chord, char32_t& key, platform::key_st
 		if (core::icmp(modifier, "ctrl") == 0) keys.control = true;
 		else if (core::icmp(modifier, "shift") == 0) keys.shift = true;
 		else if (core::icmp(modifier, "alt") == 0) keys.alt = true;
+		else if (core::icmp(modifier, "cmd") == 0 || core::icmp(modifier, "meta") == 0 ||
+		         core::icmp(modifier, "super") == 0)
+			keys.meta = true;
+		else if (core::icmp(modifier, "primary") == 0)
+		{
+#ifdef __APPLE__
+			keys.meta = true;
+#else
+			keys.control = true;
+#endif
+		}
 		else return false;
 		chord.remove_prefix(plus + 1);
 	}
@@ -363,8 +389,10 @@ bool ui::parse_key_chord(std::string_view chord, char32_t& key, platform::key_st
 		const auto c = static_cast<char32_t>(static_cast<unsigned char>(chord[0]));
 
 		// A letter names its key in either case; punctuation is the key that types it, with Shift where it needs it.
-		if (c >= U'a' && c <= U'z') key = c - U'a' + U'A';
-		else if ((c >= U'A' && c <= U'Z') || (c >= U'0' && c <= U'9')) key = c;
+		if (const auto ascii_key = platform::key_from_ascii(c); ascii_key != platform::key::none)
+		{
+			key = ascii_key;
+		}
 		else
 		{
 			auto shift = false;
@@ -375,40 +403,41 @@ bool ui::parse_key_chord(std::string_view chord, char32_t& key, platform::key_st
 		return true;
 	}
 
-	using namespace platform::keys;
+	using enum platform::key;
 	// clang-format off
-	static constexpr std::array<std::pair<std::string_view, char32_t>, 62> named{{
-		{"enter", RETURN},           {"escape", ESCAPE},
-		{"space", SPACE},            {"tab", TAB},
-		{"backspace", BACK},         {"delete", DEL},
-		{"left", LEFT},              {"right", RIGHT},
-		{"up", UP},                  {"down", DOWN},
-		{"home", HOME},              {"end", END},
-		{"page-up", PRIOR},          {"page-down", NEXT},
-		{"insert", INSERT},          {"apps", APPS},
-		{"plus", OEM_PLUS},          {"equals", OEM_PLUS},
-		{"minus", OEM_MINUS},        {"comma", OEM_COMMA},
-		{"period", OEM_PERIOD},      {"slash", OEM_2},
-		{"semicolon", OEM_1},        {"quote", OEM_7},
-		{"left-bracket", OEM_4},     {"right-bracket", OEM_6},
-		{"backslash", OEM_5},        {"grave", OEM_3},
-		{"ctrl", CONTROL},           {"shift", SHIFT},
-		{"alt", ALT},                {"pause", PAUSE},
-		{"caps-lock", CAPITAL},      {"num-lock", NUMLOCK},
-		{"scroll-lock", SCROLL},     {"add", ADD},
-		{"subtract", SUBTRACT},      {"multiply", MULTIPLY},
-		{"divide", DIVIDE},          {"decimal", DECIMAL},
-		{"numpad0", NUMPAD0},        {"numpad1", NUMPAD1},
-		{"numpad2", NUMPAD2},        {"numpad3", NUMPAD3},
-		{"numpad4", NUMPAD4},        {"numpad5", NUMPAD5},
-		{"numpad6", NUMPAD6},        {"numpad7", NUMPAD7},
-		{"numpad8", NUMPAD8},        {"numpad9", NUMPAD9},
-		{"f1", F1},                  {"f2", F2},
-		{"f3", F3},                  {"f4", F4},
-		{"f5", F5},                  {"f6", F6},
-		{"f7", F7},                  {"f8", F8},
-		{"f9", F9},                  {"f10", F10},
-		{"f11", F11},                {"f12", F12},
+	static constexpr std::array<std::pair<std::string_view, platform::key>, 64> named{{
+		{"enter", enter},            {"escape", escape},
+		{"space", space},            {"tab", tab},
+		{"backspace", backspace},    {"delete", del},
+		{"left", left},              {"right", right},
+		{"up", up},                  {"down", down},
+		{"home", home},              {"end", end},
+		{"page-up", page_up},        {"page-down", page_down},
+		{"insert", insert},          {"apps", menu},
+		{"plus", equal},             {"equals", equal},
+		{"minus", minus},            {"comma", comma},
+		{"period", period},          {"slash", slash},
+		{"semicolon", semicolon},    {"quote", apostrophe},
+		{"left-bracket", left_bracket}, {"right-bracket", right_bracket},
+		{"backslash", backslash},    {"grave", grave},
+		{"ctrl", control},           {"shift", shift},
+		{"alt", alt},                {"cmd", left_meta},
+		{"meta", left_meta},         {"pause", pause},
+		{"caps-lock", caps_lock},    {"num-lock", num_lock},
+		{"scroll-lock", scroll_lock},{"add", numpad_add},
+		{"subtract", numpad_subtract},{"multiply", numpad_multiply},
+		{"divide", numpad_divide},   {"decimal", numpad_decimal},
+		{"numpad0", numpad0},        {"numpad1", numpad1},
+		{"numpad2", numpad2},        {"numpad3", numpad3},
+		{"numpad4", numpad4},        {"numpad5", numpad5},
+		{"numpad6", numpad6},        {"numpad7", numpad7},
+		{"numpad8", numpad8},        {"numpad9", numpad9},
+		{"f1", f1},                  {"f2", f2},
+		{"f3", f3},                  {"f4", f4},
+		{"f5", f5},                  {"f6", f6},
+		{"f7", f7},                  {"f8", f8},
+		{"f9", f9},                  {"f10", f10},
+		{"f11", f11},                {"f12", f12},
 	}};
 	// clang-format on
 
@@ -418,9 +447,10 @@ bool ui::parse_key_chord(std::string_view chord, char32_t& key, platform::key_st
 		{
 			key = code;
 			// A modifier pressed is held as it goes down.
-			keys.control = keys.control || code == CONTROL;
-			keys.shift = keys.shift || code == SHIFT;
-			keys.alt = keys.alt || code == ALT;
+			keys.control = keys.control || code == control;
+			keys.shift = keys.shift || code == shift;
+			keys.alt = keys.alt || code == alt;
+			keys.meta = keys.meta || code == left_meta || code == right_meta;
 			return true;
 		}
 	}
@@ -428,53 +458,47 @@ bool ui::parse_key_chord(std::string_view chord, char32_t& key, platform::key_st
 	return false;
 }
 
-bool ui::key_for_character(const char32_t c, char32_t& key, bool& shift)
+bool ui::key_for_character(const char32_t ch, platform::key& key, bool& shifted)
 {
-	shift = false;
+	shifted = false;
 
-	if (c >= U'a' && c <= U'z')
+	if (const auto ascii_key = platform::key_from_ascii(ch); ascii_key != platform::key::none)
 	{
-		key = c - U'a' + U'A';
+		key = ascii_key;
+		shifted = ch >= U'A' && ch <= U'Z';
 		return true;
 	}
 
-	if ((c >= U'A' && c <= U'Z') || (c >= U'0' && c <= U'9'))
-	{
-		key = c;
-		shift = c >= U'A';
-		return true;
-	}
-
-	using namespace platform::keys;
+	using enum platform::key;
 
 	struct typed
 	{
-		char32_t c;
-		char32_t key;
-		bool shift;
+		char32_t ch;
+		platform::key key;
+		bool shifted;
 	};
 
 	// clang-format off
 	static constexpr std::array<typed, 35> characters{{
-		{U' ', SPACE, false},       {U'\n', RETURN, false},     {U'\t', TAB, false},
-		{U'-', OEM_MINUS, false},   {U'_', OEM_MINUS, true},    {U'=', OEM_PLUS, false},
-		{U'+', OEM_PLUS, true},     {U'[', OEM_4, false},       {U'{', OEM_4, true},
-		{U']', OEM_6, false},       {U'}', OEM_6, true},        {U'\\', OEM_5, false},
-		{U'|', OEM_5, true},        {U';', OEM_1, false},       {U':', OEM_1, true},
-		{U'\'', OEM_7, false},      {U'"', OEM_7, true},        {U',', OEM_COMMA, false},
-		{U'<', OEM_COMMA, true},    {U'.', OEM_PERIOD, false},  {U'>', OEM_PERIOD, true},
-		{U'/', OEM_2, false},       {U'?', OEM_2, true},        {U'`', OEM_3, false},
-		{U'~', OEM_3, true},        {U'!', U'1', true},         {U'@', U'2', true},
-		{U'#', U'3', true},         {U'$', U'4', true},         {U'%', U'5', true},
-		{U'^', U'6', true},         {U'&', U'7', true},         {U'*', U'8', true},
-		{U'(', U'9', true},         {U')', U'0', true},
+		{U' ', space, false},       {U'\n', enter, false},      {U'\t', tab, false},
+		{U'-', minus, false},       {U'_', minus, true},        {U'=', equal, false},
+		{U'+', equal, true},        {U'[', left_bracket, false},{U'{', left_bracket, true},
+		{U']', right_bracket, false},{U'}', right_bracket, true},{U'\\', backslash, false},
+		{U'|', backslash, true},    {U';', semicolon, false},   {U':', semicolon, true},
+		{U'\'', apostrophe, false}, {U'"', apostrophe, true},   {U',', comma, false},
+		{U'<', comma, true},        {U'.', period, false},      {U'>', period, true},
+		{U'/', slash, false},       {U'?', slash, true},        {U'`', grave, false},
+		{U'~', grave, true},        {U'!', d1, true},           {U'@', d2, true},
+		{U'#', d3, true},           {U'$', d4, true},           {U'%', d5, true},
+		{U'^', d6, true},           {U'&', d7, true},           {U'*', d8, true},
+		{U'(', d9, true},           {U')', d0, true},
 	}};
 	// clang-format on
 
-	const auto found = std::ranges::find_if(characters, [c](const typed& t) { return t.c == c; });
+	const auto found = std::ranges::find_if(characters, [ch](const typed& t) { return t.ch == ch; });
 	if (found == characters.end()) return false;
 	key = found->key;
-	shift = found->shift;
+	shifted = found->shifted;
 	return true;
 }
 
@@ -487,10 +511,11 @@ std::string ui::agent_command_name(const std::string_view menu_text)
 
 	for (const auto c : label.text)
 	{
-		if (std::isalnum(static_cast<unsigned char>(c)))
+		const auto u = static_cast<unsigned char>(c);
+		if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9'))
 		{
 			if (gap && !result.empty()) result += '_';
-			result += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			result += static_cast<char>(u >= 'A' && u <= 'Z' ? u + ('a' - 'A') : u);
 			gap = false;
 		}
 		else
@@ -599,7 +624,7 @@ void ui::agent_job::complete(core::mcp::tool_result result)
 	_cancel = {};
 }
 
-void ui::agent_job::on_cancel(std::function<void()> cancel)
+void ui::agent_job::on_cancel(core::move_only_function<void()> cancel)
 {
 	std::lock_guard lock(_mutex);
 	if (!_done) _cancel = std::move(cancel);
@@ -607,12 +632,12 @@ void ui::agent_job::on_cancel(std::function<void()> cancel)
 
 void ui::agent_job::cancel()
 {
-	std::function<void()> cancel;
+	core::move_only_function<void()> cancel;
 	{
 		std::lock_guard lock(_mutex);
 		if (_done || _cancelled) return;
 		_cancelled = true;
-		cancel = _cancel;
+		cancel = std::exchange(_cancel, {});
 	}
 
 	if (cancel) cancel();
@@ -679,8 +704,7 @@ core::mcp::server_info ui::agent_app::agent_info()
 
 bool ui::agent_app::make_agent_window(std::string& why)
 {
-	const auto window = agent_window();
-	if (window && window != no_frame()) return true;
+	if (&agent_window() != &no_frame()) return true;
 	why = "The window is made as the application starts, and it has none";
 	return false;
 }
@@ -693,15 +717,15 @@ ui::command_result ui::agent_app::agent_run(const agent_command& c)
 
 void ui::agent_app::agent_open_menu(const command_ptr& c)
 {
-	const auto window = agent_window();
-	if (!c || !c->menu || !window) return;
-	const auto middle = window->client_to_screen(core::recti(window->client_extent()).center());
-	window->track_menu(core::recti(middle, core::sizei{}), c->menu());
+	auto& window = agent_window();
+	if (!c || !c->menu) return;
+	const auto middle = window.client_to_screen(core::recti(window.client_extent()).center());
+	window.track_menu(core::recti(middle, core::sizei{}), c->menu());
 }
 
 void ui::agent_app::agent_targets(agent_walk& walk)
 {
-	if (auto* const host = agent_window_host()) walk.host({.scope = "window", .frame = agent_window()}, *host);
+	if (auto* const host = agent_window_host()) walk.host({.scope = "window", .frame = agent_window().id()}, *host);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -754,18 +778,47 @@ ui::agent_host::~agent_host()
 	_state->tick_wake.notify_all();
 	if (_state->ticker.joinable()) _state->ticker.join();
 
+	_state->waiting = false;
+	_state->conditions.clear();
+
+	// Explicitly cancel and complete all outstanding jobs before tearing down state and closing the server,
+	// so operations release held input and no job retains dangling callbacks or references.
+	std::vector<agent_job_ptr> active;
+	{
+		std::lock_guard lock(_state->jobs_mutex);
+		active.reserve(_state->jobs.size());
+		for (const auto& [id, job] : _state->jobs)
+		{
+			if (job && !job->is_done()) active.push_back(job);
+		}
+	}
+
+	for (const auto& job : active)
+	{
+		job->cancel();
+		if (!job->is_done()) job->complete(core::mcp::tool_result::error(std::format("{} was cancelled", job->tool())));
+	}
+
+	_state->operations.clear();
+	_state->children.clear();
+	_state->waiters.clear();
+	{
+		std::lock_guard lock(_state->jobs_mutex);
+		_state->jobs.clear();
+	}
+
 	if (_state->usage.tracking) on_control_used({});
 	if (_state->observing_log) core::set_log_observer(nullptr);
 	_server->close();
 }
 
-std::shared_ptr<ui::agent_host> ui::agent_host::from_command_line(agent_app& app, const std::string_view command_line)
+std::unique_ptr<ui::agent_host> ui::agent_host::from_command_line(agent_app& app, const std::string_view command_line)
 {
 	agent_command_line asked;
 	asked.parse(command_line);
 	if (!asked.wanted()) return nullptr;
 
-	auto host = std::make_shared<agent_host>(app, asked.options(), !asked.tool.empty());
+	auto host = std::make_unique<agent_host>(app, asked.options(), !asked.tool.empty());
 	host->_state->tool = asked.tool;
 	host->_state->tool_arguments = asked.tool_arguments;
 	return host;
@@ -790,7 +843,8 @@ void ui::agent_host::add(core::mcp::tool tool, const agent_tier tier, const bool
 	_state->schemas[tool.name] = tool.input_schema;
 	auto handler = std::move(tool.handler);
 
-	tool.handler = [this, handler = std::move(handler), needs_window, name = tool.name](const core::mcp::call_ptr& call)
+	tool.handler = _scope.guard(
+		[this, handler = std::move(handler), needs_window, name = tool.name](const core::mcp::call_ptr& call)
 	{
 		// A session's first call finds what init made, where the application did not say it had started.
 		if (!_state->started) started();
@@ -815,7 +869,7 @@ void ui::agent_host::add(core::mcp::tool tool, const agent_tier tier, const bool
 		}
 
 		handler(call);
-	};
+	});
 
 	_server->add_tool(std::move(tool));
 }
@@ -864,7 +918,25 @@ void ui::agent_host::started()
 		bool user_may_run = false;
 	};
 
-	const auto weak = weak_from_this();
+	// The commands are the application's, and can outlast the session: once it has gone they count and refuse nothing.
+	auto refused = _scope.guard([this](const rule& counted) -> std::optional<bool>
+	{
+		if (!counted.user_may_run)
+		{
+			const auto why = command_refusal(
+				agent_command{.name = counted.name, .need = counted.need, .why = counted.why});
+
+			if (!why.empty())
+			{
+				core::log("agent session", why);
+				return true;
+			}
+		}
+
+		++_state->usage.runs[counted.name];
+		return false;
+	});
+	auto opened = _scope.guard([this](const std::string& name) { ++_state->usage.menus[name]; });
 
 	for (const auto& c : listed)
 	{
@@ -874,48 +946,30 @@ void ui::agent_host::started()
 		if (c.command->invoke)
 		{
 			// The session's tiers hold however a command is reached: a key, a toolbar's button, a menu row.
-			c.command->invoke = [weak, counted, run = std::move(c.command->invoke)]
+			c.command->invoke = [refused, counted, run = std::move(c.command->invoke)]() mutable
 			{
-				if (const auto host = weak.lock())
-				{
-					if (!counted.user_may_run)
-					{
-						const auto why = host->command_refusal(
-							agent_command{.name = counted.name, .need = counted.need, .why = counted.why});
-
-						if (!why.empty())
-						{
-							core::log("agent session", why);
-							return;
-						}
-					}
-
-					++host->_state->usage.runs[counted.name];
-				}
-
+				if (refused(counted).value_or(false)) return;
 				run();
 			};
 		}
 
 		if (c.command->menu)
 		{
-			c.command->menu = [weak, name = c.name, open = std::move(c.command->menu)]
+			c.command->menu = [opened, name = c.name, open = std::move(c.command->menu)]() mutable
 			{
-				if (const auto host = weak.lock()) ++host->_state->usage.menus[name];
+				opened(name);
 				return open();
 			};
 		}
 	}
 
-	on_control_used([weak](const control& used, const command_ptr& command)
+	on_control_used(_scope.guard([this](const control& used, const command_ptr& command)
 	{
-		const auto host = weak.lock();
-		if (!host) return;
+		auto& record = _state->usage;
+		const auto toolbar = used.traits.kind == control_kind::toolbar;
 
-		auto& record = host->_state->usage;
-		const auto toolbar = dynamic_cast<const ui::toolbar*>(&used) != nullptr;
-
-		if (const auto found = record.ids.find({&used, toolbar ? command.get() : nullptr}); found != record.ids.end())
+		if (const auto found = record.ids.find({used.id(), toolbar ? command.get() : nullptr});
+		    found != record.ids.end())
 		{
 			++record.used[found->second];
 		}
@@ -925,13 +979,12 @@ void ui::agent_host::started()
 			const auto what = agent_detail::type_label(used);
 			++record.used_unlisted[name.empty() ? what : std::format("{} {}", what, name)];
 		}
-	});
+	}));
 }
 
 bool ui::agent_host::has_window() const
 {
-	const auto window = _app.agent_window();
-	return window && window != no_frame();
+	return &_app.agent_window() != &no_frame();
 }
 
 bool ui::agent_host::ensure_window(std::string& why)
@@ -1034,7 +1087,7 @@ void ui::agent_host::wait(const core::mcp::call_ptr& call, const agent_job_ptr& 
 	{
 		// A tick is posted to the UI thread while anything waits; the main loop, a modal loop and an application's own
 		// loop - which pumps with platform::pump_events - each run it.
-		_state->ticker = std::thread([s = _state.get(), weak = weak_from_this()]
+		_state->ticker = std::thread([s = _state.get(), tick_ui = _scope.guard([this] { tick(); })]
 		{
 			core::set_thread_description("agent ticks");
 			std::unique_lock lock(s->tick_mutex);
@@ -1048,10 +1101,7 @@ void ui::agent_host::wait(const core::mcp::call_ptr& call, const agent_job_ptr& 
 
 				if (!s->tick_posted.exchange(true))
 				{
-					platform::run_ui([weak]
-					{
-						if (const auto host = weak.lock()) host->tick();
-					});
+					platform::run_ui(tick_ui);
 				}
 			}
 		});
@@ -1192,6 +1242,8 @@ void ui::agent_host::tick()
 		++i;
 	}
 
+	agent_detail::prune_operations(*this);
+	std::erase_if(_state->children, [](const auto& c) { return c.first->is_done(); });
 	_state->waiting = !waiters.empty() || !conditions.empty();
 }
 
@@ -1244,10 +1296,11 @@ void ui::agent_host::run_child(
 	core::log("agent session", std::format("{} runs as {}", tool, job->id()));
 
 	const std::shared_ptr<platform::child_process> running(std::move(child));
-	job->on_cancel([running, job]
+	job->on_cancel([running, weak_job = std::weak_ptr(job)]
 	{
 		running->terminate();
-		job->complete(core::mcp::tool_result::error(std::format("{} was cancelled", job->tool())));
+		if (const auto active = weak_job.lock())
+			active->complete(core::mcp::tool_result::error(std::format("{} was cancelled", active->tool())));
 	});
 
 	// The process lives as long as the job: its callbacks belong to it.
@@ -1335,7 +1388,7 @@ void ui::agent_host::add_session_tools()
 
 			if (made)
 			{
-				const auto client = _app.agent_window()->client_extent();
+				const auto client = _app.agent_window().client_extent();
 				json.integer("width", client.cx).integer("height", client.cy);
 				_app.agent_window_status(json);
 			}
@@ -1561,7 +1614,9 @@ void ui::agent_host::add_session_tools()
 
 			core::json::writer json;
 			json.object().integer("mark", static_cast<int64_t>(mark));
-			json.integer("lines", static_cast<int64_t>(lines.size())).end_object();
+			json.integer("lines", static_cast<int64_t>(lines.size())).key("entries").array();
+			for (const auto& line : lines) json.text(line);
+			json.end_array().end_object();
 
 			auto text = join(lines, "\n");
 			if (text.empty()) text = "(no lines)";
@@ -1611,6 +1666,7 @@ void ui::agent_host::add_session_tools()
 			}
 
 			job->cancel();
+			agent_detail::prune_operations(*this);
 			call->finish(core::mcp::tool_result::text(job->is_done() ? std::format("{} has stopped", job->id())
 			                                                         : std::format("{} is stopping", job->id())));
 		};
@@ -1629,7 +1685,7 @@ void ui::agent_host::add_session_tools()
 			R"({"type":"object","properties":{"width":{"type":"integer","minimum":320,"maximum":7680},"height":{"type":"integer","minimum":240,"maximum":4320},"maximized":{"type":"boolean"}},"additionalProperties":false})";
 		t.handler = [this](const core::mcp::call_ptr& call)
 		{
-			const auto frame = _app.agent_window();
+			auto& frame = _app.agent_window();
 			const auto maximize = call->has("maximized") && call->flag("maximized", false);
 			const auto width = call->number("width");
 			const auto height = call->number("height");
@@ -1639,26 +1695,26 @@ void ui::agent_host::add_session_tools()
 			// the size.
 			const auto size_and_answer = [this, call, resize, width, height]
 			{
-				const auto frame = _app.agent_window();
+				auto& frame = _app.agent_window();
 
 				if (resize && (width || height))
 				{
 					// The client area is what is asked for; the window grows by whatever frames it.
-					auto bounds = frame->window_bounds();
-					const auto client = frame->client_extent();
+					auto bounds = frame.window_bounds();
+					const auto client = frame.client_extent();
 					const auto border_x = std::max(0, bounds.width() - client.cx);
 					const auto border_y = std::max(0, bounds.height() - client.cy);
 					bounds.right = bounds.left + static_cast<int>(width.value_or(client.cx)) + border_x;
 					bounds.bottom = bounds.top + static_cast<int>(height.value_or(client.cy)) + border_y;
-					frame->window_bounds(bounds, true);
+					frame.window_bounds(bounds, true);
 				}
 
-				const auto client = frame->client_extent();
+				const auto client = frame.client_extent();
 				const auto presence = presence_name(_options.presence);
 				core::json::writer json;
 				json.object().text("presence", presence);
 				json.integer("width", client.cx).integer("height", client.cy);
-				json.boolean("maximized", frame->is_maximized()).end_object();
+				json.boolean("maximized", frame.is_maximized()).end_object();
 				call->finish(
 					core::mcp::structured_result(std::format("The window is {}x{}, {}", client.cx, client.cy, presence),
 				                                 json.str()));
@@ -1666,8 +1722,8 @@ void ui::agent_host::add_session_tools()
 
 			if (maximize)
 			{
-				frame->sys_command(platform::sys_command_type::maximize);
-				platform::run_ui(size_and_answer);
+				frame.sys_command(platform::sys_command_type::maximize);
+				_scope.run_ui(size_and_answer);
 				return;
 			}
 
@@ -1675,21 +1731,21 @@ void ui::agent_host::add_session_tools()
 			// comes back maximized, and is restored again.
 			const auto restore = [this, resize]
 			{
-				const auto frame = _app.agent_window();
-				const auto restoring = frame->is_minimized() || (resize && frame->is_maximized());
-				if (restoring) frame->sys_command(platform::sys_command_type::restore);
+				auto& frame = _app.agent_window();
+				const auto restoring = frame.is_minimized() || (resize && frame.is_maximized());
+				if (restoring) frame.sys_command(platform::sys_command_type::restore);
 				return restoring;
 			};
 
 			if (!restore())
 			{
-				platform::run_ui(size_and_answer);
+				_scope.run_ui(size_and_answer);
 				return;
 			}
 
-			platform::run_ui([restore, size_and_answer]
+			_scope.run_ui([this, restore, size_and_answer]
 			{
-				if (restore()) platform::run_ui(size_and_answer);
+				if (restore()) _scope.run_ui(size_and_answer);
 				else size_and_answer();
 			});
 		};

@@ -15,24 +15,26 @@
 
 using namespace std::literals;
 
-void ui::key_input::down(const char32_t key)
+void ui::key_input::down(const platform::key key)
 {
-	if (key >= key_count) return;
-	if (!_held[key]) _pressed[key] = true;
-	_held[key] = true;
+	const auto code = std::to_underlying(key);
+	if (code >= key_count) return;
+	if (!_held[code]) _pressed[code] = true;
+	_held[code] = true;
 }
 
-void ui::key_input::up(const char32_t key)
+void ui::key_input::up(const platform::key key)
 {
-	if (key >= key_count) return;
-	if (_held[key]) _released[key] = true;
-	_held[key] = false;
+	const auto code = std::to_underlying(key);
+	if (code >= key_count) return;
+	if (_held[code]) _released[code] = true;
+	_held[code] = false;
 }
 
 void ui::key_input::release_all()
 {
-	for (size_t key = 0; key < key_count; ++key)
-		if (_held[key]) up(static_cast<char32_t>(key));
+	for (size_t code = 0; code < key_count; ++code)
+		if (_held[code]) up(static_cast<platform::key>(code));
 }
 
 void ui::key_input::next_step()
@@ -41,19 +43,22 @@ void ui::key_input::next_step()
 	_released.fill(false);
 }
 
-bool ui::key_input::held(const char32_t key) const
+bool ui::key_input::held(const platform::key key) const
 {
-	return key < key_count && _held[key];
+	const auto code = std::to_underlying(key);
+	return code < key_count && _held[code];
 }
 
-bool ui::key_input::pressed(const char32_t key) const
+bool ui::key_input::pressed(const platform::key key) const
 {
-	return key < key_count && _pressed[key];
+	const auto code = std::to_underlying(key);
+	return code < key_count && _pressed[code];
 }
 
-bool ui::key_input::released(const char32_t key) const
+bool ui::key_input::released(const platform::key key) const
 {
-	return key < key_count && _released[key];
+	const auto code = std::to_underlying(key);
+	return code < key_count && _released[code];
 }
 
 ui::step_pacer::step_pacer(const double steps_per_second, const int max_steps) : _max_steps(std::max(1, max_steps))
@@ -129,7 +134,7 @@ void ui::shell::pause(const bool paused)
 	if (!paused) _keys.next_step();
 }
 
-int ui::shell::run_steps(const int count, const std::function<bool(int step)>& script)
+int ui::shell::run_steps(const int count, const core::function_ref<bool(int step)> script)
 {
 	auto run = 0;
 
@@ -158,20 +163,18 @@ void ui::shell::system_event(const platform::os_event_type event)
 	{
 		// What the content holds belongs to the device that went; it makes it again as it next paints.
 		free_graphics();
-		frame()->invalidate();
+		frame().invalidate();
 	}
 }
 
 void ui::shell::free_graphics()
 {
-	if (_root)
-		_root->dispatch_event(
-			{element_event_type::free_graphics_resources, std::static_pointer_cast<element_host>(shared_from_this())});
+	if (_root) _root->dispatch_event({element_event_type::free_graphics_resources, this});
 }
 
 bool ui::shell::init(const std::string_view command_line)
 {
-	_root = std::make_shared<elements>();
+	_root = std::make_unique<elements>();
 	_root->padding = {0, 0};
 	_root->margin = {0, 0};
 	_root->flex_container.direction = flex_direction::column;
@@ -200,10 +203,7 @@ bool ui::shell::init(const std::string_view command_line)
 	                                                                      : platform::setting_file_ptr{};
 	const auto restored = store && platform::read_placement(store, platform::placement_setting_name()).has_value();
 
-	const auto self = shared_from_this();
-	_frame = create_app_frame(std::static_pointer_cast<app>(self), store,
-	                          std::static_pointer_cast<frame_host>(std::static_pointer_cast<element_host>(self)),
-	                          style);
+	_frame = create_app_frame(*this, store, *this, style);
 
 	if (!_frame)
 	{
@@ -216,15 +216,26 @@ bool ui::shell::init(const std::string_view command_line)
 
 	// Made once the window is, which no one sees before init returns, so they can read its scale.
 	auto menus = make_menus();
-	_content = make_content();
-	if (!menus.empty()) _root->add(make_menu_bar(menus));
+	auto made = make_content();
+	if (made) _content = made->id();
+	if (!menus.empty())
+	{
+		if (platform::has_global_menu_bar())
+		{
+			ui::publish_app_menu_bar(menus);
+		}
+		else
+		{
+			_root->add(make_menu_bar(menus));
+		}
+	}
 	_commands.add_menus(std::move(menus));
 
-	if (_content)
+	if (made)
 	{
 		// The content takes what the menu bar leaves.
-		_content->flex = _content->flex | flex_item::grow | flex_item::stretch;
-		_root->add(_content);
+		made->flex = made->flex | flex_item::grow | flex_item::stretch;
+		_root->add(std::move(made));
 	}
 
 	if (!restored && !_options.offscreen)
@@ -276,9 +287,10 @@ std::vector<ui::agent_command> ui::shell::agent_commands()
 
 void ui::shell::agent_targets(agent_walk& walk)
 {
-	const agent_region region{.scope = "window", .frame = frame()};
+	const agent_region region{.scope = "window", .frame = frame().id()};
 	walk.host(region, *this);
-	if (!_content || !_content->is_visible()) return;
+	const auto* const shown = content();
+	if (!shown || !shown->is_visible()) return;
 
 	agent_target content;
 	content.kind = "content";
@@ -324,7 +336,7 @@ int ui::shell::main_loop()
 
 void ui::shell::present()
 {
-	if (_content && _frame) _frame->invalidate(_content->bounds);
+	if (const auto* const shown = content(); shown && _frame) _frame->invalidate(shown->bounds);
 }
 
 void ui::shell::save_placement()
@@ -350,20 +362,26 @@ void ui::shell::exit()
 	stop();
 }
 
+ui::shell::~shell()
+{
+	reset_controller();
+}
+
 void ui::shell::final_exit()
 {
+	// The gesture under the pointer can refer to the content, which goes below.
+	reset_controller();
 	free_graphics();
 
 	// A frame must not outlive the renderer, which shuts down after this.
 	_frame.reset();
 	_root.reset();
-	_content.reset();
 	_commands = {};
 }
 
-bool ui::shell::key_down(const char32_t c, const platform::key_state keys)
+bool ui::shell::key_down(const platform::key c, const platform::key_state keys)
 {
-	const auto code = static_cast<size_t>(c);
+	const auto code = static_cast<size_t>(std::to_underlying(c));
 	const auto accelerated = code < _accelerated.size() && _accelerated[code];
 
 	// A game's held key does not repeat its menu command: a toggle would flicker.
@@ -376,48 +394,48 @@ bool ui::shell::key_down(const char32_t c, const platform::key_state keys)
 	}
 
 	// Alt and F10 belong to the menu bar, which takes their release, so they are never held.
-	if (!keys.alt && c != platform::keys::ALT && c != platform::keys::F10) _keys.down(c);
+	if (!keys.alt && c != platform::key::alt && c != platform::key::f10) _keys.down(c);
 	return key(c, keys);
 }
 
-bool ui::shell::key_up(const char32_t c, const platform::key_state /*keys*/)
+bool ui::shell::key_up(const platform::key c, const platform::key_state /*keys*/)
 {
-	const auto code = static_cast<size_t>(c);
+	const auto code = static_cast<size_t>(std::to_underlying(c));
 	if (code < _accelerated.size()) _accelerated[code] = false;
 	_keys.up(c);
 	return false;
 }
 
-void ui::shell::track_menu(const frame_ptr& parent, const core::recti bounds, const std::vector<command_ptr>& commands)
+void ui::shell::track_menu(ui::frame& parent, const core::recti bounds, const std::vector<command_ptr>& commands)
 {
-	if (parent) parent->track_menu(bounds, commands);
+	parent.track_menu(bounds, commands);
 }
 
 void ui::shell::track_menu(const core::recti bounds, const std::vector<command_ptr>& commands)
 {
-	frame()->track_menu(bounds, commands);
+	frame().track_menu(bounds, commands);
 }
 
 void ui::shell::controller_changed()
 {
-	frame()->invalidate();
+	frame().invalidate();
 }
 
 ui::controller_ptr ui::shell::controller_from_location(const core::pointi loc, hit_test_context& ctx)
 {
 	if (!_root) return nullptr;
-	return _root->controller_from_location(std::static_pointer_cast<element_host>(shared_from_this()), loc, {}, ctx);
+	return _root->controller_from_location(*this, loc, {}, ctx);
 }
 
-void ui::shell::invalidate_element(const element_ptr& e)
+void ui::shell::invalidate_element(const element& e)
 {
-	frame()->invalidate(e ? e->invalidate_bounds() : core::recti{});
+	frame().invalidate(e.invalidate_bounds());
 }
 
 void ui::shell::invalidate(const host_invalid what)
 {
-	if (what && host_invalid::layout) frame()->layout();
-	if (what && host_invalid::redraw) frame()->invalidate();
+	if (what && host_invalid::layout) frame().layout();
+	if (what && host_invalid::redraw) frame().invalidate();
 }
 
 void ui::shell::on_window_layout(render::measure_context& mc, const core::sizei extent, const bool is_minimized)
@@ -430,77 +448,69 @@ void ui::shell::on_window_layout(render::measure_context& mc, const core::sizei 
 	if (_root) _root->layout(mc, core::recti(extent));
 }
 
-void ui::shell::on_pointer_move(const platform::pointer_event& e)
-{
-	// Over content with nothing under the pointer to answer it, a move changes nothing on screen: the element host
-	// would test again and paint the whole window for each one.
-	if (!e.captured && !_tracking && !_active_controller && !_controller_invalid && _tooltip_bounds.is_empty())
-	{
-		hit_test_context ctx{e.loc, core::recti(_extent)};
-
-		if (!controller_from_location(e.loc, ctx))
-		{
-			update_tracking(e.loc, false);
-			update_cursor();
-			return;
-		}
-	}
-
-	element_host::on_pointer_move({.loc = e.loc, .captured = e.captured});
-}
-
-void ui::shell::on_pointer_leave(const platform::pointer_event& e)
-{
-	// With nothing under the pointer as it went, nothing on screen changes for its going.
-	if (!_tracking && !_active_controller && _tooltip_bounds.is_empty())
-	{
-		_hover = false;
-		return;
-	}
-
-	element_host::on_pointer_leave({.loc = e.loc});
-}
-
 void ui::shell::on_window_paint(render::draw_context& dc)
 {
 	dc.clear(core::color(dc.colors.background, dc.colors.alpha));
 	if (_root) _root->render(dc, {});
 }
 
-bool ui::shell::on_wheel(const platform::wheel_event& e)
+bool ui::shell::on_event(const frame_event& event)
 {
-	if (e.axis != platform::wheel_axis::vertical || !_root || !_root->wheel(e.loc, {}, e.delta)) return false;
-	frame()->invalidate();
-	return true;
+	return ui::dispatch_or(event, [this](const frame_event& e) { return element_host::on_event(e); },
+	                       [this](const pointer_move_event& e)
+	{
+		// Over content with nothing under the pointer to answer it, a move changes nothing on screen: the element host
+		// would test again and paint the whole window for each one.
+		if (!e.captured && !_tracking && !active_controller() && !_controller_invalid && _tooltip_bounds.is_empty())
+		{
+			hit_test_context ctx{e.loc, core::recti(_extent)};
+
+			if (!controller_from_location(e.loc, ctx))
+			{
+				update_tracking(e.loc, false);
+				update_cursor();
+				return;
+			}
+		}
+
+		element_host::on_event(pointer_move_event{{.loc = e.loc, .captured = e.captured}});
+	},
+	                       [this](const pointer_leave_event& e)
+	{
+		// With nothing under the pointer as it went, nothing on screen changes for its going.
+		if (!_tracking && !active_controller() && _tooltip_bounds.is_empty())
+		{
+			_hover = false;
+			return;
+		}
+
+		element_host::on_event(pointer_leave_event{{.loc = e.loc}});
+	},
+	                       [this](const wheel_event& e) -> bool
+	{
+		if (e.axis != platform::wheel_axis::vertical || !_root || !_root->wheel(e.loc, {}, e.delta)) return false;
+		frame().invalidate();
+		return true;
+	},
+	                       [this](const activate_event& e)
+	{
+		if (e.is_active) return;
+		_keys.release_all();
+		_commands.cancel();
+		// A tooltip goes with the window's turn in front, as the pointer may never come back to take it away.
+		_tooltips.hover(window(), nullptr, {});
+	},
+	                       [this](const focus_changed_event& e)
+	{
+		if (!e.has_focus) _keys.release_all();
+	}, [this](const command_hover_event& e) { _tooltips.hover(window(), e.command, e.window_bounds); },
+	                       [this](const tick_event&) { _tooltips.tick(); },
+	                       [this](const key_event& e) -> bool { return key_down(e.key, e.keys); });
 }
 
-void ui::shell::visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit)
+void ui::shell::visit_elements(core::function_ref<void(element&, core::pointi)> visit)
 {
-	if (_root) visit(_root, {});
-}
-
-void ui::shell::activate(const bool is_active)
-{
-	if (is_active) return;
-	_keys.release_all();
-	_commands.cancel();
-	// A tooltip goes with the window's turn in front, as the pointer may never come back to take it away.
-	_tooltips.hover(window(), nullptr, {});
-}
-
-void ui::shell::focus_changed(const bool has_focus, const control_ptr& /*child*/)
-{
-	if (!has_focus) _keys.release_all();
-}
-
-void ui::shell::command_hover(const command_ptr& c, const core::recti window_bounds)
-{
-	_tooltips.hover(window(), c, window_bounds);
-}
-
-void ui::shell::tick()
-{
-	_tooltips.tick();
+	if (_root) visit(*_root, {});
 }
 
 ui::canvas_element::canvas_element(draw_function draw) :
@@ -551,11 +561,10 @@ ui::surface_element::surface_element(style s) :
 	margin = {0, 0};
 }
 
-void ui::surface_element::present(const core::const_surface_ptr& picture, const frame_ptr& frame)
+void ui::surface_element::present(const core::const_surface_ptr& picture, ui::frame& frame)
 {
 	_picture = picture;
 	++_generation;
-	if (!frame) return;
 
 	// A picture the size of the last one updates the texture in place, and the scene recorded with it is
 	// shown again over the picture alone.
@@ -564,7 +573,7 @@ void ui::surface_element::present(const core::const_surface_ptr& picture, const 
 		if (_texture->update(picture) == render::texture_update_result::tex_updated)
 		{
 			_uploaded = _generation;
-			frame->redraw(_drawn);
+			frame.redraw(_drawn);
 			return;
 		}
 
@@ -572,10 +581,10 @@ void ui::surface_element::present(const core::const_surface_ptr& picture, const 
 		_texture_extent = {};
 	}
 
-	frame->invalidate(bounds);
+	frame.invalidate(bounds);
 }
 
-bool ui::surface_element::present(const core::surface_view& picture, const frame_ptr& frame)
+bool ui::surface_element::present(const core::surface_view& picture, ui::frame& frame)
 {
 	// The copy is written over in place while only the element holds it; one held elsewhere is left as it is.
 	const auto held_elsewhere = _copy && _copy.use_count() > (_picture == _copy ? 2 : 1);
@@ -655,10 +664,10 @@ void ui::surface_element::dispatch_event(const element_event& event)
 	}
 }
 
-core::surface_ptr ui::render_to_surface(const element_ptr& root, const core::sizei extent, const core::color background,
+core::surface_ptr ui::render_to_surface(element& root, const core::sizei extent, const core::color background,
                                         const double scale)
 {
-	if (!root || extent.cx < 1 || extent.cy < 1) return {};
+	if (extent.cx < 1 || extent.cy < 1) return {};
 
 	auto surface = std::make_shared<core::surface>();
 	const auto context = render::create_surface_context(surface);
@@ -666,9 +675,9 @@ core::surface_ptr ui::render_to_surface(const element_ptr& root, const core::siz
 
 	context->begin_draw(extent, render::default_font_size, {});
 	context->scale_metrics(scale);
-	root->layout(*context, core::recti(extent));
+	root.layout(*context, core::recti(extent));
 	context->clear(background);
-	root->render(*context, {});
+	root.render(*context, {});
 	if (context->render().failed) return {};
 	return surface;
 }

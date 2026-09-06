@@ -34,9 +34,9 @@ namespace
 		}
 	};
 
-	std::shared_ptr<sized_element> sized(const int cx, const int cy)
+	std::unique_ptr<sized_element> sized(const int cx, const int cy)
 	{
-		return std::make_shared<sized_element>(core::sizei{cx, cy});
+		return std::make_unique<sized_element>(core::sizei{cx, cy});
 	}
 
 	platform::key_state control_key(const bool shift = false)
@@ -53,24 +53,23 @@ namespace
 	}
 
 	// The controls of a kind a tree holds, in its order.
-	template <class T> std::vector<std::shared_ptr<T>> controls_in(const ui::element_ptr& root)
+	template <class T> std::vector<T*> controls_in(ui::element& root)
 	{
-		std::vector<std::shared_ptr<T>> found;
+		std::vector<T*> found;
 		ui::walk_tree(root, {}, true, [&found](ui::element& e, core::pointi, bool, bool)
 		{
 			if (e.kind != ui::element_kind::control) return;
-			if (auto typed = std::dynamic_pointer_cast<T>(static_cast<ui::control&>(e).shared_from_this()))
-				found.push_back(std::move(typed));
+			if (auto* const typed = dynamic_cast<T*>(&e)) found.push_back(typed);
 		});
 		return found;
 	}
 
 	// What a control draws, laid out at bounds.
-	void paint(ui::test::fake_draw_context& dc, const ui::control_ptr& c, const core::recti bounds)
+	void paint(ui::test::fake_draw_context& dc, ui::control& c, const core::recti bounds)
 	{
 		ui::test::fake_measure_context mc;
-		c->layout(mc, bounds);
-		c->render(dc, {});
+		c.layout(mc, bounds);
+		c.render(dc, {});
 	}
 
 	// Whether a colour is the one asked for, give or take its float channels' rounding.
@@ -99,9 +98,10 @@ static void should_lay_out_columns_and_rows_as_their_options_say()
 {
 	ui::test::fake_measure_context mc;
 
-	const auto a = sized(100, 20);
-	const auto b = sized(60, 30);
-	const auto column = ui::column({.gap = 8, .padding = 16}, a, nullptr, b);
+	sized_element* a = nullptr;
+	sized_element* b = nullptr;
+	const auto column = ui::column({.gap = 8, .padding = 16}, ui::bind(a, sized(100, 20)), nullptr,
+	                               ui::bind(b, sized(60, 30)));
 	assert_equal(2_z, column->size(), "a null is left out");
 	assert_equal(true, column->measure(mc, 400) == core::sizei(400, 90), "as tall as what it holds, gaps and padding");
 	column->layout(mc, {0, 0, 400, 300});
@@ -109,31 +109,37 @@ static void should_lay_out_columns_and_rows_as_their_options_say()
 	             "each stretched across the column inside its padding");
 	assert_equal(true, b->bounds == core::recti(16, 44, 384, 74), "the next below it, a gap apart");
 
-	const auto c = sized(100, 20);
-	const auto d = sized(60, 30);
-	const auto row = ui::row({.justify = ui::flex_justify::end, .gap = 8}, c, d);
+	sized_element* c = nullptr;
+	sized_element* d = nullptr;
+	const auto row = ui::row({.justify = ui::flex_justify::end, .gap = 8}, ui::bind(c, sized(100, 20)),
+	                         ui::bind(d, sized(60, 30)));
 	row->layout(mc, {0, 0, 400, 30});
 	assert_equal(true, c->bounds == core::recti(232, 5, 332, 25),
 	             "a row's justified to its end, each centred across it");
 	assert_equal(true, d->bounds == core::recti(340, 0, 400, 30), "the last at the end");
 
-	const auto e = sized(50, 10);
-	const auto f = sized(50, 10);
-	ui::row(e, ui::spacer(), f)->layout(mc, {0, 0, 300, 10});
+	sized_element* f = nullptr;
+	const auto spaced = ui::row(sized(50, 10), ui::spacer(), ui::bind(f, sized(50, 10)));
+	spaced->layout(mc, {0, 0, 300, 10});
 	assert_equal(true, f->bounds == core::recti(250, 0, 300, 10), "a spacer takes what the row leaves");
 
-	const auto g = sized(50, 10);
-	const auto h = sized(50, 10);
-	ui::row(g, ui::spacer(20), ui::grow(h))->layout(mc, {0, 0, 300, 10});
+	sized_element* h = nullptr;
+	const auto grown_row = ui::row(sized(50, 10), ui::spacer(20), ui::grow(ui::bind(h, sized(50, 10))));
+	grown_row->layout(mc, {0, 0, 300, 10});
 	assert_equal(true, h->bounds == core::recti(70, 0, 300, 10), "a fixed spacer keeps its length and grow the rest");
 
-	std::vector<ui::element_ptr> cells{sized(60, 10), sized(60, 10), sized(60, 10)};
-	const auto wrapped = ui::row({.wrap = true, .gap = 4}, cells);
+	std::vector<ui::element_ptr> cells;
+	cells.push_back(sized(60, 10));
+	cells.push_back(sized(60, 10));
+	sized_element* cell2 = nullptr;
+	cells.push_back(ui::bind(cell2, sized(60, 10)));
+	const auto wrapped = ui::row({.wrap = true, .gap = 4}, std::move(cells));
 	wrapped->layout(mc, {0, 0, 130, 40});
-	assert_equal(true, cells[2]->bounds == core::recti(0, 14, 60, 24), "a wrapping row starts another line");
+	assert_equal(true, cell2->bounds == core::recti(0, 14, 60, 24), "a wrapping row starts another line");
 
-	const auto growing = ui::row({.grow = true}, sized(10, 10));
-	ui::column(growing, sized(10, 10))->layout(mc, {0, 0, 100, 100});
+	ui::elements* growing = nullptr;
+	const auto col = ui::column(ui::bind(growing, ui::row({.grow = true}, sized(10, 10))), sized(10, 10));
+	col->layout(mc, {0, 0, 100, 100});
 	assert_equal(90, growing->bounds.height(), "a row that grows takes what its column leaves");
 }
 
@@ -142,23 +148,25 @@ static void should_overlay_what_a_stack_holds()
 {
 	ui::test::fake_measure_context mc;
 
-	const auto back = sized(100, 50);
-	const auto badge = sized(20, 10);
-	badge->flex.align_self = ui::flex_align::end;
-	ui::stack(back, badge)->layout(mc, {0, 0, 200, 100});
+	sized_element* back = nullptr;
+	auto badge_owned = sized(20, 10);
+	badge_owned->flex.align_self = ui::flex_align::end;
+	auto* const badge = badge_owned.get();
+	const auto overlaid = ui::stack(ui::bind(back, sized(100, 50)), std::move(badge_owned));
+	overlaid->layout(mc, {0, 0, 200, 100});
 	assert_equal(true, back->bounds == core::recti(0, 0, 200, 100), "the first fills the stack");
 	assert_equal(true, badge->bounds == core::recti(180, 90, 200, 100), "one aligned to the end sits in its corner");
 
-	const auto middle = sized(20, 10);
-	const auto centred = ui::stack(ui::flex_align::center, middle);
+	sized_element* middle = nullptr;
+	const auto centred = ui::stack(ui::flex_align::center, ui::bind(middle, sized(20, 10)));
 	assert_equal(true, centred->measure(mc, 100) == core::sizei(20, 10), "as large as the largest it holds");
 	centred->layout(mc, {0, 0, 100, 50});
 	assert_equal(true, middle->bounds == core::recti(40, 20, 60, 30), "centred both ways");
 
 	auto pressed = 0;
-	const auto under = ui::push_button("Under", [&pressed] { pressed += 1; });
-	const auto over = ui::push_button("Over", [&pressed] { pressed += 10; });
-	ui::test::fake_window window(ui::stack(under, over), {200, 100});
+	ui::test::fake_window window(ui::stack(ui::push_button("Under", [&pressed] { pressed += 1; }),
+	                                       ui::push_button("Over", [&pressed] { pressed += 10; })),
+	                             {200, 100});
 	window.click({100, 50});
 	assert_equal(10, pressed, "a press goes to the control in front");
 }
@@ -168,16 +176,35 @@ static void should_overlay_what_a_stack_holds()
 static void should_scroll_a_region_taller_than_its_room()
 {
 	auto pressed = 0;
-	const auto top = sized(100, 300);
-	const auto button = ui::push_button("Go", [&pressed] { ++pressed; });
-	const auto region = ui::scroll(ui::column(top, button));
-	ui::test::fake_window window(ui::column(region), {200, 100});
+	sized_element* top = nullptr;
+	ui::button* button = nullptr;
+	ui::element* region = nullptr;
+	ui::test::fake_window window(ui::column(
+									 ui::bind(region,
+	                                          ui::scroll(ui::column(ui::bind(top, sized(100, 300)),
+	                                                                ui::bind(button, ui::push_button("Go", [&pressed]
+	{ ++pressed; })))))),
+	                             {200, 100});
 
 	assert_equal(100, region->bounds.height(), "the region shrinks to the room its column has");
 	assert_equal(true, top->bounds.width() == 200 - window.measure_context.scroll_width,
 	             "what it holds makes way for the bar");
 	const auto before = button->frame_bounds();
 	assert_equal(true, before.top >= 300, "a control below the room is out of sight");
+	assert_equal(true, button->hit_bounds().is_empty(), "a scrolled-out control is clipped out of hit bounds");
+	window.click(before.center());
+	assert_equal(0, pressed, "pressing where a scrolled-out control lies does not activate it");
+
+	// Focusing the scrolled-out control scrolls the region to reveal it.
+	window.input->focus(button);
+	assert_equal(true, button->frame_bounds().bottom <= region->bounds.bottom,
+	             "focusing a scrolled-out control reveals it");
+	assert_equal(false, button->hit_bounds().is_empty(), "and makes it hittable");
+
+	// Scroll back to the top, then scroll down with the wheel to verify wheel scrolling too.
+	region->wheel({50, 50}, {}, 1000);
+	window.input->layout();
+	assert_equal(before.top, button->frame_bounds().top, "the wheel scrolls back to the top");
 
 	// The content is 332 tall in 100 of room, so it scrolls no further than 232.
 	assert_equal(true, region->wheel({50, 50}, {}, -240), "the wheel scrolls it");
@@ -198,13 +225,13 @@ static void should_scroll_a_region_taller_than_its_room()
 static void should_switch_tab_pages_by_click_and_keys()
 {
 	std::vector<int> heard;
-	const auto general = ui::checkbox("Wrap", false);
-	const auto view = ui::tabs({{"One", ui::column(ui::label("First"))},
-	                            {"Two", ui::column(general)},
-	                            {"Three", ui::column(ui::label("Third"))}},
-	                           {.selected = [&heard](const int index) { heard.push_back(index); }});
-	ui::test::fake_window window(view, {400, 200});
-	const auto strip = view->strip();
+	ui::button* general = nullptr;
+	auto view = ui::tabs({{"One", ui::column(ui::label("First"))},
+	                      {"Two", ui::column(ui::bind(general, ui::checkbox("Wrap", false)))},
+	                      {"Three", ui::column(ui::label("Third"))}},
+	                     {.selected = [&heard](const int index) { heard.push_back(index); }});
+	ui::test::fake_window window(*view, {400, 200});
+	auto* const strip = view->strip();
 
 	assert_equal(0, view->selected(), "the first page shows first");
 	assert_equal(true, view->page(0)->is_visible() && !view->page(1)->is_visible(), "and it alone");
@@ -219,21 +246,21 @@ static void should_switch_tab_pages_by_click_and_keys()
 	assert_equal(true, window.layouts > layouts, "and the window lays it out again");
 	assert_equal(true, window.input->focused() == strip, "the strip takes the keyboard from the press");
 
-	window.key(platform::keys::RIGHT);
+	window.key(platform::key::right);
 	assert_equal(2, view->selected(), "Right chooses the next");
-	window.key(platform::keys::RIGHT);
+	window.key(platform::key::right);
 	assert_equal(0, view->selected(), "and goes round from the last to the first");
-	window.key(platform::keys::LEFT);
+	window.key(platform::key::left);
 	assert_equal(2, view->selected(), "and Left back round");
-	window.key(platform::keys::TAB, control_key());
+	window.key(platform::key::tab, control_key());
 	assert_equal(0, view->selected(), "Ctrl+Tab goes round to the first");
-	window.key(platform::keys::TAB, control_key(true));
+	window.key(platform::key::tab, control_key(true));
 	assert_equal(2, view->selected(), "and Ctrl+Shift+Tab back to the last");
-	window.key(platform::keys::HOME);
+	window.key(platform::key::home);
 	assert_equal(0, view->selected(), "Home chooses the first");
-	window.key(platform::keys::PRIOR, control_key());
+	window.key(platform::key::page_up, control_key());
 	assert_equal(2, view->selected(), "and Ctrl+Page Up the one before, round");
-	window.key(platform::keys::NEXT, control_key());
+	window.key(platform::key::page_down, control_key());
 	assert_equal(0, view->selected(), "Ctrl+Page Down the next");
 
 	view->select(1);
@@ -243,14 +270,14 @@ static void should_switch_tab_pages_by_click_and_keys()
 
 	general->focus();
 	assert_equal(true, window.input->focused() == general, "a control on the page has the keyboard");
-	assert_equal(true, window.key(platform::keys::TAB, control_key()), "Ctrl+Tab reaches the view from it");
+	assert_equal(true, window.key(platform::key::tab, control_key()), "Ctrl+Tab reaches the view from it");
 	assert_equal(2, view->selected(), "and shows the next page");
 	assert_equal(true, window.input->focused() == strip, "the keyboard going to the strip as its page went");
 
-	window.key(platform::keys::TAB);
+	window.key(platform::key::tab);
 	assert_equal(true, window.input->focused() == strip, "Tab passes over the controls of pages put away");
 	view->select(1);
-	window.key(platform::keys::TAB);
+	window.key(platform::key::tab);
 	assert_equal(true, window.input->focused() == general, "and on to those of the page shown");
 }
 
@@ -267,8 +294,8 @@ static void should_close_and_add_a_tab_views_pages()
 	const auto view = ui::tabs({{"One", ui::label("1")}, {"Two", ui::label("2")}, {"Three", ui::label("3")}},
 	                           std::move(events), {.closable = true, .add_button = true});
 	view->select(2);
-	ui::test::fake_window window(view, {600, 200});
-	const auto strip = view->strip();
+	ui::test::fake_window window(*view, {600, 200});
+	auto* const strip = view->strip();
 	assert_equal(2, view->selected(), "the page asked for shows first");
 
 	window.click(middle_of(strip->close_bounds(0)));
@@ -307,14 +334,14 @@ static void should_work_a_strip_of_document_tabs()
 	                                       .takes_keyboard = false,
 	                                       .max_tab_width = 120,
 	                                       .accent = 0x00bd6c0f});
-	ui::test::fake_window window(strip, {600, 34});
+	ui::test::fake_window window(*strip, {600, 34});
 
 	assert_equal(true, strip->tab_bounds(1) == core::recti(120, 0, 240, 34), "the tabs share the strip to their most");
 	assert_equal(true, strip->add_bounds() == core::recti(360, 0, 394, 34), "the add button follows the last");
 	window.click(middle_of(strip->tab_bounds(1)));
 	assert_equal(true, chosen == std::vector<int>{1}, "a press chooses a tab");
 	assert_equal(true, window.input->focused() == nullptr, "leaving the keyboard where it was");
-	window.key(platform::keys::TAB);
+	window.key(platform::key::tab);
 	assert_equal(true, window.input->focused() == nullptr, "as Tab does");
 	window.click(middle_of(strip->close_bounds(2)));
 	window.middle_click(middle_of(strip->tab_bounds(0)));
@@ -345,9 +372,11 @@ static void should_work_a_strip_of_document_tabs()
 static void should_choose_from_a_dropdown_by_keys_wheel_and_click()
 {
 	std::vector<int> heard;
-	const auto list = ui::dropdown({"Red", "Green", "Blue"}, 0, [&heard](const int i) { heard.push_back(i); });
-	const auto other = ui::push_button("Other", {});
-	ui::test::fake_window window(ui::column(list, other), {300, 200});
+	ui::dropdown_list* list = nullptr;
+	ui::test::fake_window window(ui::column(ui::bind(list, ui::dropdown({"Red", "Green", "Blue"}, 0,
+	                                                                    [&heard](const int i) { heard.push_back(i); })),
+	                                        ui::push_button("Other", {})),
+	                             {300, 200});
 
 	assert_equal(true, list->bounds.height() > 0 && list->bounds.width() > 0, "it is as large as it asks");
 	assert_equal(false, window.wheel(list->frame_bounds().center(), -120),
@@ -355,11 +384,11 @@ static void should_choose_from_a_dropdown_by_keys_wheel_and_click()
 	assert_equal(0, list->selected(), "choosing nothing");
 
 	list->focus();
-	window.key(platform::keys::DOWN);
+	window.key(platform::key::down);
 	assert_equal(1, list->selected(), "Down chooses the next");
-	window.key(platform::keys::END);
+	window.key(platform::key::end);
 	assert_equal(2, list->selected(), "End the last");
-	window.key(platform::keys::DOWN);
+	window.key(platform::key::down);
 	assert_equal(2, list->selected(), "and Down stops there");
 	assert_equal(true, window.wheel(list->frame_bounds().center(), 120), "the wheel turned away from the user");
 	assert_equal(1, list->selected(), "chooses the one before while it has the keyboard");
@@ -387,25 +416,28 @@ static void should_move_along_a_radio_group_by_arrows()
 {
 	std::vector<int> sizes;
 	std::vector<int> colours;
-	const auto size = ui::radio_group({"Small", "Medium", "Large"}, 1, [&sizes](const int i) { sizes.push_back(i); });
-	const auto colour = ui::radio_group({"Red", "Blue"}, 0, [&colours](const int i) { colours.push_back(i); },
-	                                    ui::flex_direction::row);
-	const auto root = ui::column(size, colour);
-	ui::test::fake_window window(root, {400, 300});
-	const auto buttons = controls_in<ui::button>(size);
-	const auto others = controls_in<ui::button>(colour);
+	ui::elements* size = nullptr;
+	ui::elements* colour = nullptr;
+	ui::test::fake_window window(ui::column(ui::bind(size,
+	                                                 ui::radio_group({"Small", "Medium", "Large"}, 1,
+	                                                                 [&sizes](const int i) { sizes.push_back(i); })),
+	                                        ui::bind(colour, ui::radio_group({"Red", "Blue"}, 0, [&colours](const int i)
+	{ colours.push_back(i); }, ui::flex_direction::row))),
+	                             {400, 300});
+	const auto buttons = controls_in<ui::button>(*size);
+	const auto others = controls_in<ui::button>(*colour);
 	assert_equal(3_z, buttons.size(), "a button an option");
 	assert_equal(true, !buttons[0]->checked() && buttons[1]->checked(), "the one selected checked");
 
 	window.click(buttons[0]->frame_bounds().center());
 	assert_equal(true, sizes == std::vector<int>{0}, "a press checks one");
 	assert_equal(true, !buttons[1]->checked(), "unchecking the one before");
-	window.key(platform::keys::DOWN);
+	window.key(platform::key::down);
 	assert_equal(true, sizes.back() == 1 && buttons[1]->has_focus(), "Down moves along and checks");
-	window.key(platform::keys::DOWN);
-	window.key(platform::keys::DOWN);
+	window.key(platform::key::down);
+	window.key(platform::key::down);
 	assert_equal(0, sizes.back(), "round from the last to the first");
-	window.key(platform::keys::UP);
+	window.key(platform::key::up);
 	assert_equal(2, sizes.back(), "and Up back round");
 	assert_equal(true, others[0]->checked() && colours.empty(), "the other group is left alone");
 	assert_equal(true, others[0]->traits.radio_group != buttons[0]->traits.radio_group, "being a group of its own");
@@ -415,9 +447,10 @@ static void should_move_along_a_radio_group_by_arrows()
 // drawn again each tick.
 static void should_draw_progress()
 {
-	const auto bar = ui::progress(0.5);
+	auto bar_owned = ui::progress(0.5);
+	auto* const bar = bar_owned.get();
 	ui::test::fake_draw_context dc;
-	paint(dc, bar, {0, 0, 200, 8});
+	paint(dc, *bar, {0, 0, 200, 8});
 	assert_equal(2_z, dc.fills.size(), "a track and what is done");
 	assert_equal(200, dc.fills[0].rect.width(), "the track along the bar");
 	assert_equal(100, dc.fills[1].rect.width(), "and half of it done");
@@ -428,17 +461,18 @@ static void should_draw_progress()
 	bar->render(dc, {});
 	assert_equal(200, dc.fills.back().rect.width(), "done, it is full");
 
-	const auto busy = ui::progress(std::nullopt);
-	ui::test::fake_window window(ui::column(bar, busy), {200, 40});
+	ui::progress_bar* busy = nullptr;
+	ui::test::fake_window window(ui::column(std::move(bar_owned), ui::bind(busy, ui::progress(std::nullopt))),
+	                             {200, 40});
 	window.invalidated.clear();
 	window.input->tick();
 	assert_equal(true,
 	             std::ranges::any_of(window.invalidated,
-	                                 [&busy](const core::recti& r) { return r == busy->frame_bounds(); }),
+	                                 [busy](const core::recti& r) { return r == busy->frame_bounds(); }),
 	             "one sliding is drawn again each tick");
 	assert_equal(false,
 	             std::ranges::any_of(window.invalidated,
-	                                 [&bar](const core::recti& r) { return r == bar->frame_bounds(); }),
+	                                 [bar](const core::recti& r) { return r == bar->frame_bounds(); }),
 	             "one that is not, is not");
 	assert_equal(false, busy->value().has_value(), "how much is unknown");
 }
@@ -456,26 +490,27 @@ static void should_draw_the_chrome_as_shapes_without_glyphs()
 	ui::set_chrome_icons({});
 
 	ui::test::fake_draw_context dc;
-	paint(dc, ui::checkbox("Off", false), {0, 0, 200, 30});
+	paint(dc, *ui::checkbox("Off", false), {0, 0, 200, 30});
 	assert_equal(1_z, dc.polygons.size(), "an unchecked box is outlined");
 	assert_equal(true, dc.polygons[0].style.has_border() && !dc.polygons[0].style.fill.is_visible(), "and empty");
 
 	dc.reset();
-	paint(dc, ui::checkbox("On", true), {0, 0, 200, 30});
+	paint(dc, *ui::checkbox("On", true), {0, 0, 200, 30});
 	assert_equal(true, dc.polygons.size() == 1 && dc.polygons[0].style.fill.is_visible(), "a checked one is filled");
 	assert_equal(1_z, dc.polylines.size(), "and ticked");
 
-	const auto radios = controls_in<ui::button>(ui::radio_group({"No", "Yes"}, 1));
+	const auto radio_box = ui::radio_group({"No", "Yes"}, 1);
+	const auto radios = controls_in<ui::button>(*radio_box);
 	dc.reset();
-	paint(dc, radios[0], {0, 0, 200, 30});
+	paint(dc, *radios[0], {0, 0, 200, 30});
 	assert_equal(1_z, dc.polygons.size(), "a radio button is a ring");
 	dc.reset();
-	paint(dc, radios[1], {0, 0, 200, 30});
+	paint(dc, *radios[1], {0, 0, 200, 30});
 	assert_equal(2_z, dc.polygons.size(), "with its middle filled while checked");
 
 	const auto caption = ui::make_toolbar({}, ui::make_caption_commands(ui::no_frame()));
 	dc.reset();
-	paint(dc, caption, {0, 0, 300, 40});
+	paint(dc, *caption, {0, 0, 300, 40});
 	assert_equal(3_z, dc.lines.size(), "minimize is a line and close a cross");
 	assert_equal(1_z, dc.polygons.size(), "and maximize a square");
 	assert_equal(false, drew_text_in(dc, render::font_face::small_icons), "drawn with no glyph");
@@ -494,25 +529,50 @@ static void should_draw_the_chrome_as_shapes_without_glyphs()
 	                      .minimize = glyph(0xE008),
 	                      .restore = glyph(0xE009)});
 
-	for (const auto& [button, checked] :
-	     {std::pair{ui::checkbox("Off", false), false}, std::pair{ui::checkbox("On", true), true}})
+	for (const auto checked : {false, true})
 	{
+		const auto button = ui::checkbox(checked ? "On" : "Off", checked);
 		dc.reset();
-		paint(dc, button, {0, 0, 200, 30});
+		paint(dc, *button, {0, 0, 200, 30});
 		assert_equal(true, dc.polygons.empty() && dc.polylines.empty(), "a box with its glyph draws no shape");
 		assert_equal(true, drew_text_in(dc, render::font_face::icons), "but the glyph");
 		assert_equal(checked, !dc.fills.empty(), "over the accent where it is checked, as it always was");
 	}
 
 	dc.reset();
-	paint(dc, radios[1], {0, 0, 200, 30});
+	paint(dc, *radios[1], {0, 0, 200, 30});
 	assert_equal(true, dc.polygons.empty() && drew_text_in(dc, render::font_face::icons), "and so does a radio button");
 
 	const auto glyphs = ui::make_toolbar({}, ui::make_caption_commands(ui::no_frame()));
 	dc.reset();
-	paint(dc, glyphs, {0, 0, 300, 40});
+	paint(dc, *glyphs, {0, 0, 300, 40});
 	assert_equal(true, dc.lines.empty() && dc.polygons.empty(), "caption buttons with glyphs draw no shapes");
 	assert_equal(true, drew_text_in(dc, render::font_face::small_icons), "but their glyphs");
+}
+
+static void should_accept_move_only_callbacks_and_tag_cast_controls()
+{
+	auto clicks = 0;
+	auto token = std::make_unique<int>(7);
+	auto btn = ui::push_button("Go", [&clicks, owned = std::move(token)] { clicks += *owned; });
+	auto radio_pick = -1;
+	auto rtoken = std::make_unique<int>(10);
+	auto radios = ui::radio_group({"A", "B"}, 0, [&radio_pick, owned = std::move(rtoken)](const int idx)
+	{ radio_pick = idx + *owned; });
+	auto box = ui::text_input("hi", [owned = std::make_unique<int>(1)](const std::string&) { (void)*owned; });
+
+	ui::control* raw_btn = btn.get();
+	ui::control* raw_edit = box.get();
+	assert_equal(true, ui::control_cast<ui::button>(raw_btn) == btn.get(), "control_cast matches button");
+	assert_equal(true, ui::control_cast<ui::edit>(raw_btn) == nullptr, "control_cast rejects mismatched kind");
+	assert_equal(true, ui::control_cast<ui::edit>(raw_edit) == box.get(), "control_cast matches edit");
+
+	btn->click();
+	assert_equal(7, clicks, "move-only push_button callback ran");
+	const auto radio_buttons = controls_in<ui::button>(*radios);
+	ui::test::fake_window window(std::move(radios), {200, 120});
+	window.click(middle_of(radio_buttons[1]->window_bounds()));
+	assert_equal(11, radio_pick, "move-only radio_group callback ran");
 }
 
 void register_ui_compose_tests(test_registry& tests)
@@ -529,4 +589,6 @@ void register_ui_compose_tests(test_registry& tests)
 	tests.add("Should move along a radio group by arrows"s, should_move_along_a_radio_group_by_arrows);
 	tests.add("Should draw progress"s, should_draw_progress);
 	tests.add("Should draw the chrome as shapes without glyphs"s, should_draw_the_chrome_as_shapes_without_glyphs);
+	tests.add("Should accept move-only callbacks and tag-cast controls"s,
+	          should_accept_move_only_callbacks_and_tag_cast_controls);
 }

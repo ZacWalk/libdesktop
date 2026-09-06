@@ -102,52 +102,54 @@ namespace ui
 			show_as_focused();
 		}
 
-		void on_focus(const bool focused, const bool select_all) override
-		{
-			list_view::on_focus(focused, select_all);
-			_held = focused;
-			show_as_focused();
-		}
-
 		void paint(render::draw_context& dc, const bool focused) const override
 		{
 			list_view::paint(dc, focused || _following);
 		}
 
-		bool on_key(const char32_t key, const platform::key_state keys) override
+		bool on_event(const control_event& event) override
 		{
-			if (keys.alt || key == platform::keys::RETURN || key == platform::keys::ESCAPE) return false;
-
-			if (!keys.control &&
-			    (key == platform::keys::UP || key == platform::keys::DOWN || key == platform::keys::HOME ||
-			     key == platform::keys::END || key == platform::keys::PRIOR || key == platform::keys::NEXT))
+			return ui::dispatch_or(event, [this](const control_event& e) { return list_view::on_event(e); },
+			                       [this](const focus_event& e)
 			{
-				move_to(step_list_cursor(selected_index(), row_count(), key, page_rows(), false));
+				list_view::on_event(e);
+				_held = e.focused;
+				show_as_focused();
+			},
+			                       [this](const key_event& e) -> bool
+			{
+				if (e.keys.alt || e.keys.meta || e.key == platform::key::enter || e.key == platform::key::escape)
+					return false;
+
+				if (!e.keys.control && (e.key == platform::key::up || e.key == platform::key::down ||
+				                        e.key == platform::key::home || e.key == platform::key::end ||
+				                        e.key == platform::key::page_up || e.key == platform::key::page_down))
+				{
+					move_to(step_list_cursor(selected_index(), row_count(), e.key, page_rows(), false));
+					return true;
+				}
+
+				return list_view::on_event(e);
+			},
+			                       [this](const text_event& e) -> bool
+			{
+				if (!on_typed) return false;
+				on_typed(e.text);
 				return true;
-			}
-
-			return list_view::on_key(key, keys);
-		}
-
-		bool on_text(const std::string_view text) override
-		{
-			if (!on_typed) return false;
-			on_typed(text);
-			return true;
-		}
-
-		// One choice is chosen at a time.
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			auto press = e;
-			press.keys.shift = false;
-			list_view::on_pointer_down(press);
-		}
-
-		void on_double_click(const platform::pointer_event& e) override
-		{
-			on_pointer_down(e);
-			if (selection_from_point({e.loc.x, e.loc.y + _scroll_offset.y}) && on_activated) on_activated();
+			},
+			                       // One choice is chosen at a time.
+			                       [this](const pointer_down_event& e)
+			{
+				auto press = e;
+				press.keys.shift = false;
+				list_view::on_event(press);
+			}, [this](const double_click_event& e)
+			{
+				auto press = pointer_down_event{e};
+				press.keys.shift = false;
+				list_view::on_event(press);
+				if (selection_from_point({e.loc.x, e.loc.y + _scroll_offset.y}) && on_activated) on_activated();
+			});
 		}
 
 		std::vector<command_ptr> context_commands(core::pointi /*loc*/) override { return {}; }
@@ -256,15 +258,19 @@ namespace ui
 		};
 
 		// What a choice or a search list shows chosen at first: the choice whose value the field holds, or none.
-		int chosen_at_first(const platform::modal_field& field)
+		int chosen_at_first(const int64_t value, const std::vector<std::pair<std::string, int64_t>>& choices)
 		{
-			const auto* const value = std::get_if<int64_t>(&field.value);
-			if (!value) return -1;
-
-			for (size_t i = 0; i < field.choices.size(); ++i)
-				if (field.choices[i].second == *value) return static_cast<int>(i);
-
+			for (size_t i = 0; i < choices.size(); ++i)
+				if (choices[i].second == value) return static_cast<int>(i);
 			return -1;
+		}
+
+		const std::vector<std::pair<std::string, int64_t>>& choices_of(const platform::modal_field& field)
+		{
+			static const std::vector<std::pair<std::string, int64_t>> empty;
+			if (const auto* c = std::get_if<platform::modal_choice_field>(&field.spec)) return c->choices;
+			if (const auto* s = std::get_if<platform::modal_search_list_field>(&field.spec)) return s->choices;
+			return empty;
 		}
 	}
 }
@@ -282,192 +288,213 @@ ui::modal_dialog::modal_dialog(platform::modal_definition definition) : _definit
 
 ui::modal_dialog::~modal_dialog() = default;
 
-void ui::modal_dialog::attach(const dialog_frame_ptr& frame)
+void ui::modal_dialog::attached()
 {
-	_frame = frame;
-	_frame->title(_definition.title);
+	frame().title(_definition.title);
 	build();
 }
 
+// The controls are the dialog's own, so what they call back on goes after they do.
 void ui::modal_dialog::build()
 {
-	const auto weak = weak_from_this();
-
 	_root = make_container(flex_direction::column);
 	_root->flex_container.padding = {18, 16};
 	_root->flex_container.gap = {0, 10};
 
 	// What does not give way when the dialog is too short for everything, which only the message does.
-	const auto add_fixed = [this](const element_ptr& e)
+	const auto add_fixed = [this](element_ptr e)
 	{
 		e->flex.shrink = 0;
-		_root->add(e);
+		_root->add(std::move(e));
 	};
 
-	_heading = std::make_shared<text_element>(_definition.title, render::font_face::title,
-	                                          render::text_style::single_line, element_options{});
-	add_fixed(_heading);
+	{
+		auto heading = std::make_unique<text_element>(_definition.title, render::font_face::title,
+		                                              render::text_style::single_line, element_options{});
+		_heading = heading.get();
+		add_fixed(std::move(heading));
+	}
 
 	if (!_definition.message.empty())
 	{
-		_message = std::make_shared<dialog_message>(_theme, _definition.message);
-		_message->flex.shrink = 1;
-		_root->add(_message);
+		auto message = std::make_unique<dialog_message>(_theme, _definition.message);
+		// Give the message a higher shrink factor so long text scrolls before fields do.
+		message->flex.shrink = 4;
+		_message = message.get();
+		_root->add(std::move(message));
 	}
 
+	auto body = make_container(flex_direction::column);
+	body->flex_container.gap = {0, 10};
+	auto has_body = false;
+
 	for (const auto& preview : _definition.previews)
-		if (preview_element::can_show(preview)) add_fixed(std::make_shared<preview_element>(preview));
+	{
+		if (preview_element::can_show(preview))
+		{
+			auto elem = std::make_unique<preview_element>(preview);
+			elem->flex.shrink = 0;
+			body->add(std::move(elem));
+			has_body = true;
+		}
+	}
 
 	_fields.resize(_definition.fields.size());
-	for (size_t i = 0; i < _fields.size(); ++i) add_fixed(make_field(i));
+	for (size_t i = 0; i < _fields.size(); ++i)
+	{
+		auto field_elem = make_field(i);
+		field_elem->flex.shrink = 0;
+		body->add(std::move(field_elem));
+		has_body = true;
+	}
 
-	_problem_text = std::make_shared<text_element>(std::string{}, render::font_face::dialog,
-	                                               render::text_style::multiline, element_options{});
-	_problem_text->foreground_color(style::tone_text(style::tone::failed));
-	_problem_text->is_visible(false);
-	add_fixed(_problem_text);
+	if (has_body) _root->add(scroll(std::move(body)));
 
-	add_fixed(std::make_shared<divider_element>());
+	{
+		auto problem = std::make_unique<text_element>(std::string{}, render::font_face::dialog,
+		                                              render::text_style::multiline, element_options{});
+		problem->foreground_color(style::tone_text(style::tone::failed));
+		problem->is_visible(false);
+		_problem_text = problem.get();
+		add_fixed(std::move(problem));
+	}
+
+	add_fixed(std::make_unique<divider_element>());
 
 	// Cancel beside the default button, as the pickers have them; a dialog whose cancel has no name has no button
 	// for it, and Escape still cancels.
-	const auto footer = make_container(flex_direction::row, flex_align::center);
+	auto footer = make_container(flex_direction::row, flex_align::center);
 	footer->flex_container.gap = {8, 0};
 	footer->flex_container.justify = flex_justify::end;
 
 	if (!_definition.cancel.empty())
 	{
-		_cancel = push_button(_definition.cancel, [weak]
-		{
-			const auto self = weak.lock();
-			if (self && self->_frame) self->_frame->close(true);
-		});
-		footer->add(_cancel);
+		auto cancel = push_button(_definition.cancel, [this] { frame().close(true); });
+		_cancel = cancel.get();
+		footer->add(std::move(cancel));
 	}
 
-	_accept = push_button(_definition.accept, [weak]
 	{
-		if (const auto self = weak.lock()) self->accept();
-	}, button_role::primary);
-	footer->add(_accept);
+		auto accept = push_button(_definition.accept, [this] { this->accept(); }, button_role::primary);
+		_accept = accept.get();
+		footer->add(std::move(accept));
+	}
 
-	for (const auto& b : {_cancel, _accept})
+	for (auto* const b : {_cancel, _accept})
 	{
 		if (!b) continue;
 		b->room = {24, 0};
 		b->flex.shrink = 0;
 	}
 
-	add_fixed(footer);
+	add_fixed(std::move(footer));
 }
 
 ui::element_ptr ui::modal_dialog::make_field(const size_t index)
 {
 	const auto& field = _definition.fields[index];
 	auto& view = _fields[index];
-	const auto weak = weak_from_this();
 
 	// A check box and an action are buttons named by their labels, from the start of the row.
-	if (field.kind == platform::modal_field_kind::check_box)
+	if (const auto* check = std::get_if<platform::modal_check_field>(&field.spec))
 	{
-		const auto* const checked = std::get_if<bool>(&field.value);
-		view.button = checkbox(field.label, checked && *checked);
-		view.button->enable(field.enabled);
-		return view.button;
+		auto b = checkbox(field.label, check->value);
+		b->enable(field.enabled);
+		view.button_control = b.get();
+		return b;
 	}
 
-	if (field.kind == platform::modal_field_kind::action)
+	if (std::holds_alternative<platform::modal_action_field>(field.spec))
 	{
-		view.button = push_button(field.label, [weak, index]
-		{
-			if (const auto self = weak.lock()) self->run_action(index);
-		});
-		view.button->room = {24, 0};
-		view.button->flex.align_self = flex_align::start;
-		view.button->enable(field.enabled);
-		return view.button;
+		auto b = push_button(field.label, [this, index] { run_action(index); });
+		b->room = {24, 0};
+		b->flex.align_self = flex_align::start;
+		b->enable(field.enabled);
+		view.button_control = b.get();
+		return b;
 	}
 
 	// The rest are a label - its & marking a mnemonic, as a dialog's label's does - beside the control.
-	const auto label = std::make_shared<text_element>(parse_mnemonic(field.label).text, render::font_face::dialog,
-	                                                  render::text_style::multiline, element_options{});
+	auto label = std::make_unique<text_element>(parse_mnemonic(field.label).text, render::font_face::dialog,
+	                                            render::text_style::multiline, element_options{});
 	label->flex.basis = label_width;
 	label->flex.shrink = 0;
 
-	element_ptr body;
-
-	if (field.kind == platform::modal_field_kind::choice)
+	auto body = std::visit(core::overloaded{
+							   [&](const platform::modal_choice_field& spec) -> element_ptr
 	{
 		std::vector<std::string> labels;
-		labels.reserve(field.choices.size());
-		for (const auto& choice : field.choices) labels.push_back(choice.first);
-		view.choice = dropdown(std::move(labels), chosen_at_first(field));
-		view.choice->enable(field.enabled);
-		body = view.choice;
-	}
-	else if (field.kind == platform::modal_field_kind::search_list)
+		labels.reserve(spec.choices.size());
+		for (const auto& choice : spec.choices) labels.push_back(choice.first);
+		auto choice = dropdown(std::move(labels), chosen_at_first(spec.value, spec.choices));
+		choice->enable(field.enabled);
+		view.choice = choice.get();
+		return choice;
+	},
+							   [&](const platform::modal_search_list_field& spec) -> element_ptr
 	{
 		edit_styles styles;
 		styles.cue = std::string(platform::text().picker_filter_cue.sv());
-		styles.capture_key_down = [weak, index](const char32_t key, const platform::key_state keys)
+		styles.capture_key_down = [this, index](const platform::key key, const platform::key_state keys)
 		{
-			const auto self = weak.lock();
-			return self && self->search_key(index, key, keys);
+			return search_key(index, key, keys);
 		};
-		view.edit = detail::make_edit(styles, {}, [weak, index](const std::string& typed)
-		{
-			if (const auto self = weak.lock()) self->filter(index, typed);
-		});
+		auto edit = detail::make_edit(styles, {}, [this, index](const std::string& typed) { filter(index, typed); });
 
-		view.options = std::make_shared<modal_options>(_theme);
-		view.options->flex.basis = rows_height;
-		view.options->flex.shrink = 0;
-		view.options->on_chosen = [weak, index](const int row)
+		auto options = std::make_unique<modal_options>(_theme);
+		options->flex.basis = rows_height;
+		options->flex.shrink = 0;
+		options->on_chosen = [this, index](const int row)
 		{
-			if (const auto self = weak.lock()) self->choose(index, row);
+			choose(index, row);
 		};
-		view.options->on_activated = [weak]
+		options->on_activated = [this]
 		{
-			if (const auto self = weak.lock()) self->accept();
+			accept();
 		};
-		view.options->on_typed = [weak, index](const std::string_view typed)
+		options->on_typed = [this, index](const std::string_view typed)
 		{
-			if (const auto self = weak.lock()) self->typed_over_rows(index, typed);
+			typed_over_rows(index, typed);
 		};
 
-		view.edit->enable(field.enabled);
-		view.options->enable(field.enabled);
+		edit->enable(field.enabled);
+		options->enable(field.enabled);
+		view.edit_control = edit.get();
+		view.options = options.get();
 
-		for (size_t i = 0; i < field.choices.size(); ++i) view.shown.push_back(i);
-		view.chosen = chosen_at_first(field);
+		for (size_t i = 0; i < spec.choices.size(); ++i) view.shown.push_back(i);
+		view.chosen = chosen_at_first(spec.value, spec.choices);
 		show_rows(index);
 
-		const auto box = make_container(flex_direction::column);
+		auto box = make_container(flex_direction::column);
 		box->flex_container.gap = {0, 6};
-		box->add(view.edit);
-		box->add(view.options);
-		body = box;
-	}
-	else
+		box->add(std::move(edit));
+		box->add(std::move(options));
+		return box;
+	},
+							   [&](const platform::modal_text_field& spec) -> element_ptr
 	{
-		const auto* const text = std::get_if<std::string>(&field.value);
 		edit_styles styles;
-		styles.file_system_auto_complete = field.folder_completion;
-		view.edit = detail::make_edit(styles, text ? std::string_view(*text) : std::string_view{}, {});
-		view.edit->enable(field.enabled);
-		body = view.edit;
-	}
+		styles.file_system_auto_complete = spec.folder_completion;
+		auto edit = detail::make_edit(styles, spec.value, {});
+		edit->enable(field.enabled);
+		view.edit_control = edit.get();
+		return edit;
+	},
+							   [](const auto&) -> element_ptr { return nullptr; },
+						   },
+	                       field.spec);
 
 	// The control takes what the label leaves of the row, and an edit is as tall as its owner makes it.
 	body->flex = flex_item::grow | flex_item::shrink;
 	body->flex.basis = 0;
-	if (view.edit) view.edit->flex.min_size = {0, edit_height};
+	if (view.edit_control) view.edit_control->flex.min_size = {0, edit_height};
 
-	const auto tall = field.kind == platform::modal_field_kind::search_list;
-	const auto row = make_container(flex_direction::row, tall ? flex_align::start : flex_align::center);
+	const auto tall = std::holds_alternative<platform::modal_search_list_field>(field.spec);
+	auto row = make_container(flex_direction::row, tall ? flex_align::start : flex_align::center);
 	row->flex_container.gap = {12, 0};
-	row->add(label);
-	row->add(body);
+	row->add(std::move(label));
+	row->add(std::move(body));
 	return row;
 }
 
@@ -480,7 +507,7 @@ ui::element_ptr ui::modal_dialog::make_field(const size_t index)
 void ui::modal_dialog::filter(const size_t index, const std::string_view text)
 {
 	auto& view = _fields[index];
-	const auto& choices = _definition.fields[index].choices;
+	const auto& choices = choices_of(_definition.fields[index]);
 	const auto words = core::split(text, false, [](const char c) { return c == ' ' || c == '\t'; });
 
 	view.shown.clear();
@@ -508,7 +535,7 @@ void ui::modal_dialog::choose(const size_t index, const int row)
 void ui::modal_dialog::show_rows(const size_t index)
 {
 	const auto& view = _fields[index];
-	const auto& choices = _definition.fields[index].choices;
+	const auto& choices = choices_of(_definition.fields[index]);
 	std::vector<std::string> labels;
 	labels.reserve(view.shown.size());
 	auto chosen_row = -1;
@@ -520,16 +547,16 @@ void ui::modal_dialog::show_rows(const size_t index)
 	}
 
 	if (view.options) view.options->set_rows(labels, chosen_row);
-	if (_frame) _frame->invalidate();
+	frame().invalidate();
 }
 
 // The keys that move through the rows are theirs while the box over them has the keyboard; the rest are the box's,
 // and Enter, Escape and Tab the dialog's.
-bool ui::modal_dialog::search_key(const size_t index, const char32_t key, const platform::key_state keys)
+bool ui::modal_dialog::search_key(const size_t index, const platform::key key, const platform::key_state keys)
 {
-	if (keys.alt || keys.control) return false;
-	if (key != platform::keys::UP && key != platform::keys::DOWN && key != platform::keys::PRIOR &&
-	    key != platform::keys::NEXT)
+	if (keys.has_command_modifier()) return false;
+	if (key != platform::key::up && key != platform::key::down && key != platform::key::page_up &&
+	    key != platform::key::page_down)
 		return false;
 
 	const auto& view = _fields[index];
@@ -545,22 +572,23 @@ bool ui::modal_dialog::search_key(const size_t index, const char32_t key, const 
 void ui::modal_dialog::typed_over_rows(const size_t index, const std::string_view text)
 {
 	const auto& view = _fields[index];
-	if (!view.edit) return;
+	if (!view.edit_control) return;
 
-	view.edit->focus();
-	const auto typed = view.edit->text() + std::string(text);
-	view.edit->text(typed);
+	view.edit_control->focus();
+	const auto typed = view.edit_control->text() + std::string(text);
+	view.edit_control->text(typed);
 	filter(index, typed);
 }
 
 void ui::modal_dialog::run_action(const size_t index)
 {
-	const auto& field = _definition.fields[index];
-	if (field.action) field.action();
-	if (!field.fill) return;
+	const auto* const action = std::get_if<platform::modal_action_field>(&_definition.fields[index].spec);
+	if (!action) return;
+	if (action->action) action->action();
+	if (!action->fill) return;
 
 	auto filled = values();
-	field.fill(filled);
+	action->fill(filled);
 	show_values(filled);
 }
 
@@ -575,38 +603,47 @@ void ui::modal_dialog::show_values(const std::map<uint32_t, platform::modal_valu
 		if (found == given.end()) continue;
 		const auto& value = found->second;
 
-		switch (field.kind)
+		std::visit(core::overloaded{
+					   [&](const platform::modal_text_field&)
 		{
-		case platform::modal_field_kind::text:
 			if (const auto* const text = std::get_if<std::string>(&value);
-			    text && view.edit && view.edit->text() != *text)
-				view.edit->text(*text);
-			break;
-		case platform::modal_field_kind::check_box:
-			if (const auto* const checked = std::get_if<bool>(&value); checked && view.button)
-				view.button->checked(*checked);
-			break;
-		case platform::modal_field_kind::choice:
-		case platform::modal_field_kind::search_list:
+			    text && view.edit_control && view.edit_control->text() != *text)
+				view.edit_control->text(*text);
+		},
+					   [&](const platform::modal_check_field&)
+		{
+			if (const auto* const checked = std::get_if<bool>(&value); checked && view.button_control)
+				view.button_control->checked(*checked);
+		},
+					   [&](const platform::modal_choice_field& spec)
+		{
 			if (const auto* const number = std::get_if<int64_t>(&value))
 			{
-				const auto at = std::ranges::find_if(field.choices,
+				const auto at = std::ranges::find_if(spec.choices,
 				                                     [number](const auto& choice) { return choice.second == *number; });
-				if (at == field.choices.end()) break;
-				const auto chosen = static_cast<int>(at - field.choices.begin());
-				if (view.choice) view.choice->select(chosen);
-				else
+				if (at != spec.choices.end() && view.choice)
+					view.choice->select(static_cast<int>(at - spec.choices.begin()));
+			}
+		},
+					   [&](const platform::modal_search_list_field& spec)
+		{
+			if (const auto* const number = std::get_if<int64_t>(&value))
+			{
+				const auto at = std::ranges::find_if(spec.choices,
+				                                     [number](const auto& choice) { return choice.second == *number; });
+				if (at != spec.choices.end())
 				{
-					view.chosen = chosen;
+					view.chosen = static_cast<int>(at - spec.choices.begin());
 					show_rows(i);
 				}
 			}
-			break;
-		case platform::modal_field_kind::action: break;
-		}
+		},
+					   [](const platform::modal_action_field&) {},
+				   },
+		           field.spec);
 	}
 
-	if (_frame) _frame->invalidate();
+	frame().invalidate();
 }
 
 void ui::modal_dialog::accept()
@@ -623,7 +660,7 @@ void ui::modal_dialog::accept()
 	}
 
 	_result = std::move(answers);
-	if (_frame) _frame->close(false);
+	frame().close(false);
 }
 
 void ui::modal_dialog::show_problem(std::string message)
@@ -639,15 +676,14 @@ void ui::modal_dialog::show_problem(std::string message)
 // The dialog grows or shrinks about its middle to hold what it shows now, on the screen it is on.
 void ui::modal_dialog::refit()
 {
-	if (!_frame) return;
-
+	auto& window = frame();
 	const auto height = fitted_height(_extent.cx);
-	const auto now = _frame->window_bounds();
+	const auto now = window.window_bounds();
 
 	if (height <= 0 || now.is_empty() || height == _extent.cy)
 	{
-		_frame->layout();
-		_frame->invalidate();
+		window.layout();
+		window.invalidate();
 		return;
 	}
 
@@ -658,8 +694,8 @@ void ui::modal_dialog::refit()
 
 	auto top = now.top + (now.height() - wanted) / 2;
 	if (!work.is_empty()) top = std::clamp(top, work.top, std::max(work.top, work.bottom - wanted));
-	_frame->position({now.left, top, now.right, top + wanted});
-	_frame->invalidate();
+	window.position({now.left, top, now.right, top + wanted});
+	window.invalidate();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -675,36 +711,40 @@ std::map<uint32_t, platform::modal_value> ui::modal_dialog::values() const
 		const auto& field = _definition.fields[i];
 		const auto& view = _fields[i];
 
-		switch (field.kind)
+		std::visit(core::overloaded{
+					   [&](const platform::modal_text_field&)
 		{
-		case platform::modal_field_kind::text:
-			if (view.edit) result[field.id] = view.edit->text();
-			break;
-		case platform::modal_field_kind::check_box:
-			if (view.button) result[field.id] = view.button->checked();
-			break;
-		case platform::modal_field_kind::choice:
+			if (view.edit_control) result[field.id] = view.edit_control->text();
+		},
+					   [&](const platform::modal_check_field&)
+		{
+			if (view.button_control) result[field.id] = view.button_control->checked();
+		},
+					   [&](const platform::modal_choice_field& spec)
+		{
 			if (view.choice && view.choice->selected() >= 0)
-				result[field.id] = field.choices[static_cast<size_t>(view.choice->selected())].second;
-			break;
-		case platform::modal_field_kind::search_list:
-			if (view.chosen >= 0) result[field.id] = field.choices[static_cast<size_t>(view.chosen)].second;
-			break;
-		case platform::modal_field_kind::action: break;
-		}
+				result[field.id] = spec.choices[static_cast<size_t>(view.choice->selected())].second;
+		},
+					   [&](const platform::modal_search_list_field& spec)
+		{
+			if (view.chosen >= 0) result[field.id] = spec.choices[static_cast<size_t>(view.chosen)].second;
+		},
+					   [](const platform::modal_action_field&) {},
+				   },
+		           field.spec);
 	}
 
 	return result;
 }
 
-ui::control_ptr ui::modal_dialog::field_control(const uint32_t id) const
+ui::control* ui::modal_dialog::field_control(const uint32_t id) const
 {
 	for (size_t i = 0; i < _fields.size(); ++i)
 	{
 		if (_definition.fields[i].id != id) continue;
 		const auto& view = _fields[i];
-		if (view.edit) return view.edit;
-		if (view.button) return view.button;
+		if (view.edit_control) return view.edit_control;
+		if (view.button_control) return view.button_control;
 		return view.choice;
 	}
 
@@ -718,7 +758,8 @@ std::vector<std::string> ui::modal_dialog::shown_choices(const uint32_t id) cons
 	for (size_t i = 0; i < _fields.size(); ++i)
 	{
 		if (_definition.fields[i].id != id) continue;
-		for (const auto shown : _fields[i].shown) result.push_back(_definition.fields[i].choices[shown].first);
+		const auto& choices = choices_of(_definition.fields[i]);
+		for (const auto shown : _fields[i].shown) result.push_back(choices[shown].first);
 		break;
 	}
 
@@ -741,20 +782,23 @@ void ui::modal_dialog::focus_initial()
 {
 	for (size_t i = 0; i < _fields.size(); ++i)
 	{
-		if (_definition.fields[i].kind == platform::modal_field_kind::action) continue;
+		if (std::holds_alternative<platform::modal_action_field>(_definition.fields[i].spec)) continue;
 		const auto& view = _fields[i];
-		const control_ptr first = view.edit     ? control_ptr(view.edit)
-		                          : view.button ? control_ptr(view.button)
-		                                        : control_ptr(view.choice);
+		control* const first = view.edit_control     ? static_cast<control*>(view.edit_control)
+		                       : view.button_control ? static_cast<control*>(view.button_control)
+		                                             : static_cast<control*>(view.choice);
 		if (!first || !first->can_focus()) continue;
 
 		first->focus();
 		// What a text holds is typed over, as Tab leaves it, unless the form names what of it to select.
-		if (view.edit && _definition.fields[i].kind == platform::modal_field_kind::text)
+		if (view.edit_control)
 		{
-			if (const auto& range = _definition.fields[i].selection)
-				view.edit->select(static_cast<int>(range->first), static_cast<int>(range->second));
-			else view.edit->select_all();
+			if (const auto* const text = std::get_if<platform::modal_text_field>(&_definition.fields[i].spec))
+			{
+				if (const auto& range = text->selection)
+					view.edit_control->select(static_cast<int>(range->first), static_cast<int>(range->second));
+				else view.edit_control->select_all();
+			}
 		}
 		return;
 	}
@@ -773,24 +817,25 @@ void ui::modal_dialog::on_window_paint(render::draw_context& dc)
 	if (_root) _root->render(dc, {});
 }
 
-void ui::modal_dialog::on_window_destroy()
+bool ui::modal_dialog::on_event(const frame_event& event)
 {
-	_frame.reset();
-}
+	return ui::dispatch(event,
+	                    [this](const key_event& e) -> bool
+	{
+		// Page Up and Page Down scroll a message too long to show whole, wherever the keyboard is that has no use for
+		// them.
+		if (_message && !e.keys.has_command_modifier() &&
+		    (e.key == platform::key::page_up || e.key == platform::key::page_down))
+			return _message->page(e.key == platform::key::page_down);
 
-bool ui::modal_dialog::key_down(const char32_t key, const platform::key_state keys)
-{
-	// Page Up and Page Down scroll a message too long to show whole, wherever the keyboard is that has no use for them.
-	if (_message && !keys.alt && !keys.control && (key == platform::keys::PRIOR || key == platform::keys::NEXT))
-		return _message->page(key == platform::keys::NEXT);
-
-	return false;
-}
-
-void ui::modal_dialog::focus_changed(const bool /*has_focus*/, const control_ptr& /*child*/)
-{
-	for (const auto& view : _fields)
-		if (view.options && view.edit) view.options->follow_keyboard(view.edit->has_focus());
+		return false;
+	},
+	                    // A search list's choice shows as active while its box, which moves it, has the keyboard.
+	                    [this](const focus_changed_event&)
+	{
+		for (const auto& view : _fields)
+			if (view.options && view.edit_control) view.options->follow_keyboard(view.edit_control->has_focus());
+	});
 }
 
 // The dialog has no caption, so its title is the ground it is moved by.
@@ -799,24 +844,24 @@ bool ui::modal_dialog::is_caption_area(const core::pointi loc) const
 	return _heading && loc.y < _heading->bounds.bottom + _heading->porch().cy;
 }
 
-void ui::modal_dialog::visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit)
+void ui::modal_dialog::visit_elements(core::function_ref<void(element&, core::pointi)> visit)
 {
-	if (_root) visit(_root, {});
+	if (_root) visit(*_root, {});
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Showing it, and the entry point
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-std::optional<std::map<uint32_t, platform::modal_value>> ui::show_modal_dialog(const frame_ptr& parent,
+std::optional<std::map<uint32_t, platform::modal_value>> ui::show_modal_dialog(ui::frame& parent,
                                                                                platform::modal_definition definition)
 {
-	const auto dialog = std::make_shared<modal_dialog>(std::move(definition));
+	modal_dialog dialog(std::move(definition));
 	if (!show_dialog(parent, dialog, {dialog_width, 0})) return std::nullopt;
-	return dialog->result();
+	return dialog.result();
 }
 
-void ui::install_modal_dialog(std::function<frame_ptr(platform::window* owner)> parent_of)
+void ui::install_modal_dialog(std::function<ui::frame*(platform::window* owner)> parent_of)
 {
 	platform::set_modal_dialog(
 		[parent_of = std::move(parent_of)](platform::window* owner, platform::modal_definition definition)
@@ -829,8 +874,8 @@ void ui::install_modal_dialog(std::function<frame_ptr(platform::window* owner)> 
 			return std::nullopt;
 		}
 
-		const auto over = parent_of ? parent_of(owner) : nullptr;
+		auto* const over = parent_of ? parent_of(owner) : nullptr;
 		if (!over) return std::nullopt;
-		return ui::show_modal_dialog(over, std::move(definition));
+		return ui::show_modal_dialog(*over, std::move(definition));
 	});
 }

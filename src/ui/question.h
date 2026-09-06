@@ -39,7 +39,7 @@ namespace ui
 	// short for it; and the buttons. The keyboard starts on the default button; Enter and Space press the button that
 	// has it, the arrows move it along the buttons and Tab through them, a button's marked letter presses it, and Escape
 	// answers cancel_id. Every control is in the tree its host offers, so the keyboard, an agent and a test reach each.
-	class question_dialog final : public dialog_host, public std::enable_shared_from_this<question_dialog>
+	class question_dialog final : public dialog_host_of<question_dialog>
 	{
 	public:
 		explicit question_dialog(question asked);
@@ -53,22 +53,21 @@ namespace ui
 		// Whether it had a window to show in.
 		[[nodiscard]] bool shown() const { return _shown; }
 		// For whoever works the dialog from outside it - an agent, a test: the button that answers id, or null.
-		[[nodiscard]] button_ptr button_for(int id) const;
+		[[nodiscard]] button* button_for(int id) const;
 
 		// dialog_host
-		void attach(const dialog_frame_ptr& frame) override;
-		void focus_initial() override;
-		[[nodiscard]] bool accepted() const override { return _answered; }
-		[[nodiscard]] int fitted_height(int width) const override;
-		[[nodiscard]] std::string message_text() const override { return _question.message; }
+		void attached();
+		void focus_initial();
+		[[nodiscard]] bool accepted() const { return _answered; }
+		[[nodiscard]] int fitted_height(int width) const;
+		[[nodiscard]] std::string message_text() const { return _question.message; }
 
 		// frame_host
 		void on_window_layout(render::measure_context& mc, core::sizei extent, bool is_minimized) override;
 		void on_window_paint(render::draw_context& dc) override;
-		void on_window_destroy() override;
-		bool key_down(char32_t key, platform::key_state keys) override;
+		bool on_event(const frame_event& e) override;
 		bool is_caption_area(core::pointi loc) const override;
-		void visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit) override;
+		void visit_elements(core::function_ref<void(element&, core::pointi)> visit) override;
 
 	private:
 		void build();
@@ -76,11 +75,10 @@ namespace ui
 
 		question _question;
 		view_theme _theme;
-		dialog_frame_ptr _frame;
 		elements_ptr _root;
-		elements_ptr _header;
-		std::shared_ptr<dialog_message> _message;
-		std::vector<std::pair<int, button_ptr>> _buttons;
+		elements* _header = nullptr;
+		dialog_message* _message = nullptr;
+		std::vector<std::pair<int, button*>> _buttons;
 		int _answer = 0;
 		bool _answered = false;
 		bool _shown = false;
@@ -88,12 +86,12 @@ namespace ui
 
 	// Asks it over `parent`, which it blocks until the dialog closes: the id of the button pressed, cancel_id where the
 	// user pressed Escape or closed the dialog, and nullopt where there was no dialog to show or no button to offer.
-	std::optional<int> ask_question(const frame_ptr& parent, question asked);
+	std::optional<int> ask_question(ui::frame& parent, question asked);
 
 	// platform's message box and choice, asked over `parent` as the system's ask them: show_message_box and show_choice,
 	// declared in ui/dialogs.h.
 
-	// Installs them as platform's message boxes. parent_of names the frame each is shown over, given the window the call
+	// Installs them as platform's message boxes. parent_of finds the frame each is shown over, given the window the call
 	// named - null where it named none - and null where there is none; the prompt answers as unavailable then.
-	void install_message_boxes(std::function<frame_ptr(platform::window* owner)> parent_of);
+	void install_message_boxes(std::function<ui::frame*(platform::window* owner)> parent_of);
 }

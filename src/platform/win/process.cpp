@@ -21,7 +21,7 @@
 #include <DbgHelp.h>
 #endif
 
-std::weak_ptr<platform::process_events> g_process_events;
+std::atomic<platform::process_events*> g_process_events = nullptr;
 
 // Wire up stdout/stderr for the headless console commands (/test, /gen-docs,
 // /validate-po). This app is built as a GUI subsystem executable, so it has no
@@ -259,23 +259,26 @@ static LONG WINAPI exception_callback(EXCEPTION_POINTERS* pExceptionPointers)
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 
-	const auto app = g_process_events.lock();
-
-	if (app)
+	if (auto* const app = g_process_events.load())
 	{
 		const auto dump_file_path = platform::temp_file();
-		const auto dump_created = create_dump(pExceptionPointers, dump_file_path);
-
-		// A failed write still leaves the file create_dump opened.
-		if (!dump_created) platform::delete_file(dump_file_path);
-
-		// Reported even when no dump could be written: dbghelp or the temp file can fail, and that
-		// is exactly the machine whose next launch would crash again. The handler also records the
-		// crashed file in the skip list, which must not depend on the minidump.
-		app->crash(dump_created ? dump_file_path : core::file_path{});
+		report_crash(*app, dump_file_path, create_dump(pExceptionPointers, dump_file_path));
 	}
 
 	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void report_crash(platform::process_events& application, const core::file_path dump_file_path, const bool dump_written)
+{
+	// A failed write still leaves the file create_dump opened.
+	if (!dump_written) platform::delete_file(dump_file_path);
+
+	// Reported even when no dump could be written: dbghelp or the temp file can fail, and that
+	// is exactly the machine whose next launch would crash again. The handler also records the
+	// crashed file in the skip list, which must not depend on the minidump.
+	application.crash(dump_written ? dump_file_path : core::file_path{});
+
+	if (dump_written) platform::delete_file(dump_file_path);
 }
 
 unhandled_exception_filter::unhandled_exception_filter() : _original(SetUnhandledExceptionFilter(exception_callback))
@@ -368,7 +371,7 @@ static DWORD WINAPI recover_callback(PVOID /*pContext*/)
 		core::log(__FUNCTION__, "Recovery was canceled by the user.");
 	}
 
-	const auto app = g_process_events.lock();
+	auto* const app = g_process_events.load();
 
 	if (app)
 	{

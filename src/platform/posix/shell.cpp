@@ -43,13 +43,12 @@ namespace
 		                   named ? "named" : "instance", platform::posix_detail::name_hash(name));
 	}
 
-	class posix_instance_lock final : public platform::instance_lock
+	struct posix_instance_lock final
 	{
 		int _fd = -1;
 
-	public:
 		explicit posix_instance_lock(const int fd) : _fd(fd) {}
-		~posix_instance_lock() override
+		~posix_instance_lock()
 		{
 			if (_fd >= 0)
 			{
@@ -58,34 +57,42 @@ namespace
 			}
 		}
 	};
+}
 
-	platform::instance_lock_result take_lock(const std::string_view name, const bool named)
+struct platform::instance_lock::impl
+{
+	posix_instance_lock inner;
+	explicit impl(const int fd) : inner(fd) {}
+};
+
+platform::instance_lock::instance_lock(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+platform::instance_lock::~instance_lock() = default;
+
+namespace
+{
+	struct take_lock_result
+	{
+		int fd = -1;
+		bool already_running = false;
+		std::string error;
+	};
+
+	take_lock_result take_lock(const std::string_view name, const bool named)
 	{
 		const auto path = lock_path(name, named);
 		const auto fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-		if (fd < 0)
-			return {nullptr, false, std::format("Cannot open instance lock '{}': {}", path, std::strerror(errno))};
+		if (fd < 0) return {-1, false, std::format("Cannot open instance lock '{}': {}", path, std::strerror(errno))};
 		if (flock(fd, LOCK_EX | LOCK_NB) != 0)
 		{
 			const auto error = errno;
 			close(fd);
-			if (error == EWOULDBLOCK || error == EAGAIN) return {nullptr, true, {}};
-			return {nullptr, false, std::format("Cannot lock instance '{}': {}", path, std::strerror(error))};
+			if (error == EWOULDBLOCK || error == EAGAIN) return {-1, true, {}};
+			return {-1, false, std::format("Cannot lock instance '{}': {}", path, std::strerror(error))};
 		}
-		return {std::make_unique<posix_instance_lock>(fd), false, {}};
+		return {fd, false, {}};
 	}
-}
-
-// NOLINTBEGIN(performance-unnecessary-value-param): the Windows backend keeps what it is given
-platform::tray_service_ptr platform::create_tray_service(platform::tray_icon_image, std::string_view,
-                                                         platform::tray_callbacks)
-{
-	return nullptr;
-}
-// NOLINTEND(performance-unnecessary-value-param)
-
-void platform::test_set_tray_publication_failure(bool)
-{
 }
 
 platform::instance_lock_result platform::try_lock_instance(const std::string_view name)
@@ -97,24 +104,18 @@ platform::instance_lock_result platform::try_lock_instance(const std::string_vie
 		       c == '-';
 	}))
 		return {nullptr, false, "Instance lock name validation failed"};
-	return take_lock(name, false);
+	auto taken = take_lock(name, false);
+	if (taken.fd < 0) return {nullptr, taken.already_running, std::move(taken.error)};
+	return {instance_lock_ptr(new instance_lock(std::make_unique<instance_lock::impl>(taken.fd))), false, {}};
 }
 
 platform::instance_lock_result platform::try_lock_named_instance(const std::string_view name)
 {
-	if (name.empty() || name.size() > 256 || name.find('\0') != std::string_view::npos)
+	if (name.empty() || name.size() > 256 || name.contains('\0'))
 		return {nullptr, false, "Named instance lock validation failed"};
-	return take_lock(name, true);
-}
-
-std::shared_ptr<platform::spell_checker> platform::create_spell_checker(std::string_view)
-{
-	return nullptr;
-}
-
-bool platform::begin_file_drag(platform::window*, std::span<const core::file_path>)
-{
-	return false;
+	auto taken = take_lock(name, true);
+	if (taken.fd < 0) return {nullptr, taken.already_running, std::move(taken.error)};
+	return {instance_lock_ptr(new instance_lock(std::make_unique<instance_lock::impl>(taken.fd))), false, {}};
 }
 
 std::optional<std::map<uint32_t, platform::modal_value>> platform::show_modal_dialog(

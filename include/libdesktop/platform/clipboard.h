@@ -11,6 +11,7 @@
 #pragma once
 
 #include "libdesktop/platform/file.h"
+#include "libdesktop/platform/input.h"
 
 namespace platform
 {
@@ -37,6 +38,8 @@ namespace platform
 	class clipboard_data
 	{
 	public:
+		virtual ~clipboard_data() = default;
+
 		struct description
 		{
 			std::string first_name;
@@ -61,7 +64,7 @@ namespace platform
 		virtual file_op_result save_bitmap(core::folder_path save_path, std::string_view name, bool as_png) = 0;
 	};
 
-	drop_effect perform_drag(const std::any& frame_handle, const std::vector<core::file_path>& files,
+	drop_effect perform_drag(native_window_handle frame_handle, const std::vector<core::file_path>& files,
 	                         const std::vector<core::folder_path>& folders);
 
 	using clipboard_data_ptr = std::shared_ptr<clipboard_data>;

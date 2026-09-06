@@ -11,7 +11,7 @@
 // folder: on Linux, linux/mounts.cpp and linux/trash.cpp.
 
 #include "libdesktop/platform.h"
-#include "libdesktop/platform/linux.h"
+#include "libdesktop/platform/posix.h"
 #include "system.h"
 #include "move_internal.h"
 #include "../files_internal.h"
@@ -32,7 +32,7 @@ namespace
 	constexpr uint64_t ft_ticks_per_second = 10'000'000ull;
 	constexpr uint64_t ft_epoch_to_unix_seconds = 11'644'473'600ull;
 
-	platform::linux_copy_file_test_failures copy_file_failures;
+	platform::posix_copy_file_test_failures copy_file_failures;
 	int copy_write_call_count = 0;
 	bool copy_interrupted = false;
 
@@ -186,7 +186,10 @@ namespace
 	class posix_file final : public platform::file
 	{
 	public:
-		posix_file(const int fd, const core::file_path path) : _fd(fd), _path(path) {}
+		posix_file(const int fd, const core::file_path path) :
+			platform::file(platform::file_backend::posix), _fd(fd), _path(path)
+		{
+		}
 
 		~posix_file() override
 		{
@@ -298,75 +301,102 @@ namespace
 		core::file_path _path;
 	};
 
-	class posix_mapped_file final : public platform::mapped_file
+	// Note: close anonymous namespace before defining platform::mapped_file::impl.
+}
+
+struct platform::mapped_file::impl
+{
+	impl(const int fd, const uint64_t size) : _fd(fd), _size(size) {}
+
+	~impl()
 	{
-	public:
-		posix_mapped_file(const int fd, const uint64_t size) : _fd(fd), _size(size) {}
+		unmap();
+		if (_fd >= 0) ::close(_fd);
+	}
 
-		~posix_mapped_file() override
+	bool map_whole() { return !set_window(0, _size).empty(); }
+
+	uint64_t file_size() const { return _size; }
+
+	core::cspan data() const { return {_view, _view_len}; }
+
+	core::cspan set_window(const uint64_t offset, const uint64_t len)
+	{
+		unmap();
+
+		if (offset >= _size) return {};
+
+		const auto want = std::min(len, _size - offset);
+		if (want == 0) return {};
+
+		// mmap requires a page-aligned offset, so the mapping starts below the requested one and
+		// the returned span is shifted back up to it.
+		static const auto page = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+		const auto aligned = offset & ~(page - 1);
+		const auto slack = offset - aligned;
+
+		_map_len = static_cast<size_t>(want + slack);
+		_map = ::mmap(nullptr, _map_len, PROT_READ, MAP_PRIVATE, _fd, static_cast<off_t>(aligned));
+
+		if (_map == MAP_FAILED)
 		{
-			unmap();
-			if (_fd >= 0) ::close(_fd);
-		}
-
-		bool map_whole() { return !set_window(0, _size).empty(); }
-
-		uint64_t file_size() const override { return _size; }
-
-		core::cspan data() const override { return {_view, _view_len}; }
-
-		core::cspan set_window(const uint64_t offset, const uint64_t len) override
-		{
-			unmap();
-
-			if (offset >= _size) return {};
-
-			const auto want = std::min(len, _size - offset);
-			if (want == 0) return {};
-
-			// mmap requires a page-aligned offset, so the mapping starts below the requested one and
-			// the returned span is shifted back up to it.
-			static const auto page = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
-			const auto aligned = offset & ~(page - 1);
-			const auto slack = offset - aligned;
-
-			_map_len = static_cast<size_t>(want + slack);
-			_map = ::mmap(nullptr, _map_len, PROT_READ, MAP_PRIVATE, _fd, static_cast<off_t>(aligned));
-
-			if (_map == MAP_FAILED)
-			{
-				_map = nullptr;
-				_map_len = 0;
-				return {};
-			}
-
-			_view = static_cast<const uint8_t*>(_map) + slack;
-			_view_len = static_cast<size_t>(want);
-			return {_view, _view_len};
-		}
-
-		void release_working_set() override
-		{
-			if (_map != nullptr) ::madvise(_map, _map_len, MADV_DONTNEED);
-		}
-
-	private:
-		void unmap()
-		{
-			if (_map != nullptr) ::munmap(_map, _map_len);
 			_map = nullptr;
 			_map_len = 0;
-			_view = nullptr;
-			_view_len = 0;
+			return {};
 		}
 
-		int _fd = -1;
-		uint64_t _size = 0;
-		void* _map = nullptr;
-		size_t _map_len = 0;
-		const uint8_t* _view = nullptr;
-		size_t _view_len = 0;
-	};
+		_view = static_cast<const uint8_t*>(_map) + slack;
+		_view_len = static_cast<size_t>(want);
+		return {_view, _view_len};
+	}
+
+	void release_working_set()
+	{
+		if (_map != nullptr) ::madvise(_map, _map_len, MADV_DONTNEED);
+	}
+
+private:
+	void unmap()
+	{
+		if (_map != nullptr) ::munmap(_map, _map_len);
+		_map = nullptr;
+		_map_len = 0;
+		_view = nullptr;
+		_view_len = 0;
+	}
+
+	int _fd = -1;
+	uint64_t _size = 0;
+	void* _map = nullptr;
+	size_t _map_len = 0;
+	const uint8_t* _view = nullptr;
+	size_t _view_len = 0;
+};
+
+platform::mapped_file::mapped_file(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::mapped_file::~mapped_file() = default;
+
+uint64_t platform::mapped_file::file_size() const
+{
+	return _impl->file_size();
+}
+
+core::cspan platform::mapped_file::data() const
+{
+	return _impl->data();
+}
+
+core::cspan platform::mapped_file::set_window(const uint64_t offset, const uint64_t len)
+{
+	return _impl->set_window(offset, len);
+}
+
+void platform::mapped_file::release_working_set()
+{
+	_impl->release_working_set();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -560,8 +590,8 @@ namespace
 		bool holds(const struct stat& held) const
 		{
 			struct stat named{};
-			return ::fstatat(_folder, _name.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
-			       named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+			return ::fstatat(_folder, _name.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 && named.st_dev == held.st_dev &&
+			       named.st_ino == held.st_ino;
 		}
 	};
 
@@ -574,7 +604,9 @@ namespace
 	// The descriptor and what it holds, for a token this backend made.
 	posix_file* token_of(const platform::file_ptr& existing, struct stat& held)
 	{
-		auto* const file = dynamic_cast<posix_file*>(existing.get());
+		auto* const file = existing && existing->backend() == platform::file_backend::posix
+		                       ? static_cast<posix_file*>(existing.get())
+		                       : nullptr;
 		return file && ::fstat(file->descriptor(), &held) == 0 ? file : nullptr;
 	}
 }
@@ -762,9 +794,10 @@ platform::mapped_file_ptr platform::map_file(const core::file_path path, const m
 		return {};
 	}
 
-	auto result = std::make_shared<posix_mapped_file>(fd, static_cast<uint64_t>(st.st_size));
+	auto result = mapped_file_ptr(
+		new mapped_file(std::make_unique<mapped_file::impl>(fd, static_cast<uint64_t>(st.st_size))));
 
-	if (mode == map_mode::whole_file && !result->map_whole())
+	if (mode == map_mode::whole_file && result->set_window(0, static_cast<uint64_t>(st.st_size)).empty())
 	{
 		return {};
 	}
@@ -1009,16 +1042,16 @@ platform::file_op_result platform::copy_file(const core::file_path existing, con
 	return result;
 }
 
-void platform::test_linux_copy_file_failures(linux_copy_file_test_failures failures)
+void platform::test_posix_copy_file_failures(posix_copy_file_test_failures failures)
 {
 	copy_file_failures = failures;
 	copy_write_call_count = 0;
 	copy_interrupted = false;
 }
 
-void platform::test_linux_clear_copy_file_failures()
+void platform::test_posix_clear_copy_file_failures()
 {
-	test_linux_copy_file_failures({});
+	test_posix_copy_file_failures({});
 }
 
 platform::file_op_result platform::replace_file(const core::file_path destination, const core::file_path existing,
@@ -1314,20 +1347,6 @@ std::vector<platform::file_info> platform::select_files(const core::item_selecto
 	return results;
 }
 
-// The Windows Shell property handlers and thumbnail cache have no counterpart here. Answering
-// `fail` is what the callers already do when the shell has nothing, so each falls through to
-// the application's own metadata and thumbnail pipeline.
-platform::get_cached_file_properties_response platform::read_shell_properties(core::file_path, shell_properties&)
-{
-	return get_cached_file_properties_response::fail;
-}
-
-platform::get_cached_file_properties_response platform::get_shell_thumbnail(core::file_path, core::sizei, bool,
-                                                                            bgra_pixels&)
-{
-	return get_cached_file_properties_response::fail;
-}
-
 core::count_and_size platform::calc_folder_summary(const core::folder_path folder, const bool show_hidden,
                                                    const core::cancel_token& token)
 {
@@ -1407,7 +1426,7 @@ bool platform::is_valid_file_name(const std::string_view name)
 
 	// The only bytes a POSIX file system refuses. The Windows implementation additionally rejects the
 	// reserved device names and trailing dots and spaces, none of which mean anything here.
-	return name.find('/') == std::string_view::npos && name.find('\0') == std::string_view::npos;
+	return !name.contains('/') && !name.contains('\0');
 }
 
 platform::local_folders_result platform::local_folders()
@@ -1480,4 +1499,50 @@ std::string platform::last_os_error()
 {
 	const auto error = errno;
 	return error != 0 ? std::system_category().message(error) : std::string();
+}
+
+void platform::read_files_async(const std::span<const core::file_path> paths,
+                                const core::function_ref<void(size_t index, async_file_read_result result)> on_complete,
+                                const core::cancel_token& token, const size_t max_in_flight,
+                                const uint64_t max_file_size)
+{
+	if (paths.empty() || !on_complete) return;
+
+	const auto concurrency = std::clamp<size_t>(max_in_flight, 1, 64);
+	parallel_for(paths.size(), [&](const size_t idx)
+	{
+		if (token.is_cancelled()) return;
+		const auto path = paths[idx];
+		const auto f = open_file(path, file_open_mode::sequential_scan);
+		if (!f)
+		{
+			file_op_result err{file_op_result_code::failed};
+			err.error_message = last_os_error();
+			on_complete(idx, {path, {}, std::move(err)});
+			return;
+		}
+		const auto size = f->size();
+		if (size > max_file_size)
+		{
+			file_op_result err{file_op_result_code::failed};
+			err.error_message = "file exceeds maximum read size";
+			on_complete(idx, {path, {}, std::move(err)});
+			return;
+		}
+		core::blob blob(static_cast<size_t>(size));
+		size_t offset = 0;
+		while (offset < blob.size())
+		{
+			if (token.is_cancelled())
+			{
+				on_complete(idx, {path, {}, {file_op_result_code::cancelled}});
+				return;
+			}
+			const auto n = f->read(blob.data() + offset, blob.size() - offset);
+			if (n == 0) break;
+			offset += static_cast<size_t>(n);
+		}
+		blob.resize(offset);
+		on_complete(idx, {path, std::move(blob), {file_op_result_code::ok}});
+	}, concurrency);
 }

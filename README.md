@@ -2,17 +2,16 @@
 
 [![Build](https://github.com/ZacWalk/libdesktop/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/libdesktop/actions/workflows/build.yml)
 
-A C++20 platform layer for desktop applications on Windows and Linux: four
-static libraries, each built on the one before, so an application links the
-highest it uses and gets those beneath it.
-[Diffractor](https://github.com/ZacWalk/diffractor) is its primary consumer.
+A general-purpose C++23 platform layer for desktop applications on Windows,
+Linux and macOS: four static libraries, each built on the one before, so an
+application links the highest it uses and gets those beneath it.
 
 | CMake target | Namespace, header | What it holds | Platforms |
 |---|---|---|---|
 | `libdesktop::core` | `core::`, `libdesktop/core.h` | Strings and UTF-8, fuzzy matching, paths, dates, geometry, colours and pixel surfaces, containers and small utilities | Standard C++, everywhere |
-| `libdesktop::platform` | `platform::`, `libdesktop/platform.h` | The application's lifecycle and event loop, native windows and input, files and settings, the clipboard, dialogs, the shell, child processes, tasks, the web client, audio, images and embedded resources | Windows (Win32), Linux (SDL3) |
-| `libdesktop::render` | `render::`, `libdesktop/render.h` | Draw and measure contexts on a window's surface - polygons with borders and gradients, text, textures - re-presenting only the region that changed; the software renderer and fonts | Windows (Direct3D 11 and software, DirectWrite), Linux (software, Pango) |
-| `libdesktop::ui` | `ui::`, `libdesktop/ui.h` | The element tree and flex layout, the frame every window, dialog, pane, menu and bubble is, drawn controls, the menu bar, the title and status bars, boxes with completions and breadcrumbs, commands, the text model, syntax highlighters and text views | Wherever the layers below build |
+| `libdesktop::platform` | `platform::`, `libdesktop/platform.h` | The application's lifecycle and event loop, native windows and input, files and settings, the clipboard, dialogs, the shell, terminal launching, child processes, tasks, the web client, audio, images and embedded resources | Windows (Win32), Linux (SDL3), macOS (SDL3, AppKit/CoreServices) |
+| `libdesktop::render` | `render::`, `libdesktop/render.h` | Draw and measure contexts on a window's surface - polygons with borders and gradients, text, textures - re-presenting only the region that changed; the software renderer and fonts | Windows (Direct3D 11 and software, DirectWrite), Linux (software over SDL/`SDL_GPU` Vulkan, Pango), macOS (software over SDL/`SDL_GPU` Metal, CoreText) |
+| `libdesktop::ui` | `ui::`, `libdesktop/ui.h` | The element tree and flex layout, the frame every window, dialog, pane, menu and bubble is, drawn controls, the menu bar, the title and status bars, boxes with completions and breadcrumbs, search dialogs, 3D pie and activity calendar charts, commands, the text model, syntax highlighters (C/C++, C#, TypeScript/JS, Rust, Python, Markdown, CMake) and text views | Wherever the layers below build |
 
 ## Using it
 
@@ -76,7 +75,7 @@ int main(int argc, char** argv)
   loop; an application that needs more - several windows, a drawn caption -
   implements `ui::app` and a `ui::frame_host` itself
   ([docs/ui.md](docs/ui.md#the-application)).
-- Every application has an [agent mode](docs/agent.md): `-mcp` serves its window
+- Every application has an [MCP server](docs/mcp.md): `-mcp` serves its window
   to an agent over the Model Context Protocol, and `-tool:` calls one tool from
   the command line. A shell turns it on with `return serve_agent(command_line);`
   in `parse_command_line`.
@@ -90,14 +89,15 @@ int main(int argc, char** argv)
 
 ## Building and testing
 
-On Windows the vendored [dd](https://github.com/ZacWalk/dd) finds Visual Studio
-(with its Desktop C++ workload) and the CMake and Ninja that ship with it:
+On Windows (`.\dd.ps1`, works in Windows PowerShell 5.1 and PowerShell 7+),
+Linux (`./dd`) and macOS (`./dd`), the local `dd` wrapper finds Visual Studio on
+Windows and drives CMake and CTest through `CMakePresets.json`:
 
 ```powershell
-.\dd.ps1 build                                   # Debug and Release
+.\dd.ps1 build                                   # Debug and Release (./dd build on Linux/macOS)
 .\dd.ps1 test                                    # every suite, in both configurations
-.\dd.ps1 test --label headless                   # the same suites with no visible UI, offscreen frame checks included
-.\dd.ps1 test --label libdesktop-ui              # one suite: libdesktop-core, -platform, -render or -ui
+.\dd.ps1 test -L headless                        # the same suites with no visible UI, offscreen frame checks included
+.\dd.ps1 test -L libdesktop-ui                   # one suite: libdesktop-core, -platform, -render or -ui
 .\build\debug\libdesktop_ui_tests.exe "*menu*"   # the tests whose names match
 ctest --preset debug -L headless -V --no-tests=error   # rerun without rebuilding; release for Release
 ```
@@ -111,13 +111,18 @@ not assertions.
 Linux builds all four libraries and suites, less the tests that need Windows:
 the SDL and POSIX backends over its own services. CMake stops on a system with
 no backend. It needs GCC 13 or later, Ninja, Pango, libcurl, libjpeg-turbo,
-libmtp, and the X11, Wayland and audio development packages SDL3 builds
+and the X11, Wayland and audio development packages SDL3 builds
 against, which the [CI workflow](.github/workflows/build.yml) lists:
 
 ```bash
-cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/linux
-ctest --test-dir build/linux --output-on-failure
+./dd test-release                                # or ./dd test for both Debug and Release
+```
+
+macOS builds all four libraries and suites over SDL3, POSIX, AppKit/CoreServices
+and CoreText (requiring Xcode Command Line Tools and Ninja):
+
+```bash
+./dd test-release                                # or ./dd test for both Debug and Release
 ```
 
 ## Documentation
@@ -125,7 +130,7 @@ ctest --test-dir build/linux --output-on-failure
 - [core](docs/core.md), [platform](docs/platform.md), [render](docs/render.md)
   and [ui](docs/ui.md): each library's headers, contracts, backends, tests and
   known gaps.
-- [agent](docs/agent.md): the agent mode every application shares - a session's
+- [mcp](docs/mcp.md): the MCP server every application shares - a session's
   switches, tiers and tools, the hooks an application answers, and the Python
   client that drives any application and saves its screenshots.
 - [AGENTS.md](AGENTS.md): rules for contributors and coding agents.
@@ -135,5 +140,4 @@ ctest --test-dir build/linux --output-on-failure
 MPL-2.0; see [LICENSE](LICENSE). A program that links libdesktop statically, as
 every consumer does, may be under any licence. Changes to libdesktop's own files
 stay under the MPL-2.0, and anyone distributing a program that includes
-libdesktop must tell its recipients where to get libdesktop's source code. The
-vendored dd build driver (`dd.ps1`, `.dd/`) is MIT.
+libdesktop must tell its recipients where to get libdesktop's source code.

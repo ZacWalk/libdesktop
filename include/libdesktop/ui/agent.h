@@ -10,7 +10,7 @@
 // jobs long work runs as and the calls that wait on them, and the tools any window answers - status, help, waiting,
 // diagnostics, the log, what the window shows, its controls and their input, dialogs, menus, commands, coverage and
 // screenshots. The application offers its own tools beside them through the same host, and answers what the host
-// asks of it through agent_app. docs/agent.md owns the session.
+// asks of it through agent_app. docs/mcp.md owns the session.
 
 #pragma once
 
@@ -21,6 +21,11 @@
 
 namespace ui
 {
+	namespace agent_detail
+	{
+		struct host_access;
+	}
+
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// What a session is started with
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -106,10 +111,10 @@ namespace ui
 	// and equals (or plus) - or , . / ; ' [ ] \ ` - and =, and a character Shift types, ? or !, with Shift; ctrl, shift
 	// and alt alone; pause, caps-lock, num-lock and scroll-lock; and the keypad's numpad0 to numpad9, add, subtract,
 	// multiply, divide and decimal. False for what is no key.
-	bool parse_key_chord(std::string_view chord, char32_t& key, platform::key_state& keys);
+	bool parse_key_chord(std::string_view chord, platform::key& key, platform::key_state& keys);
 	// The key that types a character on a US keyboard - a letter, a digit, punctuation, a space, Enter for a new line,
 	// Tab - and whether Shift is held for it; false for a character no key types.
-	bool key_for_character(char32_t c, char32_t& key, bool& shift);
+	bool key_for_character(char32_t c, platform::key& key, bool& shift);
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Long work
@@ -132,7 +137,7 @@ namespace ui
 		// Its answer. Only the first counts.
 		void complete(core::mcp::tool_result result);
 		// How to stop it; it completes itself once stopped. Run on the UI thread.
-		void on_cancel(std::function<void()> cancel);
+		void on_cancel(core::move_only_function<void()> cancel);
 		void cancel();
 
 		bool is_done() const;
@@ -150,7 +155,7 @@ namespace ui
 		std::string _tool;
 		double _started = 0.0;
 		mutable std::mutex _mutex;
-		std::function<void()> _cancel;
+		core::move_only_function<void()> _cancel;
 		double _fraction = -1.0;
 		std::string _message;
 		std::deque<std::string> _lines;
@@ -200,9 +205,8 @@ namespace ui
 	// (platform::system_prompts), which the host lists last, as the one in front.
 	struct agent_dialog
 	{
-		dialog_frame_ptr frame{};
-		// Whose elements hold its text and controls, in the order Tab visits them.
-		std::weak_ptr<frame_host> host{};
+		// Its window, whose host's elements (frame::listener) hold its text and controls, in the order Tab visits them.
+		frame_id frame = 0;
 		// Read before what its elements say: its title, and its message where no element shows it as text.
 		std::string title{};
 		std::string message{};
@@ -239,6 +243,22 @@ namespace ui
 		std::vector<row> rows{};
 	};
 
+	// A control a call works after it has read the window, by ids: found again as the call reaches it, since what the
+	// call does first - typing in one field, ticking a box, moving the pointer - can take the controls after it away.
+	struct agent_control
+	{
+		uint32_t input = 0;
+		element_id id = 0;
+
+		// c, where a window holds it; nothing where none does.
+		static agent_control of(const control& c);
+		// The control while it is there and is a T; null otherwise.
+		template <class T> T* find() const { return ui::control_cast<T>(find_control()); }
+
+	private:
+		control* find_control() const;
+	};
+
 	// Something a user can work: a control, a toolbar's button, a tab, a link or another part of what is drawn, an area
 	// only pointed into, the content itself, or a row of the open menu. Its id is where it is, what it is and what it
 	// says, numbered where several say the same: "status/button/Rotate clockwise", "menu/item/Sort by > Name".
@@ -255,7 +275,7 @@ namespace ui
 		std::optional<std::string> value{};
 		std::string why_disabled{};
 		// The frame its input goes to, and where that frame draws it, in its client pixels.
-		frame_ptr frame{};
+		frame_id frame = 0;
 		core::recti bounds{};
 		// Where its frame shows what scrolls, and how to scroll it into view; empty and null where it is always shown.
 		core::recti visible{};
@@ -264,7 +284,7 @@ namespace ui
 		// itself, or where its frame does.
 		std::function<void()> focus{};
 		command_ptr command{};
-		control_ptr control{};
+		agent_control control{};
 		// A menu's row: whether it opens a submenu, and the rows it is in from the first level down, itself last.
 		bool submenu = false;
 		std::vector<std::string> path{};
@@ -275,12 +295,12 @@ namespace ui
 	struct agent_region
 	{
 		std::string scope{};
-		frame_ptr frame{};
+		frame_id frame = 0;
 		core::recti visible{};
 		std::function<void(core::recti)> reveal{};
 		// Gives the keyboard to a part of what it holds - an element, and which of its parts - before a key is pressed
 		// there; empty where its frame takes the keyboard for what is not a control.
-		std::function<void(const element_ptr& element, int part, core::recti bounds)> focus{};
+		std::function<void(element& element, int part, core::recti bounds)> focus{};
 	};
 
 	class agent_host;
@@ -293,23 +313,22 @@ namespace ui
 
 		// What a tree of elements offers: its controls, the parts that act, and what is only pointed into, as one area;
 		// disabled ones too, said to be.
-		void elements(const agent_region& region, const element_ptr& root, core::pointi offset);
+		void elements(const agent_region& region, element& root, core::pointi offset);
 		// Everything a frame host draws, as visit_elements gives it.
 		void host(const agent_region& region, frame_host& host);
 		// A drawn control, called label where it says nothing of itself: a box by its purpose, as "address".
-		void control(const agent_region& region, const control_ptr& c, std::string_view label = {});
+		void control(const agent_region& region, ui::control& c, std::string_view label = {});
 		// One the application names itself: the view's own content, a logo. Its scope, frame and scrolling are the
 		// region's.
 		void target(const agent_region& region, agent_target t);
 
 	private:
-		void walk_element(const agent_region& region, const element_ptr& e, core::pointi offset, bool enabled,
+		void walk_element(const agent_region& region, element& e, core::pointi offset, bool enabled,
 		                  const std::string& label);
-		void add_control(const agent_region& region, const control_ptr& c, bool enabled, const std::string& label);
+		void add_control(const agent_region& region, ui::control& c, bool enabled, const std::string& label);
 		// A part of an element, which the region's focus takes the keyboard to.
-		void add(const agent_region& region, agent_target t, const element_ptr& element, int part);
-		std::string part_label(const element_ptr& e, core::recti bounds, core::pointi offset,
-		                       command_ptr& command) const;
+		void add(const agent_region& region, agent_target t, element* element, int part);
+		std::string part_label(const element& e, core::recti bounds, core::pointi offset, command_ptr& command) const;
 
 		const agent_host& _host;
 		std::vector<agent_target>& _out;
@@ -324,7 +343,7 @@ namespace ui
 	{
 		struct button_part
 		{
-			button_ptr control;
+			agent_control control;
 			std::string text;
 			bool is_default = false;
 			bool enabled = true;
@@ -332,7 +351,7 @@ namespace ui
 
 		struct check_part
 		{
-			button_ptr control;
+			agent_control control;
 			std::string text;
 			bool checked = false;
 			bool radio = false;
@@ -342,11 +361,19 @@ namespace ui
 		// A field is typed into, holds a date, or chooses one of a list.
 		struct field_part
 		{
-			edit_ptr edit;
-			date_time_control_ptr date;
-			dropdown_list_ptr choice;
+			enum class kind
+			{
+				text,
+				date,
+				choice
+			};
+
+			agent_control control;
+			kind type = kind::text;
 			std::string label;
 			std::string text;
+			// What a choice offers.
+			std::vector<std::string> choices;
 			bool enabled = true;
 		};
 
@@ -376,8 +403,8 @@ namespace ui
 			may_appear,
 		};
 
-		std::vector<std::pair<const agent_form::field_part*, std::string>> fills;
-		std::vector<std::pair<const agent_form::check_part*, bool>> ticks;
+		std::vector<std::pair<agent_form::field_part, std::string>> fills;
+		std::vector<std::pair<agent_form::check_part, bool>> ticks;
 
 		// fields and checks: objects of a field's label or a check box's text to its value.
 		void find_fields(const agent_form& form, const core::mcp::value& fields, field_need need,
@@ -408,7 +435,7 @@ namespace ui
 		// name alone by default.
 		virtual core::mcp::server_info agent_info();
 		// The main window, and the host that draws it; no_frame() and null while there is none.
-		virtual window_frame_ptr agent_window() = 0;
+		virtual window_frame& agent_window() = 0;
 		virtual frame_host* agent_window_host() = 0;
 		// Makes the window for a session started without one, when a tool first needs it: false, with why, where it
 		// cannot be. By default the window init made is the one there is.
@@ -444,7 +471,7 @@ namespace ui
 		// window's host draws, in the scope "window".
 		virtual void agent_targets(agent_walk& walk);
 		// What the walk makes of an element of the application's own type: false to leave it to the walk.
-		virtual bool agent_describe(const element_ptr& /*e*/, agent_element& /*description*/) { return false; }
+		virtual bool agent_describe(const element& /*e*/, agent_element& /*description*/) { return false; }
 		// The application's own dialogs showing now, oldest first.
 		virtual std::vector<agent_dialog> agent_dialogs() { return {}; }
 		// The file types a screenshot may be saved as beside PNG, by extension - ".jpg" - and a picture as one of their
@@ -464,7 +491,7 @@ namespace ui
 	// Serves the tools to one client - in a session, or once from the command line - for an application that outlives
 	// it. Made with the generic tools, which a tool the application adds of the same name replaces. On the UI thread
 	// but where it says otherwise.
-	class agent_host : public std::enable_shared_from_this<agent_host>
+	class agent_host
 	{
 	public:
 		// How long a call waits for its job before answering with how far it has got, unless it asks for longer.
@@ -478,13 +505,15 @@ namespace ui
 		agent_host& operator=(const agent_host&) = delete;
 
 		// The host a command line asks for, which remembers a -tool: call for run_tool_once: null where it asks for none.
-		static std::shared_ptr<agent_host> from_command_line(agent_app& app, std::string_view command_line);
+		static std::unique_ptr<agent_host> from_command_line(agent_app& app, std::string_view command_line);
 
 		const core::mcp::server_ptr& server() const { return _server; }
 		const agent_options& options() const { return _options; }
 		// A -tool: call, run once in the console, rather than a session.
 		bool is_console() const { return _console; }
 		agent_app& app() const { return _app; }
+		// Queues what runs only while the host is there, so a task may refer to it.
+		const platform::ui_scope& scope() const { return _scope; }
 
 		// Offers the tool where the session's tiers allow it, and otherwise says what would; a tool that needs the
 		// window makes it first. One named as a tool offered already takes its place.
@@ -556,7 +585,7 @@ namespace ui
 		std::string view_json(size_t listed) const;
 		std::string view_text(size_t listed) const;
 		// The form a tree of elements shows: a dialog's, a panel's.
-		agent_form read_form(const std::vector<element_ptr>& roots) const;
+		agent_form read_form(std::span<element* const> roots) const;
 
 		// The commands as the application gives them but for those the menus do not show - one that is not visible,
 		// one in a hidden row's menu - and the one of a name or behind a command among them.
@@ -584,6 +613,7 @@ namespace ui
 
 	private:
 		friend class agent_walk;
+		friend struct agent_detail::host_access;
 		struct state;
 
 		void add_session_tools();
@@ -595,9 +625,11 @@ namespace ui
 		core::mcp::server_ptr _server;
 		std::vector<std::pair<std::string, std::string>> _withheld;
 		std::unique_ptr<state> _state;
+		// What the host queues for later, and hands the application's commands, does nothing once it has gone.
+		platform::ui_scope _scope;
 	};
 
-	using agent_host_ptr = std::shared_ptr<agent_host>;
+	using agent_host_ptr = std::unique_ptr<agent_host>;
 
 	// What platform::app::agent_server answers: the host's server for a session, and null for none or a -tool: call.
 	core::mcp::server_ptr agent_server(const agent_host_ptr& host);

@@ -494,7 +494,7 @@ namespace
 	// The highlight colour of a glyph whose cluster starts at this byte, as the Windows engine colours a
 	// glyph by its cluster. Pango indexes text in UTF-8, as the highlights are given.
 	core::color glyph_color(const core::color base, const int cluster_byte,
-	                        const std::vector<render::text_highlight_t>& highlights)
+	                        const std::span<const render::text_highlight_t> highlights)
 	{
 		if (highlights.empty()) return base;
 		return render::text_cluster_color(base, {static_cast<uint32_t>(cluster_byte), 1}, highlights);
@@ -606,7 +606,7 @@ namespace
 	}
 
 	// The box behind the text: around its lines as each is aligned, rounded as the other primitives round it.
-	void paint_background(PangoLayout* layout, const render::text_style style, render::draw_context& dc,
+	void paint_background(PangoLayout* layout, const render::text_style style, const render::text_bg_fn draw_bg,
 	                      const core::recti bounds, const core::color bg)
 	{
 		if (bg.a <= 0.0f) return;
@@ -636,14 +636,14 @@ namespace
 			const core::recti box(bounds.left + PANGO_PIXELS_FLOOR(left), bounds.top + PANGO_PIXELS_FLOOR(top),
 			                      bounds.left + PANGO_PIXELS_CEIL(right),
 			                      bounds.top + PANGO_PIXELS_CEIL(top + logical.height));
-			dc.draw_rounded_rect(box.inflate(2), bg, dc.padding1);
+			draw_bg(box.inflate(2), bg);
 		}
 	}
 
 	// Each placed glyph at its place in bounds and in its colour.
 	template <typename Glyph>
 	void each_glyph(const placed_layout& placed, const core::recti bounds, const core::color clr,
-	                const std::vector<render::text_highlight_t>& highlights, Glyph&& glyph)
+	                const std::span<const render::text_highlight_t> highlights, Glyph&& glyph)
 	{
 		for (const auto& g : placed.glyphs)
 			glyph(g.bitmap, core::pointi(bounds.left + g.x, bounds.top + g.y), glyph_color(clr, g.cluster, highlights));
@@ -655,24 +655,24 @@ namespace
 		if (stack.glyph_hits) core::bump(render::software_perf.glyph_hits, std::exchange(stack.glyph_hits, 0));
 	}
 
-	void draw_layout(PangoLayout* layout, const render::text_style style, render::draw_context& dc,
+	void draw_layout(PangoLayout* layout, const render::text_style style, const render::text_bg_fn draw_bg,
 	                 render::software_canvas& canvas, const core::recti bounds, const core::color clr,
-	                 const core::color bg, const std::vector<render::text_highlight_t>& highlights,
+	                 const core::color bg, const std::span<const render::text_highlight_t> highlights,
 	                 placed_layout& placed)
 	{
-		paint_background(layout, style, dc, bounds, bg);
+		paint_background(layout, style, draw_bg, bounds, bg);
 		each_glyph(place_layout(layout, style, bounds.extent(), placed), bounds, clr, highlights,
 		           [&](const render::glyph_bitmap_ptr& bitmap, const core::pointi at, const core::color c)
 		{ canvas.blend_glyph(at.x, at.y, bitmap->coverage.data(), bitmap->extent, c); });
 		publish_glyph_hits();
 	}
 
-	void place_glyphs(PangoLayout* layout, const render::text_style style, render::draw_context& dc,
+	void place_glyphs(PangoLayout* layout, const render::text_style style, const render::text_bg_fn draw_bg,
 	                  const core::recti bounds, const core::color clr, const core::color bg,
-	                  const std::vector<render::text_highlight_t>& highlights, placed_layout& placed,
+	                  const std::span<const render::text_highlight_t> highlights, placed_layout& placed,
 	                  render::placed_glyphs& out)
 	{
-		paint_background(layout, style, dc, bounds, bg);
+		paint_background(layout, style, draw_bg, bounds, bg);
 		each_glyph(place_layout(layout, style, bounds.extent(), placed), bounds, clr, highlights,
 		           [&](const render::glyph_bitmap_ptr& bitmap, const core::pointi at, const core::color c)
 		{ out.push_back({bitmap, at, c}); });
@@ -681,7 +681,7 @@ namespace
 
 	// Each cluster's advance, summed in logical order as DirectWrite's cluster metrics are: positions
 	// along the text, not along the screen, and a position inside a cluster at the cluster's end.
-	std::vector<int> logical_offsets(PangoLayout* layout, const std::vector<size_t>& offsets)
+	std::vector<int> logical_offsets(PangoLayout* layout, const std::span<const size_t> offsets)
 	{
 		std::map<int, int> clusters;
 		auto* const iter = pango_layout_get_iter(layout);
@@ -733,7 +733,8 @@ namespace
 		placed_layout _placed;
 
 		explicit pango_text_layout(const PangoFontDescription* desc, const bool underline = false,
-		                           const bool strikeout = false) : _underline(underline), _strikeout(strikeout)
+		                           const bool strikeout = false) :
+			render::text_layout(render::resource_backend::pango), _underline(underline), _strikeout(strikeout)
 		{
 			const text_guard guard(text_lock());
 			_layout = new_layout(desc);
@@ -762,7 +763,7 @@ namespace
 			return layout_extent(_layout);
 		}
 
-		std::vector<int> offset_xs(const std::vector<size_t>& utf8_offsets, const int cx, const int) override
+		std::vector<int> offset_xs(const std::span<const size_t> utf8_offsets, const int cx, const int) override
 		{
 			const text_guard guard(text_lock());
 			set_box_width(_layout, _style, cx);
@@ -770,10 +771,60 @@ namespace
 		}
 	};
 
-	class pango_text_engine final : public render::software_text_engine
+	class pango_text_engine final
 	{
 		static constexpr size_t face_count = static_cast<size_t>(render::font_face::small_icons) + 1;
-		static constexpr size_t max_cached_layouts = 768;
+		static constexpr size_t max_cached_layouts = 2048;
+
+		struct layout_key
+		{
+			std::string text;
+			render::font_face face = render::font_face::dialog;
+			render::text_style style = render::text_style::single_line;
+		};
+
+		struct layout_key_view
+		{
+			std::string_view text;
+			render::font_face face = render::font_face::dialog;
+			render::text_style style = render::text_style::single_line;
+		};
+
+		struct layout_key_hash
+		{
+			using is_transparent = void;
+
+			static size_t compute(const std::string_view text, const render::font_face f, const render::text_style s)
+			{
+				auto h = std::hash<std::string_view>{}(text);
+				h ^= static_cast<size_t>(f) * 0x9e3779b97f4a7c15ull + 0x9e3779b9u + (h << 6) + (h >> 2);
+				h ^= static_cast<size_t>(s) * 0x517cc1b727220a95ull + 0x9e3779b9u + (h << 6) + (h >> 2);
+				return h;
+			}
+
+			size_t operator()(const layout_key& k) const { return compute(k.text, k.face, k.style); }
+			size_t operator()(const layout_key_view& k) const { return compute(k.text, k.face, k.style); }
+		};
+
+		struct layout_key_eq
+		{
+			using is_transparent = void;
+
+			bool operator()(const layout_key& a, const layout_key& b) const
+			{
+				return a.face == b.face && a.style == b.style && a.text == b.text;
+			}
+
+			bool operator()(const layout_key& a, const layout_key_view& b) const
+			{
+				return a.face == b.face && a.style == b.style && a.text == b.text;
+			}
+
+			bool operator()(const layout_key_view& a, const layout_key& b) const
+			{
+				return a.face == b.face && a.style == b.style && a.text == b.text;
+			}
+		};
 
 		struct face_font
 		{
@@ -800,8 +851,7 @@ namespace
 		std::array<face_font, face_count> _faces{};
 		std::unordered_map<int, face_font> _custom_faces;
 		bool _faces_built = false;
-		std::unordered_map<std::string, cached_layout> _layouts;
-		std::string _key;
+		std::unordered_map<layout_key, cached_layout, layout_key_hash, layout_key_eq> _layouts;
 		uint64_t _clock = 0;
 
 		void free_faces()
@@ -889,15 +939,7 @@ namespace
 		cached_layout& layout_for(const render::font_face f, const std::string_view text,
 		                          const render::text_style style)
 		{
-			// The key is built in a buffer kept between calls, so a string drawn again allocates nothing.
-			_key.clear();
-			_key += static_cast<char>('0' + static_cast<int>(f) % 64);
-			_key += static_cast<char>('0' + static_cast<int>(style));
-			if (static_cast<int>(f) >= 64) _key += std::to_string(static_cast<int>(f));
-			_key += ':';
-			_key.append(text);
-
-			const auto found = _layouts.find(_key);
+			const auto found = _layouts.find(layout_key_view{text, f, style});
 			if (found != _layouts.end())
 			{
 				core::bump(render::software_perf.layout_hits);
@@ -913,7 +955,7 @@ namespace
 			render::font_desc custom;
 			if (render::detail::custom_font_description(f, custom))
 				set_font_decorations(layout, custom.underline, custom.strikeout);
-			auto& entry = _layouts[_key];
+			auto& entry = _layouts[layout_key{std::string(text), f, style}];
 			entry = {layout, ++_clock, {}};
 			return entry;
 		}
@@ -940,13 +982,13 @@ namespace
 	public:
 		explicit pango_text_engine(const int base_font_size) : _base_font_size(base_font_size) {}
 
-		~pango_text_engine() override
+		~pango_text_engine()
 		{
 			const text_guard guard(text_lock());
 			free_faces();
 		}
 
-		void base_font_size(const int size) override
+		void base_font_size(const int size)
 		{
 			const text_guard guard(text_lock());
 			if (_base_font_size == size) return;
@@ -955,7 +997,7 @@ namespace
 		}
 
 		core::sizei measure_text(const std::string_view text, const render::font_face f, const render::text_style style,
-		                         const int cx, const int) override
+		                         const int cx, const int)
 		{
 			if (text.empty()) return {};
 			const text_guard guard(text_lock());
@@ -964,19 +1006,19 @@ namespace
 			return layout_extent(layout);
 		}
 
-		int text_line_height(const render::font_face f) override
+		int text_line_height(const render::font_face f)
 		{
 			const text_guard guard(text_lock());
 			return face(f).line_height;
 		}
 
-		int text_baseline(const render::font_face f) override
+		int text_baseline(const render::font_face f)
 		{
 			const text_guard guard(text_lock());
 			return face(f).baseline;
 		}
 
-		render::text_layout_ptr create_text_layout(const render::font_face f) override
+		render::text_layout_ptr create_text_layout(const render::font_face f)
 		{
 			const text_guard guard(text_lock());
 			render::font_desc custom;
@@ -985,60 +1027,62 @@ namespace
 			                                           has_custom && custom.strikeout);
 		}
 
-		void draw_text(render::draw_context& dc, render::software_canvas& canvas, const std::string_view text,
+		void draw_text(const render::text_bg_fn draw_bg, render::software_canvas& canvas, const std::string_view text,
 		               const core::recti bounds, const render::font_face f, const render::text_style style,
-		               const core::color c, const core::color bg) override
+		               const core::color c, const core::color bg)
 		{
 			if (text.empty()) return;
 			const text_guard guard(text_lock());
 			auto& entry = layout_for(f, text, style);
-			draw_layout(entry.layout, style, dc, canvas, bounds, c, bg, {}, entry.placed);
+			draw_layout(entry.layout, style, draw_bg, canvas, bounds, c, bg, {}, entry.placed);
 		}
 
-		void draw_text(render::draw_context& dc, render::software_canvas& canvas, const std::string_view text,
-		               const std::vector<render::text_highlight_t>& highlights, const core::recti bounds,
+		void draw_text(const render::text_bg_fn draw_bg, render::software_canvas& canvas, const std::string_view text,
+		               const std::span<const render::text_highlight_t> highlights, const core::recti bounds,
 		               const render::font_face f, const render::text_style style, const core::color c,
-		               const core::color bg) override
+		               const core::color bg)
 		{
 			if (text.empty()) return;
 			const text_guard guard(text_lock());
 			auto& entry = layout_for(f, text, style);
-			draw_layout(entry.layout, style, dc, canvas, bounds, c, bg, highlights, entry.placed);
+			draw_layout(entry.layout, style, draw_bg, canvas, bounds, c, bg, highlights, entry.placed);
 		}
 
-		void draw_text(render::draw_context& dc, render::software_canvas& canvas, const render::text_layout_ptr& layout,
-		               const core::recti bounds, const core::color c, const core::color bg) override
+		void draw_text(const render::text_bg_fn draw_bg, render::software_canvas& canvas,
+		               const render::text_layout_ptr& layout, const core::recti bounds, const core::color c,
+		               const core::color bg)
 		{
-			const auto t = std::dynamic_pointer_cast<pango_text_layout>(layout);
+			auto* const t = render::resource_cast<pango_text_layout, render::resource_backend::pango>(layout.get());
 			if (!t) return;
 			const text_guard guard(text_lock());
-			draw_layout(t->_layout, t->_style, dc, canvas, bounds, c, bg, {}, t->_placed);
+			draw_layout(t->_layout, t->_style, draw_bg, canvas, bounds, c, bg, {}, t->_placed);
 		}
 
-		bool place_text(render::draw_context& dc, const std::string_view text,
-		                const std::vector<render::text_highlight_t>& highlights, const core::recti bounds,
+		bool place_text(const render::text_bg_fn draw_bg, const std::string_view text,
+		                const std::span<const render::text_highlight_t> highlights, const core::recti bounds,
 		                const render::font_face f, const render::text_style style, const core::color c,
-		                const core::color bg, render::placed_glyphs& glyphs) override
+		                const core::color bg, render::placed_glyphs& glyphs)
 		{
 			if (text.empty()) return true;
 			const text_guard guard(text_lock());
 			auto& entry = layout_for(f, text, style);
-			place_glyphs(entry.layout, style, dc, bounds, c, bg, highlights, entry.placed, glyphs);
+			place_glyphs(entry.layout, style, draw_bg, bounds, c, bg, highlights, entry.placed, glyphs);
 			return true;
 		}
 
-		bool place_text(render::draw_context& dc, const render::text_layout_ptr& layout, const core::recti bounds,
-		                const core::color c, const core::color bg, render::placed_glyphs& glyphs) override
+		bool place_text(const render::text_bg_fn draw_bg, const render::text_layout_ptr& layout,
+		                const core::recti bounds, const core::color c, const core::color bg,
+		                render::placed_glyphs& glyphs)
 		{
-			const auto t = std::dynamic_pointer_cast<pango_text_layout>(layout);
+			auto* const t = render::resource_cast<pango_text_layout, render::resource_backend::pango>(layout.get());
 			if (!t) return true;
 			const text_guard guard(text_lock());
-			place_glyphs(t->_layout, t->_style, dc, bounds, c, bg, {}, t->_placed, glyphs);
+			place_glyphs(t->_layout, t->_style, draw_bg, bounds, c, bg, {}, t->_placed, glyphs);
 			return true;
 		}
 
 		// Every call holds the text stack's lock, so any thread may draw.
-		bool any_thread() const override { return true; }
+		bool any_thread() const { return true; }
 	};
 
 	// The largest coverage within radius pixels, as a square: two passes, and at a few pixels as round as
@@ -1207,7 +1251,7 @@ std::string render::detail::generic_font_family(const std::string_view generic)
 
 render::software_text_engine_ptr render::create_text_engine(const int base_font_size)
 {
-	return std::make_shared<pango_text_engine>(base_font_size);
+	return render::make_software_text_engine<pango_text_engine>(base_font_size);
 }
 
 core::const_surface_ptr render::create_icon_surface(const char32_t ch)
@@ -1274,7 +1318,9 @@ core::const_surface_ptr render::create_icon_surface(const char32_t ch)
 
 core::surface_ptr render::render_styled_text(const render::styled_text& spec)
 {
-	if (spec.font_px < 1.0f) return {};
+	constexpr int max_pango_px = INT_MAX / PANGO_SCALE;
+	if (!std::isfinite(spec.font_px) || spec.font_px < 1.0f || spec.font_px > static_cast<float>(max_pango_px))
+		return {};
 
 	struct run_range
 	{
@@ -1288,6 +1334,7 @@ core::surface_ptr render::render_styled_text(const render::styled_text& spec)
 
 	for (const auto& r : spec.runs)
 	{
+		if (r.text.size() > static_cast<size_t>(INT_MAX) - text.size()) return {};
 		const auto start = static_cast<int>(text.size());
 		text += r.text;
 		ranges.push_back({start, static_cast<int>(text.size()), &r});
@@ -1301,12 +1348,12 @@ core::surface_ptr render::render_styled_text(const render::styled_text& spec)
 	const auto family = spec.font_family.empty() ? std::string("Arial") : spec.font_family;
 	auto* const desc = pango_font_description_new();
 	pango_font_description_set_family(desc, family.c_str());
-	pango_font_description_set_absolute_size(desc, spec.font_px * PANGO_SCALE);
+	pango_font_description_set_absolute_size(desc, static_cast<double>(spec.font_px) * PANGO_SCALE);
 
 	auto* const layout = new_layout(desc);
 	pango_layout_set_line_spacing(layout, 0.0f);
 	pango_layout_set_text(layout, text.data(), static_cast<int>(text.size()));
-	if (spec.wrap_width > 0) pango_layout_set_width(layout, spec.wrap_width * PANGO_SCALE);
+	if (spec.wrap_width > 0) pango_layout_set_width(layout, std::min(spec.wrap_width, max_pango_px) * PANGO_SCALE);
 
 	auto* const attrs = pango_attr_list_new();
 
@@ -1338,7 +1385,7 @@ core::surface_ptr render::render_styled_text(const render::styled_text& spec)
 	PangoRectangle ink{};
 	PangoRectangle logical{};
 	pango_layout_get_extents(layout, nullptr, &logical);
-	const auto box_width = std::max(1, ceil_units(logical.width));
+	const auto box_width = std::clamp(ceil_units(logical.width), 1, max_pango_px);
 	pango_layout_set_width(layout, box_width * PANGO_SCALE);
 	pango_layout_set_alignment(layout, spec.alignment == 0   ? PANGO_ALIGN_LEFT
 	                                   : spec.alignment == 2 ? PANGO_ALIGN_RIGHT

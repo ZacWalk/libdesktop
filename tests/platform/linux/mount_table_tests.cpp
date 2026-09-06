@@ -58,8 +58,7 @@ namespace
 		assert_equal_strict("/", drive.root, "the root within the file system");
 		assert_equal_strict("9p", drive.fs_type, "the file system type");
 		assert_equal_strict("C:\\", drive.source, "an escaped backslash in the source");
-		assert_equal(true, drive.options.find("aname=drvfs") != std::string::npos,
-		             "the file system's options are kept");
+		assert_equal(true, drive.options.contains("aname=drvfs"), "the file system's options are kept");
 		assert_equal(true, drive.device == makedev(0, 73), "the device");
 
 		assert_equal_strict("ext4", table.mounts[1].fs_type, "optional fields do not move the type");

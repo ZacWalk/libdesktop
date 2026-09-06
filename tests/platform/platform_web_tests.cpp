@@ -62,7 +62,7 @@ namespace
 		assert_equal_strict("hello world", r.body, "body");
 		assert_equal_strict("text/plain", r.content_type, "content type");
 		assert_equal(true, r.headers.starts_with("HTTP/1.1 200 OK\r\n"), "the headers begin with the status line");
-		assert_equal(true, r.headers.find("Content-Length: 11\r\n") != std::string::npos, "and are the server's");
+		assert_equal(true, r.headers.contains("Content-Length: 11\r\n"), "and are the server's");
 		assert_equal_strict("GET /hello HTTP/1.1", server.last().request_line, "request line");
 		assert_equal_strict(core::app_name(), loopback::header_value(server.last(), "User-Agent"),
 		                    "the application is the agent");
@@ -216,7 +216,7 @@ namespace
 		write_test_file(loud, zip_bytes);
 		upload.file_path = loud;
 		platform::send_request(host, upload);
-		assert_equal(true, server.last().body.find("Content-Type: application/x-zip-compressed") != std::string::npos,
+		assert_equal(true, server.last().body.contains("Content-Type: application/x-zip-compressed"),
 		             "a capital extension is a zip as well");
 
 		// An attachment that cannot be read is left off and the rest of the request still goes, so a crash
@@ -251,7 +251,7 @@ namespace
 		assert_equal_strict("arrived", r.body, "to its body");
 		assert_equal_strict("GET /new HTTP/1.1", server.last().request_line, "at the place it named");
 		assert_equal(true, r.headers.starts_with("HTTP/1.1 200 OK\r\n"), "the headers are the last response's");
-		assert_equal(true, r.headers.find("Location:") == std::string::npos, "not the redirect's");
+		assert_equal(true, !r.headers.contains("Location:"), "not the redirect's");
 		assert_equal(2, static_cast<int>(server.requests().size()), "it took two requests");
 		const auto arrived_at = std::format("http://127.0.0.1:{}/new", server.port());
 		assert_equal_strict(arrived_at, r.url, "the response says where it came from");
@@ -536,7 +536,7 @@ namespace
 		const auto note = [shared](const std::string_view event, const auto& change)
 		{
 			{
-				std::lock_guard lock(shared->mutex);
+				std::scoped_lock lock(shared->mutex);
 				shared->answer.events.emplace_back(event);
 				change(shared->answer);
 				shared->done = event == "complete" || event == "error";

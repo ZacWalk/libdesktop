@@ -64,7 +64,8 @@ namespace ui
 			{
 				return static_cast<uint8_t>(b + static_cast<int>(static_cast<float>(a - b) * amount + 0.5f));
 			};
-			return core::rgba(channel(core::get_r(ink), core::get_r(ground)), channel(core::get_g(ink), core::get_g(ground)),
+			return core::rgba(channel(core::get_r(ink), core::get_r(ground)),
+			                  channel(core::get_g(ink), core::get_g(ground)),
 			                  channel(core::get_b(ink), core::get_b(ground)));
 		};
 		// The overview is a guide to the text beside it and never as bright: plain text and names - most of any

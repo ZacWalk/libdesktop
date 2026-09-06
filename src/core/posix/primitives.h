@@ -22,4 +22,30 @@ namespace core::detail
 		bool signalled = false;
 		bool manual_reset = false;
 	};
+
+	// Shared notification channel for multi-event waits (wait_events) so any thread_event::set() wakes
+	// waiting threads immediately without a polling sleep loop.
+	struct event_wait_hub
+	{
+		std::mutex mutex;
+		std::condition_variable cv;
+		std::atomic<uint32_t> waiters{0};
+		uint64_t generation = 0;
+
+		static event_wait_hub& get() noexcept
+		{
+			static auto* const instance = new event_wait_hub;
+			return *instance;
+		}
+
+		void notify() noexcept
+		{
+			if (waiters.load(std::memory_order_acquire) == 0) return;
+			{
+				const std::lock_guard lock(mutex);
+				++generation;
+			}
+			cv.notify_all();
+		}
+	};
 }

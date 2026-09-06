@@ -13,11 +13,6 @@ namespace
 {
 	// Read from any thread - an application deciding whether to defer background work - and written on the UI thread.
 	std::atomic<int64_t> last_user_action_us = core::now_us();
-
-	bool is_not_virt_key(const int key)
-	{
-		return (key >= '0' && key <= '9') || (key >= 'A' && key <= 'Z');
-	}
 }
 
 double platform::seconds_since_user_action()
@@ -30,88 +25,96 @@ void platform::note_user_action()
 	last_user_action_us.store(core::now_us(), std::memory_order_relaxed);
 }
 
-std::string_view platform::keys::format(const char32_t key)
+std::string_view platform::format_key(const platform::key code)
 {
+	using enum platform::key;
 	const auto& words = platform::text();
-	if (key == BACK) return words.keyboard_back;
-	if (key == BROWSER_BACK) return words.keyboard_browser_back;
-	if (key == BROWSER_FAVORITES) return words.keyboard_browser_favorites;
-	if (key == BROWSER_FORWARD) return words.keyboard_browser_forward;
-	if (key == BROWSER_HOME) return words.keyboard_browser_home;
-	if (key == BROWSER_REFRESH) return words.keyboard_browser_refresh;
-	if (key == BROWSER_SEARCH) return words.keyboard_browser_search;
-	if (key == BROWSER_STOP) return words.keyboard_browser_stop;
-	if (key == DEL) return words.keyboard_del;
-	if (key == DOWN) return words.keyboard_down;
-	if (key == END) return words.keyboard_end;
-	if (key == ESCAPE) return words.keyboard_escape;
-	if (key == F1) return words.keyboard_f1;
-	if (key == F10) return words.keyboard_f10;
-	if (key == F11) return words.keyboard_f11;
-	if (key == F12) return words.keyboard_f12;
-	if (key == F2) return words.keyboard_f2;
-	if (key == F3) return words.keyboard_f3;
-	if (key == F4) return words.keyboard_f4;
-	if (key == F5) return words.keyboard_f5;
-	if (key == F6) return words.keyboard_f6;
-	if (key == F7) return words.keyboard_f7;
-	if (key == F8) return words.keyboard_f8;
-	if (key == F9) return words.keyboard_f9;
-	if (key == HOME) return words.keyboard_home;
-	if (key == INSERT) return words.keyboard_insert;
-	if (key == LEFT) return words.keyboard_left;
-	if (key == MEDIA_NEXT_TRACK) return words.keyboard_media_next_track;
-	if (key == MEDIA_PLAY_PAUSE) return words.keyboard_media_play_pause;
-	if (key == MEDIA_PREV_TRACK) return words.keyboard_media_prev_track;
-	if (key == MEDIA_STOP) return words.keyboard_media_stop;
-	if (key == NEXT) return words.keyboard_next;
-	if (key == OEM_4) return words.keyboard_oem_4;
-	if (key == OEM_6) return words.keyboard_oem_6;
-	if (key == OEM_MINUS) return words.keyboard_oem_minus;
-	if (key == OEM_PLUS) return words.keyboard_oem_plus;
-	if (key == PRIOR) return words.keyboard_prior;
-	if (key == RETURN) return words.keyboard_enter;
-	if (key == RIGHT) return words.keyboard_right;
-	if (key == SPACE) return words.keyboard_space;
-	if (key == TAB) return words.keyboard_tab;
-	if (key == UP) return words.keyboard_up;
-	if (key == VOLUME_DOWN) return words.keyboard_volume_down;
-	if (key == VOLUME_MUTE) return words.keyboard_volume_mute;
-	if (key == VOLUME_UP) return words.keyboard_volume_up;
-
-	// Punctuation and the number pad, by what they type, the same in every language.
-	if (key >= NUMPAD0 && key <= NUMPAD9)
+	switch (code)
 	{
-		static constexpr std::string_view numbers[] = {"num0", "num1", "num2", "num3", "num4",
-		                                               "num5", "num6", "num7", "num8", "num9"};
-		return numbers[key - NUMPAD0];
+	case backspace: return words.keyboard_back;
+	case browser_back: return words.keyboard_browser_back;
+	case browser_favorites: return words.keyboard_browser_favorites;
+	case browser_forward: return words.keyboard_browser_forward;
+	case browser_home: return words.keyboard_browser_home;
+	case browser_refresh: return words.keyboard_browser_refresh;
+	case browser_search: return words.keyboard_browser_search;
+	case browser_stop: return words.keyboard_browser_stop;
+	case del: return words.keyboard_del;
+	case down: return words.keyboard_down;
+	case end: return words.keyboard_end;
+	case escape: return words.keyboard_escape;
+	case f1: return words.keyboard_f1;
+	case f2: return words.keyboard_f2;
+	case f3: return words.keyboard_f3;
+	case f4: return words.keyboard_f4;
+	case f5: return words.keyboard_f5;
+	case f6: return words.keyboard_f6;
+	case f7: return words.keyboard_f7;
+	case f8: return words.keyboard_f8;
+	case f9: return words.keyboard_f9;
+	case f10: return words.keyboard_f10;
+	case f11: return words.keyboard_f11;
+	case f12: return words.keyboard_f12;
+	case home: return words.keyboard_home;
+	case insert: return words.keyboard_insert;
+	case left: return words.keyboard_left;
+	case media_next_track: return words.keyboard_media_next_track;
+	case media_play_pause: return words.keyboard_media_play_pause;
+	case media_prev_track: return words.keyboard_media_prev_track;
+	case media_stop: return words.keyboard_media_stop;
+	case page_down: return words.keyboard_next;
+	case left_bracket: return words.keyboard_oem_4;
+	case right_bracket: return words.keyboard_oem_6;
+	case minus: return words.keyboard_oem_minus;
+	case equal: return words.keyboard_oem_plus;
+	case page_up: return words.keyboard_prior;
+	case enter: return words.keyboard_enter;
+	case right: return words.keyboard_right;
+	case space: return words.keyboard_space;
+	case tab: return words.keyboard_tab;
+	case up: return words.keyboard_up;
+	case volume_down: return words.keyboard_volume_down;
+	case volume_mute: return words.keyboard_volume_mute;
+	case volume_up: return words.keyboard_volume_up;
+	case numpad0: return "num0";
+	case numpad1: return "num1";
+	case numpad2: return "num2";
+	case numpad3: return "num3";
+	case numpad4: return "num4";
+	case numpad5: return "num5";
+	case numpad6: return "num6";
+	case numpad7: return "num7";
+	case numpad8: return "num8";
+	case numpad9: return "num9";
+	case numpad_add: return "num+";
+	case numpad_subtract: return "num-";
+	case numpad_multiply: return "num*";
+	case numpad_divide: return "num/";
+	case numpad_decimal: return "num.";
+	case semicolon: return ";";
+	case slash: return "/";
+	case grave: return "`";
+	case backslash:
+	case oem_102: return "\\";
+	case apostrophe: return "'";
+	case comma: return ",";
+	case period: return ".";
+	case menu: return "apps";
+	case pause: return "pause";
+	case caps_lock: return "caps-lock";
+	case num_lock: return "num-lock";
+	case scroll_lock: return "scroll-lock";
+	default: return "?";
 	}
-	if (key == ADD) return "num+";
-	if (key == SUBTRACT) return "num-";
-	if (key == MULTIPLY) return "num*";
-	if (key == DIVIDE) return "num/";
-	if (key == DECIMAL) return "num.";
-	if (key == OEM_1) return ";";
-	if (key == OEM_2) return "/";
-	if (key == OEM_3) return "`";
-	if (key == OEM_5 || key == OEM_102) return "\\";
-	if (key == OEM_7) return "'";
-	if (key == OEM_COMMA) return ",";
-	if (key == OEM_PERIOD) return ".";
-	if (key == APPS) return "apps";
-	if (key == PAUSE) return "pause";
-	if (key == CAPITAL) return "caps-lock";
-	if (key == NUMLOCK) return "num-lock";
-	if (key == SCROLL) return "scroll-lock";
-	return "?";
 }
 
 std::string platform::format_keyboard_accelerator(
-	const std::vector<platform::keyboard_accelerator_t>& keyboard_accelerators)
+	const std::span<const platform::keyboard_accelerator_t> keyboard_accelerators)
 {
 	constexpr auto control = platform::keyboard_accelerator_t::control;
 	constexpr auto shift = platform::keyboard_accelerator_t::shift;
 	constexpr auto alt = platform::keyboard_accelerator_t::alt;
+	constexpr auto meta = platform::keyboard_accelerator_t::meta;
 	const auto& words = platform::text();
 
 	std::string result;
@@ -124,7 +127,6 @@ std::string platform::format_keyboard_accelerator(
 			result += std::format(" {} ", words.keyboard_or);
 		}
 
-		// Ctrl, Alt, Shift: the order Windows names them in.
 		if (ac.key_state & control)
 		{
 			result += std::format("{}+", words.keyboard_control);
@@ -137,28 +139,31 @@ std::string platform::format_keyboard_accelerator(
 		{
 			result += std::format("{}+", words.keyboard_shift);
 		}
+		if (ac.key_state & meta)
+		{
+			result += std::format("{}+", words.keyboard_meta);
+		}
 
-		if (ac.key == platform::keys::RETURN)
+		if (ac.key == platform::key::enter)
 		{
 			result += words.keyboard_enter;
 		}
-		else if (ac.key == platform::keys::BACK)
+		else if (ac.key == platform::key::backspace)
 		{
 			result += words.keyboard_backspace;
 		}
-		else if (ac.key == platform::keys::OEM_PLUS || ac.key == platform::keys::OEM_MINUS)
+		else if (ac.key == platform::key::equal || ac.key == platform::key::minus)
 		{
 			// Quoted so the key is not read as the modifier separator.
-			result += std::format("'{}'", platform::keys::format(ac.key));
+			result += std::format("'{}'", platform::format_key(ac.key));
 		}
-		else if (is_not_virt_key(ac.key))
+		else if (const auto ch = platform::key_to_ascii(ac.key); ch != '\0')
 		{
-			const char szTemp[2] = {static_cast<char>(ac.key), 0};
-			result += szTemp;
+			result += ch;
 		}
 		else
 		{
-			result += platform::keys::format(ac.key);
+			result += platform::format_key(ac.key);
 		}
 	}
 

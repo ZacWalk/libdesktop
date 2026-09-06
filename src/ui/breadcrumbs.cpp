@@ -10,6 +10,7 @@
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/breadcrumbs.h"
 #include "libdesktop/ui/elements.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/text/table_layout.h"
 
 namespace ui
@@ -61,11 +62,6 @@ namespace ui
 	core::sizei breadcrumbs::measure_content(render::measure_context& mc, const int width_limit) const
 	{
 		return {width_limit, mc.text_line_height(render::font_face::dialog) + mc.padding2 * 2};
-	}
-
-	void breadcrumbs::on_placed(render::measure_context& mc)
-	{
-		arrange(mc);
 	}
 
 	void breadcrumbs::arrange(render::measure_context& mc)
@@ -221,29 +217,26 @@ namespace ui
 		return -1;
 	}
 
-	void breadcrumbs::on_pointer_move(const platform::pointer_event& e)
+	bool breadcrumbs::on_event(const control_event& event)
 	{
-		const auto hot = crumb_at(e.loc);
-		if (hot == _hot) return;
-		_hot = hot;
-		invalidate();
-	}
-
-	void breadcrumbs::on_pointer_leave(const platform::pointer_event& /*e*/)
-	{
-		if (_hot == -1) return;
-		_hot = -1;
-		invalidate();
+		return ui::dispatch(event, [this](const placed_event& e) { arrange(e.mc()); },
+		                    [this](const pointer_move_event& e)
+		{
+			const auto hot = crumb_at(e.loc);
+			if (hot == _hot) return;
+			_hot = hot;
+			invalidate();
+		}, [this](const pointer_leave_event&)
+		{
+			if (_hot == -1) return;
+			_hot = -1;
+			invalidate();
+		}, [this](const pointer_down_event& e) { press(e.loc); });
 	}
 
 	platform::cursor breadcrumbs::cursor_at(const core::pointi loc) const
 	{
 		return crumb_at(loc) != -1 ? platform::cursor::normal : platform::cursor::text_select;
-	}
-
-	void breadcrumbs::on_pointer_down(const platform::pointer_event& e)
-	{
-		press(e.loc);
 	}
 
 	void breadcrumbs::press(const core::pointi loc)
@@ -270,10 +263,10 @@ namespace ui
 			// A name's & is its own in a menu, not a marked letter.
 			row->text = escape_mnemonic(_crumbs[i].text);
 			row->icon = _crumbs[i].icon;
-			row->invoke = [weak = std::weak_ptr(std::static_pointer_cast<breadcrumbs>(shared_from_this())), i, anchor]
+			row->invoke = guard([this, i, anchor]
 			{
-				if (const auto self = weak.lock(); self && self->_events.pressed) self->_events.pressed(i, anchor);
-			};
+				if (_events.pressed) _events.pressed(i, anchor);
+			});
 			rows.push_back(std::move(row));
 		}
 

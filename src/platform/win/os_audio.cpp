@@ -117,7 +117,7 @@ namespace
 		return result;
 	}
 
-	class wasapi_sound final : public os::audio_output
+	class wasapi_sound final
 	{
 		mutable std::shared_mutex _rw;
 
@@ -142,7 +142,7 @@ namespace
 	public:
 		explicit wasapi_sound(const double ring_seconds) : _ring_seconds(ring_seconds) {}
 
-		~wasapi_sound() override
+		~wasapi_sound()
 		{
 			clear();
 			if (_data_event) CloseHandle(_data_event);
@@ -179,7 +179,7 @@ namespace
 			_vol = -1;
 		}
 
-		bool is_device_lost() const override { return _device_lost; }
+		bool is_device_lost() const { return _device_lost; }
 
 		bool activate_device(const ComPtr<IMMDevice>& device)
 		{
@@ -309,13 +309,13 @@ namespace
 			return success;
 		}
 
-		os::audio_format format() override
+		os::audio_format format()
 		{
 			std::unique_lock lock(_rw);
 			return describe(_pwfx);
 		}
 
-		double time() const override
+		double time() const
 		{
 			std::shared_lock lock(_rw);
 
@@ -334,9 +334,9 @@ namespace
 			return 0.0;
 		}
 
-		bool is_stopped() const override { return !_playing; }
+		bool is_stopped() const { return !_playing; }
 
-		void stop() override
+		void stop()
 		{
 			std::unique_lock lock(_rw);
 
@@ -352,7 +352,7 @@ namespace
 			}
 		}
 
-		void reset() override
+		void reset()
 		{
 			std::unique_lock lock(_rw);
 
@@ -367,7 +367,7 @@ namespace
 			}
 		}
 
-		void start() override
+		void start()
 		{
 			std::unique_lock lock(_rw);
 
@@ -392,13 +392,13 @@ namespace
 			}
 		}
 
-		void wait_for_buffer(void* const wake, const uint32_t timeout_ms) override
+		void wait_for_buffer(void* const wake, const uint32_t timeout_ms)
 		{
 			const HANDLE events[] = {_data_event, wake};
 			WaitForMultipleObjects(wake ? 2 : 1, events, false, timeout_ms);
 		}
 
-		uint32_t writable_frames() override
+		uint32_t writable_frames()
 		{
 			std::unique_lock lock(_rw);
 
@@ -419,7 +419,7 @@ namespace
 			return padding < _buffer_frame_count ? _buffer_frame_count - padding : 0u;
 		}
 
-		size_t write(const std::span<const uint8_t> samples) override
+		size_t write(const std::span<const uint8_t> samples)
 		{
 			std::unique_lock lock(_rw);
 
@@ -480,7 +480,7 @@ namespace
 			return taken;
 		}
 
-		void write_silence() override
+		void write_silence()
 		{
 			std::unique_lock lock(_rw);
 
@@ -534,7 +534,7 @@ namespace
 			}
 		}
 
-		void set_volume(const float gain) override
+		void set_volume(const float gain)
 		{
 			std::unique_lock lock(_rw);
 
@@ -553,7 +553,7 @@ namespace
 			}
 		}
 
-		std::string id() override
+		std::string id()
 		{
 			std::shared_lock lock(_rw);
 			std::string result;
@@ -577,6 +577,69 @@ namespace
 	};
 }
 
+struct os::audio_output::impl
+{
+	wasapi_sound inner;
+	explicit impl(const double ring_seconds) : inner(ring_seconds) {}
+};
+
+os::audio_output::audio_output(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+os::audio_output::~audio_output() = default;
+std::string os::audio_output::id()
+{
+	return _impl->inner.id();
+}
+os::audio_format os::audio_output::format()
+{
+	return _impl->inner.format();
+}
+double os::audio_output::time() const
+{
+	return _impl->inner.time();
+}
+bool os::audio_output::is_stopped() const
+{
+	return _impl->inner.is_stopped();
+}
+bool os::audio_output::is_device_lost() const
+{
+	return _impl->inner.is_device_lost();
+}
+void os::audio_output::reset()
+{
+	_impl->inner.reset();
+}
+void os::audio_output::start()
+{
+	_impl->inner.start();
+}
+void os::audio_output::stop()
+{
+	_impl->inner.stop();
+}
+void os::audio_output::wait_for_buffer(void* const wake, const uint32_t timeout_ms)
+{
+	_impl->inner.wait_for_buffer(wake, timeout_ms);
+}
+uint32_t os::audio_output::writable_frames()
+{
+	return _impl->inner.writable_frames();
+}
+size_t os::audio_output::write(const std::span<const uint8_t> frames)
+{
+	return _impl->inner.write(frames);
+}
+void os::audio_output::write_silence()
+{
+	_impl->inner.write_silence();
+}
+void os::audio_output::set_volume(const float gain)
+{
+	_impl->inner.set_volume(gain);
+}
+
 os::audio_format os::describe_wave_format(const void* const wave_format)
 {
 	return describe(static_cast<const WAVEFORMATEX*>(wave_format));
@@ -584,11 +647,11 @@ os::audio_format os::describe_wave_format(const void* const wave_format)
 
 os::audio_output_ptr os::create_audio_output(const std::string_view device_id, const double ring_seconds)
 {
-	auto result = std::make_shared<wasapi_sound>(ring_seconds);
+	auto state = std::make_unique<audio_output::impl>(ring_seconds);
 
-	if (result->init(device_id))
+	if (state->inner.init(device_id))
 	{
-		return result;
+		return std::make_shared<audio_output>(std::move(state));
 	}
 
 	return nullptr;

@@ -16,7 +16,7 @@ namespace ui
 	class document_panel : public panel_element
 	{
 	public:
-		explicit document_panel(const element_ptr& content, const element_options& options = flex_item::stretch) :
+		explicit document_panel(element_ptr content, const element_options& options = flex_item::stretch) :
 			panel_element(options)
 		{
 			flex_container.direction = flex_direction::column;
@@ -27,7 +27,7 @@ namespace ui
 				content->flex.align_self = flex_align::stretch;
 				content->flex.grow = 1.0f;
 				content->flex.shrink = 1.0f;
-				add(content);
+				add(std::move(content));
 			}
 		}
 	};

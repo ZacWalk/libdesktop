@@ -262,64 +262,6 @@ core::blob load_resource(int id, LPCWSTR lpType);
 platform::file_op_result save_bitmap_info(core::folder_path save_path, std::string_view name, bool as_png,
                                           HBITMAP image_buffer_in);
 
-struct variant_t
-{
-	VARIANT v = {};
-
-	variant_t() noexcept { VariantInit(&v); }
-
-	~variant_t() noexcept { VariantClear(&v); }
-
-	variant_t(const variant_t& other) = delete;
-	variant_t& operator=(const variant_t& other) = delete;
-};
-
-struct prop_variant_t
-{
-	PROPVARIANT v = {};
-
-	prop_variant_t() noexcept { PropVariantInit(&v); }
-
-	~prop_variant_t() noexcept { PropVariantClear(&v); }
-
-	// PropVariantClear releases what v points to, so a copy would release it twice. The deleted pair
-	// used to name variant_t, which left this type's own copy operations generated.
-	prop_variant_t(const prop_variant_t& other) = delete;
-	prop_variant_t& operator=(const prop_variant_t& other) = delete;
-};
-
-struct bstr_t
-{
-	BSTR m_str = nullptr;
-
-	bstr_t() = default;
-
-	explicit bstr_t(const std::wstring_view sv) : m_str(SysAllocStringLen(sv.data(), static_cast<uint32_t>(sv.size())))
-	{
-	}
-
-	explicit bstr_t(const std::string_view sv) : m_str(SysAllocString(core::utf8_to_utf16(sv).c_str())) {}
-
-	bstr_t(const bstr_t& other) = delete;
-	bstr_t& operator=(const bstr_t& other) = delete;
-
-	operator BSTR() const noexcept { return m_str; }
-
-	~bstr_t() noexcept
-	{
-		if (m_str)
-		{
-			SysFreeString(m_str);
-		}
-	}
-
-	BSTR* operator&() noexcept
-	{
-		core::assert_true(m_str == nullptr);
-		return &m_str;
-	}
-};
-
 namespace platform
 {
 	// The registry settings backend, which settings() chooses where a legacy key is already there. Exposed so tests can
@@ -339,7 +281,8 @@ namespace platform
 // application's window layer alone.
 
 // The running application, for the crash and recovery callbacks Windows makes with no context.
-extern std::weak_ptr<platform::process_events> g_process_events;
+// The application run() is running, for as long as it runs: what a crash reports to.
+extern std::atomic<platform::process_events*> g_process_events;
 
 // Binds stdout and stderr for the application's command-line modes, such as a /test run.
 void setup_headless_console();
@@ -361,4 +304,9 @@ struct unhandled_exception_filter
 	unhandled_exception_filter();
 	~unhandled_exception_filter();
 };
+
+// What the filter does once it has tried to write the minidump to dump_file_path, apart for a test: gives the dump to
+// the application's crash(), or an empty path where none was written, and deletes it when crash() returns, so no dump
+// is left in the temporary folder. An application that keeps the dump moves it in crash().
+void report_crash(platform::process_events& application, core::file_path dump_file_path, bool dump_written);
 #endif

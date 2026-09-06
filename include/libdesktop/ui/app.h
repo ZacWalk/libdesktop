@@ -83,14 +83,16 @@ namespace ui
 		~app() override = default;
 
 		virtual bool wants_gpu() const = 0;
-		virtual bool key_down(char32_t c, platform::key_state keys) = 0;
+		virtual bool key_down(platform::key k, platform::key_state keys) = 0;
 		// A key let go, outside a dialog: what an application that reads held keys - a game, an emulator - needs
 		// to know. True when it took the key.
-		virtual bool key_up(char32_t /*c*/, platform::key_state /*keys*/) { return false; }
+		virtual bool key_up(platform::key /*k*/, platform::key_state /*keys*/) { return false; }
 		virtual bool text_input(std::string_view text) = 0;
 		virtual ui::focus_mode focus_mode() const = 0;
-		virtual void track_menu(const frame_ptr& parent, core::recti button_bounds,
-		                        const std::vector<command_ptr>& buttons) = 0;
+		virtual void track_menu(frame& parent, core::recti button_bounds, const std::vector<command_ptr>& buttons) = 0;
+
+		// Non-RTTI identity for an application object that also implements frame_host (e.g. ui::shell).
+		virtual const frame_host* as_frame_host() const noexcept { return nullptr; }
 
 	private:
 		static void mark_session_start();

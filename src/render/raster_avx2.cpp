@@ -374,10 +374,70 @@ namespace
 		return pixel;
 	}
 
+	template <int Taps>
+	void avx2_filter_column_opaque(uint32_t* const out, const float* const* const rows, const float* const weights,
+	                               const int count)
+	{
+		const auto zero = _mm256_setzero_ps();
+		const auto max_val = _mm256_set1_ps(255.0f);
+		const auto opaque_mask = _mm_set1_epi32(static_cast<int>(0xff000000u));
+		__m256 w[Taps];
+		for (auto j = 0; j < Taps; ++j) w[j] = _mm256_set1_ps(weights[j]);
+
+		auto i = 0;
+
+		for (; i + 4 <= count; i += 4)
+		{
+			const auto off0 = static_cast<ptrdiff_t>(i) * 4;
+			const auto off1 = off0 + 8;
+			auto acc0 = _mm256_mul_ps(_mm256_loadu_ps(rows[0] + off0), w[0]);
+			auto acc1 = _mm256_mul_ps(_mm256_loadu_ps(rows[0] + off1), w[0]);
+			for (auto j = 1; j < Taps; ++j)
+			{
+				acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(rows[j] + off0), w[j]));
+				acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(rows[j] + off1), w[j]));
+			}
+
+			acc0 = _mm256_min_ps(_mm256_max_ps(acc0, zero), max_val);
+			acc1 = _mm256_min_ps(_mm256_max_ps(acc1, zero), max_val);
+
+			const auto i0 = _mm256_cvttps_epi32(acc0);
+			const auto i1 = _mm256_cvttps_epi32(acc1);
+			// _mm256_packs_epi32 packs within each 128-bit lane: [p0, p2 | p1, p3] -> permute to [p0, p1, p2, p3].
+			const auto words = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), _MM_SHUFFLE(3, 1, 2, 0));
+			const auto bytes = _mm_packus_epi16(_mm256_castsi256_si128(words), _mm256_extracti128_si256(words, 1));
+			_mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_or_si128(bytes, opaque_mask));
+		}
+
+		for (; i < count; ++i)
+		{
+			auto acc = _mm_mul_ps(_mm_loadu_ps(rows[0] + static_cast<ptrdiff_t>(i) * 4), _mm256_castps256_ps128(w[0]));
+			for (auto j = 1; j < Taps; ++j)
+				acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(rows[j] + static_cast<ptrdiff_t>(i) * 4),
+				                                 _mm256_castps256_ps128(w[j])));
+			acc = _mm_min_ps(_mm_max_ps(acc, _mm_setzero_ps()), _mm_set1_ps(255.0f));
+			out[i] = column_pixel(acc, nullptr, i, 0.0f, false);
+		}
+	}
+
 	void avx2_filter_column(uint32_t* const out, uint16_t* const alpha, const float* const* const rows,
 	                        const float* const weights, const int taps, const int count, const float scale,
 	                        const bool has_alpha)
 	{
+		if (!alpha)
+		{
+			if (taps == 2)
+			{
+				avx2_filter_column_opaque<2>(out, rows, weights, count);
+				return;
+			}
+			if (taps == 4)
+			{
+				avx2_filter_column_opaque<4>(out, rows, weights, count);
+				return;
+			}
+		}
+
 		auto i = 0;
 
 		for (; i + 2 <= count; i += 2)

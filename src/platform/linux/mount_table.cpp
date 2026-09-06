@@ -207,7 +207,7 @@ namespace platform::linux_detail
 		};
 
 		// Over 9p a drive has aname=drvfs and a drive or share as its source, and WSL mounts one at /mnt/<letter>.
-		return mount.options.find("aname=drvfs") != std::string::npos ||
+		return mount.options.contains("aname=drvfs") ||
 		       (mount.source.size() >= 2 && is_letter(mount.source[0]) && mount.source[1] == ':') ||
 		       mount.source.starts_with("\\\\") ||
 		       (mount.mount_point.size() == 6 && mount.mount_point.starts_with("/mnt/") &&

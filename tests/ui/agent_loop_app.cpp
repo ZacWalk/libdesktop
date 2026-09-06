@@ -66,7 +66,7 @@ namespace
 			minimize->text = "&Minimize";
 			minimize->invoke = [this]
 			{
-				window()->sys_command(platform::sys_command_type::minimize);
+				window().sys_command(platform::sys_command_type::minimize);
 			};
 			auto test = std::make_shared<ui::command>();
 			test->text = "&Test";
@@ -81,8 +81,7 @@ namespace
 
 		ui::element_ptr make_content() override
 		{
-			_count = ui::label("0 steps");
-			const auto scene = std::make_shared<ui::canvas_element>([this](render::draw_context& dc, core::recti bounds)
+			auto scene = std::make_unique<ui::canvas_element>([this](render::draw_context& dc, core::recti bounds)
 			{
 				// A square crossing the scene as the steps go by.
 				const auto side = std::max(1, bounds.height() / 4);
@@ -92,13 +91,13 @@ namespace
 				             core::color(_paused ? 0.8f : 0.2f, 0.6f, 0.9f, 1.0f));
 			});
 
-			return ui::column({.gap = 8, .padding = 12}, _count,
-			                  ui::push_button("Pause", [this] { _paused = !_paused; }), ui::grow(scene));
+			return ui::column({.gap = 8, .padding = 12}, ui::bind(_count, ui::label("0 steps")),
+			                  ui::push_button("Pause", [this] { _paused = !_paused; }), ui::grow(std::move(scene)));
 		}
 
 		void step(double /*seconds*/) override
 		{
-			if (keys().held(platform::keys::RIGHT)) ++_right_steps;
+			if (keys().held(platform::key::right)) ++_right_steps;
 			if (!_paused) ++_steps;
 		}
 
@@ -109,44 +108,44 @@ namespace
 		}
 
 		// Space pauses, as it would a game. Each key pressed is kept, as its code and an s where Shift was held: 41s.
-		bool key(const char32_t key, const platform::key_state keys) override
+		bool key(const platform::key key, const platform::key_state keys) override
 		{
 			if (!keys.repeat)
-				_typed += std::format("{}{:x}{}", _typed.empty() ? "" : " ", static_cast<uint32_t>(key),
-				                      keys.shift ? "s" : "");
-			if (key != platform::keys::SPACE) return false;
+				_typed += std::format("{}{:x}{}", _typed.empty() ? "" : " ",
+				                      static_cast<uint32_t>(std::to_underlying(key)), keys.shift ? "s" : "");
+			if (key != platform::key::space) return false;
 			_paused = !_paused;
 			return true;
 		}
 
 		// The pointer in the scene: presses, moves with the button down, and the wheel.
-		void on_pointer_down(const platform::pointer_event& e) override
+		bool on_event(const ui::frame_event& event) override
 		{
-			if (e.button != platform::pointer_button::left) return;
-			shell::on_pointer_down({.loc = e.loc, .keys = e.keys});
-			++_presses;
-			_pressing = true;
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			shell::on_pointer_up({.loc = e.loc, .keys = e.keys});
-			_pressing = false;
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			shell::on_pointer_move({.loc = e.loc, .captured = e.captured});
-			if (_pressing) ++_dragged;
-		}
-
-		bool on_wheel(const platform::wheel_event& e) override
-		{
-			if (e.axis != platform::wheel_axis::vertical) return false;
-			const auto handled = shell::on_wheel(e);
-			_wheel += e.delta;
-			return handled;
+			return ui::dispatch_or(event, [this](const ui::frame_event& e) { return shell::on_event(e); },
+			                       [this](const ui::pointer_down_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				shell::on_event(ui::pointer_down_event{{.loc = e.loc, .keys = e.keys}});
+				++_presses;
+				_pressing = true;
+			},
+			                       [this](const ui::pointer_up_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				shell::on_event(ui::pointer_up_event{{.loc = e.loc, .keys = e.keys}});
+				_pressing = false;
+			},
+			                       [this](const ui::pointer_move_event& e)
+			{
+				shell::on_event(ui::pointer_move_event{{.loc = e.loc, .captured = e.captured}});
+				if (_pressing) ++_dragged;
+			}, [this](const ui::wheel_event& e) -> bool
+			{
+				if (e.axis != platform::wheel_axis::vertical) return false;
+				const auto handled = shell::on_event(e);
+				_wheel += e.delta;
+				return handled;
+			});
 		}
 
 		std::string agent_view(core::json::writer& json, size_t /*listed*/) override
@@ -154,7 +153,7 @@ namespace
 			json.integer("steps", static_cast<int64_t>(_steps))
 				.boolean("paused", _paused)
 				.integer("restarts", _restarts);
-			json.text("keys", _typed).boolean("right_held", keys().held(platform::keys::RIGHT));
+			json.text("keys", _typed).boolean("right_held", keys().held(platform::key::right));
 			json.integer("right_steps", static_cast<int64_t>(_right_steps));
 			json.integer("presses", _presses).integer("dragged", _dragged).integer("wheel", _wheel);
 			json.boolean("minimized", is_minimized());
@@ -167,7 +166,7 @@ namespace
 		}
 
 	private:
-		std::shared_ptr<ui::text_element> _count;
+		ui::text_element* _count = nullptr;
 		ui::command_ptr _pause;
 		ui::command_ptr _restart;
 		ui::command_ptr _once;

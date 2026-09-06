@@ -61,9 +61,14 @@ std::string platform::detail::transcode_code_page(const std::string_view bytes, 
 	const auto wide_count = MultiByteToWideChar(static_cast<UINT>(codepage), 0, bytes.data(), byte_count, nullptr, 0);
 	if (wide_count <= 0) return std::string(bytes);
 
-	std::wstring wide(static_cast<size_t>(wide_count), L'\0');
-	if (MultiByteToWideChar(static_cast<UINT>(codepage), 0, bytes.data(), byte_count, wide.data(), wide_count) <= 0)
-		return std::string(bytes);
+	std::wstring wide;
+	wide.resize_and_overwrite(static_cast<size_t>(wide_count), [&](wchar_t* const buf, const size_t cap) noexcept
+	{
+		const auto written = MultiByteToWideChar(static_cast<UINT>(codepage), 0, bytes.data(), byte_count, buf,
+		                                         static_cast<int>(cap));
+		return written > 0 ? static_cast<size_t>(written) : 0uz;
+	});
+	if (wide.empty()) return std::string(bytes);
 	return core::utf16_to_utf8(wide);
 }
 

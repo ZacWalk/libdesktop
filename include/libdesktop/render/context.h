@@ -10,6 +10,9 @@
 #pragma once
 
 #include "libdesktop/platform.h"
+#include "libdesktop/render/color_adjust.h"
+#include "libdesktop/render/paint.h"
+#include "libdesktop/render/text_highlights.h"
 
 #include <utility>
 
@@ -108,145 +111,6 @@ namespace render
 
 		return "?";
 	}
-	// The colour grade one pixel takes, on the gamma-encoded RGB it is stored as, each channel 0 to 1: white
-	// balance gains that keep a neutral's luma; the tone curve on BT.709 luma - sRGB's own primaries - with
-	// every channel scaled by the same ratio, so a change of tone leaves saturation alone; saturation and
-	// vibrance about that luma, vibrance weighted to the least saturated colours and away from skin; and last
-	// a fit into the cube that desaturates towards the luma rather than clipping a channel, which keeps hue
-	// and lightness. The curve holds the tone at i / (curve_len - 1) and is read between entries.
-	// color_adjust::apply and the software renderer share this; texture_transform.hlsli repeats it.
-	template <typename T>
-	void grade_color(T& r, T& g, T& b, const T* const curve, const int curve_len, const T saturation, const T vibrance,
-	                 const T red_gain, const T green_gain, const T blue_gain) noexcept
-	{
-		r *= red_gain;
-		g *= green_gain;
-		b *= blue_gain;
-
-		const auto y = T(0.2126) * r + T(0.7152) * g + T(0.0722) * b;
-		const auto position = std::clamp(y, T(0), T(1)) * static_cast<T>(curve_len - 1);
-		const auto index = std::min(static_cast<int>(position), curve_len - 2);
-		const auto luma = curve[index] + (curve[index + 1] - curve[index]) * (position - static_cast<T>(index));
-
-		if (y > T(1e-6))
-		{
-			const auto ratio = luma / y;
-			r *= ratio;
-			g *= ratio;
-			b *= ratio;
-		}
-		else
-		{
-			r += luma - y;
-			g += luma - y;
-			b += luma - y;
-		}
-
-		auto factor = saturation;
-
-		if (vibrance != T(0))
-		{
-			const auto high = std::max(r, std::max(g, b));
-			const auto low = std::min(r, std::min(g, b));
-			const auto chroma = high > T(1e-6) ? std::clamp((high - low) / high, T(0), T(1)) : T(0);
-			// The hue on the opponent axes, red at 0, against skin's at 25 degrees, wrapped to a half turn. A grey
-			// has no hue - nor chroma for the factor to scale - and atan2(0, 0) is undefined on a GPU.
-			constexpr auto skin_hue = T(0.43633231);
-			constexpr auto skin_width = T(0.31415927);
-			constexpr auto turn = T(6.28318531);
-			auto from_skin = std::atan2(T(0.8660254) * (g - b), r - T(0.5) * (g + b)) - skin_hue;
-			from_skin -= turn * std::round(from_skin / turn);
-			const auto skin = chroma > T(0) ? std::exp(-(from_skin * from_skin) / (skin_width * skin_width)) : T(0);
-			factor *= T(1) + vibrance * (T(1) - chroma) * (T(1) - chroma) * (T(1) - T(0.7) * skin);
-		}
-
-		r = luma + (r - luma) * factor;
-		g = luma + (g - luma) * factor;
-		b = luma + (b - luma) * factor;
-
-		if (luma >= T(1))
-		{
-			r = g = b = T(1);
-			return;
-		}
-
-		if (luma <= T(0))
-		{
-			r = g = b = T(0);
-			return;
-		}
-
-		auto fit = T(1);
-
-		for (const auto c : {r, g, b})
-		{
-			if (c > T(1)) fit = std::min(fit, (T(1) - luma) / (c - luma));
-			else if (c < T(0)) fit = std::min(fit, luma / (luma - c));
-		}
-
-		r = luma + (r - luma) * fit;
-		g = luma + (g - luma) * fit;
-		b = luma + (b - luma) * fit;
-	}
-
-	class color_adjust
-	{
-	public:
-		static constexpr int curve_len = 0x1000;
-
-		color_adjust() noexcept;
-
-		// Each control from -1 to 1, 0 leaving the picture alone; values past that range are held to it.
-		void color_params(double vibrance, double saturation, double darks, double midtones, double lights,
-		                  double contrast, double brightness, double temperature = 0, double tint = 0);
-		// Rows of the source's own format, a byte or sixteen bits a channel, written to dst with the fourth
-		// channel unchanged. False for a planar source, and when the token stopped it part-way, which leaves
-		// the rows it never reached holding whatever the destination allocation came with. A cancelled
-		// result is not a picture.
-		bool apply(const core::const_surface_ptr& src, uint8_t* dst, size_t dst_stride,
-		           const core::cancel_token& token) const;
-		void populate_texture_transform(struct texture_transform& transform) const;
-		// The tone curve at x, 0 to 1, as apply reads it.
-		double tone(double x) const noexcept;
-
-	private:
-		std::array<double, curve_len> _curve{};
-		double _saturation = 1;
-		double _vibrance = 0;
-		double _red_gain = 1;
-		double _green_gain = 1;
-		double _blue_gain = 1;
-	};
-
-	struct texture_transform
-	{
-		static constexpr int curve_len = 0x100;
-
-		// The tone curve at i / (curve_len - 1), read between entries as grade_color reads it.
-		std::array<float, curve_len> curve{};
-		float perspective_horizontal = 0;
-		float perspective_vertical = 0;
-		float saturation = 1;
-		float vibrance = 0;
-		float red_gain = 1;
-		float green_gain = 1;
-		float blue_gain = 1;
-		bool has_perspective = false;
-		bool has_color_changes = false;
-
-		texture_transform()
-		{
-			for (auto index = 0; index < curve_len; ++index)
-			{
-				curve[index] = index / static_cast<float>(curve_len - 1);
-			}
-		}
-
-		// Lets a backend reuse the transform it already uploaded instead of re-staging the curve.
-		bool operator==(const texture_transform&) const = default;
-
-		bool has_changes() const { return has_perspective || has_color_changes; }
-	};
 
 	enum class texture_update_result
 	{
@@ -255,10 +119,21 @@ namespace render
 		failed
 	};
 
+	// Identifies which native GPU surface format video_picture::texture holds so each renderer backend can safely
+	// bind zero-copy hardware decode frames (Direct3D 11 texture array slice on Windows, CVPixelBufferRef from
+	// VideoToolbox on macOS, or DMA-BUF on Linux) without assuming a single OS handle shape.
+	enum class video_handle_kind : uint8_t
+	{
+		none,
+		d3d11_texture2d,
+		cv_pixel_buffer,
+		dmabuf,
+	};
+
 	// What a renderer needs to present a video frame: its size, orientation, colour and HDR mapping and -
 	// while the decoder still holds the picture on the GPU - the texture it is in and the lock the decode
 	// device takes around any use of it. On Windows the texture is an ID3D11Texture2D array and index the
-	// slice of it; texture is null for a picture in system memory.
+	// slice of it; on macOS texture is a CVPixelBufferRef; texture is null for a picture in system memory.
 	struct video_picture
 	{
 		int width = 0;
@@ -267,11 +142,18 @@ namespace render
 		core::color_space color_space = core::color_space::rec601_limited;
 		core::chroma_siting chroma_siting = core::chroma_siting::center;
 		core::tone_map_lut_ptr tone_map;
+		video_handle_kind handle_kind = video_handle_kind::none;
 		void* texture = nullptr;
 		uintptr_t index = 0;
 		void (*lock)(void* context) = nullptr;
 		void (*unlock)(void* context) = nullptr;
 		void* lock_context = nullptr;
+
+		[[nodiscard]] bool has_d3d11_texture() const noexcept
+		{
+			return texture != nullptr &&
+			       (handle_kind == video_handle_kind::d3d11_texture2d || handle_kind == video_handle_kind::none);
+		}
 	};
 
 	// A decoded video frame, as the application hands one to a texture.
@@ -307,9 +189,42 @@ namespace render
 		virtual bool scale_surface(const video_frame& frame, const core::surface_ptr& surface_out) = 0;
 	};
 
+	// Identifies which backend created a render resource so replay loops downcast via a 1-byte tag check
+	// instead of RTTI dynamic_pointer_cast.
+	enum class resource_backend : uint8_t
+	{
+		custom,
+		d3d11,
+		software,
+		dwrite,
+		pango,
+		coretext,
+		metal,
+		recording,
+	};
+
+	template <class Derived, resource_backend Kind, class Base>
+	[[nodiscard]] Derived* resource_cast(Base* const base) noexcept
+	{
+		return base && base->backend() == Kind ? static_cast<Derived*>(base) : nullptr;
+	}
+
+	template <class Derived, resource_backend Kind, class Base>
+	[[nodiscard]] const Derived* resource_cast(const Base* const base) noexcept
+	{
+		return base && base->backend() == Kind ? static_cast<const Derived*>(base) : nullptr;
+	}
+
+	template <class Derived, resource_backend Kind, class Base>
+	[[nodiscard]] std::shared_ptr<Derived> resource_cast(const std::shared_ptr<Base>& base) noexcept
+	{
+		return base && base->backend() == Kind ? std::static_pointer_cast<Derived>(base) : nullptr;
+	}
+
 	class texture
 	{
 	protected:
+		resource_backend _backend = resource_backend::custom;
 		core::sizei _dimensions;
 		core::sizei _src_extent;
 		core::pixel_format _format = core::pixel_format::none;
@@ -317,8 +232,12 @@ namespace render
 		core::color_space _cs = core::color_space::rec601_limited;
 		core::chroma_siting _chroma = core::chroma_siting::center;
 
+		explicit texture(const resource_backend backend = resource_backend::custom) noexcept : _backend(backend) {}
+
 	public:
 		virtual ~texture() = default;
+
+		[[nodiscard]] resource_backend backend() const noexcept { return _backend; }
 
 		const core::sizei dimensions() const { return _dimensions; }
 
@@ -353,154 +272,28 @@ namespace render
 
 	class text_layout
 	{
+	protected:
+		resource_backend _backend = resource_backend::custom;
+
+		explicit text_layout(const resource_backend backend = resource_backend::custom) noexcept : _backend(backend) {}
+
 	public:
 		virtual ~text_layout() = default;
+		[[nodiscard]] resource_backend backend() const noexcept { return _backend; }
 		virtual void update(std::string_view text, render::text_style style) = 0;
 		virtual core::sizei measure_text(int cx, int cy = 1000) = 0;
-		virtual std::vector<int> offset_xs(const std::vector<size_t>& utf8_offsets, int cx, int cy = 1000) = 0;
-	};
-
-	struct text_cluster_metric
-	{
-		uint32_t utf16_length = 0;
-		float width = 0.0f;
-	};
-
-	inline std::vector<int> logical_text_offset_xs(const std::vector<uint32_t>& utf16_positions,
-	                                               const std::vector<text_cluster_metric>& clusters)
-	{
-		std::vector<std::pair<uint32_t, float>> advances;
-		advances.reserve(clusters.size() + 1);
-		advances.emplace_back(0u, 0.0f);
-
-		auto utf16_pos = 0u;
-		auto advance = 0.0f;
-
-		for (const auto& cluster : clusters)
+		virtual std::vector<int> offset_xs(std::span<const size_t> utf8_offsets, int cx, int cy = 1000) = 0;
+		std::vector<int> offset_xs(const std::initializer_list<size_t> utf8_offsets, const int cx, const int cy = 1000)
 		{
-			utf16_pos += cluster.utf16_length;
-			advance += cluster.width;
-			advances.emplace_back(utf16_pos, advance);
+			return offset_xs(std::span<const size_t>(utf8_offsets.begin(), utf8_offsets.size()), cx, cy);
 		}
-
-		std::vector<int> result;
-		result.reserve(utf16_positions.size());
-
-		for (const auto position : utf16_positions)
-		{
-			const auto found = std::ranges::lower_bound(advances, position, {},
-			                                            [](const auto& entry) { return entry.first; });
-			const auto x = found == advances.end() ? advances.back().second : found->second;
-			result.emplace_back(core::round(x));
-		}
-
-		return result;
-	}
+	};
 
 	// A rectangle vertices fill with one colour, flat or raised.
 	struct vertex_rect
 	{
 		core::recti bounds;
 		core::color fill;
-	};
-
-	enum class paint_kind
-	{
-		solid,
-		linear,
-		radial
-	};
-
-	// What fills a shape: one colour, or a gradient between two - along the line from start to end, or out
-	// from start, its centre, to radius. A gradient holds its end colours beyond its ends, one with no length
-	// is its end colour throughout, and colours mix premultiplied, so one fading to transparent keeps its hue.
-	// Points are the context's pixels, as the shape's are.
-	struct paint
-	{
-		paint_kind kind = paint_kind::solid;
-		// The solid colour, or the gradient's at start.
-		core::color color;
-		// The gradient's colour at end, or at radius from start.
-		core::color end_color;
-		core::pointd start;
-		core::pointd end;
-		double radius = 0.0;
-
-		paint() = default;
-
-		paint(const core::color c) : color(c), end_color(c) {}
-
-		static paint linear(const core::pointd from, const core::color from_color, const core::pointd to,
-		                    const core::color to_color)
-		{
-			paint result(from_color);
-			result.kind = paint_kind::linear;
-			result.end_color = to_color;
-			result.start = from;
-			result.end = to;
-			return result;
-		}
-
-		static paint radial(const core::pointd centre, const double r, const core::color centre_color,
-		                    const core::color edge_color)
-		{
-			paint result(centre_color);
-			result.kind = paint_kind::radial;
-			result.end_color = edge_color;
-			result.start = centre;
-			result.radius = r;
-			return result;
-		}
-
-		bool is_visible() const { return color.a > 0.0f || (kind != paint_kind::solid && end_color.a > 0.0f); }
-
-		// How far along the gradient a point is: 0 at start, 1 at end or radius, and past them beyond.
-		double position(const core::pointd p) const
-		{
-			if (kind == paint_kind::linear)
-			{
-				const auto along = end - start;
-				const auto length_sq = along.dot(along);
-				return length_sq > 1e-12 ? (p - start).dot(along) / length_sq : 1.0;
-			}
-
-			if (kind == paint_kind::radial)
-			{
-				return radius > 1e-6 ? (p - start).dist({}) / radius : 1.0;
-			}
-
-			return 0.0;
-		}
-
-		// The colour at a gradient position, held to its ends and mixed premultiplied.
-		core::color at(const double position) const
-		{
-			if (kind == paint_kind::solid) return color;
-
-			const auto t = static_cast<float>(std::clamp(position, 0.0, 1.0));
-			const auto a = color.a + (end_color.a - color.a) * t;
-			if (a <= 0.0f) return {color.r, color.g, color.b, 0.0f};
-
-			const auto mix = [&](const float from, const float to)
-			{
-				return (from * color.a + (to * end_color.a - from * color.a) * t) / a;
-			};
-			return {mix(color.r, end_color.r), mix(color.g, end_color.g), mix(color.b, end_color.b), a};
-		}
-	};
-
-	// How a polygon is drawn: its fill, then a border centred on its outline - half inside, half outside -
-	// mitred at its corners, or bevelled where a mitre would reach past four times the border's half width.
-	struct polygon_style
-	{
-		paint fill{};
-		core::color border{};
-		double border_width = 0.0;
-		// Anti-aliased edges. Crisp ones fill exactly the pixels whose centres are inside, so polygons that
-		// share an edge meet with neither gap nor overlap, as a mesh of them needs.
-		bool smooth = true;
-
-		bool has_border() const { return border.a > 0.0f && border_width > 0.0; }
 	};
 
 	// A polygon a vertices object draws: an outline, read during the update and not kept, and its style.
@@ -514,8 +307,19 @@ namespace render
 	// redraw() rather than recording the scene again. Each update replaces what the last one drew.
 	class vertices
 	{
+	protected:
+		resource_backend _backend = resource_backend::custom;
+		// Origin applied when created inside an offset draw_context (e.g. a pane), eliminating wrapper allocations
+		// and runtime dynamic_pointer_cast unwrapping.
+		core::pointi _origin;
+
+		explicit vertices(const resource_backend backend = resource_backend::custom) noexcept : _backend(backend) {}
+
 	public:
 		virtual ~vertices() = default;
+		[[nodiscard]] resource_backend backend() const noexcept { return _backend; }
+		void set_origin(const core::pointi origin) noexcept { _origin = origin; }
+		[[nodiscard]] core::pointi origin() const noexcept { return _origin; }
 		// Bars, drawn in order, each set off the wall by its shadow. The software renderer draws the classic bars:
 		// raised over a soft shadow and brightening toward their centres. Direct3D draws each as a rounded block of
 		// coloured glass, a little narrower than its rect - flat-faced, bevelled and lit from the upper left - whose
@@ -532,172 +336,162 @@ namespace render
 	using vertices_ptr = std::shared_ptr<vertices>;
 	using text_layout_ptr = std::shared_ptr<text_layout>;
 
-	struct text_highlight_t
-	{
-		// For draw_context::draw_text(std::string_view, highlights, ...) these are UTF-8 byte
-		// offsets in the supplied text. Backends translate them to UTF-16 before handing text to
-		// DirectWrite.
-		uint32_t offset = 0;
-		uint32_t length = 0;
-		core::color clr = {};
-	};
+	class measure_context;
+	class draw_context;
 
-	struct utf16_text_highlights
+	namespace detail
 	{
-		std::wstring text;
-		std::vector<text_highlight_t> highlights;
-	};
-
-	inline uint32_t utf16_code_units(const uint32_t cp)
-	{
-		return cp > 0xffff ? 2u : 1u;
-	}
-
-	inline void append_utf16(std::wstring& text, const uint32_t cp)
-	{
-		if (cp > 0xffff)
+		struct measure_ops
 		{
-			text += static_cast<wchar_t>((cp >> 10) + core::LEAD_OFFSET);
-			text += static_cast<wchar_t>((cp & 0x3ff) + core::TRAIL_SURROGATE_MIN);
-		}
-		else
+			core::sizei (*measure_text)(void*, std::string_view, font_face, text_style, int, int) = nullptr;
+			int (*text_line_height)(void*, font_face) = nullptr;
+			int (*text_baseline)(void*, font_face) = nullptr;
+			text_layout_ptr (*create_text_layout)(void*, font_face) = nullptr;
+		};
+
+		template <class T> struct measure_ops_for
 		{
-			text += static_cast<wchar_t>(cp);
-		}
-	}
-
-	inline uint32_t utf16_position_for_utf8_offset(const std::vector<std::pair<uint32_t, uint32_t>>& positions,
-	                                               const uint32_t utf8_offset)
-	{
-		const auto found = std::ranges::lower_bound(positions, utf8_offset, {},
-		                                            [](const auto& entry) { return entry.first; });
-		return found == positions.end() ? positions.back().second : found->second;
-	}
-
-	inline utf16_text_highlights utf8_to_utf16(const std::string_view text,
-	                                           const std::vector<text_highlight_t>& highlights)
-	{
-		utf16_text_highlights result;
-		result.text.reserve(text.size());
-
-		std::vector<std::pair<uint32_t, uint32_t>> positions;
-		positions.reserve(text.size() + 1);
-		positions.emplace_back(0u, 0u);
-
-		auto i = text.begin();
-		auto utf16_pos = 0u;
-
-		while (i < text.end())
-		{
-			const auto before = i;
-			const auto cp = core::pop_utf8_char(i, text.end());
-			if (i == before) break;
-			append_utf16(result.text, cp);
-			utf16_pos += utf16_code_units(cp);
-			positions.emplace_back(static_cast<uint32_t>(i - text.begin()), utf16_pos);
-		}
-
-		result.highlights.reserve(highlights.size());
-		for (const auto& highlight : highlights)
-		{
-			const auto begin = utf16_position_for_utf8_offset(positions, highlight.offset);
-			const auto end_offset = static_cast<uint32_t>(
-				std::min<uint64_t>(static_cast<uint64_t>(highlight.offset) + highlight.length, text.size()));
-			const auto end = utf16_position_for_utf8_offset(positions, end_offset);
-			if (end > begin) result.highlights.push_back({begin, end - begin, highlight.clr});
-		}
-
-		return result;
-	}
-
-	struct text_cluster_span
-	{
-		uint32_t offset = 0;
-		uint32_t length = 1;
-	};
-
-	inline std::vector<text_cluster_span> text_cluster_spans_for_glyph_run(const uint32_t glyph_count,
-	                                                                       const uint16_t* const cluster_map,
-	                                                                       const uint32_t text_length,
-	                                                                       const uint32_t text_position)
-	{
-		std::vector<text_cluster_span> result;
-		result.reserve(glyph_count);
-
-		for (auto glyph = 0u; glyph < glyph_count; ++glyph)
-		{
-			result.push_back({text_position + glyph, 1});
-		}
-
-		if (!cluster_map || text_length == 0) return result;
-
-		std::vector<bool> initialized(glyph_count);
-		for (auto text_index = 0u; text_index < text_length; ++text_index)
-		{
-			const auto glyph = static_cast<uint32_t>(cluster_map[text_index]);
-			if (glyph >= glyph_count) continue;
-
-			auto& span = result[glyph];
-			const auto position = text_position + text_index;
-			if (!initialized[glyph])
+			static core::sizei measure_text(void* s, const std::string_view text, const font_face font,
+			                                const text_style style, const int cx, const int cy)
 			{
-				span = {position, 1};
-				initialized[glyph] = true;
+				return static_cast<T*>(s)->measure_text(text, font, style, cx, cy);
 			}
-			else
+			static int text_line_height(void* s, const font_face font)
 			{
-				span.length = std::max(span.length, position - span.offset + 1);
+				return static_cast<T*>(s)->text_line_height(font);
 			}
-		}
+			static int text_baseline(void* s, const font_face font)
+			{
+				if constexpr (!std::derived_from<T, measure_context> && requires(T& t) { t.text_baseline(font); })
+				{
+					return static_cast<T*>(s)->text_baseline(font);
+				}
+				else if constexpr (std::derived_from<T, measure_context> && requires { &T::text_baseline; })
+				{
+					if constexpr (!std::is_same_v<decltype(&T::text_baseline), int (measure_context::*)(font_face)>)
+						return static_cast<T*>(s)->text_baseline(font);
+					else return core::mul_div(static_cast<T*>(s)->text_line_height(font), 4, 5);
+				}
+				else
+				{
+					return core::mul_div(static_cast<T*>(s)->text_line_height(font), 4, 5);
+				}
+			}
+			static text_layout_ptr create_text_layout(void* s, const font_face font)
+			{
+				if constexpr (!std::derived_from<T, measure_context> && requires(T& t) { t.create_text_layout(font); })
+				{
+					return static_cast<T*>(s)->create_text_layout(font);
+				}
+				else if constexpr (std::derived_from<T, measure_context> && requires { &T::create_text_layout; })
+				{
+					if constexpr (!std::is_same_v<decltype(&T::create_text_layout),
+					                              text_layout_ptr (measure_context::*)(font_face)>)
+						return static_cast<T*>(s)->create_text_layout(font);
+					else return nullptr;
+				}
+				else
+				{
+					(void)s;
+					(void)font;
+					return nullptr;
+				}
+			}
 
-		return result;
-	}
+			static constexpr measure_ops value{&measure_text, &text_line_height, &text_baseline, &create_text_layout};
+		};
 
-	inline text_cluster_span text_cluster_span_for_glyph(const uint32_t glyph_index, const uint32_t glyph_count,
-	                                                     const uint16_t* const cluster_map, const uint32_t text_length,
-	                                                     const uint32_t text_position)
-	{
-		const auto spans = text_cluster_spans_for_glyph_run(glyph_count, cluster_map, text_length, text_position);
-		return glyph_index < spans.size() ? spans[glyph_index] : text_cluster_span{text_position + glyph_index, 1};
-	}
-
-	inline core::color text_cluster_color(const core::color base, const text_cluster_span cluster,
-	                                      const std::vector<text_highlight_t>& highlights)
-	{
-		for (const auto& highlight : highlights)
+		struct resource_ops
 		{
-			const auto begin = highlight.offset;
-			const auto end = begin + highlight.length;
-			if (cluster.offset >= begin && cluster.offset < end) return highlight.clr;
-			if (cluster.offset < end) break;
-		}
+			texture_ptr (*create_texture)(void*) = nullptr;
+			vertices_ptr (*create_vertices)(void*) = nullptr;
+		};
 
-		return base;
-	}
+		template <class T> struct resource_ops_for
+		{
+			static texture_ptr create_texture(void* s)
+			{
+				if constexpr (!std::derived_from<T, draw_context> && requires(T& t) { t.create_texture(); })
+				{
+					return static_cast<T*>(s)->create_texture();
+				}
+				else if constexpr (std::derived_from<T, draw_context> && requires { &T::create_texture; })
+				{
+					if constexpr (!std::is_same_v<decltype(&T::create_texture), texture_ptr (draw_context::*)()>)
+						return static_cast<T*>(s)->create_texture();
+					else return nullptr;
+				}
+				else
+				{
+					(void)s;
+					return nullptr;
+				}
+			}
+			static vertices_ptr create_vertices(void* s)
+			{
+				if constexpr (!std::derived_from<T, draw_context> && requires(T& t) { t.create_vertices(); })
+				{
+					return static_cast<T*>(s)->create_vertices();
+				}
+				else if constexpr (std::derived_from<T, draw_context> && requires { &T::create_vertices; })
+				{
+					if constexpr (!std::is_same_v<decltype(&T::create_vertices), vertices_ptr (draw_context::*)()>)
+						return static_cast<T*>(s)->create_vertices();
+					else return nullptr;
+				}
+				else
+				{
+					(void)s;
+					return nullptr;
+				}
+			}
 
-	inline void clear_text_highlights(std::vector<text_highlight_t>& highlights)
-	{
-		highlights.clear();
-	}
-
-	inline float glyph_top_from_baseline(const float baseline_y, const int base_line_height,
-	                                     const float ascender_offset)
-	{
-		return baseline_y - static_cast<float>(base_line_height) - ascender_offset;
+			static constexpr resource_ops value{&create_texture, &create_vertices};
+		};
 	}
 
 	class measure_context : public core::no_copy
 	{
 	public:
-		virtual core::sizei measure_text(std::string_view text, render::font_face font, render::text_style style,
-		                                 int cx, int cy = 0) = 0;
-		virtual int text_line_height(render::font_face font) = 0;
+		measure_context() noexcept = default;
+		~measure_context() = default;
+
+		template <class Backend> void bind_measure(Backend& backend) noexcept
+		{
+			_measure_state = &backend;
+			_measure_ops = &detail::measure_ops_for<Backend>::value;
+		}
+
+		void bind_measure(void* state, const detail::measure_ops* ops) noexcept
+		{
+			_measure_state = state;
+			_measure_ops = ops;
+		}
+
+		core::sizei measure_text(const std::string_view text, const render::font_face font,
+		                         const render::text_style style, const int cx, const int cy = 0)
+		{
+			return _measure_ops ? _measure_ops->measure_text(_measure_state, text, font, style, cx, cy) : core::sizei{};
+		}
+
+		int text_line_height(const render::font_face font)
+		{
+			return _measure_ops ? _measure_ops->text_line_height(_measure_state, font) : 0;
+		}
+
 		// From the top of a line of this face to its baseline, in context pixels: the font's ascent with
 		// any line gap above it, so text_line_height less this is the descent. Every text backend knows
 		// its font and answers exactly; the default is the usual Latin proportion, for contexts that only
 		// stand in for one.
-		virtual int text_baseline(render::font_face font) { return core::mul_div(text_line_height(font), 4, 5); }
-		virtual text_layout_ptr create_text_layout(render::font_face font) = 0;
+		int text_baseline(const render::font_face font)
+		{
+			return _measure_ops ? _measure_ops->text_baseline(_measure_state, font) : 0;
+		}
+
+		text_layout_ptr create_text_layout(const render::font_face font)
+		{
+			return _measure_ops ? _measure_ops->create_text_layout(_measure_state, font) : nullptr;
+		}
 
 		// The sizes below at a UI scale of 1, which a window multiplies by its display's scale and the user's
 		// font size.
@@ -727,69 +521,576 @@ namespace render
 		int handle_cxy = base_handle_cxy;
 		int scroll_width = base_scroll_width;
 		column_widths col_widths;
+
+	private:
+		void* _measure_state = nullptr;
+		const detail::measure_ops* _measure_ops = nullptr;
+	};
+
+	enum class draw_op : uint8_t
+	{
+		clear,
+		fill_rect,
+		rounded_rect,
+		polygon,
+		line,
+		polyline,
+		ellipse,
+		fill_ellipse,
+		text,
+		text_highlights,
+		text_layout,
+		border,
+		texture_rect,
+		texture_src,
+		texture_quad,
+		texture_transform,
+		panorama,
+		vertices,
+		push_clip,
+		pop_clip,
+	};
+
+	struct draw_cmd
+	{
+		draw_op op = draw_op::fill_rect;
+		uint8_t aux = 0;  // text_style or texture_sampler
+		int16_t pad1 = 0; // padding1 snapshot for text background boxes
+		font_face font = font_face::dialog;
+		union payload_t
+		{
+			struct
+			{
+				core::recti rect;
+				core::color color;
+				double extra;
+			} shape;
+			struct
+			{
+				core::pointd a;
+				core::pointd b;
+				core::color color;
+				double width;
+			} line;
+			struct
+			{
+				uint32_t first;
+				uint32_t count;
+				core::color color;
+				double width;
+			} polyline;
+			struct
+			{
+				uint32_t first;
+				uint32_t count;
+				uint32_t style_index;
+			} polygon;
+			struct
+			{
+				core::recti bounds;
+				core::color color;
+				core::color bg;
+				uint32_t text_first;
+				uint32_t text_len;
+				uint32_t hl_first;
+				uint32_t hl_count;
+			} text;
+			struct
+			{
+				core::recti bounds;
+				core::color color;
+				core::color bg;
+				uint32_t layout_index;
+			} layout;
+			struct
+			{
+				core::recti inside;
+				core::recti outside;
+				core::color c_inside;
+				core::color c_outside;
+			} border;
+			struct
+			{
+				core::recti dst;
+				core::recti src;
+				float alpha;
+				float radius;
+				uint32_t tex_index;
+				uint32_t extra_index;
+			} tex;
+			struct
+			{
+				uint32_t quad_index;
+				uint32_t tex_index;
+				uint32_t transform_index;
+				core::recti src;
+				float alpha;
+			} tex_quad;
+			uint32_t index;
+
+			payload_t() noexcept : index(0) {}
+		} p;
+	};
+	static_assert(std::is_trivially_destructible_v<draw_cmd>);
+
+	// Flat retained command stream recorded by draw_context with zero virtual calls and zero per-draw heap
+	// allocations once warmed up. Consumed by every renderer backend (D3D11, software, future Metal/SDL_GPU) and
+	// inspected directly by headless tests.
+	struct draw_list
+	{
+		std::vector<draw_cmd> cmds;
+		std::vector<char> strings;
+		std::vector<core::pointd> points;
+		std::vector<text_highlight_t> highlights;
+		std::vector<polygon_style> polygon_styles;
+		std::vector<texture_ptr> textures;
+		std::vector<text_layout_ptr> text_layouts;
+		std::vector<vertices_ptr> vertices;
+		std::vector<core::quadd> quads;
+		std::vector<texture_transform> transforms;
+		std::vector<panorama_params> panoramas;
+
+		[[nodiscard]] bool empty() const noexcept { return cmds.empty(); }
+
+		void clear() noexcept
+		{
+			cmds.clear();
+			strings.clear();
+			points.clear();
+			highlights.clear();
+			polygon_styles.clear();
+			textures.clear();
+			text_layouts.clear();
+			vertices.clear();
+			quads.clear();
+			transforms.clear();
+			panoramas.clear();
+		}
+
+		[[nodiscard]] std::string_view text_of(const draw_cmd& c) const noexcept
+		{
+			return {strings.data() + c.p.text.text_first, c.p.text.text_len};
+		}
+
+		[[nodiscard]] std::span<const text_highlight_t> highlights_of(const draw_cmd& c) const noexcept
+		{
+			return {highlights.data() + c.p.text.hl_first, c.p.text.hl_count};
+		}
+
+		[[nodiscard]] std::span<const core::pointd> points_of(const uint32_t first, const uint32_t count) const noexcept
+		{
+			return {points.data() + first, count};
+		}
 	};
 
 	class draw_context : public measure_context
 	{
 	public:
+		using command_observer_fn = void (*)(void*, const draw_list&, size_t);
+
 		double time_now = 0.0;
 		color_style colors;
 		bool frame_has_focus = false;
 
-		~draw_context() override = default;
+		draw_context() noexcept = default;
+		~draw_context() = default;
 
-		virtual void clear(core::color c) = 0;
+		template <class Backend> void bind_resources(Backend& backend) noexcept
+		{
+			_resource_state = &backend;
+			_resource_ops = &detail::resource_ops_for<Backend>::value;
+		}
+
+		void bind_resources(void* state, const detail::resource_ops* ops) noexcept
+		{
+			_resource_state = state;
+			_resource_ops = ops;
+		}
+
+		void set_supports_panorama(const bool supported) noexcept { _supports_panorama = supported; }
+		void set_command_observer(void* state, const command_observer_fn fn) noexcept
+		{
+			_observer_state = state;
+			_observer = fn;
+		}
+
+		[[nodiscard]] const draw_list& commands() const noexcept { return _list; }
+		void clear_commands() noexcept { _list.clear(); }
+
+		[[nodiscard]] core::pointi origin() const noexcept { return _origin; }
+		void set_origin(const core::pointi o) noexcept { _origin = o; }
+		[[nodiscard]] bool in_offset() const noexcept { return _in_offset; }
+		void set_in_offset(const bool v) noexcept { _in_offset = v; }
+		void reset_origin() noexcept
+		{
+			_origin = {};
+			_in_offset = false;
+		}
+
+		void reset_clip(const core::recti clip) noexcept
+		{
+			_clip_stack.clear();
+			_clip = clip;
+		}
+
+		void clear(const core::color c)
+		{
+			if (_in_offset)
+			{
+				draw_rect(clip_bounds(), c);
+				return;
+			}
+			draw_cmd cmd;
+			cmd.op = draw_op::clear;
+			cmd.p.shape.rect = _clip;
+			cmd.p.shape.color = c;
+			cmd.p.shape.extra = 0.0;
+			emit(cmd);
+		}
 
 		// The UI's highlight shape: its colour emphasized and its soft edge a little outside bounds, the same on
 		// every renderer. A shape that must be exactly its bounds and colour is a draw_polygon.
-		virtual void draw_rounded_rect(core::recti bounds, core::color c, int radius) = 0;
+		void draw_rounded_rect(const core::recti bounds, const core::color c, const int radius)
+		{
+			draw_cmd cmd;
+			cmd.op = draw_op::rounded_rect;
+			cmd.p.shape.rect = bounds.offset(_origin);
+			cmd.p.shape.color = c;
+			cmd.p.shape.extra = static_cast<double>(radius);
+			emit(cmd);
+		}
+
 		// A polygon - convex or concave, but not crossing itself - closed from its last point to its first, and
 		// filled and bordered as style says. An outline that encloses nothing draws nothing.
-		virtual void draw_polygon(std::span<const core::pointd> outline, const polygon_style& style) = 0;
-		virtual void draw_rect(core::recti bounds, core::color c) = 0;
-		virtual void draw_line(core::pointd a, core::pointd b, core::color c, double width = 1.0) = 0;
-		virtual void draw_polyline(std::span<const core::pointd> points, core::color c, double width = 1.0) = 0;
-		virtual void draw_ellipse(core::recti bounds, core::color c, double width = 1.0) = 0;
-		virtual void fill_ellipse(core::recti bounds, core::color c) = 0;
-		virtual void draw_text(std::string_view text, core::recti bounds, render::font_face font,
-		                       render::text_style style, core::color c, core::color bg) = 0;
-		virtual void draw_text(std::string_view text, const std::vector<text_highlight_t>& highlights,
-		                       core::recti bounds, render::font_face font, render::text_style style, core::color clr,
-		                       core::color bg) = 0;
-		virtual void draw_text(const text_layout_ptr& tl, core::recti bounds, core::color clr, core::color bg) = 0;
-		virtual void draw_border(core::recti inside, core::recti outside, core::color c_inside,
-		                         core::color c_outside) = 0;
-		virtual void draw_texture(const texture_ptr& t, core::recti dst, float alpha = 1.0f,
-		                          texture_sampler sampler = texture_sampler::point) = 0;
-		virtual void draw_texture(const texture_ptr& t, core::recti dst, core::recti src, float alpha = 1.0f,
-		                          texture_sampler sampler = texture_sampler::point, float radius = 0.0) = 0;
-		virtual void draw_texture(const texture_ptr& t, const core::quadd& dst, core::recti src, float alpha,
-		                          texture_sampler sampler) = 0;
-		virtual void draw_texture(const texture_ptr& t, const core::quadd& dst, core::recti src, float alpha,
-		                          texture_sampler sampler, const texture_transform& transform) = 0;
+		void draw_polygon(const std::span<const core::pointd> outline, const polygon_style& style)
+		{
+			const auto first = static_cast<uint32_t>(_list.points.size());
+			const auto count = static_cast<uint32_t>(outline.size());
+			if (_origin.x == 0 && _origin.y == 0)
+			{
+				_list.points.insert(_list.points.end(), outline.begin(), outline.end());
+				_list.polygon_styles.push_back(style);
+			}
+			else
+			{
+				_list.points.reserve(_list.points.size() + outline.size());
+				for (const auto pt : outline) _list.points.emplace_back(pt.offset(_origin.x, _origin.y));
+				auto moved = style;
+				moved.fill = moved.fill.offset(_origin.x, _origin.y);
+				_list.polygon_styles.push_back(moved);
+			}
+			draw_cmd cmd;
+			cmd.op = draw_op::polygon;
+			cmd.p.polygon.first = first;
+			cmd.p.polygon.count = count;
+			cmd.p.polygon.style_index = static_cast<uint32_t>(_list.polygon_styles.size() - 1);
+			emit(cmd);
+		}
+
+		void draw_rect(const core::recti bounds, const core::color c)
+		{
+			draw_cmd cmd;
+			cmd.op = draw_op::fill_rect;
+			cmd.p.shape.rect = bounds.offset(_origin);
+			cmd.p.shape.color = c;
+			cmd.p.shape.extra = 0.0;
+			emit(cmd);
+		}
+
+		void draw_line(const core::pointd a, const core::pointd b, const core::color c, const double width = 1.0)
+		{
+			draw_cmd cmd;
+			cmd.op = draw_op::line;
+			cmd.p.line.a = a.offset(_origin.x, _origin.y);
+			cmd.p.line.b = b.offset(_origin.x, _origin.y);
+			cmd.p.line.color = c;
+			cmd.p.line.width = width;
+			emit(cmd);
+		}
+
+		void draw_polyline(const std::span<const core::pointd> points, const core::color c, const double width = 1.0)
+		{
+			const auto first = static_cast<uint32_t>(_list.points.size());
+			const auto count = static_cast<uint32_t>(points.size());
+			if (_origin.x == 0 && _origin.y == 0)
+			{
+				_list.points.insert(_list.points.end(), points.begin(), points.end());
+			}
+			else
+			{
+				_list.points.reserve(_list.points.size() + points.size());
+				for (const auto pt : points) _list.points.emplace_back(pt.offset(_origin.x, _origin.y));
+			}
+			draw_cmd cmd;
+			cmd.op = draw_op::polyline;
+			cmd.p.polyline.first = first;
+			cmd.p.polyline.count = count;
+			cmd.p.polyline.color = c;
+			cmd.p.polyline.width = width;
+			emit(cmd);
+		}
+
+		void draw_ellipse(const core::recti bounds, const core::color c, const double width = 1.0)
+		{
+			draw_cmd cmd;
+			cmd.op = draw_op::ellipse;
+			cmd.p.shape.rect = bounds.offset(_origin);
+			cmd.p.shape.color = c;
+			cmd.p.shape.extra = width;
+			emit(cmd);
+		}
+
+		void fill_ellipse(const core::recti bounds, const core::color c)
+		{
+			draw_cmd cmd;
+			cmd.op = draw_op::fill_ellipse;
+			cmd.p.shape.rect = bounds.offset(_origin);
+			cmd.p.shape.color = c;
+			cmd.p.shape.extra = 0.0;
+			emit(cmd);
+		}
+
+		void draw_text(const std::string_view text, const core::recti bounds, const render::font_face font,
+		               const render::text_style style, const core::color c, const core::color bg)
+		{
+			const auto first = static_cast<uint32_t>(_list.strings.size());
+			_list.strings.insert(_list.strings.end(), text.begin(), text.end());
+			draw_cmd cmd;
+			cmd.op = draw_op::text;
+			cmd.aux = static_cast<uint8_t>(style);
+			cmd.pad1 = static_cast<int16_t>(padding1);
+			cmd.font = font;
+			cmd.p.text.bounds = bounds.offset(_origin);
+			cmd.p.text.color = c;
+			cmd.p.text.bg = bg;
+			cmd.p.text.text_first = first;
+			cmd.p.text.text_len = static_cast<uint32_t>(text.size());
+			cmd.p.text.hl_first = 0;
+			cmd.p.text.hl_count = 0;
+			emit(cmd);
+		}
+
+		void draw_text(const std::string_view text, const std::span<const text_highlight_t> highlights,
+		               const core::recti bounds, const render::font_face font, const render::text_style style,
+		               const core::color clr, const core::color bg)
+		{
+			const auto first = static_cast<uint32_t>(_list.strings.size());
+			_list.strings.insert(_list.strings.end(), text.begin(), text.end());
+			const auto hl_first = static_cast<uint32_t>(_list.highlights.size());
+			_list.highlights.insert(_list.highlights.end(), highlights.begin(), highlights.end());
+			draw_cmd cmd;
+			cmd.op = draw_op::text_highlights;
+			cmd.aux = static_cast<uint8_t>(style);
+			cmd.pad1 = static_cast<int16_t>(padding1);
+			cmd.font = font;
+			cmd.p.text.bounds = bounds.offset(_origin);
+			cmd.p.text.color = clr;
+			cmd.p.text.bg = bg;
+			cmd.p.text.text_first = first;
+			cmd.p.text.text_len = static_cast<uint32_t>(text.size());
+			cmd.p.text.hl_first = hl_first;
+			cmd.p.text.hl_count = static_cast<uint32_t>(highlights.size());
+			emit(cmd);
+		}
+
+		void draw_text(const std::string_view text, const std::initializer_list<text_highlight_t> highlights,
+		               const core::recti bounds, const render::font_face font, const render::text_style style,
+		               const core::color clr, const core::color bg)
+		{
+			draw_text(text, std::span<const text_highlight_t>(highlights.begin(), highlights.size()), bounds, font,
+			          style, clr, bg);
+		}
+
+		void draw_text(const text_layout_ptr& tl, const core::recti bounds, const core::color clr, const core::color bg)
+		{
+			const auto idx = static_cast<uint32_t>(_list.text_layouts.size());
+			_list.text_layouts.push_back(tl);
+			draw_cmd cmd;
+			cmd.op = draw_op::text_layout;
+			cmd.pad1 = static_cast<int16_t>(padding1);
+			cmd.p.layout.bounds = bounds.offset(_origin);
+			cmd.p.layout.color = clr;
+			cmd.p.layout.bg = bg;
+			cmd.p.layout.layout_index = idx;
+			emit(cmd);
+		}
+
+		void draw_border(const core::recti inside, const core::recti outside, const core::color c_inside,
+		                 const core::color c_outside)
+		{
+			draw_cmd cmd;
+			cmd.op = draw_op::border;
+			cmd.p.border.inside = inside.offset(_origin);
+			cmd.p.border.outside = outside.offset(_origin);
+			cmd.p.border.c_inside = c_inside;
+			cmd.p.border.c_outside = c_outside;
+			emit(cmd);
+		}
+
+		void draw_texture(const texture_ptr& t, const core::recti dst, const float alpha = 1.0f,
+		                  const texture_sampler sampler = texture_sampler::point)
+		{
+			const auto idx = static_cast<uint32_t>(_list.textures.size());
+			_list.textures.push_back(t);
+			draw_cmd cmd;
+			cmd.op = draw_op::texture_rect;
+			cmd.aux = static_cast<uint8_t>(sampler);
+			cmd.p.tex.dst = dst.offset(_origin);
+			cmd.p.tex.src = {};
+			cmd.p.tex.alpha = alpha;
+			cmd.p.tex.radius = 0.0f;
+			cmd.p.tex.tex_index = idx;
+			cmd.p.tex.extra_index = 0;
+			emit(cmd);
+		}
+
+		void draw_texture(const texture_ptr& t, const core::recti dst, const core::recti src, const float alpha = 1.0f,
+		                  const texture_sampler sampler = texture_sampler::point, const float radius = 0.0f)
+		{
+			const auto idx = static_cast<uint32_t>(_list.textures.size());
+			_list.textures.push_back(t);
+			draw_cmd cmd;
+			cmd.op = draw_op::texture_src;
+			cmd.aux = static_cast<uint8_t>(sampler);
+			cmd.p.tex.dst = dst.offset(_origin);
+			cmd.p.tex.src = src;
+			cmd.p.tex.alpha = alpha;
+			cmd.p.tex.radius = radius;
+			cmd.p.tex.tex_index = idx;
+			cmd.p.tex.extra_index = 0;
+			emit(cmd);
+		}
+
+		void draw_texture(const texture_ptr& t, const core::quadd& dst, const core::recti src, const float alpha,
+		                  const texture_sampler sampler)
+		{
+			const auto tex_idx = static_cast<uint32_t>(_list.textures.size());
+			_list.textures.push_back(t);
+			const auto quad_idx = static_cast<uint32_t>(_list.quads.size());
+			_list.quads.push_back(dst.offset(_origin.x, _origin.y));
+			draw_cmd cmd;
+			cmd.op = draw_op::texture_quad;
+			cmd.aux = static_cast<uint8_t>(sampler);
+			cmd.p.tex_quad.quad_index = quad_idx;
+			cmd.p.tex_quad.tex_index = tex_idx;
+			cmd.p.tex_quad.transform_index = 0;
+			cmd.p.tex_quad.src = src;
+			cmd.p.tex_quad.alpha = alpha;
+			emit(cmd);
+		}
+
+		void draw_texture(const texture_ptr& t, const core::quadd& dst, const core::recti src, const float alpha,
+		                  const texture_sampler sampler, const texture_transform& transform)
+		{
+			const auto tex_idx = static_cast<uint32_t>(_list.textures.size());
+			_list.textures.push_back(t);
+			const auto quad_idx = static_cast<uint32_t>(_list.quads.size());
+			_list.quads.push_back(dst.offset(_origin.x, _origin.y));
+			const auto xform_idx = static_cast<uint32_t>(_list.transforms.size());
+			_list.transforms.push_back(transform);
+			draw_cmd cmd;
+			cmd.op = draw_op::texture_transform;
+			cmd.aux = static_cast<uint8_t>(sampler);
+			cmd.p.tex_quad.quad_index = quad_idx;
+			cmd.p.tex_quad.tex_index = tex_idx;
+			cmd.p.tex_quad.transform_index = xform_idx;
+			cmd.p.tex_quad.src = src;
+			cmd.p.tex_quad.alpha = alpha;
+			emit(cmd);
+		}
 
 		// Draws an equirectangular panorama as the sphere it describes, through the camera in params.
 		// False when the backend has no projection of its own, which is the CPU renderer's answer: the
-		// caller then rasterises it in software. Optional rather than pure so a backend gains the
-		// projection by implementing it, never by being obliged to.
-		virtual bool draw_panorama(const texture_ptr& /*t*/, core::recti /*dst*/, const panorama_params& /*params*/,
-		                           float /*alpha*/)
+		// caller then rasterises it in software.
+		bool draw_panorama(const texture_ptr& t, const core::recti dst, const panorama_params& params,
+		                   const float alpha)
 		{
-			return false;
+			if (!_supports_panorama) return false;
+			const auto tex_idx = static_cast<uint32_t>(_list.textures.size());
+			_list.textures.push_back(t);
+			const auto pano_idx = static_cast<uint32_t>(_list.panoramas.size());
+			_list.panoramas.push_back(params);
+			draw_cmd cmd;
+			cmd.op = draw_op::panorama;
+			cmd.p.tex.dst = dst.offset(_origin);
+			cmd.p.tex.src = {};
+			cmd.p.tex.alpha = alpha;
+			cmd.p.tex.radius = 0.0f;
+			cmd.p.tex.tex_index = tex_idx;
+			cmd.p.tex.extra_index = pano_idx;
+			emit(cmd);
+			return true;
 		}
-		virtual void draw_vertices(const vertices_ptr& v) = 0;
 
-		core::sizei measure_text(std::string_view text, render::font_face font, render::text_style style, int width,
-		                         int height = 0) override = 0;
-		int text_line_height(render::font_face type) override = 0;
+		void draw_vertices(const vertices_ptr& v)
+		{
+			const auto idx = static_cast<uint32_t>(_list.vertices.size());
+			_list.vertices.push_back(v);
+			draw_cmd cmd;
+			cmd.op = draw_op::vertices;
+			cmd.p.index = idx;
+			emit(cmd);
+		}
 
-		virtual texture_ptr create_texture() = 0;
-		virtual vertices_ptr create_vertices() = 0;
-		text_layout_ptr create_text_layout(render::font_face font) override = 0;
+		texture_ptr create_texture()
+		{
+			return _resource_ops && _resource_ops->create_texture ? _resource_ops->create_texture(_resource_state)
+			                                                      : nullptr;
+		}
 
-		virtual core::recti clip_bounds() const = 0;
-		virtual void clip_bounds(core::recti) = 0;
-		virtual void restore_clip() = 0;
+		vertices_ptr create_vertices()
+		{
+			auto v = _resource_ops && _resource_ops->create_vertices ? _resource_ops->create_vertices(_resource_state)
+			                                                         : nullptr;
+			if (v && (_origin.x != 0 || _origin.y != 0)) v->set_origin(_origin);
+			return v;
+		}
+
+		[[nodiscard]] core::recti clip_bounds() const noexcept { return _clip.offset(-_origin.x, -_origin.y); }
+
+		void clip_bounds(const core::recti bounds)
+		{
+			const auto moved = bounds.offset(_origin);
+			_clip_stack.push_back(_clip);
+			_clip = _clip.intersection(moved);
+			draw_cmd cmd;
+			cmd.op = draw_op::push_clip;
+			cmd.p.shape.rect = moved;
+			cmd.p.shape.color = {};
+			cmd.p.shape.extra = 0.0;
+			emit(cmd);
+		}
+
+		void restore_clip()
+		{
+			if (!_clip_stack.empty())
+			{
+				_clip = _clip_stack.back();
+				_clip_stack.pop_back();
+			}
+			draw_cmd cmd;
+			cmd.op = draw_op::pop_clip;
+			emit(cmd);
+		}
+
+	protected:
+		void emit(const draw_cmd& cmd)
+		{
+			const auto index = _list.cmds.size();
+			_list.cmds.push_back(cmd);
+			if (_observer) _observer(_observer_state, _list, index);
+		}
+
+		core::pointi _origin;
+		bool _in_offset = false;
+		bool _supports_panorama = false;
+		core::recti _clip;
+		std::vector<core::recti> _clip_stack;
+		draw_list _list;
+		void* _resource_state = nullptr;
+		const detail::resource_ops* _resource_ops = nullptr;
+		void* _observer_state = nullptr;
+		command_observer_fn _observer = nullptr;
 	};
 
 	// The outcome of flushing a scene. `backend_code` is the graphics API's own result, carried so
@@ -806,41 +1107,196 @@ namespace render
 	// backend and as this grey on another.
 	constexpr float scene_clear_shade = 0.222f;
 
+	namespace detail
+	{
+		struct device_ops
+		{
+			void (*destroy)(void*) = nullptr;
+			void (*update_font_size)(void*, int) = nullptr;
+			core::recti (*begin_draw)(void*, core::sizei, int, core::recti) = nullptr;
+			present_result (*render)(void*, const draw_list&) = nullptr;
+			void (*reset_damage)(void*, core::recti) = nullptr;
+			void (*reset_damage_rects)(void*, std::span<const core::recti>) = nullptr;
+			void (*resize)(void*, core::sizei) = nullptr;
+			bool (*is_valid)(const void*) = nullptr;
+			void (*release_back_buffer_references)(void*) = nullptr;
+			void (*set_layer_alpha)(void*, int) = nullptr;
+		};
+
+		template <class Backend> struct device_ops_for
+		{
+			static void destroy(void* s) { static_cast<Backend*>(s)->destroy(); }
+			static void update_font_size(void* s, const int sz) { static_cast<Backend*>(s)->update_font_size(sz); }
+			static core::recti begin_draw(void* s, const core::sizei extent, const int sz, const core::recti damage)
+			{
+				return static_cast<Backend*>(s)->begin_draw(extent, sz, damage);
+			}
+			static present_result render(void* s, const draw_list& list)
+			{
+				return static_cast<Backend*>(s)->render(list);
+			}
+			static void reset_damage(void* s, const core::recti r)
+			{
+				if constexpr (requires(Backend& b) { b.reset_damage(r); }) static_cast<Backend*>(s)->reset_damage(r);
+				else (void)s;
+			}
+			static void reset_damage_rects(void* s, const std::span<const core::recti> rects)
+			{
+				if constexpr (requires(Backend& b) { b.reset_damage_rects(rects); })
+					static_cast<Backend*>(s)->reset_damage_rects(rects);
+				else (void)s;
+			}
+			static void resize(void* s, const core::sizei sz) { static_cast<Backend*>(s)->resize(sz); }
+			static bool is_valid(const void* s) { return static_cast<const Backend*>(s)->is_valid(); }
+			static void release_back_buffer_references(void* s)
+			{
+				if constexpr (requires(Backend& b) { b.release_back_buffer_references(); })
+					static_cast<Backend*>(s)->release_back_buffer_references();
+				else (void)s;
+			}
+			static void set_layer_alpha(void* s, const int a)
+			{
+				if constexpr (requires(Backend& b) { b.set_layer_alpha(a); })
+					static_cast<Backend*>(s)->set_layer_alpha(a);
+				else (void)s;
+			}
+
+			static constexpr bool has_reset_damage = requires(Backend& b, core::recti r) { b.reset_damage(r); };
+			static constexpr bool has_reset_damage_rects = requires(Backend& b, std::span<const core::recti> rects) {
+				b.reset_damage_rects(rects);
+			};
+			static constexpr bool has_release_bb = requires(Backend& b) { b.release_back_buffer_references(); };
+			static constexpr bool has_layer_alpha = requires(Backend& b, int a) { b.set_layer_alpha(a); };
+
+			static constexpr device_ops value{
+				&destroy,
+				&update_font_size,
+				&begin_draw,
+				&render,
+				has_reset_damage ? &reset_damage : nullptr,
+				has_reset_damage_rects ? &reset_damage_rects : nullptr,
+				&resize,
+				&is_valid,
+				has_release_bb ? &release_back_buffer_references : nullptr,
+				has_layer_alpha ? &set_layer_alpha : nullptr,
+			};
+		};
+	}
+
 	// A draw context backed by a graphics device and a window, rather than the drawing interface
-	// alone. Every backend implements this - the Direct3D one, the CPU rasterizer, and whatever a
-	// port adds - so it names no graphics API and no window type.
-	class draw_context_device : public draw_context
+	// alone. Every backend binds at compile time through make_draw_context_device - Direct3D,
+	// the CPU rasterizer, and any future Metal/SDL_GPU port - with zero virtual dispatch.
+	class draw_context_device final : public draw_context
 	{
 	public:
-		virtual void destroy() = 0;
-		virtual void update_font_size(int base_font_size) = 0;
+		draw_context_device(std::shared_ptr<void> state, const detail::measure_ops* measure,
+		                    const detail::resource_ops* resources, const detail::device_ops* device,
+		                    const bool supports_panorama) noexcept :
+			_device_state(std::move(state)), _device_ops(device)
+		{
+			bind_measure(_device_state.get(), measure);
+			bind_resources(_device_state.get(), resources);
+			set_supports_panorama(supports_panorama);
+		}
+
+		~draw_context_device() = default;
+
+		void destroy()
+		{
+			_list.clear();
+			if (_device_ops) _device_ops->destroy(_device_state.get());
+		}
+
+		void update_font_size(const int base_font_size)
+		{
+			if (_device_ops) _device_ops->update_font_size(_device_state.get(), base_font_size);
+		}
 
 		// damage is the region the window layer knows needs repainting; empty means the whole
 		// client. It is an optimisation hint only - a backend may redraw more, but the resulting
 		// pixels inside damage must not depend on how much was redrawn.
-		virtual void begin_draw(core::sizei client_extent, int base_font_size, core::recti damage = {}) = 0;
+		void begin_draw(const core::sizei client_extent, const int base_font_size, const core::recti damage = {})
+		{
+			reset_origin();
+			_list.clear();
+			const auto initial_clip = _device_ops ? _device_ops->begin_draw(_device_state.get(), client_extent,
+			                                                                base_font_size, damage)
+			                                      : core::recti(0, 0, client_extent.cx, client_extent.cy);
+			reset_clip(initial_clip);
+		}
 
-		virtual present_result render() = 0;
+		present_result render()
+		{
+			const auto result = _device_ops ? _device_ops->render(_device_state.get(), _list) : present_result{true, 0};
+			_list.clear();
+			return result;
+		}
 
 		// The damage the next render covers when it re-presents the scene already recorded - because its
-		// textures or vertices changed underneath it - region, or the whole client when region is empty. A
-		// backend that redraws every pixel anyway has nothing to limit.
-		virtual void reset_damage(core::recti /*region*/ = {}) {}
+		// textures or vertices changed underneath it - region, or the whole client when region is empty.
+		void reset_damage(const core::recti region = {})
+		{
+			if (_device_ops && _device_ops->reset_damage) _device_ops->reset_damage(_device_state.get(), region);
+		}
 
-		virtual void resize(core::sizei size) = 0;
-		virtual bool is_valid() const = 0;
+		// Multi-rect variant for backends (such as D3D11 Present1) that can update disjoint regions without
+		// collapsing them into a single oversized bounding box.
+		void reset_damage_rects(const std::span<const core::recti> rects)
+		{
+			if (_device_ops && _device_ops->reset_damage_rects)
+			{
+				_device_ops->reset_damage_rects(_device_state.get(), rects);
+				return;
+			}
+			core::recti combined;
+			for (const auto& r : rects)
+				if (!r.is_empty()) combined = combined.is_empty() ? r : combined.make_union(r);
+			reset_damage(combined);
+		}
+
+		void resize(const core::sizei size)
+		{
+			if (_device_ops) _device_ops->resize(_device_state.get(), size);
+			if (_clip_stack.empty()) _clip = core::recti(0, 0, size.cx, size.cy);
+		}
+
+		[[nodiscard]] bool is_valid() const
+		{
+			return _device_state && _device_ops && _device_ops->is_valid(_device_state.get());
+		}
 
 		// Releases every reference this context holds on the swap-chain back buffer. Must be
 		// called before the buffers are resized - a still-bound render target view makes that fail.
 		// No-op on a CPU backend.
-		virtual void release_back_buffer_references() {}
+		void release_back_buffer_references()
+		{
+			if (_device_ops && _device_ops->release_back_buffer_references)
+				_device_ops->release_back_buffer_references(_device_state.get());
+		}
 
-		// Software-rendering extensions (only implemented by the CPU backend used for layered
-		// bubble popups; no-ops on a hardware backend).
-		virtual void set_layer_alpha(int /*alpha*/) {}
+		// Software-rendering extension (only implemented by the CPU backend used for layered
+		// bubble popups; no-op on a hardware backend).
+		void set_layer_alpha(const int alpha)
+		{
+			if (_device_ops && _device_ops->set_layer_alpha) _device_ops->set_layer_alpha(_device_state.get(), alpha);
+		}
+
+	private:
+		std::shared_ptr<void> _device_state;
+		const detail::device_ops* _device_ops = nullptr;
 	};
 
-	using draw_context_device_ptr = std::shared_ptr<draw_context_device>;
+	using draw_context_device_ptr = std::unique_ptr<draw_context_device>;
+
+	template <class Backend>
+	draw_context_device_ptr make_draw_context_device(std::shared_ptr<Backend> state,
+	                                                 const bool supports_panorama = false)
+	{
+		if (!state) return nullptr;
+		return std::make_unique<draw_context_device>(std::move(state), &detail::measure_ops_for<Backend>::value,
+		                                             &detail::resource_ops_for<Backend>::value,
+		                                             &detail::device_ops_for<Backend>::value, supports_panorama);
+	}
 
 	// Uploads a CPU surface for one draw, deliberately leaving texture lifetime with the call.
 	void draw_surface(draw_context& dc, const core::const_surface_ptr& surface, core::recti dst, float alpha = 1.0f,
@@ -853,7 +1309,7 @@ namespace render
 	public:
 		scoped_clip(draw_context& dc, const core::recti bounds) : _dc(dc) { _dc.clip_bounds(bounds); }
 
-		~scoped_clip() override { _dc.restore_clip(); }
+		~scoped_clip() { _dc.restore_clip(); }
 	};
 
 	// Makes a texture's scaler, the application's. The application sets it at startup; a renderer

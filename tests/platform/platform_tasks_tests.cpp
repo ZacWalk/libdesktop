@@ -24,6 +24,24 @@
 
 using namespace std::literals;
 
+// Single-backend platform types are concrete value/pImpl handles with no vtable overhead.
+static_assert(!std::is_polymorphic_v<platform::worker>);
+static_assert(!std::is_polymorphic_v<platform::serial_executor>);
+static_assert(!std::is_polymorphic_v<platform::worker_thread>);
+static_assert(!std::is_polymorphic_v<platform::work_observer>);
+static_assert(!std::is_polymorphic_v<platform::mapped_file>);
+static_assert(!std::is_polymorphic_v<platform::atomic_file_writer>);
+static_assert(!std::is_polymorphic_v<platform::async_http_request>);
+static_assert(!std::is_polymorphic_v<platform::async_http_session>);
+static_assert(!std::is_polymorphic_v<platform::sound_buffer>);
+static_assert(!std::is_polymorphic_v<platform::tray_service>);
+static_assert(!std::is_polymorphic_v<platform::instance_lock>);
+static_assert(!std::is_polymorphic_v<platform::instance_receiver>);
+static_assert(!std::is_polymorphic_v<platform::spell_checker>);
+static_assert(!std::is_polymorphic_v<platform::setting_file>);
+static_assert(!std::is_polymorphic_v<platform::modal_filter>);
+static_assert(!std::is_polymorphic_v<platform::accessibility_provider>);
+
 namespace
 {
 	void should_run_serial_work_fifo()
@@ -98,7 +116,8 @@ namespace
 		const auto gate = release.get_future().share();
 		std::vector<std::future<void>> started;
 		std::vector<std::future<bool>> completed;
-		for (int i = 0; i != 4; ++i)
+		const size_t workers = std::min<size_t>(4, std::max<size_t>(1, platform::worker_pool_max_threads()));
+		for (size_t i = 0; i != workers; ++i)
 		{
 			auto begin = std::make_shared<std::promise<void>>();
 			auto done = std::make_shared<std::promise<bool>>();
@@ -128,11 +147,12 @@ namespace
 
 	void should_bound_async_pool_work()
 	{
+		const auto limit = platform::worker_pool_max_threads();
 		auto release = std::make_shared<std::promise<void>>();
 		const auto gate = release->get_future().share();
 		std::vector<std::future<void>> started;
 		std::vector<std::future<void>> finished;
-		for (int i = 0; i != 4; ++i)
+		for (size_t i = 0; i != limit; ++i)
 		{
 			auto begin = std::make_shared<std::promise<void>>();
 			auto done = std::make_shared<std::promise<void>>();
@@ -146,15 +166,16 @@ namespace
 			});
 		}
 		for (auto& future : started)
-			assert_equal(true, future.wait_for(5s) == std::future_status::ready, "all four workers start");
-		auto fifth = std::make_shared<std::promise<void>>();
-		auto fifth_done = fifth->get_future();
-		platform::run_async([fifth] { fifth->set_value(); });
-		assert_equal(true, fifth_done.wait_for(50ms) == std::future_status::timeout, "fifth task waits for a worker");
+			assert_equal(true, future.wait_for(5s) == std::future_status::ready, "all pool workers start");
+		auto extra = std::make_shared<std::promise<void>>();
+		auto extra_done = extra->get_future();
+		platform::run_async([extra] { extra->set_value(); });
+		assert_equal(true, extra_done.wait_for(50ms) == std::future_status::timeout,
+		             "task beyond cap waits for a worker");
 		release->set_value();
 		for (auto& future : finished)
 			assert_equal(true, future.wait_for(5s) == std::future_status::ready, "gated task finishes");
-		assert_equal(true, fifth_done.wait_for(5s) == std::future_status::ready, "queued task finishes");
+		assert_equal(true, extra_done.wait_for(5s) == std::future_status::ready, "queued task finishes");
 	}
 
 	void should_run_async_work_and_pump_ui_callbacks()
@@ -180,6 +201,67 @@ namespace
 		assert_equal(true, ui_done.wait_for(0ms) == std::future_status::ready, "UI callback is delivered");
 		if (ui_done.wait_for(0ms) == std::future_status::ready)
 			assert_equal(true, ui_done.get() == std::this_thread::get_id(), "UI callback runs on pump thread");
+	}
+
+	// A guard calls what it was given, mutable or not, whether the guard is const or not - as a callback captured by a
+	// lambda that is not mutable is - until its scope goes, and then does nothing and answers a value-initialized result.
+	void should_guard_callbacks_with_a_ui_scope()
+	{
+		auto scope = std::make_unique<platform::ui_scope>();
+		const auto counted = scope->guard([n = 0]() mutable { return ++n; });
+		assert_equal(1, counted(), "a const guard calls a mutable callback");
+		assert_equal(2, counted(), "which keeps its state between calls");
+
+		auto calls = 0;
+		auto noted = scope->guard([&calls] { ++calls; });
+		noted();
+		assert_equal(1, calls, "a guard calls what it was given while its scope stands");
+
+		scope.reset();
+		noted();
+		assert_equal(1, calls, "and not once the scope has gone");
+		assert_equal(0, counted(), "when it answers a value-initialized result");
+	}
+
+	// What may be deleted in the middle of an event is let go of as it is deleted, though it stays in place until the
+	// event has returned: a borrow of it answers null and a callback it guarded does nothing from then on. One
+	// destroyed in place, as a member is, is let go of as it is destroyed.
+	void should_let_go_of_what_is_deleted_in_an_event()
+	{
+		struct held final : platform::deferred_deletion<held>
+		{
+			int& destroyed;
+			explicit held(int& count) : destroyed(count) {}
+			~held() override { ++destroyed; }
+		};
+
+		auto destroyed = 0;
+		auto owned = std::make_unique<held>(destroyed);
+		const platform::borrowed<held> borrowed = owned.get();
+		auto calls = 0;
+		const auto noted = owned->guard([&calls] { ++calls; });
+		const auto answer = owned->guard([] { return 42; });
+		noted();
+		assert_equal(true, borrowed.get() == owned.get(), "a borrow reaches what its owner holds");
+		assert_equal(true, calls == 1 && answer() == 42, "and a guard calls what it was given");
+
+		{
+			const platform::dispatch_scope event;
+			owned.reset();
+			assert_equal(0, destroyed, "deleted in an event, it stays in place until the event has returned");
+			assert_equal(false, static_cast<bool>(borrowed), "but the borrow answers null at once");
+			noted();
+			assert_equal(1, calls, "and the guard does nothing");
+			assert_equal(0, answer(), "answering a value-initialized result");
+		}
+		assert_equal(1, destroyed, "it goes once the event has returned");
+
+		std::optional<held> member;
+		member.emplace(destroyed);
+		const platform::borrowed<held> borrowed_member = *member;
+		assert_equal(true, borrowed_member.get() == &*member, "a member is borrowed as well");
+		member.reset();
+		assert_equal(false, static_cast<bool>(borrowed_member), "and let go of as it is destroyed");
 	}
 
 	// Waits until done answers true, for five seconds at most.
@@ -218,31 +300,37 @@ namespace
 	}
 
 	// Counts what a worker's observer hears, by queue.
-	class counting_observer final : public platform::work_observer
+	class counting_observer final
 	{
 	public:
-		void batch_begins(const std::string_view queue, const size_t count) override
+		std::shared_ptr<platform::work_observer> make_observer()
 		{
-			std::lock_guard lock(_mutex);
-			_batches[std::string(queue)] += 1;
-			_announced[std::string(queue)] += count;
-		}
-
-		void ran(const std::string_view queue, std::chrono::microseconds, std::chrono::microseconds) override
-		{
-			std::lock_guard lock(_mutex);
-			_ran[std::string(queue)] += 1;
+			return std::make_shared<platform::work_observer>(platform::work_observer{
+				.batch_begins =
+					[this](const std::string_view queue, const size_t count)
+			{
+				std::scoped_lock lock(_mutex);
+				_batches[std::string(queue)] += 1;
+				_announced[std::string(queue)] += count;
+			},
+				.ran =
+					[this](const std::string_view queue, std::chrono::microseconds, std::chrono::microseconds)
+			{
+				std::scoped_lock lock(_mutex);
+				_ran[std::string(queue)] += 1;
+			},
+			});
 		}
 
 		size_t ran(const std::string& queue)
 		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 			return _ran[queue];
 		}
 
 		size_t announced(const std::string& queue)
 		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 			return _announced[queue];
 		}
 
@@ -259,8 +347,9 @@ namespace
 	{
 		platform::work_queue first("first");
 		platform::work_queue second("second");
-		const auto observer = std::make_shared<counting_observer>();
-		auto worker = platform::start_worker({&first, &second}, {.name = "test-worker", .observer = observer});
+		counting_observer observer;
+		auto worker = platform::start_worker({&first, &second},
+		                                     {.name = "test-worker", .observer = observer.make_observer()});
 		assert_equal(true, worker != nullptr, "the worker starts");
 		if (!worker) return;
 
@@ -270,13 +359,13 @@ namespace
 		{
 			return [&mutex, &ran, what = std::move(what)]
 			{
-				std::lock_guard lock(mutex);
+				std::scoped_lock lock(mutex);
 				ran.push_back(what);
 			};
 		};
 		const auto seen = [&mutex, &ran]
 		{
-			std::lock_guard lock(mutex);
+			std::scoped_lock lock(mutex);
 			return ran;
 		};
 
@@ -306,9 +395,9 @@ namespace
 		std::this_thread::sleep_for(60ms);
 		assert_equal(true, seen().size() == 3 && seen().back() == "burst 4", "once, as its last request");
 
-		assert_equal(true, observer->ran("first") == 3 && observer->ran("second") == 1,
+		assert_equal(true, observer.ran("first") == 3 && observer.ran("second") == 1,
 		             "the observer hears each piece, by its queue's name");
-		assert_equal(true, observer->announced("first") == 3, "and each batch, with its size");
+		assert_equal(true, observer.announced("first") == 3, "and each batch, with its size");
 
 		worker->stop();
 		assert_equal(false, first.post(note("late")), "a stopped worker's queues take no more");
@@ -535,21 +624,20 @@ namespace
 		const auto start = std::chrono::steady_clock::now();
 		platform::process_terminate(child);
 		assert_equal(size_t{0}, read.get(), "cancelled read returns EOF");
-		assert_equal(true, std::chrono::steady_clock::now() - start < 2s, "termination does not wait for descendant EOF");
+		assert_equal(true, std::chrono::steady_clock::now() - start < 2s,
+		             "termination does not wait for descendant EOF");
 	}
 #endif
 
 	void should_complete_key_contract()
 	{
-		assert_equal(true, platform::keys::F12 != 0, "F12 is defined");
-		assert_equal(true, platform::keys::NUMPAD0 != platform::keys::NUMPAD1, "numpad keys are distinct");
-		assert_equal(static_cast<uint32_t>(U'0'),
-		             static_cast<uint32_t>(platform::keys::normalize_numpad(platform::keys::NUMPAD0)),
+		assert_equal(true, platform::key::f12 != platform::key::none, "F12 is defined");
+		assert_equal(true, platform::key::numpad0 != platform::key::numpad1, "numpad keys are distinct");
+		assert_equal(true, platform::normalize_numpad(platform::key::numpad0) == platform::key::d0,
 		             "numpad normalizes");
-		assert_equal(static_cast<uint32_t>(U'9'),
-		             static_cast<uint32_t>(platform::keys::normalize_numpad(platform::keys::NUMPAD9)),
+		assert_equal(true, platform::normalize_numpad(platform::key::numpad9) == platform::key::d9,
 		             "last numpad normalizes");
-		assert_equal(static_cast<uint32_t>(U'A'), static_cast<uint32_t>(platform::keys::normalize_numpad(U'A')),
+		assert_equal(true, platform::normalize_numpad(platform::key::a) == platform::key::a,
 		             "ordinary keys pass through");
 	}
 
@@ -564,10 +652,7 @@ namespace
 		             "each index runs exactly once");
 
 		std::atomic_int inner = 0;
-		platform::parallel_for(8, [&inner](size_t)
-		{
-			platform::parallel_for(8, [&inner](size_t) { ++inner; });
-		});
+		platform::parallel_for(8, [&inner](size_t) { platform::parallel_for(8, [&inner](size_t) { ++inner; }); });
 		assert_equal(64, inner.load(), "a parallel_for inside another finishes");
 
 		std::atomic_int ran = 0;
@@ -615,20 +700,26 @@ namespace
 	void should_launch_a_program_with_its_arguments_as_they_are()
 	{
 		const auto self = platform::command_line_arguments();
-		assert_equal(true, !self.empty() && self.front().find("libdesktop_platform_tests") != std::string::npos,
+		assert_equal(true, !self.empty() && self.front().contains("libdesktop_platform_tests"),
 		             "a program's own name comes first");
 		if (self.empty()) return;
 
 		const auto record = temps.next_path(".args");
-		const std::vector<std::string> arguments{
-			"plain", "with space", "quote\"inside", "trailing\\", "back\\\\slash \"quoted\"", "", "$HOME `tick` ;&|",
-			"na\xc3\xafve \xc3\xbcnicode"};
+		const std::vector<std::string> arguments{"plain",
+		                                         "with space",
+		                                         "quote\"inside",
+		                                         "trailing\\",
+		                                         "back\\\\slash \"quoted\"",
+		                                         "",
+		                                         "$HOME `tick` ;&|",
+		                                         "na\xc3\xafve \xc3\xbcnicode"};
 		std::vector<std::string> given{"--record-arguments", record.str()};
 		given.insert(given.end(), arguments.begin(), arguments.end());
 		assert_equal(true, platform::launch(platform::running_app_path(), given), "the program starts");
 
 		const auto deadline = std::chrono::steady_clock::now() + 20s;
-		while (!platform::exists(record) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(20ms);
+		while (!platform::exists(record) && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(20ms);
 		const auto text = read_test_file(record);
 		std::vector<std::string> received;
 		for (size_t start = 0; start < text.size();)
@@ -670,14 +761,16 @@ namespace
 			child.reset();
 		};
 
-		const std::array<std::string, 1> arguments{"--print-lines"};
-		child = platform::spawn_child_process(platform::running_app_path(), arguments, {}, callbacks);
+		const std::array<std::string, 2> arguments{"--print-lines", "LIBDESKTOP_TEST_ENV"};
+		const std::array<std::string, 1> env{"LIBDESKTOP_TEST_ENV=cmake-ok"};
+		child = platform::spawn_child_process(platform::running_app_path(), arguments, {}, callbacks, env);
 		assert_equal(true, child != nullptr, "the child starts");
 		if (!child) return;
 		const auto deadline = std::chrono::steady_clock::now() + 20s;
 		while (!exit_code && std::chrono::steady_clock::now() < deadline)
 			platform::pump_ui_tasks(std::chrono::milliseconds(25));
-		assert_equal(true, output == std::vector<std::string>{"one", "two"}, "its output arrives a line at a time");
+		assert_equal(true, output == std::vector<std::string>{"one", "two", "cmake-ok"},
+		             "its output arrives a line at a time with env override");
 		assert_equal(true, errors == std::vector<std::string>{"three"}, "its errors apart, the last line unended");
 		assert_equal(true, exit_code == 3, "then its exit code");
 		assert_equal(false, elsewhere, "each on the UI thread");
@@ -690,8 +783,14 @@ namespace
 		std::optional<int> exit_code;
 		platform::child_process_ptr child;
 		platform::child_process_callbacks callbacks;
-		callbacks.on_stdout_line = [&](std::string_view line) { output += line; };
-		callbacks.on_stderr_line = [&](std::string_view line) { errors += line; };
+		callbacks.on_stdout_line = [&](std::string_view line)
+		{
+			output += line;
+		};
+		callbacks.on_stderr_line = [&](std::string_view line)
+		{
+			errors += line;
+		};
 		callbacks.on_exit = [&](const int code)
 		{
 			exit_code = code;
@@ -699,10 +798,10 @@ namespace
 		};
 		const bool windows = core::windows_path_semantics;
 		const auto exe = windows ? platform::running_app_path() : core::file_path("/bin/sh");
-		const std::vector<std::string> args = windows
-		                                         ? std::vector<std::string>{"--inherit-line-pipes"}
-		                                         : std::vector<std::string>{
-			                                         "-c", "sleep 8 & printf 'last stdout'; printf 'last stderr' >&2; exit 7"};
+		const std::vector<std::string> args =
+			windows
+				? std::vector<std::string>{"--inherit-line-pipes"}
+				: std::vector<std::string>{"-c", "sleep 8 & printf 'last stdout'; printf 'last stderr' >&2; exit 7"};
 		child = platform::spawn_child_process(exe, args, {}, std::move(callbacks));
 		assert_equal(true, child != nullptr, "a command with a descendant starts");
 		if (!child) return;
@@ -712,6 +811,178 @@ namespace
 		assert_equal_strict("last stdout", output, "final unterminated stdout is drained before exit");
 		assert_equal_strict("last stderr", errors, "final unterminated stderr is drained before exit");
 	}
+
+	void should_serialize_queues_on_pooled_strand_and_respect_priority()
+	{
+		platform::work_queue high("high");
+		platform::work_queue low("low");
+		std::mutex mutex;
+		std::vector<std::string> log;
+		std::atomic_int active{0};
+		std::atomic_int peak{0};
+		std::atomic_int batches{0};
+
+		platform::strand_options options;
+		options.name = "disk_strand";
+		options.priority = platform::task_priority::background;
+		options.after_batch = [&batches]
+		{
+			++batches;
+		};
+
+		auto started_first = std::make_shared<std::promise<void>>();
+		auto release_first = std::make_shared<std::promise<void>>();
+		auto gate = release_first->get_future().share();
+
+		low.post([&, started_first, gate]
+		{
+			const auto cur = ++active;
+			peak = std::max(peak.load(), cur);
+			started_first->set_value();
+			gate.wait();
+			{
+				std::scoped_lock lock(mutex);
+				log.emplace_back("low-1");
+			}
+			--active;
+		});
+
+		auto strand = platform::start_strand({&high, &low}, std::move(options));
+		assert_equal(true, strand != nullptr, "pooled strand starts");
+		assert_equal(true, started_first->get_future().wait_for(5s) == std::future_status::ready,
+		             "pre-queued work starts");
+
+		auto done_all = std::make_shared<std::promise<void>>();
+		low.post([&, done_all]
+		{
+			const auto cur = ++active;
+			peak = std::max(peak.load(), cur);
+			{
+				std::scoped_lock lock(mutex);
+				log.emplace_back("low-2");
+			}
+			--active;
+			done_all->set_value();
+		});
+		high.post([&]
+		{
+			const auto cur = ++active;
+			peak = std::max(peak.load(), cur);
+			{
+				std::scoped_lock lock(mutex);
+				log.emplace_back("high-1");
+			}
+			--active;
+		});
+
+		release_first->set_value();
+		assert_equal(true, done_all->get_future().wait_for(5s) == std::future_status::ready, "all strand tasks finish");
+		strand->stop();
+
+		assert_equal(1, peak.load(), "serial strand never overlaps tasks");
+		assert_equal(true, batches.load() >= 1, "after_batch runs");
+		assert_equal(size_t{3}, log.size(), "three tasks ran");
+		assert_equal("low-1"s, log[0], "first running task finishes first");
+		assert_equal("high-1"s, log[1], "higher-priority queue preempts lower queue");
+		assert_equal("low-2"s, log[2], "lower-priority queue runs after high");
+	}
+
+	void should_coalesce_delayed_work_on_pooled_strand_and_shrink_idle_pool()
+	{
+		platform::set_worker_pool_idle_timeout(std::chrono::milliseconds(60));
+		const core::scope_exit restore_timeout([]
+		{ platform::set_worker_pool_idle_timeout(std::chrono::seconds(15)); });
+
+		platform::work_queue q("debounced");
+		auto strand = platform::start_strand({&q}, {.name = "debounced"});
+		assert_equal(true, strand != nullptr, "debounced strand starts");
+
+		std::atomic_int ran{0};
+		std::atomic_int last_value{0};
+		auto finished = std::make_shared<std::promise<void>>();
+
+		q.replace_after(std::chrono::milliseconds(30), [&]
+		{
+			++ran;
+			last_value = 1;
+		});
+		q.replace_after(std::chrono::milliseconds(30), [&, finished]
+		{
+			++ran;
+			last_value = 2;
+			finished->set_value();
+		});
+
+		assert_equal(true, finished->get_future().wait_for(5s) == std::future_status::ready,
+		             "coalesced delayed task runs");
+		assert_equal(1, ran.load(), "earlier replaced task never ran");
+		assert_equal(2, last_value.load(), "latest replaced task ran");
+		strand->stop();
+
+		assert_equal(true, eventually([] { return platform::worker_pool_thread_count() == 0; }),
+		             "idle pool threads retire down to zero");
+	}
+
+	void should_read_files_asynchronously_in_batch()
+	{
+		const auto root = temps.next_folder("async-read");
+
+		const auto p0 = root.combine_file("a.bin");
+		const auto p1 = root.combine_file("empty.bin");
+		const auto p2 = root.combine_file("missing.bin");
+		const auto p3 = root.combine_file("large.bin");
+
+		const core::blob payload_a(8192, static_cast<uint8_t>('A'));
+		assert_equal(true, platform::write_file_atomically(p0, core::cspan(payload_a)).success(), "write a.bin");
+		assert_equal(true, platform::write_file_atomically(p1, core::cspan{}).success(), "write empty.bin");
+		const core::blob payload_large(256, static_cast<uint8_t>('L'));
+		assert_equal(true, platform::write_file_atomically(p3, core::cspan(payload_large)).success(),
+		             "write large.bin");
+
+		const std::array<core::file_path, 4> paths{p0, p1, p2, p3};
+		std::mutex mutex;
+		std::array<std::optional<platform::async_file_read_result>, 4> results;
+
+		platform::read_files_async(paths, [&](const size_t idx, platform::async_file_read_result r)
+		{
+			std::scoped_lock lock(mutex);
+			results[idx] = std::move(r);
+		}, {}, 4, 16384);
+
+		assert_equal(true, results[0].has_value() && results[0]->status.success(), "a.bin read succeeds");
+		assert_equal(payload_a.size(), results[0]->data.size(), "a.bin size matches");
+		assert_equal(true, results[1].has_value() && results[1]->status.success(), "empty.bin read succeeds");
+		assert_equal(size_t{0}, results[1]->data.size(), "empty.bin size is zero");
+		assert_equal(true, results[2].has_value() && results[2]->status.failed(), "missing.bin fails cleanly");
+		assert_equal(true, results[3].has_value() && results[3]->status.success(), "large.bin read succeeds");
+
+		// Size cap check
+		std::optional<platform::async_file_read_result> capped;
+		const std::array<core::file_path, 1> one{p0};
+		platform::read_files_async(one, [&](const size_t, platform::async_file_read_result r)
+		{ capped = std::move(r); }, {}, 2, 1024);
+		assert_equal(true, capped.has_value() && capped->status.failed(), "file exceeding max_file_size is rejected");
+	}
+
+	void should_keep_worker_thread_self_alive_until_handle_release()
+	{
+		std::atomic<platform::worker_thread*> captured = nullptr;
+		auto entered = std::make_shared<std::promise<void>>();
+		auto handle = platform::start_thread("self-identity", [&, entered](platform::worker_thread& self)
+		{
+			captured.store(&self);
+			entered->set_value();
+			while (!self.stopping()) self.wait(50ms);
+		});
+		assert_equal(true, handle != nullptr, "worker thread starts");
+		assert_equal(true, entered->get_future().wait_for(5s) == std::future_status::ready,
+		             "worker thread enters loop");
+		assert_equal(true, captured.load() == handle.get(), "loop receives the handle's own worker_thread instance");
+		handle->stop();
+		// A sibling thread waking a stopped thread before handles are released must remain safe.
+		captured.load()->wake();
+		handle.reset();
+	}
 }
 
 // The child the line test starts: two lines out, one in error with no line break, and an exit code.
@@ -719,6 +990,19 @@ std::optional<int> run_line_printing_child(const int argc, char* argv[])
 {
 	if (argc < 2 || std::string_view(argv[1]) != "--print-lines") return std::nullopt;
 	std::fputs("one\ntwo\n", stdout);
+	if (argc >= 3)
+	{
+#ifdef _MSC_VER
+		char* raw = nullptr;
+		size_t length = 0;
+		const auto ok = _dupenv_s(&raw, &length, argv[2]) == 0 && raw != nullptr;
+		std::fprintf(stdout, "%s\n", ok ? raw : "");
+		std::free(raw);
+#else
+		const auto* value = std::getenv(argv[2]);
+		std::fprintf(stdout, "%s\n", value ? value : "");
+#endif
+	}
 	std::fputs("three", stderr);
 	std::fflush(stdout);
 	std::fflush(stderr);
@@ -748,6 +1032,40 @@ std::optional<int> run_argument_record_child(const int argc, char* argv[])
 	return platform::move_file(part, path, false).success() ? 0 : 1;
 }
 
+static void should_defer_delete_over_aligned_and_check_window_handle()
+{
+	struct alignas(64) aligned_node final : platform::deferred_deletion<aligned_node>
+	{
+		int& destroyed;
+		uint64_t payload[8]{};
+		explicit aligned_node(int& d) : destroyed(d) {}
+		~aligned_node() override { ++destroyed; }
+	};
+
+	int destroyed = 0;
+	{
+		auto direct = std::make_unique<aligned_node>(destroyed);
+		assert_equal(0_z, reinterpret_cast<uintptr_t>(direct.get()) % 64, "over-aligned object honours alignas(64)");
+	}
+	assert_equal(1, destroyed, "outside dispatch_scope over-aligned object destroys at once");
+
+	{
+		const platform::dispatch_scope dispatching;
+		auto deferred = std::make_unique<aligned_node>(destroyed);
+		assert_equal(0_z, reinterpret_cast<uintptr_t>(deferred.get()) % 64, "deferred object honours alignas(64)");
+		deferred.reset();
+		assert_equal(1, destroyed, "deferred over-aligned object waits until dispatch_scope ends");
+	}
+	assert_equal(2, destroyed, "deferred over-aligned object is destroyed and freed safely after dispatch_scope");
+
+	int dummy = 7;
+	const platform::native_window_handle h(platform::native_window_kind::sdl, &dummy);
+	assert_equal(true, static_cast<bool>(h), "non-null handle is truthy");
+	assert_equal(true, h.as<int*>(platform::native_window_kind::sdl) == &dummy, "matching tag extracts pointer");
+	assert_equal(true, h.as<int*>(platform::native_window_kind::win32) == nullptr,
+	             "mismatched tag returns nullptr without throwing");
+}
+
 void register_platform_tasks_tests(test_registry& tests)
 {
 #ifdef __linux__
@@ -759,11 +1077,15 @@ void register_platform_tasks_tests(test_registry& tests)
 	          should_serialize_pool_jobs_without_blocking_the_pool);
 	tests.add("Should bound async pool work"s, should_bound_async_pool_work);
 	tests.add("Should run async work and pump UI callbacks"s, should_run_async_work_and_pump_ui_callbacks);
+	tests.add("Should guard callbacks with a UI scope"s, should_guard_callbacks_with_a_ui_scope);
+	tests.add("Should let go of what is deleted in an event"s, should_let_go_of_what_is_deleted_in_an_event);
 	tests.add("Should run work where an executor says"s, should_run_work_where_an_executor_says);
 	tests.add("Should serve queues with a worker"s, should_serve_queues_with_a_worker);
 	tests.add("Should share a queue between threads"s, should_share_a_queue_between_threads);
 	tests.add("Should replace and drop serial work"s, should_replace_and_drop_serial_work);
 	tests.add("Should run a loop on its own thread"s, should_run_a_loop_on_its_own_thread);
+	tests.add("Should keep worker thread self alive until handle release"s,
+	          should_keep_worker_thread_self_alive_until_handle_release);
 	tests.add("Should wake a platform wait and stop without waiting"s,
 	          should_wake_a_platform_wait_and_stop_without_waiting);
 	tests.add("Should wait for an event"s, should_wait_for_an_event);
@@ -776,5 +1098,13 @@ void register_platform_tasks_tests(test_registry& tests)
 	          should_launch_a_program_with_its_arguments_as_they_are);
 	tests.add("Should deliver a child process's lines on the UI thread"s,
 	          should_deliver_a_child_process_lines_on_the_ui_thread);
-	tests.add("Should finish the command with inherited output pipes"s, should_finish_the_command_with_inherited_output_pipes);
+	tests.add("Should finish the command with inherited output pipes"s,
+	          should_finish_the_command_with_inherited_output_pipes);
+	tests.add("Should serialize queues on a pooled strand and respect priority"s,
+	          should_serialize_queues_on_pooled_strand_and_respect_priority);
+	tests.add("Should coalesce delayed work on a pooled strand and shrink idle pool"s,
+	          should_coalesce_delayed_work_on_pooled_strand_and_shrink_idle_pool);
+	tests.add("Should read files asynchronously in batch"s, should_read_files_asynchronously_in_batch);
+	tests.add("Should defer-delete over-aligned objects and validate native_window_handle"s,
+	          should_defer_delete_over_aligned_and_check_window_handle);
 }

@@ -38,18 +38,28 @@ namespace platform
 		std::function<void(bool session_ending)> on_end_session;
 	};
 
-	class tray_service
+	class tray_service final
 	{
 	public:
-		virtual ~tray_service() = default;
-		virtual bool available() const = 0;
-		virtual std::string diagnostics() const = 0;
-		virtual bool set_icon(tray_icon_image image) = 0;
-		virtual bool set_tooltip(std::string_view text) = 0;
-		virtual bool show() = 0;
-		virtual bool hide() = 0;
-		virtual bool show_balloon(std::string_view title, std::string_view text,
-		                          tray_balloon_kind kind = tray_balloon_kind::info) = 0;
+		~tray_service();
+		tray_service(const tray_service&) = delete;
+		tray_service& operator=(const tray_service&) = delete;
+
+		bool available() const;
+		std::string diagnostics() const;
+		bool set_icon(tray_icon_image image);
+		bool set_tooltip(std::string_view text);
+		bool show();
+		bool hide();
+		bool show_balloon(std::string_view title, std::string_view text,
+		                  tray_balloon_kind kind = tray_balloon_kind::info);
+
+	private:
+		struct impl;
+		explicit tray_service(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend std::shared_ptr<tray_service> create_tray_service(tray_icon_image, std::string_view, tray_callbacks);
 	};
 
 	using tray_service_ptr = std::shared_ptr<tray_service>;
@@ -60,10 +70,20 @@ namespace platform
 	// Test seam for the publication step. It does not make an otherwise unavailable service available.
 	void test_set_tray_publication_failure(bool fail);
 
-	class instance_lock
+	class instance_lock final
 	{
 	public:
-		virtual ~instance_lock() = default;
+		~instance_lock();
+		instance_lock(const instance_lock&) = delete;
+		instance_lock& operator=(const instance_lock&) = delete;
+
+	private:
+		struct impl;
+		explicit instance_lock(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend struct instance_lock_result try_lock_instance(std::string_view);
+		friend struct instance_lock_result try_lock_named_instance(std::string_view);
 	};
 
 	using instance_lock_ptr = std::unique_ptr<instance_lock>;
@@ -100,10 +120,20 @@ namespace platform
 		std::string error;
 	};
 
-	class instance_receiver
+	class instance_receiver final
 	{
 	public:
-		virtual ~instance_receiver() = default;
+		~instance_receiver();
+		instance_receiver(const instance_receiver&) = delete;
+		instance_receiver& operator=(const instance_receiver&) = delete;
+
+	private:
+		struct impl;
+		explicit instance_receiver(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend struct instance_receiver_result receive_instance_requests(
+			std::string_view, std::function<bool(std::vector<core::file_path>)>);
 	};
 
 	using instance_receiver_ptr = std::unique_ptr<instance_receiver>;
@@ -125,15 +155,25 @@ namespace platform
 	instance_request_result send_instance_request(std::string_view name, std::span<const core::file_path> files,
 	                                              std::chrono::milliseconds timeout = std::chrono::seconds{3});
 
-	class spell_checker
+	class spell_checker final
 	{
 	public:
-		virtual ~spell_checker() = default;
-		virtual bool available() const = 0;
-		virtual std::string diagnostics() const = 0;
-		virtual bool check_word(std::string_view word) = 0;
-		virtual std::vector<std::string> suggest(std::string_view word) = 0;
-		virtual void add_word(std::string_view word) = 0;
+		~spell_checker();
+		spell_checker(const spell_checker&) = delete;
+		spell_checker& operator=(const spell_checker&) = delete;
+
+		bool available() const;
+		std::string diagnostics() const;
+		bool check_word(std::string_view word);
+		std::vector<std::string> suggest(std::string_view word);
+		void add_word(std::string_view word);
+
+	private:
+		struct impl;
+		explicit spell_checker(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend std::shared_ptr<spell_checker> create_spell_checker(std::string_view);
 	};
 
 	// Returns null when the operating system has no usable dictionary or checker.
@@ -145,15 +185,11 @@ namespace platform
 
 namespace platform
 {
-	// Whether setting the desktop background, showing the properties sheet and printing do anything here: the shell does
-	// them on Windows; on Linux they are stand-ins, so an application keeps their commands out of its interface.
-	bool can_set_desktop_wallpaper();
-	void set_desktop_wallpaper(core::file_path path);
+	// Whether showing the properties sheet and printing do anything here: the shell does them on Windows; on Linux
+	// they are stand-ins, so an application keeps their commands out of its interface.
 	bool can_show_file_properties();
 	void show_file_properties(const std::vector<core::file_path>& files, const std::vector<core::folder_path>& folders);
 
-	bool has_burner();
-	bool burn_to_cd(const std::vector<core::file_path>& files, const std::vector<core::folder_path>& folders);
 	bool can_print();
 	void print(const std::vector<core::file_path>& files, const std::vector<core::folder_path>& folders);
 
@@ -167,83 +203,42 @@ namespace platform
 	// and nothing needs quoting - Windows' command line is made for its parser, and Linux passes the words. False
 	// where it could not be started.
 	bool launch(core::file_path exe, std::span<const std::string> arguments);
+
+	// The system's console, opened detached in folder: on Windows, Windows Terminal (wt.exe) where it is on PATH, else
+	// PowerShell 7 (pwsh.exe), else Windows PowerShell (powershell.exe); Terminal on macOS; on Linux $TERMINAL, then
+	// x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, kitty, alacritty, wezterm, foot and xterm. With a
+	// command it runs in the console's shell - PowerShell on Windows, sh elsewhere - and the console stays open after
+	// it ends. title names the window or tab where the console takes one. False where no console could be started.
+	bool open_terminal(const core::folder_path& folder, std::string_view command = {}, std::string_view title = {});
+
+	// The systems whose consoles plan_terminal knows: linux_, since GCC's GNU dialects define linux as a macro.
+	enum class terminal_host
+	{
+		windows,
+		macos,
+		linux_
+	};
+
+	// A console to start: the program, its arguments after its own name, and the folder it starts in.
+	struct terminal_launch
+	{
+		core::file_path exe;
+		std::vector<std::string> arguments;
+		core::folder_path working_dir;
+	};
+
+	// How open_terminal starts a console on host, from the programs find locates (find answers an empty path when a
+	// program is not found) and, on Linux, preferred - the user's choice, $TERMINAL, a program's name or path - before
+	// the rest: nothing when no console is found, or none to run the command in.
+	std::optional<terminal_launch> plan_terminal(terminal_host host, const core::folder_path& folder,
+	                                             std::string_view command, std::string_view title,
+	                                             const std::function<core::file_path(std::string_view)>& find,
+	                                             std::string_view preferred = {});
+
 	// The item's folder in the system's file browser: Explorer selects the item; on Linux the folder opens in the
 	// desktop's handler for folders, its file manager, with nothing selected.
 	void show_in_file_browser(core::file_path path);
 	void show_in_file_browser(core::folder_path path);
-
-	struct metadata_result
-	{
-		std::optional<std::string> title;
-		std::vector<std::string> tags;
-		std::optional<int> rating;
-	};
-
-	// Fails for containers Windows has no property handler for, and transiently on a UNC path
-	// under load, so the result names the step that failed rather than collapsing to a bool.
-	file_op_result write_shell_tags(core::file_path path, const std::vector<std::string>& tags);
-	metadata_result read_shell_metadata(core::file_path path);
-
-	struct scan_result
-	{
-		bool success = false;
-		core::file_path saved_file_path;
-		std::string error_message;
-	};
-
-	// Whether a scanner can be asked for a picture here: Windows Image Acquisition on Windows, nothing on Linux.
-	bool can_scan();
-	scan_result scan(core::folder_path save_path);
-
-	enum class get_cached_file_properties_response
-	{
-		ok,
-		fail,
-		pending
-	};
-
-	// What the Windows Shell's property store says about a file without opening it: all a cloud
-	// placeholder can offer before it is downloaded. A value is present only when the store holds its
-	// key with a value of the expected type; a text key holding anything else reads as empty text.
-	struct shell_properties
-	{
-		std::optional<std::string> album_artist;
-		std::optional<std::string> artist;
-		std::optional<std::string> title;
-		std::optional<std::string> genre;
-		std::optional<std::string> album;
-		std::optional<std::string> comment;
-		std::optional<uint32_t> year;
-		std::optional<uint32_t> track;
-		std::optional<uint32_t> width;
-		std::optional<uint32_t> height;
-		// EXIF numbering, 1 to 8.
-		std::optional<uint16_t> orientation;
-		// The shell's reading of DateTimeOriginal: a core::date_t timestamp, in UTC.
-		std::optional<uint64_t> date_taken;
-		std::vector<std::string> keywords;
-		// Signed by the hemisphere references; present together or not at all.
-		std::optional<double> latitude;
-		std::optional<double> longitude;
-		// The cached thumbnail's encoded bytes, read whole, or nothing.
-		core::blob thumbnail;
-	};
-
-	get_cached_file_properties_response read_shell_properties(core::file_path path, shell_properties& properties_out);
-
-	// 32-bit pixels - blue, green, red, alpha - with the top row first and rows packed.
-	struct bgra_pixels
-	{
-		uint32_t width = 0;
-		uint32_t height = 0;
-		std::vector<uint8_t> pixels;
-	};
-
-	// Fetch a thumbnail via the Windows Shell (IShellItemImageFactory) -- the same path Explorer
-	// uses. For a cloud-only placeholder this returns the provider's thumbnail WITHOUT hydrating.
-	// allow_network=false restricts to the local thumbnail cache; true permits a cloud fetch.
-	get_cached_file_properties_response get_shell_thumbnail(core::file_path path, core::sizei requested_extent,
-	                                                        bool allow_network, bgra_pixels& thumbnail_out);
 
 	struct open_with_entry
 	{
@@ -281,7 +276,7 @@ namespace platform
 	bool share_files(const std::vector<core::file_path>& files, std::string_view title);
 
 #ifndef WINSTORE
-	file_op_result install(core::file_path installer_path, core::folder_path destination_folder, bool silent,
-	                       bool run_app_after_install);
+	file_op_result install(core::file_path installer_path, core::folder_path destination_folder,
+	                       std::string_view expected_signer, bool silent, bool run_app_after_install);
 #endif
 }

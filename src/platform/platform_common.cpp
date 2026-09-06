@@ -16,6 +16,8 @@
 #include "rapidjson/istreamwrapper.h"
 #include "crash_internal.h"
 
+#include <fstream>
+
 namespace
 {
 	core::mutex log_file_mutex;
@@ -45,6 +47,45 @@ bool platform::is_closing()
 	return closing.load();
 }
 
+bool platform::has_global_menu_bar()
+{
+#ifdef __APPLE__
+	return true;
+#else
+	return false;
+#endif
+}
+
+bool platform::caption_buttons_on_left()
+{
+#ifdef __APPLE__
+	return true;
+#else
+	return false;
+#endif
+}
+
+std::string_view platform::reveal_in_file_browser_label()
+{
+#ifdef _WIN32
+	return "Reveal in File &Explorer";
+#elif defined(__APPLE__)
+	return "Reveal in &Finder";
+#else
+	return "Open Containing &Folder";
+#endif
+}
+
+#ifndef __APPLE__
+void platform::set_app_menu_bar(std::span<const app_menu_item>)
+{
+}
+
+void platform::set_app_activation_policy(app_activation_policy)
+{
+}
+#endif
+
 void platform::detail::set_closing(const bool value)
 {
 	closing = value;
@@ -54,7 +95,7 @@ core::file_path platform::log_path;
 core::file_path platform::previous_log_path;
 
 std::optional<platform::monitor> platform::other_monitor(const core::recti bounds, const std::span<const monitor> all,
-                                                        const std::string_view preferred)
+                                                         const std::string_view preferred)
 {
 	if (all.size() < 2) return std::nullopt;
 	const auto overlap = [bounds](const monitor& m)
@@ -86,10 +127,16 @@ void platform::start_log()
 		if (log_started) return;
 		log_started = true;
 
+		// On macOS, never write logs beside the executable: inside a signed .app/Contents/MacOS/ bundle that folder
+		// may be writable during development (breaking the code signature) or read-only under App Translocation.
+#ifdef __APPLE__
+		const auto folder = platform::known_path(platform::known_folder::app_data);
+#else
 		const auto module_folder = platform::known_path(platform::known_folder::running_app_folder);
 		const auto folder = platform::is_writable(module_folder)
 		                        ? module_folder
 		                        : platform::known_path(platform::known_folder::app_data);
+#endif
 		log_path = folder.combine_file(std::format("{}.log", core::app_file_stem()));
 		previous_log_path = folder.combine_file(std::format("{}.previous.log", core::app_file_stem()));
 
@@ -282,6 +329,50 @@ core::file_path platform::probe_data_file(const std::string_view file_name)
 	}
 
 	return app_data_folder.combine_file(file_name);
+}
+
+core::expected<core::blob, platform::file_op_result> platform::read_file(const core::file_path path,
+                                                                         const size_t max_bytes)
+{
+	const auto limit = std::min<uint64_t>(max_bytes, static_cast<uint64_t>(core::max_blob_size));
+	platform::buffered_file f;
+	if (!f.open_read(path, true))
+	{
+		return core::unexpected(
+			file_op_result{file_op_result_code::failed, std::format("Cannot open file {}", path.str())});
+	}
+
+	const auto file_len = f.file_size();
+	if (file_len > limit)
+	{
+		return core::unexpected(file_op_result{
+			file_op_result_code::failed,
+			std::format("Cannot read file into memory ({} bytes exceeds limit of {} bytes)", file_len, limit)});
+	}
+
+	if (file_len == 0) return core::blob{};
+	auto data = f.read_blob(static_cast<size_t>(file_len));
+	if (data.size() != static_cast<size_t>(file_len))
+	{
+		return core::unexpected(
+			file_op_result{file_op_result_code::failed, std::format("Short read from file {}", path.str())});
+	}
+	return data;
+}
+
+core::expected<std::string, platform::file_op_result> platform::read_text_file(const core::file_path path,
+                                                                               const size_t max_bytes)
+{
+	return read_file(path, max_bytes).transform([](const core::blob& bytes)
+	{ return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()); });
+}
+
+core::expected<core::json::json_doc, std::string> platform::read_json_file(const core::file_path path,
+                                                                           const size_t max_bytes)
+{
+	return read_text_file(path, max_bytes)
+	    .transform_error([](const file_op_result& err) { return err.error_message; })
+	    .and_then([](const std::string& text) { return core::json::parse(text); });
 }
 
 core::blob platform::blob_from_file(const core::file_path path)

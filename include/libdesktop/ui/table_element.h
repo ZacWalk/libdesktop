@@ -19,7 +19,7 @@
 
 namespace ui
 {
-	class table_element final : public element, public std::enable_shared_from_this<table_element>
+	class table_element final : public element
 	{
 		struct cell
 		{
@@ -48,10 +48,19 @@ namespace ui
 		int _active_divider = -1;
 		scroller _scroller;
 		double _scale = 1.0;
-		std::weak_ptr<element_host> _host;
+		// The frame it was last pointed at in: a sort, a sizing or a wheel asked of it from outside is told to the host
+		// drawing that frame, while there is one.
+		frame_id _frame = 0;
 
-		static element_ptr make_cell(const element_ptr& value) { return value; }
-		static element_ptr make_cell(const std::string_view value) { return std::make_shared<text_element>(value); }
+		[[nodiscard]] element_host* drawn_by() const
+		{
+			auto* const f = find_frame(_frame);
+			auto* const host = f ? f->listener() : nullptr;
+			return host ? host->as_element_host() : nullptr;
+		}
+
+		static element_ptr make_cell(element_ptr value) { return value; }
+		static element_ptr make_cell(const std::string_view value) { return std::make_unique<text_element>(value); }
 		static core::sizei cell_porch(const element_ptr& e, const render::measure_context& mc)
 		{
 			auto porch = e ? e->porch() * mc.scale_factor : core::sizei{};
@@ -137,17 +146,13 @@ namespace ui
 			return {std::accumulate(_columns.widths().begin(), _columns.widths().end(), 0), _total_height};
 		}
 
-		void changed(const element_host_ptr& host) { host->invalidate(host_invalid::layout | host_invalid::redraw); }
+		void changed(element_host& host) { host.invalidate(host_invalid::layout | host_invalid::redraw); }
 
-		void user_changed(const element_host_ptr& host)
-		{
-			changed(host);
-			if (on_user_change) on_user_change(*this);
-		}
-
+		// Its owner hears of what the user changed whether or not a host draws it now.
 		void user_changed()
 		{
-			if (const auto host = _host.lock()) user_changed(host);
+			if (auto* const host = drawn_by()) changed(*host);
+			if (on_user_change) on_user_change(*this);
 		}
 
 		void click_heading(const int column)
@@ -189,33 +194,42 @@ namespace ui
 		}
 		[[nodiscard]] const std::vector<table_heading>& headings() const { return _headings; }
 
-		void add(const std::vector<element_ptr>& elements) const { add_row(elements, {}); }
+		void add(std::vector<element_ptr> elements) const { add_row(std::move(elements), {}); }
 		// The keys order the row when the heading over each is clicked; a row added without them keeps its place
 		// among rows that tie.
-		void add_row(const std::vector<element_ptr>& elements, std::vector<table_sort_key> keys) const
+		void add_row(std::vector<element_ptr> elements, std::vector<table_sort_key> keys) const
 		{
 			row r;
-			for (const auto& e : elements) r.cells.push_back({e});
+			r.cells.reserve(elements.size());
+			for (auto& e : elements) r.cells.push_back({std::move(e)});
 			r.keys = std::move(keys);
 			r.order = _added++;
 			_rows.push_back(std::move(r));
 			_unsorted = _unsorted || _sort_column >= 0;
 		}
 		template <typename... Cells>
-			requires((std::is_convertible_v<const Cells&, element_ptr> ||
-		              std::is_convertible_v<const Cells&, std::string_view>) &&
+			requires((std::is_convertible_v<Cells &&, element_ptr> ||
+		              std::is_convertible_v<Cells &&, std::string_view>) &&
 		             ...)
-		void add(const Cells&... cells) const
+		void add(Cells&&... cells) const
 		{
-			add(std::vector<element_ptr>{make_cell(cells)...});
+			std::vector<element_ptr> row_cells;
+			row_cells.reserve(sizeof...(Cells));
+			(row_cells.push_back(make_cell(std::forward<Cells>(cells))), ...);
+			add(std::move(row_cells));
 		}
 		void add(icon_index, const std::string_view label, const std::string_view value) const { add(label, value); }
 		void add(const std::string_view label, const core::color32 color, const std::string_view value,
 		         const std::string_view extra) const
 		{
-			auto text = std::make_shared<text_element>(label);
+			auto text = std::make_unique<text_element>(label);
 			if (color) text->foreground_color(color);
-			add(std::vector<element_ptr>{text, make_cell(value), make_cell(extra)});
+			std::vector<element_ptr> row_cells;
+			row_cells.reserve(3);
+			row_cells.push_back(std::move(text));
+			row_cells.push_back(make_cell(value));
+			row_cells.push_back(make_cell(extra));
+			add(std::move(row_cells));
 		}
 
 		// Column -1 returns the rows to the order they were added in.
@@ -224,7 +238,7 @@ namespace ui
 			_sort_column = column >= 0 && column < static_cast<int>(_headings.size()) ? column : -1;
 			_sort_ascending = ascending;
 			_unsorted = true;
-			if (const auto host = _host.lock()) changed(host);
+			if (auto* const host = drawn_by()) changed(*host);
 		}
 		[[nodiscard]] int sort_column() const { return _sort_column; }
 		[[nodiscard]] bool sort_ascending() const { return _sort_ascending; }
@@ -235,12 +249,12 @@ namespace ui
 		void restore_column_sizes(table_layout::columns::sizes sizes)
 		{
 			_columns.restore(std::move(sizes));
-			if (const auto host = _host.lock()) changed(host);
+			if (auto* const host = drawn_by()) changed(*host);
 		}
 		void reset_column_sizes()
 		{
 			_columns.reset();
-			if (const auto host = _host.lock()) changed(host);
+			if (auto* const host = drawn_by()) changed(*host);
 		}
 
 		// The band the headings are drawn in, empty without headings. Pinned to the top while the rows scroll.
@@ -272,8 +286,7 @@ namespace ui
 			if (can_scroll && _scroller.can_scroll() && _scroller.scroll_bounds().offset(offset).contains(loc))
 				return true;
 			auto found = false;
-			visit_children([&](const element_ptr& child)
-			{ found |= child->is_control_area(loc, offset + children_offset()); });
+			visit_children([&](element& child) { found |= child.is_control_area(loc, offset + children_offset()); });
 			return found;
 		}
 
@@ -357,28 +370,28 @@ namespace ui
 			}
 		}
 
-		void visit_children(const std::function<void(const element_ptr&)>& visit) const override
+		void visit_children(core::function_ref<void(element&)> visit) const override
 		{
 			for (const auto& r : _rows)
 				for (const auto& c : r.cells)
-					if (c.element) visit(c.element);
+					if (c.element) visit(*c.element);
 		}
 		core::pointi children_offset() const override { return -_scroller.scroll_offset(); }
 		void dispatch_event(const element_event& event) override
 		{
-			visit_children([&](const element_ptr& child) { child->dispatch_event(event); });
+			visit_children([&](element& child) { child.dispatch_event(event); });
 		}
 		void hover(interaction_context& context) override
 		{
-			visit_children([&](const element_ptr& child) { child->hover(context); });
+			visit_children([&](element& child) { child.hover(context); });
 		}
 		void tooltip(hover_bubble& hover, const core::pointi loc, const core::pointi offset) const override
 		{
 			if (heading_bounds().offset(offset).contains(loc)) return;
 			const auto child_offset = offset + children_offset();
-			visit_children([&](const element_ptr& child)
+			visit_children([&](element& child)
 			{
-				if (child->bounds.offset(child_offset).contains(loc)) child->tooltip(hover, loc, child_offset);
+				if (child.bounds.offset(child_offset).contains(loc)) child.tooltip(hover, loc, child_offset);
 			});
 		}
 		bool wheel(const core::pointi loc, const core::pointi offset, const int delta) override
@@ -386,19 +399,19 @@ namespace ui
 			if (element::wheel(loc, offset, delta)) return true;
 			if (can_scroll && _scroller.can_scroll() && bounds.offset(offset).contains(loc))
 			{
-				if (const auto host = _host.lock())
+				if (auto* const host = drawn_by())
 				{
 					const auto before = _scroller.scroll_offset().y;
-					_scroller.scroll_offset(host, 0, _scroller.scroll_offset().y - delta);
+					_scroller.scroll_offset(*host, 0, _scroller.scroll_offset().y - delta);
 					return _scroller.scroll_offset().y != before;
 				}
 			}
 			return false;
 		}
-		controller_ptr controller_from_location(const element_host_ptr& host, const core::pointi loc,
-		                                        const core::pointi offset, hit_test_context& ctx) override
+		controller_ptr controller_from_location(element_host& host, const core::pointi loc, const core::pointi offset,
+		                                        hit_test_context& ctx) override
 		{
-			_host = host;
+			_frame = host.frame().id();
 			if (!bounds.offset(offset).contains(loc)) return nullptr;
 
 			// A divider sits over the edges of the headings either side of it, so it is found first.
@@ -407,17 +420,16 @@ namespace ui
 				const auto divider = divider_bounds(i).offset(offset);
 				if (ctx.occluded(divider))
 				{
-					const auto self = shared_from_this();
-					const auto changed = [self]
+					const auto changed = [this]
 					{
-						self->user_changed();
+						user_changed();
 					};
-					const auto active = [self, i](const bool held)
+					const auto active = [this, i](const bool held)
 					{
-						self->_active_divider = held ? i : -1;
+						_active_divider = held ? i : -1;
 					};
 					auto actions = column_divider_actions(_columns, i, changed, active);
-					return std::make_shared<table_divider_controller>(host, divider, std::move(actions));
+					return std::make_unique<table_divider_controller>(host, divider, std::move(actions));
 				}
 			}
 			for (int i = 0; i < static_cast<int>(_headings.size()); ++i)
@@ -425,23 +437,22 @@ namespace ui
 				const auto cell = heading_cell_bounds(i).offset(offset);
 				if (_headings[i].sortable && ctx.occluded(cell))
 				{
-					const auto self = shared_from_this();
-					const auto pressed = [self, i](const bool down)
+					const auto pressed = [this, i](const bool down)
 					{
-						self->_pressed_heading = down ? i : -1;
+						_pressed_heading = down ? i : -1;
 					};
-					const auto click = [self, i]
+					const auto click = [this, i]
 					{
-						self->click_heading(i);
+						click_heading(i);
 					};
-					return std::make_shared<table_heading_controller>(host, cell, pressed, click);
+					return std::make_unique<table_heading_controller>(host, cell, pressed, click);
 				}
 			}
 			if (heading_bounds().offset(offset).contains(loc)) return nullptr;
 
 			const auto scrollbar = _scroller.scroll_bounds().offset(offset);
 			if (can_scroll && _scroller.can_scroll() && ctx.occluded(scrollbar))
-				return std::make_shared<scroll_controller>(host, _scroller, scrollbar, offset, shared_from_this());
+				return std::make_unique<scroll_controller>(host, _scroller, scrollbar, offset);
 			ctx.confine(bounds.offset(offset));
 			return element::controller_from_location(host, loc, offset, ctx);
 		}

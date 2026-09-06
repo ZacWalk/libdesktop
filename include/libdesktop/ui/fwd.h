@@ -22,6 +22,7 @@ namespace ui
 	class button;
 	class control;
 	class element;
+	class element_host;
 	class edit;
 	class command;
 	class toolbar;
@@ -31,21 +32,25 @@ namespace ui
 	class frame;
 	class window_frame;
 	class dialog_frame;
+	class pane;
 
-	using app_ptr = std::shared_ptr<app>;
-	using weak_app_ptr = std::weak_ptr<app>;
-	using bubble_window_ptr = std::shared_ptr<bubble_frame>;
-	using button_ptr = std::shared_ptr<button>;
-	using control_ptr = std::shared_ptr<control>;
-	using element_ptr = std::shared_ptr<element>;
-	using edit_ptr = std::shared_ptr<edit>;
+	// What names an element for as long as the process runs - never reused - so what keeps one to find it again, a
+	// gesture's target or the control with the focus, learns when it has gone.
+	using element_id = uint64_t;
+	// What names a frame - a window, a dialog, a popup, a pane - for as long as the process runs: what keeps one to
+	// reach it again, as a focus snapshot does, looks it up with find_frame and finds nothing once it has gone.
+	using frame_id = uint32_t;
+
+	using bubble_window_ptr = std::unique_ptr<bubble_frame>;
+	using button_ptr = std::unique_ptr<button>;
+	using control_ptr = std::unique_ptr<control>;
+	using element_ptr = std::unique_ptr<element>;
+	using edit_ptr = std::unique_ptr<edit>;
 	using command_ptr = std::shared_ptr<command>;
-	using toolbar_ptr = std::shared_ptr<toolbar>;
-	using slider_control_ptr = std::shared_ptr<slider_control>;
-	using date_time_control_ptr = std::shared_ptr<date_time_control>;
-	using frame_host_weak_ptr = std::weak_ptr<frame_host>;
-	using frame_ptr = std::shared_ptr<frame>;
-	using window_frame_ptr = std::shared_ptr<window_frame>;
-	using dialog_frame_ptr = std::shared_ptr<dialog_frame>;
-	using frame_weak_ptr = std::weak_ptr<frame>;
+	using toolbar_ptr = std::unique_ptr<toolbar>;
+	using slider_control_ptr = std::unique_ptr<slider_control>;
+	using date_time_control_ptr = std::unique_ptr<date_time_control>;
+	using frame_ptr = std::unique_ptr<frame>;
+	using window_frame_ptr = std::unique_ptr<window_frame>;
+	using dialog_frame_ptr = std::unique_ptr<dialog_frame>;
 }

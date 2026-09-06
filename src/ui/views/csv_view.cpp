@@ -23,7 +23,7 @@ namespace
 
 namespace ui
 {
-	csv_view::csv_view(view_host& host, const view_theme& theme, view_context* context, text_clipboard* clipboard) :
+	csv_view::csv_view(view_host& host, const view_theme& theme, view_context& context, text_clipboard& clipboard) :
 		read_only_doc_view(host, theme, context, clipboard)
 	{
 		_sel_margin = false;
@@ -32,7 +32,7 @@ namespace ui
 
 	csv_view::~csv_view() = default;
 
-	csv_view::csv_view(const view_theme& theme, view_context* context, text_clipboard* clipboard) :
+	csv_view::csv_view(const view_theme& theme, view_context& context, text_clipboard& clipboard) :
 		read_only_doc_view(theme, context, clipboard)
 	{
 		_sel_margin = false;
@@ -210,68 +210,65 @@ namespace ui
 		return true;
 	}
 
-	void csv_view::on_pointer_down(const platform::pointer_event& e)
+	bool csv_view::on_event(const control_event& event)
 	{
-		if (_column_drag.begin(_table.sizing, divider_at(e.loc), e.loc.x / std::max(1, _font_extent.cx)))
+		return ui::dispatch_or(event, [this](const control_event& e) { return read_only_doc_view::on_event(e); },
+		                       [this](const pointer_down_event& e)
 		{
-			take_focus(false);
-			if (host()) host()->capture_pointer(true);
-			return;
-		}
-		read_only_doc_view::on_pointer_down({.loc = e.loc, .keys = e.keys});
-	}
-
-	void csv_view::on_pointer_move(const platform::pointer_event& e)
-	{
-		if (_column_drag.active())
+			if (_column_drag.begin(_table.sizing, divider_at(e.loc), e.loc.x / std::max(1, _font_extent.cx)))
+			{
+				take_focus(false);
+				if (host()) host()->capture_pointer(true);
+				return;
+			}
+			read_only_doc_view::on_event(pointer_down_event{{.loc = e.loc, .keys = e.keys}});
+		},
+		                       [this](const pointer_move_event& e)
 		{
-			if (!e.captured) cancel_column_drag();
-			else if (_column_drag.update(_table.sizing, e.loc.x / std::max(1, _font_extent.cx))) columns_changed();
-			return;
-		}
-		read_only_doc_view::on_pointer_move({.loc = e.loc, .captured = e.captured});
-	}
-
-	void csv_view::on_pointer_up(const platform::pointer_event& e)
-	{
-		if (_column_drag.active())
+			if (_column_drag.active())
+			{
+				if (!e.captured) cancel_column_drag();
+				else if (_column_drag.update(_table.sizing, e.loc.x / std::max(1, _font_extent.cx))) columns_changed();
+				return;
+			}
+			read_only_doc_view::on_event(pointer_move_event{{.loc = e.loc, .captured = e.captured}});
+		},
+		                       [this](const pointer_up_event& e)
 		{
-			if (_column_drag.update(_table.sizing, e.loc.x / std::max(1, _font_extent.cx))) columns_changed();
-			_column_drag.finish();
-			if (host()) host()->capture_pointer(false);
-			return;
-		}
-		read_only_doc_view::on_pointer_up({.loc = e.loc, .keys = e.keys});
-	}
-
-	void csv_view::on_double_click(const platform::pointer_event& e)
-	{
-		if (const auto column = divider_at(e.loc); column >= 0)
+			if (_column_drag.active())
+			{
+				if (_column_drag.update(_table.sizing, e.loc.x / std::max(1, _font_extent.cx))) columns_changed();
+				_column_drag.finish();
+				if (host()) host()->capture_pointer(false);
+				return;
+			}
+			read_only_doc_view::on_event(pointer_up_event{{.loc = e.loc, .keys = e.keys}});
+		},
+		                       [this](const double_click_event& e)
 		{
-			_column_drag.finish();
-			if (host()) host()->capture_pointer(false);
-			if (_table.sizing.fit(column)) columns_changed();
-			return;
-		}
-		read_only_doc_view::on_double_click({.loc = e.loc, .keys = e.keys});
-	}
-
-	bool csv_view::on_key(const char32_t key, const platform::key_state keys)
-	{
-		if (key == platform::keys::ESCAPE && cancel_column_drag()) return true;
-		return read_only_doc_view::on_key(key, keys);
-	}
-
-	void csv_view::on_capture_lost()
-	{
-		cancel_column_drag();
-		read_only_doc_view::on_capture_lost();
-	}
-
-	void csv_view::on_focus(const bool focused, const bool select_all)
-	{
-		if (!focused) cancel_column_drag();
-		read_only_doc_view::on_focus(focused, select_all);
+			if (const auto column = divider_at(e.loc); column >= 0)
+			{
+				_column_drag.finish();
+				if (host()) host()->capture_pointer(false);
+				if (_table.sizing.fit(column)) columns_changed();
+				return;
+			}
+			read_only_doc_view::on_event(double_click_event{{.loc = e.loc, .keys = e.keys}});
+		},
+		                       [this](const key_event& e) -> bool
+		{
+			if (e.key == platform::key::escape && cancel_column_drag()) return true;
+			return read_only_doc_view::on_event(e);
+		},
+		                       [this](const capture_lost_event& e)
+		{
+			cancel_column_drag();
+			read_only_doc_view::on_event(e);
+		}, [this](const focus_event& e)
+		{
+			if (!e.focused) cancel_column_drag();
+			read_only_doc_view::on_event(e);
+		});
 	}
 
 	platform::cursor csv_view::cursor_at(const core::pointi point) const

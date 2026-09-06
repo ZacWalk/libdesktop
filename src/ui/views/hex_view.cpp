@@ -32,7 +32,7 @@ namespace ui
 		}
 	}
 
-	hex_view::hex_view(view_host& host, const view_theme& theme, view_context* context, text_clipboard* clipboard) :
+	hex_view::hex_view(view_host& host, const view_theme& theme, view_context& context, text_clipboard& clipboard) :
 		read_only_doc_view(host, theme, context, clipboard)
 	{
 	}
@@ -54,13 +54,18 @@ namespace ui
 	}
 
 	// A sideways wheel, or Shift with the wheel, moves the columns along, as a list or a text view does.
-	bool hex_view::on_wheel(const platform::wheel_event& e)
+	bool hex_view::on_event(const control_event& event)
 	{
-		const auto sideways = e.axis == platform::wheel_axis::horizontal;
-		if ((!sideways && (!e.keys.shift || e.keys.control)) || e.delta == 0) return read_only_doc_view::on_wheel(e);
-		const auto chars = (sideways ? e.delta : -e.delta) / 40;
-		scroll_to_char(std::clamp(scroll_char() + chars, 0, std::max(0, line_chars() - _screen_chars + 2)));
-		return true;
+		return ui::dispatch_or(event, [this](const control_event& e) { return read_only_doc_view::on_event(e); },
+		                       [this](const wheel_event& e) -> bool
+		{
+			const auto sideways = e.axis == platform::wheel_axis::horizontal;
+			if ((!sideways && (!e.keys.shift || e.keys.primary())) || e.delta == 0)
+				return read_only_doc_view::on_event(e);
+			const auto chars = (sideways ? e.delta : -e.delta) / 40;
+			scroll_to_char(std::clamp(scroll_char() + chars, 0, std::max(0, line_chars() - _screen_chars + 2)));
+			return true;
+		});
 	}
 
 	void hex_view::draw_view(render::draw_context& draw) const
@@ -82,7 +87,8 @@ namespace ui
 			constexpr int content_chars = offset_chars + hex_chars + 1 + bytes_per_line + 1;
 			// Centred where the columns fit, else from the left edge, scrolled sideways.
 			const auto fits = client.width() >= (content_chars + 2) * cx;
-			const auto left_margin = fits ? std::max(cx, (client.right - content_chars * cx) / 2) : cx - _scroll_offset.x;
+			const auto left_margin = fits ? std::max(cx, (client.right - content_chars * cx) / 2)
+			                              : cx - _scroll_offset.x;
 			const auto first_line = cy > 0 ? std::max(0, (_scroll_offset.y - top_content_padding()) / cy) : 0;
 			int line_index = first_line;
 			int y = line_offset(line_index) - _scroll_offset.y + text_top();

@@ -16,11 +16,18 @@
 
 #include <SDL3/SDL.h>
 
+#if defined(LIBDESKTOP_STATIC_JPEG) || !defined(__APPLE__)
+#define LIBDESKTOP_USE_LIBJPEG 1
 // jpeglib.h needs FILE and size_t declared before it.
 #include <cstdio>
 #include <jpeglib.h>
-
+#ifndef LIBDESKTOP_STATIC_JPEG
 #include <dlfcn.h>
+#endif
+#else
+#define LIBDESKTOP_USE_LIBJPEG 0
+#include <cstdio>
+#endif
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -191,6 +198,7 @@ namespace
 		return 1;
 	}
 
+#if LIBDESKTOP_USE_LIBJPEG
 	// libjpeg is loaded at run time, never linked: a program that links a libjpeg of its own - libfiles' static
 	// libjpeg-turbo, in Diffractor and ImageWalker - keeps that copy for its own calls, and these reach the system's
 	// library, whose jpeglib.h they were compiled against, whatever the program's link order.
@@ -214,6 +222,22 @@ namespace
 		static const jpeg_library library = []
 		{
 			jpeg_library result;
+#ifdef LIBDESKTOP_STATIC_JPEG
+			// Statically linked against the caller-provided libjpeg target (e.g. libfiles::jpeg): call the
+			// linked entry points directly and never open a system libjpeg at run time.
+			result.std_error = &::jpeg_std_error;
+			result.create_decompress = &::jpeg_CreateDecompress;
+			result.destroy_decompress = &::jpeg_destroy_decompress;
+			result.save_markers = &::jpeg_save_markers;
+			result.read_header = &::jpeg_read_header;
+			result.mem_src = &::jpeg_mem_src;
+			result.stdio_src = &::jpeg_stdio_src;
+			result.start_decompress = &::jpeg_start_decompress;
+			result.read_scanlines = &::jpeg_read_scanlines;
+			result.finish_decompress = &::jpeg_finish_decompress;
+			result.loaded = true;
+			return result;
+#else
 			// The library of the ABI jpeglib.h describes; RTLD_LOCAL keeps its symbols from the program's.
 			const auto* const soname = platform::sys::libjpeg_library();
 			auto* const handle = ::dlopen(soname, RTLD_NOW | RTLD_LOCAL);
@@ -240,6 +264,7 @@ namespace
 			if (!result.loaded)
 				core::log("image", std::format("JPEG decoding is unavailable: {} lacks an entry point", soname));
 			return result;
+#endif
 		}();
 		return library;
 	}
@@ -407,6 +432,16 @@ namespace
 		}
 
 		return 1;
+	}
+#endif
+
+	bool jpeg_available()
+	{
+#if LIBDESKTOP_USE_LIBJPEG
+		return jpeg().loaded;
+#else
+		return platform::sys::native_jpeg_available();
+#endif
 	}
 
 	// Whether this SDL has its PNG decoder, which one built without its image code lacks: a PNG is then a picture no
@@ -653,6 +688,7 @@ namespace
 	void decode_jpeg(const std::span<const uint8_t> bytes, const platform::image_load_options& options,
 	                 const bool cap_source, platform::image_load_result& result)
 	{
+#if LIBDESKTOP_USE_LIBJPEG
 		jpeg_reader reader;
 
 		if (!reader.read_header(bytes))
@@ -677,6 +713,31 @@ namespace
 		}
 
 		complete(std::move(image), header, target, decoded_bytes, options, result);
+#else
+		const auto info = platform::sys::probe_native_jpeg(bytes);
+		if (!info)
+		{
+			result.error = platform::image_load_error::invalid_data;
+			result.diagnostic = could_not_decode(image_kind::jpeg, {});
+			return;
+		}
+
+		const image_header header{image_kind::jpeg, info->width, info->height, info->orientation};
+		core::sizei target;
+		uint64_t decoded_bytes = 0;
+		if (!plan(header, options, cap_source, result, target, decoded_bytes)) return;
+
+		std::string error;
+		auto image = platform::sys::decode_native_jpeg(bytes, target, error);
+		if (!image)
+		{
+			result.error = platform::image_load_error::invalid_data;
+			result.diagnostic = could_not_decode(image_kind::jpeg, error);
+			return;
+		}
+
+		complete(std::move(image), header, target, decoded_bytes, options, result);
+#endif
 	}
 
 	platform::image_load_result finish(platform::image_load_result result)
@@ -726,10 +787,10 @@ namespace
 				result.error = platform::image_load_error::unavailable;
 				result.diagnostic = "This SDL was built without its PNG decoder.";
 			}
-			else if (kind == image_kind::jpeg && !jpeg().loaded)
+			else if (kind == image_kind::jpeg && !jpeg_available())
 			{
 				result.error = platform::image_load_error::unavailable;
-				result.diagnostic = "The system's libjpeg could not be loaded.";
+				result.diagnostic = "JPEG decoding is unavailable on this platform.";
 			}
 			else if (kind == image_kind::jpeg) decode_jpeg(bytes, options, cap_source, result);
 			else decode_png_or_bmp(bytes, kind, options, cap_source, result);
@@ -749,7 +810,8 @@ namespace
 	}
 
 	// The whole file, or why not: it cannot be read, or is larger than a picture decoded in memory may come from.
-	platform::image_load_error read_file(const core::file_path& path, std::vector<uint8_t>& bytes, std::string& why)
+	platform::image_load_error read_image_bytes(const core::file_path& path, std::vector<uint8_t>& bytes,
+	                                            std::string& why)
 	{
 		const auto name = platform::to_file_system_path(path);
 		const auto file = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
@@ -805,9 +867,15 @@ namespace
 		case image_kind::bmp: return bmp_header(bytes);
 		case image_kind::jpeg:
 		{
+#if LIBDESKTOP_USE_LIBJPEG
 			jpeg_reader reader;
 			if (!reader.read_header(bytes)) return {};
 			return reader.header();
+#else
+			const auto info = platform::sys::probe_native_jpeg(bytes);
+			if (!info) return {};
+			return image_header{image_kind::jpeg, info->width, info->height, info->orientation};
+#endif
 		}
 		default: return {};
 		}
@@ -839,7 +907,7 @@ core::surface_ptr platform::load_image_file(const core::file_path& path)
 {
 	std::vector<uint8_t> bytes;
 	std::string why;
-	if (read_file(path, bytes, why) != image_load_error::none) return {};
+	if (read_image_bytes(path, bytes, why) != image_load_error::none) return {};
 	return decode(bytes, {}, false, image_load_error::io_error).image;
 }
 
@@ -848,7 +916,7 @@ platform::image_load_result platform::load_image_file(const core::file_path& pat
 {
 	std::vector<uint8_t> bytes;
 	std::string why;
-	const auto read = read_file(path, bytes, why);
+	const auto read = read_image_bytes(path, bytes, why);
 	if (read == image_load_error::none) return decode(bytes, options, true, image_load_error::io_error);
 
 	image_load_result result;
@@ -861,19 +929,34 @@ platform::image_load_result platform::load_image_file(const core::file_path& pat
 std::optional<platform::image_probe> platform::probe_image_file(const core::file_path& path)
 {
 	const auto name = to_file_system_path(path);
-	const std::unique_ptr<FILE, file_closer> file(std::fopen(name.c_str(), "rbe"));
-	if (!file) return {};
+	const auto fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return {};
+
+	const std::unique_ptr<FILE, file_closer> file(::fdopen(fd, "rb"));
+	if (!file)
+	{
+		::close(fd);
+		return {};
+	}
 
 	// Enough for a PNG's or a BMP's header, and to know a JPEG, whose header libjpeg reads from the file as far as it
 	// runs.
 	std::array<uint8_t, 256> start{};
 	const std::span<const uint8_t> bytes(start.data(), std::fread(start.data(), 1, start.size(), file.get()));
 	if (kind_of(bytes) != image_kind::jpeg) return probe_of(header_of(bytes));
+
+#if LIBDESKTOP_USE_LIBJPEG
 	if (std::fseek(file.get(), 0, SEEK_SET) != 0) return {};
 
 	jpeg_reader reader;
 	if (!reader.read_header(file.get())) return {};
 	return probe_of(reader.header());
+#else
+	std::vector<uint8_t> all;
+	std::string why;
+	if (read_image_bytes(path, all, why) != image_load_error::none) return {};
+	return probe_of(header_of(all));
+#endif
 }
 
 core::surface_ptr platform::load_image_memory(const std::span<const uint8_t> data)

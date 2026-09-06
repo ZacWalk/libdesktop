@@ -13,6 +13,8 @@
 
 #include "libdesktop/ui.h"
 #include "libdesktop/render/software.h"
+#include "libdesktop/ui/edit_model.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/list_selection.h"
 #include "controls_internal.h"
 
@@ -48,18 +50,25 @@ void ui::draw_mirrored_icon(render::draw_context& dc, const icon_index icon, con
 		core::color color;
 		core::surface_ptr surface;
 	};
+	static core::mutex drawn_mutex;
 	static std::vector<drawn_glyph> drawn;
 
 	const auto extent = bounds.extent();
-	const auto font_size = core::round(dc.scale_factor * render::default_font_size);
+	const auto font_size = core::round(dc.scale_factor * static_cast<double>(render::base_font_size()));
 	const auto opaque = core::color(c.r, c.g, c.b, 1.0f);
-	auto found = std::ranges::find_if(drawn, [&](const drawn_glyph& g)
-	{
-		return g.icon == icon && g.font == font && g.extent == extent && g.font_size == font_size && g.color.r == c.r &&
-		       g.color.g == c.g && g.color.b == c.b;
-	});
+	core::surface_ptr cached_surface;
 
-	if (found == drawn.end())
+	{
+		core::exclusive_lock lock(drawn_mutex);
+		const auto found = std::ranges::find_if(drawn, [&](const drawn_glyph& g)
+		{
+			return g.icon == icon && g.font == font && g.extent == extent && g.font_size == font_size &&
+			       g.color.r == c.r && g.color.g == c.g && g.color.b == c.b;
+		});
+		if (found != drawn.end()) cached_surface = found->surface;
+	}
+
+	if (!cached_surface)
 	{
 		auto surface = std::make_shared<core::surface>();
 		const auto context = render::create_surface_context(surface);
@@ -79,13 +88,14 @@ void ui::draw_mirrored_icon(render::draw_context& dc, const icon_index icon, con
 			std::reverse(line, line + extent.cx);
 		}
 
+		cached_surface = surface;
+		core::exclusive_lock lock(drawn_mutex);
 		constexpr size_t kept = 16;
 		if (drawn.size() >= kept) drawn.erase(drawn.begin());
 		drawn.push_back({icon, font, extent, font_size, opaque, std::move(surface)});
-		found = std::prev(drawn.end());
 	}
 
-	render::draw_surface(dc, found->surface, bounds, c.a, render::texture_sampler::point);
+	render::draw_surface(dc, cached_surface, bounds, c.a, render::texture_sampler::point);
 }
 
 render::font_face ui::icon_face(const icon_index icon, const chrome_icon_set& chrome)
@@ -104,22 +114,25 @@ void ui::drawn::draw_outline(render::draw_context& dc, const core::recti b, cons
 	dc.draw_rect({b.right - width, b.top + width, b.right, b.bottom - width}, c);
 }
 
-// The native buttons were shaded top to bottom; bands keep that without a gradient primitive.
+// Shade a button top to bottom using a single gradient polygon rather than stacked bands.
 void ui::drawn::fill_gradient(render::draw_context& dc, const core::recti b, const core::color32 top,
                               const core::color32 bottom, const float alpha)
 {
-	const auto h = b.height();
-	if (h <= 0 || b.width() <= 0) return;
+	if (b.height() <= 0 || b.width() <= 0) return;
 
-	const auto bands = std::min(h, 16);
-
-	for (auto i = 0; i < bands; ++i)
-	{
-		const auto y0 = b.top + core::mul_div(i, h, bands);
-		const auto y1 = b.top + core::mul_div(i + 1, h, bands);
-		const auto t = bands > 1 ? static_cast<float>(i) / static_cast<float>(bands - 1) : 0.0f;
-		dc.draw_rect({b.left, y0, b.right, y1}, core::color(core::lerp(top, bottom, t), alpha));
-	}
+	const std::array<core::pointd, 4> quad = {
+		core::pointd(static_cast<double>(b.left), static_cast<double>(b.top)),
+		core::pointd(static_cast<double>(b.right), static_cast<double>(b.top)),
+		core::pointd(static_cast<double>(b.right), static_cast<double>(b.bottom)),
+		core::pointd(static_cast<double>(b.left), static_cast<double>(b.bottom)),
+	};
+	render::polygon_style style;
+	style.fill = render::paint::linear({static_cast<double>(b.left), static_cast<double>(b.top)},
+	                                   core::color(top, alpha),
+	                                   {static_cast<double>(b.left), static_cast<double>(b.bottom)},
+	                                   core::color(bottom, alpha));
+	style.smooth = false;
+	dc.draw_polygon(quad, style);
 }
 
 // Letters, digits, '_' and '\'' make words, in every script: spacing and the general punctuation
@@ -358,7 +371,7 @@ int ui::slider_track_x_to_value(const core::recti track_bounds, const int x, con
 }
 
 std::vector<ui::spelling_range> ui::spelling_ranges(const std::string_view text,
-                                                    const std::function<bool(std::string_view)>& is_word_valid)
+                                                    const core::function_ref<bool(std::string_view)> is_word_valid)
 {
 	std::vector<spelling_range> result;
 	auto word_start = std::string_view::npos;
@@ -465,12 +478,12 @@ ui::mnemonic_label ui::parse_mnemonic(const std::string_view label, const mnemon
 
 			if (marks)
 			{
-				if (result.key == 0)
+				if (result.key == platform::key::none)
 				{
-					if (next >= 'a' && next <= 'z') result.key = next - 'a' + 'A';
-					else if ((next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9')) result.key = next;
+					result.key = platform::key_from_ascii(next);
 					// The underline goes under the character that gives the key, or the first one marked.
-					if (result.key != 0 || result.offset == std::string::npos) result.offset = result.text.size();
+					if (result.key != platform::key::none || result.offset == std::string::npos)
+						result.offset = result.text.size();
 				}
 
 				continue;
@@ -559,8 +572,8 @@ namespace ui
 		// As drawn.
 		std::string _label;
 		std::string _details;
-		std::function<void()> _invoke;
-		std::function<void(bool)> _changed;
+		core::move_only_function<void()> _invoke;
+		core::move_only_function<void(bool)> _changed;
 		bool _checked = false;
 		bool _default = false;
 		bool _pressed = false;
@@ -615,8 +628,8 @@ namespace ui
 			case kind::push:
 				if (_invoke)
 				{
-					const auto invoke = _invoke;
-					invoke();
+					const platform::dispatch_scope dispatching;
+					_invoke();
 				}
 				break;
 			case kind::check:
@@ -630,49 +643,49 @@ namespace ui
 			}
 		}
 
-		bool on_key(const char32_t key, const platform::key_state keys) override
+		bool on_event(const control_event& event) override
 		{
-			if (keys.alt || keys.control) return false;
-			if (key == platform::keys::SPACE || (key == platform::keys::RETURN && _kind == kind::push))
+			return ui::dispatch(event,
+			                    [this](const key_event& e) -> bool
 			{
-				click();
-				return true;
-			}
-			return false;
-		}
-
-		void on_pointer_down(const platform::pointer_event& /*e*/) override
-		{
-			_pressed = true;
-			_pressed_inside = true;
-			invalidate();
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			if (!e.captured || !_pressed) return;
-			const auto inside = bounds.contains(e.loc);
-			if (inside == _pressed_inside) return;
-			_pressed_inside = inside;
-			invalidate();
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			const auto fire = _pressed && bounds.contains(e.loc);
-			_pressed = false;
-			_pressed_inside = false;
-			invalidate();
-			if (fire) click();
-		}
-
-		// A press the pointer was taken from presses nothing.
-		void on_capture_lost() override
-		{
-			if (!_pressed) return;
-			_pressed = false;
-			_pressed_inside = false;
-			invalidate();
+				if (e.keys.has_command_modifier()) return false;
+				if (e.key == platform::key::space || (e.key == platform::key::enter && _kind == kind::push))
+				{
+					click();
+					return true;
+				}
+				return false;
+			},
+			                    [this](const pointer_down_event&)
+			{
+				_pressed = true;
+				_pressed_inside = true;
+				invalidate();
+			},
+			                    [this](const pointer_move_event& e)
+			{
+				if (!e.captured || !_pressed) return;
+				const auto inside = bounds.contains(e.loc);
+				if (inside == _pressed_inside) return;
+				_pressed_inside = inside;
+				invalidate();
+			},
+			                    [this](const pointer_up_event& e)
+			{
+				const auto fire = _pressed && bounds.contains(e.loc);
+				_pressed = false;
+				_pressed_inside = false;
+				invalidate();
+				if (fire) click();
+			},
+			                    // A press the pointer was taken from presses nothing.
+			                    [this](const capture_lost_event&)
+			{
+				if (!_pressed) return;
+				_pressed = false;
+				_pressed_inside = false;
+				invalidate();
+			});
 		}
 
 		core::sizei measure_content(render::measure_context& mc, const int cx) const override
@@ -853,7 +866,7 @@ namespace ui
 		int _min = 0;
 		int _max = 100;
 		int _pos = 0;
-		std::function<void(int, bool)> _changed;
+		core::move_only_function<void(int, bool)> _changed;
 		bool _tracking = false;
 
 		int handle_size(const double s) const
@@ -902,22 +915,7 @@ namespace ui
 			invalidate();
 		}
 
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			_tracking = true;
-			const auto track = track_bounds(scale());
-			set_value(slider_track_x_to_value(track, e.loc.x, _min, _max, _pos), true);
-			invalidate();
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			if (!e.captured || !_tracking) return;
-			const auto track = track_bounds(scale());
-			set_value(slider_track_x_to_value(track, e.loc.x, _min, _max, _pos), true);
-		}
-
-		void on_pointer_up(const platform::pointer_event& /*e*/) override
+		void finish_tracking()
 		{
 			if (!_tracking) return;
 			_tracking = false;
@@ -927,31 +925,45 @@ namespace ui
 			if (_changed) _changed(_pos, false);
 		}
 
-		// A drag the pointer was taken from settles where it is, as a released one does.
-		void on_capture_lost() override { on_pointer_up({.loc = {}}); }
-
-		bool on_key(const char32_t key, const platform::key_state keys) override
+		bool on_event(const control_event& event) override
 		{
-			if (keys.alt || keys.control) return false;
+			return ui::dispatch(event,
+			                    [this](const pointer_down_event& e)
+			{
+				_tracking = true;
+				const auto track = track_bounds(scale());
+				set_value(slider_track_x_to_value(track, e.loc.x, _min, _max, _pos), true);
+				invalidate();
+			},
+			                    [this](const pointer_move_event& e)
+			{
+				if (!e.captured || !_tracking) return;
+				const auto track = track_bounds(scale());
+				set_value(slider_track_x_to_value(track, e.loc.x, _min, _max, _pos), true);
+			}, [this](const pointer_up_event&) { finish_tracking(); },
+			                    // A drag the pointer was taken from settles where it is, as a released one does.
+			                    [this](const capture_lost_event&) { finish_tracking(); },
+			                    [this](const key_event& e) -> bool
+			{
+				if (e.keys.has_command_modifier()) return false;
 
-			const auto page = std::max(1, (_max - _min) / 5);
+				const auto page = std::max(1, (_max - _min) / 5);
 
-			if (key == platform::keys::LEFT || key == platform::keys::UP) step_to(_pos - 1);
-			else if (key == platform::keys::RIGHT || key == platform::keys::DOWN) step_to(_pos + 1);
-			else if (key == platform::keys::PRIOR) step_to(_pos - page);
-			else if (key == platform::keys::NEXT) step_to(_pos + page);
-			else if (key == platform::keys::HOME) step_to(_min);
-			else if (key == platform::keys::END) step_to(_max);
-			else return false;
+				if (e.key == platform::key::left || e.key == platform::key::up) step_to(_pos - 1);
+				else if (e.key == platform::key::right || e.key == platform::key::down) step_to(_pos + 1);
+				else if (e.key == platform::key::page_up) step_to(_pos - page);
+				else if (e.key == platform::key::page_down) step_to(_pos + page);
+				else if (e.key == platform::key::home) step_to(_min);
+				else if (e.key == platform::key::end) step_to(_max);
+				else return false;
 
-			return true;
-		}
-
-		bool on_wheel(const platform::wheel_event& e) override
-		{
-			if (!is_focused() || e.delta == 0) return false;
-			step_to(_pos + (e.delta > 0 ? 1 : -1));
-			return true;
+				return true;
+			}, [this](const wheel_event& e) -> bool
+			{
+				if (!is_focused() || e.delta == 0) return false;
+				step_to(_pos + (e.delta > 0 ? 1 : -1));
+				return true;
+			});
 		}
 
 		void paint(render::draw_context& dc, const bool focused) const override
@@ -1169,7 +1181,7 @@ namespace ui
 
 			if (auto* const h = host())
 			{
-				if (const auto fh = h->listener()) fh->command_hover(command, screen_bounds);
+				if (const auto fh = h->listener()) fh->send_event(command_hover_event{command, screen_bounds});
 			}
 		}
 
@@ -1183,13 +1195,16 @@ namespace ui
 			_pressed_inside = true;
 			invalidate(button_rect(i));
 
-			const auto self = shared_from_this();
+			// The toolbar can go while its menu is open; what follows the menu is done only if it has not.
+			auto released = guard([this]
+			{
+				_pressed = -1;
+				_pressed_inside = false;
+				invalidate();
+			});
 			const auto commands = command->menu();
 			if (const auto s = input()) s->track_menu(screen_bounds, commands);
-
-			_pressed = -1;
-			_pressed_inside = false;
-			invalidate();
+			released();
 		}
 
 		void activate(const size_t i)
@@ -1284,11 +1299,7 @@ namespace ui
 			return false;
 		}
 
-		void scale_changed() override { _layout_valid = false; }
-
-		void on_placed(render::measure_context& mc) override { arrange(bounds.width(), mc); }
-
-		void on_focus(const bool focused, const bool /*select_all*/) override
+		void handle_focus(const bool focused)
 		{
 			if (!focused)
 			{
@@ -1309,117 +1320,117 @@ namespace ui
 			}
 		}
 
-		// The button the keys act on is lit only while the toolbar has the keyboard: another frame of the window,
-		// or a menu, taking the keyboard leaves none lit, and the same one is lit again when it comes back.
-		void on_keyboard(const bool has_keyboard) override
+		bool on_event(const control_event& event) override
 		{
-			if (!has_keyboard)
+			return ui::dispatch(
+				event, [this](const scale_changed_event&) { _layout_valid = false; }, [this](const placed_event& e)
+			{ arrange(bounds.width(), e.mc()); }, [this](const focus_event& e) { handle_focus(e.focused); },
+				// The button the keys act on is lit only while the toolbar has the keyboard: another frame of the
+				// window, or a menu, taking the keyboard leaves none lit, and the same one is lit again when it comes
+				// back.
+				[this](const keyboard_event& e)
 			{
-				_keyboard_hot = _hot;
-				set_hot(-1);
-				return;
-			}
-
-			if (can_activate(_keyboard_hot)) set_hot(_keyboard_hot);
-			on_focus(true, false);
-		}
-
-		bool on_key(const char32_t key, const platform::key_state keys) override
-		{
-			if (keys.alt || keys.control) return false;
-
-			if (key == platform::keys::LEFT || key == platform::keys::RIGHT)
-			{
-				const auto count = static_cast<int>(_buttons.size());
-				const auto step = key == platform::keys::LEFT ? -1 : 1;
-				auto i = _hot;
-
-				for (auto n = 0; n < count; ++n)
+				if (!e.has_keyboard)
 				{
-					i = (i + step + count) % count;
-					if (can_activate(i))
+					_keyboard_hot = _hot;
+					set_hot(-1);
+					return;
+				}
+
+				if (can_activate(_keyboard_hot)) set_hot(_keyboard_hot);
+				handle_focus(true);
+			},
+				[this](const key_event& e) -> bool
+			{
+				if (e.keys.has_command_modifier()) return false;
+
+				if (e.key == platform::key::left || e.key == platform::key::right)
+				{
+					const auto count = static_cast<int>(_buttons.size());
+					const auto step = e.key == platform::key::left ? -1 : 1;
+					auto i = _hot;
+
+					for (auto n = 0; n < count; ++n)
 					{
-						set_hot(i);
-						break;
+						i = (i + step + count) % count;
+						if (can_activate(i))
+						{
+							set_hot(i);
+							break;
+						}
 					}
+
+					return true;
 				}
 
-				return true;
-			}
-
-			if ((key == platform::keys::RETURN || key == platform::keys::SPACE || key == platform::keys::DOWN) &&
-			    can_activate(_hot))
-			{
-				const auto i = static_cast<size_t>(_hot);
-				if (key == platform::keys::DOWN && !_buttons[i].command->menu) return false;
-				activate(i);
-				return true;
-			}
-
-			return false;
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			const auto i = button_at(e.loc);
-
-			if (e.captured && _pressed >= 0)
-			{
-				const auto inside = i == _pressed;
-				if (inside != _pressed_inside)
+				if ((e.key == platform::key::enter || e.key == platform::key::space || e.key == platform::key::down) &&
+				    can_activate(_hot))
 				{
-					_pressed_inside = inside;
-					invalidate(button_rect(static_cast<size_t>(_pressed)));
+					const auto i = static_cast<size_t>(_hot);
+					if (e.key == platform::key::down && !_buttons[i].command->menu) return false;
+					activate(i);
+					return true;
 				}
-				return;
-			}
 
-			set_hot(i);
-		}
-
-		void on_pointer_leave(const platform::pointer_event& /*e*/) override
-		{
-			if (!is_focused()) set_hot(-1);
-		}
-
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			const auto i = button_at(e.loc);
-			if (!can_activate(i)) return;
-
-			const auto index = static_cast<size_t>(i);
-
-			// A button with a menu drops it on the press, as the native drop-down button did.
-			if (_buttons[index].command->menu)
+				return false;
+			},
+				[this](const pointer_move_event& e)
 			{
-				show_menu(index);
-				return;
-			}
+				const auto i = button_at(e.loc);
 
-			_pressed = i;
-			_pressed_inside = true;
-			invalidate(button_rect(index));
-		}
+				if (e.captured && _pressed >= 0)
+				{
+					const auto inside = i == _pressed;
+					if (inside != _pressed_inside)
+					{
+						_pressed_inside = inside;
+						invalidate(button_rect(static_cast<size_t>(_pressed)));
+					}
+					return;
+				}
 
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (_pressed < 0) return;
+				set_hot(i);
+			},
+				[this](const pointer_leave_event&)
+			{
+				if (!is_focused()) set_hot(-1);
+			},
+				[this](const pointer_down_event& e)
+			{
+				const auto i = button_at(e.loc);
+				if (!can_activate(i)) return;
 
-			const auto index = static_cast<size_t>(_pressed);
-			const auto fire = button_at(e.loc) == _pressed && can_activate(_pressed);
-			_pressed = -1;
-			_pressed_inside = false;
-			invalidate(button_rect(index));
-			if (fire) activate(index);
-		}
+				const auto index = static_cast<size_t>(i);
 
-		void on_capture_lost() override
-		{
-			if (_pressed < 0) return;
-			const auto index = static_cast<size_t>(_pressed);
-			_pressed = -1;
-			_pressed_inside = false;
-			invalidate(button_rect(index));
+				// A button with a menu drops it on the press, as the native drop-down button did.
+				if (_buttons[index].command->menu)
+				{
+					show_menu(index);
+					return;
+				}
+
+				_pressed = i;
+				_pressed_inside = true;
+				invalidate(button_rect(index));
+			},
+				[this](const pointer_up_event& e)
+			{
+				if (_pressed < 0) return;
+
+				const auto index = static_cast<size_t>(_pressed);
+				const auto fire = button_at(e.loc) == _pressed && can_activate(_pressed);
+				_pressed = -1;
+				_pressed_inside = false;
+				invalidate(button_rect(index));
+				if (fire) activate(index);
+			}, [this](const capture_lost_event&)
+			{
+				if (_pressed < 0) return;
+				const auto index = static_cast<size_t>(_pressed);
+				_pressed = -1;
+				_pressed_inside = false;
+				invalidate(button_rect(index));
+			});
 		}
 
 		int caption_button_at(const core::pointi loc) const
@@ -1596,7 +1607,7 @@ namespace ui
 	{
 	public:
 		date_edit_model _model;
-		std::function<void(core::date_t)> _changed;
+		core::move_only_function<void(core::date_t)> _changed;
 		bool _include_time = false;
 		std::string _separator;
 		mutable std::vector<core::recti> _segment_bounds;
@@ -1714,14 +1725,11 @@ namespace ui
 				// The locale's name for the month, shown as it is.
 				c->text = escape_mnemonic(core::month(m, true));
 				c->checked = m == current;
-				c->invoke = [weak = std::weak_ptr(std::static_pointer_cast<drawn_date_time>(shared_from_this())), m]
+				c->invoke = guard([this, m]
 				{
-					if (const auto self = weak.lock())
-					{
-						self->_model.field(date_segment::month, m);
-						self->notify();
-					}
-				};
+					_model.field(date_segment::month, m);
+					notify();
+				});
 				commands.emplace_back(std::move(c));
 			}
 
@@ -1748,99 +1756,97 @@ namespace ui
 
 		// control
 
-		void on_focus(const bool focused, const bool /*select_all*/) override
+		bool on_event(const control_event& event) override
 		{
-			if (!focused) _model.commit_typing();
-		}
-
-		bool on_key(const char32_t key, const platform::key_state keys) override
-		{
-
-			if ((keys.alt && key == platform::keys::DOWN) || key == platform::keys::F4)
+			return ui::dispatch(event,
+			                    [this](const focus_event& e)
 			{
-				month_menu();
-				return true;
-			}
-
-			if (keys.alt || keys.control) return false;
-
-			if (key == platform::keys::LEFT || key == platform::keys::RIGHT)
+				if (!e.focused) _model.commit_typing();
+			},
+			                    [this](const key_event& e) -> bool
 			{
-				_model.move(key == platform::keys::LEFT ? -1 : 1);
-				invalidate();
-				return true;
-			}
-
-			if (key == platform::keys::TAB)
-			{
-				if (!_model.move(keys.shift ? -1 : 1)) return false;
-				invalidate();
-				return true;
-			}
-
-			if (key == platform::keys::UP || key == platform::keys::DOWN)
-			{
-				_model.step(key == platform::keys::UP ? 1 : -1);
-				notify();
-				return true;
-			}
-
-			if (key == platform::keys::HOME || key == platform::keys::END)
-			{
-				_model.active(key == platform::keys::HOME ? 0 : _model.segments().size() - 1);
-				invalidate();
-				return true;
-			}
-
-			if (key == platform::keys::BACK || key == platform::keys::DEL)
-			{
-				_model.commit_typing();
-				invalidate();
-				return true;
-			}
-
-			return false;
-		}
-
-		bool on_text(const std::string_view text) override
-		{
-			auto handled = false;
-
-			for (const auto c : text)
-			{
-				if (c >= '0' && c <= '9')
+				if ((e.keys.alt && e.key == platform::key::down) || e.key == platform::key::f4)
 				{
-					_model.type_digit(c);
-					notify();
-					handled = true;
+					month_menu();
+					return true;
 				}
-				else if (c == ' ' || c == ':' || _separator.find(c) != std::string::npos)
+
+				if (e.keys.has_command_modifier()) return false;
+
+				if (e.key == platform::key::left || e.key == platform::key::right)
+				{
+					_model.move(e.key == platform::key::left ? -1 : 1);
+					invalidate();
+					return true;
+				}
+
+				if (e.key == platform::key::tab)
+				{
+					if (!_model.move(e.keys.shift ? -1 : 1)) return false;
+					invalidate();
+					return true;
+				}
+
+				if (e.key == platform::key::up || e.key == platform::key::down)
+				{
+					_model.step(e.key == platform::key::up ? 1 : -1);
+					notify();
+					return true;
+				}
+
+				if (e.key == platform::key::home || e.key == platform::key::end)
+				{
+					_model.active(e.key == platform::key::home ? 0 : _model.segments().size() - 1);
+					invalidate();
+					return true;
+				}
+
+				if (e.key == platform::key::backspace || e.key == platform::key::del)
 				{
 					_model.commit_typing();
-					_model.move(1);
 					invalidate();
-					handled = true;
+					return true;
 				}
-			}
 
-			return handled;
-		}
+				return false;
+			},
+			                    [this](const text_event& e) -> bool
+			{
+				auto handled = false;
 
-		bool on_wheel(const platform::wheel_event& e) override
-		{
-			if (!is_focused() || e.delta == 0) return false;
-			_model.step(e.delta > 0 ? 1 : -1);
-			notify();
-			return true;
-		}
+				for (const auto c : e.text)
+				{
+					if (c >= '0' && c <= '9')
+					{
+						_model.type_digit(c);
+						notify();
+						handled = true;
+					}
+					else if (c == ' ' || c == ':' || _separator.contains(c))
+					{
+						_model.commit_typing();
+						_model.move(1);
+						invalidate();
+						handled = true;
+					}
+				}
 
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			const auto index = segment_at(e.loc);
-			const auto reopen = _model.active() == index && _model.active_has_menu();
-			_model.active(index);
-			invalidate();
-			if (reopen && is_focused()) month_menu();
+				return handled;
+			},
+			                    [this](const wheel_event& e) -> bool
+			{
+				if (!is_focused() || e.delta == 0 || e.axis != platform::wheel_axis::vertical) return false;
+				_model.step(e.delta > 0 ? 1 : -1);
+				notify();
+				return true;
+			}, [this](const pointer_down_event& e)
+			{
+				const auto index = segment_at(e.loc);
+				const auto reopen = _model.active() == index && _model.active_has_menu();
+				_model.active(index);
+				invalidate();
+				if (reopen && is_focused()) month_menu();
+			});
 		}
 
 		platform::cursor cursor_at(const core::pointi /*loc*/) const override { return platform::cursor::normal; }
@@ -1890,7 +1896,7 @@ namespace ui
 	public:
 		std::vector<std::string> _labels;
 		int _chosen = -1;
-		std::function<void(int)> _changed;
+		core::move_only_function<void(int)> _changed;
 		bool _pressed = false;
 
 		// How far Page Up and Page Down go.
@@ -1917,8 +1923,12 @@ namespace ui
 			_chosen = index;
 			report_control_used(*this);
 			invalidate();
-			// Last, because the owner may replace the controls this one is among.
-			if (const auto changed = _changed) changed(index);
+			// Last, because the owner may replace the controls this one is among; dispatch_scope holds this alive.
+			if (_changed)
+			{
+				const platform::dispatch_scope dispatching;
+				_changed(index);
+			}
 		}
 
 		void drop_down()
@@ -1927,7 +1937,6 @@ namespace ui
 			if (!h || !enabled || _labels.empty()) return;
 
 			std::vector<command_ptr> commands;
-			const auto weak = std::weak_ptr(std::static_pointer_cast<drawn_dropdown>(shared_from_this()));
 
 			for (int i = 0; i < count(); ++i)
 			{
@@ -1936,10 +1945,7 @@ namespace ui
 				item->text = escape_mnemonic(_labels[static_cast<size_t>(i)]);
 				item->checkable = true;
 				item->checked = i == _chosen;
-				item->invoke = [weak, i]
-				{
-					if (const auto self = weak.lock()) self->choose(i);
-				};
+				item->invoke = guard([this, i] { choose(i); });
 				commands.push_back(std::move(item));
 			}
 
@@ -2005,57 +2011,60 @@ namespace ui
 			             render::text_style::single_line, text, {});
 		}
 
-		bool on_key(const char32_t key, const platform::key_state keys) override
+		bool on_event(const control_event& event) override
 		{
-			if (keys.control) return false;
-
-			const auto arrow = key == platform::keys::UP || key == platform::keys::DOWN;
-			if ((keys.alt && arrow) || (!keys.alt && (key == platform::keys::F4 || key == platform::keys::SPACE)))
+			return ui::dispatch(
+				event,
+				[this](const key_event& e) -> bool
 			{
-				drop_down();
-				return true;
-			}
+				if (e.keys.control || e.keys.meta) return false;
 
-			if (keys.alt) return false;
+				const auto arrow = e.key == platform::key::up || e.key == platform::key::down;
+				if ((e.keys.alt && arrow) ||
+				    (!e.keys.alt && (e.key == platform::key::f4 || e.key == platform::key::space)))
+				{
+					drop_down();
+					return true;
+				}
 
-			if (arrow || key == platform::keys::HOME || key == platform::keys::END || key == platform::keys::PRIOR ||
-			    key == platform::keys::NEXT)
+				if (e.keys.alt) return false;
+
+				if (arrow || e.key == platform::key::home || e.key == platform::key::end ||
+				    e.key == platform::key::page_up || e.key == platform::key::page_down)
+				{
+					choose(step_list_cursor(_chosen, count(), e.key, page, false));
+					return true;
+				}
+
+				return false;
+			},
+				// The wheel steps through the list while it has the keyboard, as the arrows do: one turned while
+				// passing over it on its way down a page changes nothing.
+				[this](const wheel_event& e) -> bool
 			{
-				choose(step_list_cursor(_chosen, count(), key, page, false));
+				if (!is_focused() || e.delta == 0 || _labels.empty() || e.axis != platform::wheel_axis::vertical)
+					return false;
+				choose(std::clamp(_chosen + (e.delta > 0 ? -1 : 1), 0, count() - 1));
 				return true;
-			}
-
-			return false;
-		}
-
-		// The wheel steps through the list while it has the keyboard, as the arrows do: one turned while passing
-		// over it on its way down a page changes nothing.
-		bool on_wheel(const platform::wheel_event& e) override
-		{
-			if (!is_focused() || e.delta == 0 || _labels.empty()) return false;
-			choose(std::clamp(_chosen + (e.delta > 0 ? -1 : 1), 0, count() - 1));
-			return true;
-		}
-
-		void on_pointer_down(const platform::pointer_event& /*e*/) override
-		{
-			_pressed = true;
-			invalidate();
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			const auto drop = _pressed && bounds.contains(e.loc);
-			_pressed = false;
-			invalidate();
-			if (drop) drop_down();
-		}
-
-		// A press the pointer was taken from drops nothing down.
-		void on_capture_lost() override
-		{
-			_pressed = false;
-			invalidate();
+			},
+				[this](const pointer_down_event&)
+			{
+				_pressed = true;
+				invalidate();
+			},
+				[this](const pointer_up_event& e)
+			{
+				const auto drop = _pressed && bounds.contains(e.loc);
+				_pressed = false;
+				invalidate();
+				if (drop) drop_down();
+			},
+				// A press the pointer was taken from drops nothing down.
+				[this](const capture_lost_event&)
+			{
+				_pressed = false;
+				invalidate();
+			});
 		}
 	};
 
@@ -2102,14 +2111,15 @@ namespace ui
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 ui::edit_ptr ui::detail::make_edit(const edit_styles& styles, const std::string_view text,
-                                   std::function<void(const std::string&)> changed)
+                                   core::move_only_function<void(const std::string&)> changed)
 {
 	return make_drawn_edit(styles, text, std::move(changed));
 }
 
-ui::slider_control_ptr ui::detail::make_slider(const int min, const int max, std::function<void(int, bool)> changed)
+ui::slider_control_ptr ui::detail::make_slider(const int min, const int max,
+                                               core::move_only_function<void(int, bool)> changed)
 {
-	auto c = std::make_shared<drawn_slider>();
+	auto c = std::make_unique<drawn_slider>();
 	c->_min = min;
 	c->_max = std::max(min, max);
 	c->_pos = min;
@@ -2119,16 +2129,16 @@ ui::slider_control_ptr ui::detail::make_slider(const int min, const int max, std
 
 ui::toolbar_ptr ui::make_toolbar(const toolbar_styles& styles, const std::vector<command_ptr>& buttons)
 {
-	auto c = std::make_shared<drawn_toolbar>();
+	auto c = std::make_unique<drawn_toolbar>();
 	c->init(styles, buttons);
 	return c;
 }
 
 ui::button_ptr ui::detail::make_button(const icon_index icon, const std::string_view title,
-                                       const std::string_view details, std::function<void()> invoke,
+                                       const std::string_view details, core::move_only_function<void()> invoke,
                                        const bool default_button)
 {
-	auto c = std::make_shared<drawn_button>(drawn_button::kind::push, default_button, radio_group_default);
+	auto c = std::make_unique<drawn_button>(drawn_button::kind::push, default_button, radio_group_default);
 	c->_icon = icon;
 	c->set_text(title);
 	c->_details = details;
@@ -2137,9 +2147,9 @@ ui::button_ptr ui::detail::make_button(const icon_index icon, const std::string_
 }
 
 ui::button_ptr ui::detail::make_check_button(const bool checked, const std::string_view text, const bool is_radio,
-                                             std::function<void(bool)> changed, const int radio_group)
+                                             core::move_only_function<void(bool)> changed, const int radio_group)
 {
-	auto c = std::make_shared<drawn_button>(is_radio ? drawn_button::kind::radio : drawn_button::kind::check, false,
+	auto c = std::make_unique<drawn_button>(is_radio ? drawn_button::kind::radio : drawn_button::kind::check, false,
 	                                        radio_group);
 	c->set_text(text);
 	c->_checked = checked;
@@ -2148,12 +2158,12 @@ ui::button_ptr ui::detail::make_check_button(const bool checked, const std::stri
 }
 
 ui::date_time_control_ptr ui::detail::make_date_time_control(const core::date_t value,
-                                                             std::function<void(core::date_t)> changed,
+                                                             core::move_only_function<void(core::date_t)> changed,
                                                              const bool include_time)
 {
 	std::string separator;
 	const auto order = locale_date_order(separator);
-	auto c = std::make_shared<drawn_date_time>(order, include_time);
+	auto c = std::make_unique<drawn_date_time>(order, include_time);
 	c->_separator = separator;
 	// The native picker showed the current time for a value it could not hold.
 	c->_model.value(value.is_valid() ? value : platform::utc_to_local(core::utc_now()));
@@ -2162,9 +2172,9 @@ ui::date_time_control_ptr ui::detail::make_date_time_control(const core::date_t 
 }
 
 ui::dropdown_list_ptr ui::detail::make_dropdown_list(std::vector<std::string> items, const int selected,
-                                                     std::function<void(int)> changed)
+                                                     core::move_only_function<void(int)> changed)
 {
-	auto c = std::make_shared<drawn_dropdown>();
+	auto c = std::make_unique<drawn_dropdown>();
 	c->_labels = std::move(items);
 	c->select(selected);
 	c->_changed = std::move(changed);
@@ -2173,7 +2183,7 @@ ui::dropdown_list_ptr ui::detail::make_dropdown_list(std::vector<std::string> it
 
 ui::progress_bar_ptr ui::detail::make_progress_bar(const std::optional<double> fraction)
 {
-	auto c = std::make_shared<drawn_progress>();
+	auto c = std::make_unique<drawn_progress>();
 	c->_value = fraction;
 	return c;
 }
@@ -2181,6 +2191,16 @@ ui::progress_bar_ptr ui::detail::make_progress_bar(const std::optional<double> f
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // What every control answers, and each kind's own, reaching its one implementation directly
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+
+ui::control::~control() noexcept
+{
+	if (auto* const in = input()) in->control_gone(id());
+}
+
+ui::input_manager* ui::control::input() const noexcept
+{
+	return input_manager::find(_input_id);
+}
 
 void ui::control::focus()
 {
@@ -2202,7 +2222,7 @@ core::recti ui::control::window_bounds() const
 
 void ui::control::options_changed()
 {
-	scale_changed();
+	send_event(scale_changed_event{});
 	invalidate();
 }
 
@@ -2217,7 +2237,7 @@ void ui::control::layout(render::measure_context& mc, const core::recti bounds_i
 	if (bounds == bounds_in) return;
 	invalidate();
 	bounds = bounds_in;
-	on_placed(mc);
+	send_event(placed_event{&mc});
 	invalidate();
 }
 
@@ -2261,27 +2281,29 @@ void ui::control::enabled_changed()
 	// A control that takes no input gives up the focus, to the window it is in.
 	if (!enabled)
 	{
-		if (const auto in = input(); in && in->focused().get() == this) in->clear_focus();
+		if (auto* const in = input(); in && in->focused() == this) in->clear_focus();
 	}
 
 	invalidate();
 }
 
-void ui::control::found(const input_manager_ptr& in, const core::pointi origin, const bool ancestors_are_enabled)
+void ui::control::found(input_manager& in, const core::pointi origin, const bool ancestors_are_enabled,
+                        const std::optional<core::recti> clip)
 {
-	_input = in;
+	if (_input_id != in.id())
+	{
+		// Moved to another frame's tree: the frame it was in lets go of what it held there.
+		if (auto* const previous = input()) previous->control_gone(id());
+		_input_id = in.id();
+	}
 	_origin = origin;
+	_clip = clip;
 
 	if (ancestors_enabled != ancestors_are_enabled)
 	{
 		ancestors_enabled = ancestors_are_enabled;
 		enabled_changed();
 	}
-}
-
-void ui::control::lost(const input_manager* in)
-{
-	if (_input.lock().get() == in) _input.reset();
 }
 
 bool ui::control::take_focus_request()
@@ -2374,6 +2396,16 @@ void ui::button::notify_changed()
 int ui::slider_control::value() const
 {
 	return static_cast<const drawn_slider*>(this)->get_pos();
+}
+
+int ui::slider_control::min_value() const
+{
+	return static_cast<const drawn_slider*>(this)->_min;
+}
+
+int ui::slider_control::max_value() const
+{
+	return static_cast<const drawn_slider*>(this)->_max;
 }
 
 void ui::slider_control::value(const int position)
@@ -2487,896 +2519,4 @@ void ui::progress_bar::value(const std::optional<double> fraction)
 	if (c->_value == fraction) return;
 	c->_value = fraction;
 	c->invalidate();
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
-// Walking the tree
-///////////////////////////////////////////////////////////////////////////////////////////////////
-
-namespace
-{
-	void walk_element(ui::element& e, const core::pointi offset, const bool visible, const bool enabled,
-	                  const bool with_hidden, const std::function<void(ui::element&, core::pointi, bool, bool)>& f)
-	{
-		const auto shown = visible && e.is_visible();
-		if (!shown && !with_hidden) return;
-
-		f(e, offset, shown, enabled);
-
-		const auto below_offset = offset + e.children_offset();
-		const auto below_enabled = enabled && e.is_enabled();
-		e.visit_children([&](const ui::element_ptr& c)
-		{
-			if (c) walk_element(*c, below_offset, shown, below_enabled, with_hidden, f);
-		});
-	}
-}
-
-void ui::walk_tree(const element_ptr& root, const core::pointi offset, const bool with_hidden,
-                   const std::function<void(element&, core::pointi, bool, bool)>& f)
-{
-	if (root) walk_element(*root, offset, true, true, with_hidden, f);
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
-// The input manager
-///////////////////////////////////////////////////////////////////////////////////////////////////
-
-ui::input_manager::input_manager(control_host* host) : _host(host)
-{
-}
-
-ui::input_manager::~input_manager() = default;
-
-void ui::input_manager::detach()
-{
-	if (_caret_timer && _host) _host->caret_timer(false, {});
-	_caret_timer = false;
-
-	// An owner can still hold a control; it only loses the way back to this window.
-	for (const auto& c : find_controls(true)) c->lost(this);
-
-	_host = nullptr;
-	_focused.reset();
-	_hover.reset();
-	_captured.reset();
-	_capturing = false;
-	_system_control.reset();
-	_keyboard_focus = false;
-}
-
-std::vector<ui::control_ptr> ui::input_manager::find_controls(const bool with_hidden) const
-{
-	std::vector<control_ptr> result;
-	if (!_host) return result;
-
-	const auto h = _host->listener();
-	if (!h) return result;
-
-	const auto self = std::const_pointer_cast<input_manager>(shared_from_this());
-
-	h->visit_elements([&](const element_ptr& root, const core::pointi offset)
-	{
-		walk_tree(root, offset, with_hidden,
-		          [&](element& e, const core::pointi origin, bool, const bool ancestors_enabled)
-		{
-			if (e.kind != element_kind::control) return;
-			auto& c = static_cast<control&>(e);
-			c.found(self, origin, ancestors_enabled);
-			result.push_back(c.shared_from_this());
-		});
-	});
-
-	return result;
-}
-
-std::vector<ui::input_manager::frame_placement> ui::input_manager::layout()
-{
-	std::vector<frame_placement> frames;
-	if (!_host) return frames;
-
-	const auto h = _host->listener();
-	if (!h) return frames;
-
-	std::vector<control_ptr> requested;
-	auto focused_shown = false;
-	auto hover_shown = false;
-	auto captured_shown = false;
-	const auto focused = _focused.lock();
-	const auto hover = _hover.lock();
-	const auto captured = _captured.lock();
-	const auto self = shared_from_this();
-
-	h->visit_elements([&](const element_ptr& root, const core::pointi offset)
-	{
-		walk_tree(root, offset, true,
-		          [&](element& e, const core::pointi origin, const bool visible, const bool ancestors_enabled)
-		{
-			if (e.kind == element_kind::frame)
-			{
-				if (auto child = static_cast<frame_element&>(e).child)
-				{
-					frames.push_back({std::move(child), e.bounds.offset(origin), visible && !e.bounds.is_empty()});
-				}
-			}
-			else if (e.kind == element_kind::control)
-			{
-				auto& c = static_cast<control&>(e);
-				c.found(self, origin, ancestors_enabled);
-
-				if (visible)
-				{
-					if (&c == focused.get()) focused_shown = true;
-					if (&c == hover.get()) hover_shown = true;
-					if (&c == captured.get()) captured_shown = true;
-					if (c.take_focus_request()) requested.push_back(c.shared_from_this());
-				}
-			}
-		});
-	});
-
-	// What is no longer shown lets go of what it held, and a press held for a control its owner let go of ends.
-	if (_capturing && !captured_shown) cancel_capture();
-	if (hover && !hover_shown) set_hover(nullptr);
-	if (focused && !focused_shown) focus(nullptr, false);
-	release_gone_focus();
-
-	for (const auto& c : requested)
-	{
-		if (c->can_focus())
-		{
-			focus(c.get(), false);
-			break;
-		}
-	}
-
-	// A caret that moved takes an input method's window with it.
-	update_text_input();
-	return frames;
-}
-
-void ui::input_manager::invalidate(const core::recti bounds) const
-{
-	if (_host && !bounds.is_empty()) _host->invalidate(bounds);
-}
-
-void ui::input_manager::refresh()
-{
-	(void)find_controls(true);
-	release_gone_focus();
-}
-
-void ui::input_manager::release_gone_focus()
-{
-	// An expired pointer that was given a control still holds its ownership block; one never given a control
-	// holds none, so it is ordered before nothing.
-	const std::weak_ptr<control> none;
-	const auto was_given = _focused.owner_before(none) || none.owner_before(_focused);
-	if (!_focused.expired() || !was_given) return;
-
-	_focused.reset();
-	if (_keyboard_focus && _host) _host->keyboard_to_frame();
-	update_text_input();
-}
-
-ui::control_ptr ui::input_manager::control_at(const core::pointi loc) const
-{
-	control_ptr result;
-
-	// The last one drawn there is the one on top.
-	for (const auto& c : find_controls(false))
-	{
-		if (c->frame_bounds().contains(loc)) result = c;
-	}
-
-	return result;
-}
-
-bool ui::input_manager::hit(const core::pointi loc) const
-{
-	return control_at(loc) != nullptr;
-}
-
-void ui::input_manager::set_hover(const control_ptr& c)
-{
-	const auto previous = _hover.lock();
-	if (previous == c) return;
-
-	if (previous)
-	{
-		previous->hovered = false;
-		previous->on_pointer_leave({});
-		previous->invalidate();
-	}
-
-	_hover = c;
-
-	if (c)
-	{
-		c->hovered = true;
-		c->invalidate();
-	}
-}
-
-void ui::input_manager::release_capture()
-{
-	// Asked of the flag rather than the control, which its owner may have let go of while it held the press.
-	if (!_capturing) return;
-	_capturing = false;
-	_captured.reset();
-	if (_host) _host->capture_pointer(false);
-}
-
-void ui::input_manager::cancel_capture()
-{
-	if (!_capturing) return;
-	const auto captured = _captured.lock();
-	release_capture();
-	if (captured) captured->on_capture_lost();
-}
-
-namespace
-{
-	platform::pointer_event local_to(const ui::control& c, platform::pointer_event e)
-	{
-		e.loc = e.loc - c.origin();
-		return e;
-	}
-}
-
-bool ui::input_manager::pointer_move(const platform::pointer_event& e)
-{
-	if (const auto captured = _captured.lock())
-	{
-		auto local = local_to(*captured, e);
-		local.captured = true;
-		captured->on_pointer_move(local);
-		if (_host) _host->set_cursor(captured->cursor_at(local.loc));
-		return true;
-	}
-
-	const auto c = control_at(e.loc);
-	set_hover(c);
-	if (!c) return false;
-
-	auto local = local_to(*c, e);
-	local.captured = false;
-	if (_host) _host->set_cursor(c->cursor_at(local.loc));
-	c->on_pointer_move(local);
-	return true;
-}
-
-// A left press focuses and captures, as a person's does; another button the control takes reaches it alone.
-bool ui::input_manager::pointer_down(const platform::pointer_event& e)
-{
-	cancel_system_mode();
-	const auto c = control_at(e.loc);
-	if (!c || !c->takes(local_to(*c, e))) return false;
-	if (!c->enabled) return true;
-	if (e.button != platform::pointer_button::left)
-	{
-		c->on_pointer_down(local_to(*c, e));
-		return true;
-	}
-
-	const auto had_focus = has_focus(*c);
-	c->click_took_focus = !had_focus;
-	if (c->traits.focus_on_click && c->can_focus()) focus(c.get(), false);
-	if (!_host)
-	{
-		c->click_took_focus = false;
-		return true;
-	}
-
-	_captured = c;
-	_capturing = true;
-	_host->capture_pointer(true);
-	c->click_took_focus = !had_focus && has_focus(*c);
-	c->on_pointer_down(local_to(*c, e));
-	c->click_took_focus = false;
-	return true;
-}
-
-bool ui::input_manager::pointer_up(const platform::pointer_event& e)
-{
-	if (e.button != platform::pointer_button::left)
-	{
-		const auto c = control_at(e.loc);
-		if (!c || !c->enabled || !c->takes(local_to(*c, e))) return false;
-		c->on_pointer_up(local_to(*c, e));
-		return true;
-	}
-
-	// A press a control took ends here even when its owner has let go of the control since: the window's
-	// pointer is let go of, and the release is not the frame's either.
-	if (_capturing)
-	{
-		const auto captured = _captured.lock();
-		release_capture();
-		if (captured) captured->on_pointer_up(local_to(*captured, e));
-		return true;
-	}
-
-	return control_at(e.loc) != nullptr;
-}
-
-bool ui::input_manager::double_click(const platform::pointer_event& e)
-{
-	cancel_system_mode();
-	const auto c = control_at(e.loc);
-	if (!c || !c->takes(local_to(*c, e))) return false;
-	if (!c->enabled) return true;
-	if (e.button != platform::pointer_button::left)
-	{
-		c->on_double_click(local_to(*c, e));
-		return true;
-	}
-
-	const auto had_focus = has_focus(*c);
-	c->click_took_focus = !had_focus;
-	if (c->traits.focus_on_click && c->can_focus()) focus(c.get(), false);
-	if (!_host)
-	{
-		c->click_took_focus = false;
-		return true;
-	}
-
-	_captured = c;
-	_capturing = true;
-	_host->capture_pointer(true);
-	c->click_took_focus = !had_focus && has_focus(*c);
-	c->on_double_click(local_to(*c, e));
-	c->click_took_focus = false;
-	return true;
-}
-
-void ui::input_manager::pointer_leave()
-{
-	if (!_capturing) set_hover(nullptr);
-}
-
-bool ui::input_manager::wheel(const platform::wheel_event& e)
-{
-	const auto c = control_at(e.loc);
-	if (!c || !c->enabled) return false;
-	auto local = e;
-	local.loc = e.loc - c->origin();
-	return c->on_wheel(local);
-}
-
-bool ui::input_manager::context_menu(const core::pointi loc)
-{
-	cancel_system_mode();
-	const auto c = control_at(loc);
-	if (!c || !c->enabled) return false;
-
-	if (c->traits.focus_on_click && c->can_focus() && _focused.lock() != c) focus(c.get(), false);
-
-	const auto commands = c->context_commands(loc - c->origin());
-	if (commands.empty()) return false;
-
-	if (_host) track_menu(core::recti(_host->client_to_screen(loc), core::sizei{}), commands);
-	return true;
-}
-
-std::optional<platform::cursor> ui::input_manager::cursor(const core::pointi loc) const
-{
-	if (const auto captured = _captured.lock()) return captured->cursor_at(loc - captured->origin());
-	if (const auto c = control_at(loc)) return c->cursor_at(loc - c->origin());
-	return std::nullopt;
-}
-
-bool ui::is_tab_stop(const control& c, const std::vector<control_ptr>& controls)
-{
-	if (!c.is_visible() || !c.can_focus()) return false;
-	const auto group = c.traits.radio_group;
-	if (group < 0) return true;
-	const auto* const radio = dynamic_cast<const button*>(&c);
-	if (!radio || radio->checked()) return true;
-
-	return std::ranges::none_of(controls, [&c, group](const auto& other)
-	{
-		if (other.get() == &c || other->traits.radio_group != group) return false;
-		const auto* const member = dynamic_cast<const button*>(other.get());
-		return member && member->checked() && member->can_focus();
-	});
-}
-
-bool ui::input_manager::move_focus(const bool forward)
-{
-	const auto controls = find_controls(false);
-	const auto focused = _focused.lock();
-
-	std::vector<control*> stops;
-	for (const auto& c : controls)
-		if (is_tab_stop(*c, controls) || c == focused) stops.push_back(c.get());
-	if (stops.empty()) return false;
-
-	const auto current = std::ranges::find(stops, focused.get());
-	size_t next = 0;
-
-	if (current == stops.end())
-	{
-		next = forward ? 0 : stops.size() - 1;
-	}
-	else
-	{
-		const auto index = static_cast<size_t>(current - stops.begin());
-		next = forward ? (index + 1) % stops.size() : (index + stops.size() - 1) % stops.size();
-	}
-
-	if (stops[next] == focused.get() && !is_tab_stop(*stops[next], controls)) return false;
-	focus(stops[next], stops[next]->traits.typing);
-	return true;
-}
-
-namespace
-{
-	// The shown elements holding target under e, outermost first; false, with nothing added, where e holds none.
-	bool find_holders(const ui::element_ptr& e, const ui::element* const target, std::vector<ui::element_ptr>& holders)
-	{
-		if (!e || !e->is_visible()) return false;
-		if (e.get() == target) return true;
-		holders.push_back(e);
-		auto found = false;
-		e->visit_children([&](const ui::element_ptr& child)
-		{
-			if (!found) found = find_holders(child, target, holders);
-		});
-		if (!found) holders.pop_back();
-		return found;
-	}
-}
-
-bool ui::input_manager::offer_to_holders(const control& focused, const char32_t key,
-                                         const platform::key_state keys) const
-{
-	const auto h = _host ? _host->listener() : nullptr;
-	if (!h) return false;
-
-	std::vector<element_ptr> holders;
-	auto found = false;
-	h->visit_elements([&](const element_ptr& root, core::pointi)
-	{
-		if (!found) found = find_holders(root, &focused, holders);
-	});
-
-	for (auto i = holders.rbegin(); found && i != holders.rend(); ++i)
-		if ((*i)->key_from_within(key, keys)) return true;
-	return false;
-}
-
-bool ui::input_manager::key_down(const char32_t key, const platform::key_state keys)
-{
-	if (!_host) return false;
-
-	const auto focused = _focused.lock();
-
-	// A pending Alt tap has no focus of its own; notify the control so any other key cancels the tap.
-	if (const auto pending = _system_control.lock(); pending && !in_system_mode() && key != platform::keys::ALT)
-		(void)pending->_features->system_keys.key(*pending, key, keys, true);
-
-	if (focused && focused->can_focus())
-	{
-		if (focused->on_key(key, keys)) return true;
-
-		// The arrows walk a radio group, checking each button they land on.
-		const auto group = focused->traits.radio_group;
-
-		if (group >= 0 && !keys.alt && !keys.control &&
-		    (key == platform::keys::UP || key == platform::keys::DOWN || key == platform::keys::LEFT ||
-		     key == platform::keys::RIGHT))
-		{
-			const auto forward = key == platform::keys::DOWN || key == platform::keys::RIGHT;
-			std::vector<button_ptr> members;
-			for (const auto& c : find_controls(false))
-			{
-				if (c->traits.radio_group != group || !c->can_focus()) continue;
-				if (auto b = std::dynamic_pointer_cast<button>(c)) members.push_back(std::move(b));
-			}
-
-			const auto current = std::ranges::find_if(members, [&](const auto& b) { return b == focused; });
-
-			if (current != members.end() && members.size() > 1)
-			{
-				const auto index = static_cast<size_t>(current - members.begin());
-				const auto& next =
-					members[forward ? (index + 1) % members.size() : (index + members.size() - 1) % members.size()];
-				focus(next.get(), false);
-				next->click();
-			}
-
-			return true;
-		}
-
-		if (offer_to_holders(*focused, key, keys)) return true;
-	}
-
-	if (key == platform::keys::TAB && !keys.control && !keys.alt)
-	{
-		return move_focus(!keys.shift);
-	}
-
-	if (!_host->is_dialog()) return false;
-
-	// A dialog's buttons answer to the key their label marks: with Alt, or alone while the focused
-	// control takes no typing, as the dialog manager pressed native buttons. A check box or radio
-	// button takes the focus as it changes.
-	if (!keys.control && (keys.alt || !is_typing()) && key != 0)
-	{
-		for (const auto& c : find_controls(false))
-		{
-			if (c->mnemonic != key || !c->can_focus()) continue;
-			if (auto* const b = dynamic_cast<button*>(c.get()))
-			{
-				if (!b->traits.push_button) focus(b, false);
-				b->click();
-				return true;
-			}
-		}
-	}
-
-	if (!keys.alt)
-	{
-		if (key == platform::keys::RETURN && !keys.control)
-		{
-			for (const auto& c : find_controls(false))
-			{
-				if (!c->traits.default_button || !c->enabled) continue;
-				if (auto* const b = dynamic_cast<button*>(c.get()))
-				{
-					b->click();
-					return true;
-				}
-			}
-		}
-		else if (key == platform::keys::ESCAPE)
-		{
-			_host->close(true);
-			return true;
-		}
-	}
-
-	return false;
-}
-
-bool ui::input_manager::system_key(const char32_t key, const platform::key_state keys, const bool down)
-{
-	if (!_host) return false;
-
-	for (const auto& c : find_controls(false))
-	{
-		if (!c->enabled || !c->ancestors_enabled) continue;
-		if (const auto& system = c->_features->system_keys; system && system.key(*c, key, keys, down))
-		{
-			_system_control = c;
-			return true;
-		}
-	}
-
-	return false;
-}
-
-bool ui::input_manager::in_system_mode() const
-{
-	const auto c = _system_control.lock();
-	return c && c->is_visible() && c->_features->system_keys.active(*c);
-}
-
-void ui::input_manager::cancel_system_mode()
-{
-	const auto active = _system_control.lock();
-	if (active && active->is_visible()) active->_features->system_keys.cancel(*active);
-
-	// A mouse-opened bar has not necessarily handled a system key yet, so it has no remembered owner.
-	if (_host)
-	{
-		for (const auto& c : find_controls(false))
-		{
-			const auto& system = c->_features->system_keys;
-			if (system && c != active && c->is_visible() && system.active(*c)) system.cancel(*c);
-		}
-	}
-
-	_system_control.reset();
-}
-
-bool ui::input_manager::text_input(const std::string_view text)
-{
-	const auto focused = _focused.lock();
-	if (!focused || !focused->can_focus() || !focused->traits.typing) return false;
-	return focused->on_text(text);
-}
-
-bool ui::input_manager::claims_key(const char32_t key, const platform::key_state keys) const
-{
-	const auto focused = _focused.lock();
-	return _keyboard_focus && focused && focused->can_focus() && focused->claims_key(key, keys);
-}
-
-bool ui::input_manager::keyboard_focus(const bool has_focus)
-{
-	if (!has_focus) cancel_system_mode();
-	const auto focused = _focused.lock();
-	if (_keyboard_focus == has_focus) return focused != nullptr;
-	_keyboard_focus = has_focus;
-
-	if (focused)
-	{
-		focused->on_keyboard(has_focus);
-		focused->invalidate();
-
-		if (_host)
-		{
-			if (const auto h = _host->listener()) h->focus_changed(has_focus, focused);
-		}
-	}
-
-	update_text_input();
-	return focused != nullptr;
-}
-
-void ui::input_manager::clear_focus()
-{
-	focus(nullptr, false);
-}
-
-void ui::input_manager::blink()
-{
-	const auto focused = _focused.lock();
-	if (focused && _keyboard_focus) focused->blink();
-}
-
-void ui::input_manager::tick()
-{
-	for (const auto& c : find_controls(false))
-		if (const auto update = c->_features->tick) update(*c);
-}
-
-void ui::input_manager::scale_changed()
-{
-	// Hidden ones too, so one shown later is measured at the new scale.
-	for (const auto& c : find_controls(true))
-	{
-		c->scale_changed();
-		c->invalidate();
-	}
-}
-
-bool ui::input_manager::focus_first()
-{
-	for (const auto& c : find_controls(false))
-	{
-		if (c->traits.first_focus_candidate && c->enabled)
-		{
-			focus(c.get(), c->traits.typing);
-			return true;
-		}
-	}
-
-	return false;
-}
-
-bool ui::input_manager::focus(const control_ptr& c)
-{
-	if (!c) return false;
-	const auto controls = find_controls(false);
-	if (std::ranges::find(controls, c) == controls.end()) return false;
-	focus(c.get(), false);
-	return true;
-}
-
-void ui::input_manager::focus(control* c, const bool select_all)
-{
-	if (!_host) return;
-
-	const auto previous = _focused.lock();
-	const auto next = c ? c->shared_from_this() : control_ptr{};
-
-	if (previous != next)
-	{
-		_focused = next;
-
-		if (previous)
-		{
-			previous->on_focus(false, false);
-			previous->invalidate();
-
-			if (_keyboard_focus)
-			{
-				if (const auto h = _host ? _host->listener() : nullptr) h->focus_changed(false, previous);
-			}
-		}
-
-		if (next)
-		{
-			next->on_focus(true, select_all);
-			next->invalidate();
-
-			if (_keyboard_focus && _host)
-			{
-				if (const auto h = _host->listener()) h->focus_changed(true, next);
-			}
-		}
-		else if (previous && _keyboard_focus && _host)
-		{
-			_host->keyboard_to_frame();
-		}
-	}
-	else if (next && select_all)
-	{
-		next->on_focus(true, true);
-		next->invalidate();
-	}
-
-	// Taking the window's keyboard focus reports the control's focus through keyboard_focus.
-	if (next && !_keyboard_focus && _host) _host->take_keyboard_focus();
-	update_text_input();
-}
-
-ui::control_ptr ui::input_manager::focused() const
-{
-	return _focused.lock();
-}
-
-bool ui::input_manager::has_focus(const control& c) const
-{
-	return _keyboard_focus && _focused.lock().get() == &c;
-}
-
-bool ui::input_manager::is_typing() const
-{
-	const auto focused = _focused.lock();
-	return _keyboard_focus && focused && focused->can_focus() && focused->traits.typing;
-}
-
-bool ui::input_manager::wants_return() const
-{
-	const auto focused = _focused.lock();
-	return _keyboard_focus && focused && focused->traits.wants_return;
-}
-
-bool ui::input_manager::is_tracking() const
-{
-	return _capturing;
-}
-
-void ui::input_manager::update_text_input()
-{
-	const auto typing = is_typing();
-	const auto focused = _focused.lock();
-	const auto caret = typing ? focused->caret_bounds().offset(focused->origin()) : core::recti{};
-	const auto blinks = typing && platform::caret_blink_time() > std::chrono::milliseconds::zero();
-
-	if (_host)
-	{
-		_host->text_input(typing, caret);
-
-		if (blinks != _caret_timer)
-		{
-			_caret_timer = blinks;
-			_host->caret_timer(blinks, platform::caret_blink_time());
-		}
-	}
-}
-
-void ui::input_manager::caret_moved(const control& c)
-{
-	if (_focused.lock().get() != &c || !_keyboard_focus || !_host) return;
-
-	_host->text_input(true, c.caret_bounds().offset(c.origin()));
-
-	// Restarting the timer restarts the blink, so a caret that just moved shows straight away.
-	if (_caret_timer) _host->caret_timer(true, platform::caret_blink_time());
-}
-
-void ui::input_manager::pressed_radio(const button& pressed)
-{
-	const auto group = pressed.traits.radio_group;
-	if (group < 0) return;
-
-	// Every member hears its new state, as each auto-radio button in a native group did.
-	std::vector<button_ptr> members;
-	for (const auto& c : find_controls(false))
-	{
-		if (c->traits.radio_group != group) continue;
-		if (auto b = std::dynamic_pointer_cast<button>(c)) members.push_back(std::move(b));
-	}
-
-	for (const auto& c : members) c->checked(c.get() == &pressed);
-	for (const auto& c : members) c->notify_changed();
-}
-
-void ui::input_manager::track_menu(const core::recti screen_bounds, const std::vector<command_ptr>& commands)
-{
-	if (!_host || commands.empty()) return;
-
-	// The menu takes the pointer, so a press that opened it must let go first.
-	release_capture();
-	_host->track_menu(screen_bounds, commands);
-}
-
-int ui::input_manager::caption_button_at(const core::pointi loc) const
-{
-	if (!_host || !_host->presents_caption_button()) return 0;
-
-	for (const auto& c : find_controls(false))
-	{
-		if (const auto& caption = c->_features->caption)
-			if (const auto id = caption.at(*c, loc - c->origin())) return id;
-	}
-
-	return 0;
-}
-
-void ui::input_manager::caption_hover(const int id)
-{
-	const auto previous = _caption.hover_id;
-	if (!_caption.hover(id)) return;
-
-	for (const auto& c : find_controls(false))
-	{
-		if (const auto& caption = c->_features->caption;
-		    caption && (caption.contains(*c, previous) || caption.contains(*c, id)))
-			c->invalidate();
-	}
-}
-
-void ui::input_manager::caption_press(const int id)
-{
-	if (_caption.press(id))
-	{
-		for (const auto& c : find_controls(false))
-		{
-			if (const auto& caption = c->_features->caption; caption && caption.contains(*c, id)) c->invalidate();
-		}
-	}
-}
-
-void ui::input_manager::caption_release(const int id)
-{
-	const auto invoke_id = _caption.release(id);
-	const auto controls = find_controls(false);
-
-	for (const auto& c : controls)
-	{
-		if (const auto& caption = c->_features->caption; caption && caption.contains(*c, id)) c->invalidate();
-	}
-
-	if (invoke_id == 0) return;
-
-	for (const auto& c : controls)
-	{
-		if (const auto& caption = c->_features->caption; caption && caption.contains(*c, invoke_id))
-		{
-			caption.invoke(*c, invoke_id);
-			return;
-		}
-	}
-}
-
-void ui::input_manager::caption_leave()
-{
-	const auto hovered = _caption.hover_id;
-	const auto pressed = _caption.pressed_id;
-
-	if (_caption.leave())
-	{
-		for (const auto& c : find_controls(false))
-		{
-			if (const auto& caption = c->_features->caption;
-			    caption && (caption.contains(*c, hovered) || caption.contains(*c, pressed)))
-				c->invalidate();
-		}
-	}
-}
-
-core::recti ui::probe_edit_range_bounds(const edit_ptr& edit, const size_t start, const size_t end)
-{
-	return edit ? drawn_edit_range_bounds(*edit, start, end) : core::recti{};
-}
-
-std::vector<ui::command_ptr> ui::probe_edit_context_commands(const edit_ptr& edit, const core::pointi loc)
-{
-	return edit ? drawn_edit_context_commands(*edit, loc) : std::vector<command_ptr>{};
 }

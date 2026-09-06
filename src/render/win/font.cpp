@@ -11,7 +11,7 @@
 #include "libdesktop/render.h"
 
 #include "libdesktop/platform/win32.h"
-#include "libdesktop/render/win32.h"
+#include "internal.h"
 
 #include "../font_families.h"
 
@@ -1036,7 +1036,7 @@ core::sizei text_layout_impl::measure_text(const int cx, const int cy)
 	return {};
 }
 
-std::vector<int> text_layout_impl::offset_xs(const std::vector<size_t>& utf8_offsets, const int cx, const int cy)
+std::vector<int> text_layout_impl::offset_xs(const std::span<const size_t> utf8_offsets, const int cx, const int cy)
 {
 	if (!_layout)
 	{
@@ -1076,29 +1076,32 @@ std::vector<int> text_layout_impl::offset_xs(const std::vector<size_t>& utf8_off
 	return render::logical_text_offset_xs(positions, clusters);
 }
 
-void font_renderer::draw(render::draw_context* dc, IDWriteTextRenderer* tr, const std::wstring_view text,
-                         const core::recti bounds, const render::text_style style, const core::color color,
-                         const core::color bg, const std::vector<render::text_highlight_t>& /*highlights*/)
+void font_renderer::draw(const core::function_ref<void(core::recti, core::color)> draw_bg, IDWriteTextRenderer* tr,
+                         const std::u16string_view text, const core::recti bounds, const render::text_style style,
+                         const core::color color, const core::color bg,
+                         const std::span<const render::text_highlight_t> /*highlights*/)
 {
 	if (text.empty() || text.size() > INT_MAX)
 	{
 		return; // Nothing to draw for invalid input
 	}
 
+	static_assert(sizeof(wchar_t) == sizeof(char16_t));
 	ComPtr<IDWriteTextLayout> layout;
-	const auto hr = _factory->CreateTextLayout(text.data(), static_cast<int>(text.size()), _text_format.Get(), 0.0f,
-	                                           0.0f, &layout);
+	const auto hr = _factory->CreateTextLayout(reinterpret_cast<const wchar_t*>(text.data()),
+	                                           static_cast<int>(text.size()), _text_format.Get(), 0.0f, 0.0f, &layout);
 
 	if (SUCCEEDED(hr))
 	{
 		configure_layout(layout, style);
 		configure_decorations(layout.Get(), static_cast<uint32_t>(text.size()));
-		draw(dc, tr, layout.Get(), bounds, color, bg);
+		draw(draw_bg, tr, layout.Get(), bounds, color, bg);
 	}
 }
 
-void font_renderer::draw(render::draw_context* dc, IDWriteTextRenderer* tr, IDWriteTextLayout* layout,
-                         const core::recti bounds, const core::color /*color*/, const core::color bg)
+void font_renderer::draw(const core::function_ref<void(core::recti, core::color)> draw_bg, IDWriteTextRenderer* tr,
+                         IDWriteTextLayout* layout, const core::recti bounds, const core::color /*color*/,
+                         const core::color bg)
 {
 	if (!layout)
 	{
@@ -1117,7 +1120,7 @@ void font_renderer::draw(render::draw_context* dc, IDWriteTextRenderer* tr, IDWr
 		if (SUCCEEDED(hr))
 		{
 			const core::rectd bb{bounds.left + m.left, bounds.top + m.top, m.width, m.height};
-			dc->draw_rounded_rect(bb.round().inflate(2), bg, dc->padding1);
+			draw_bg(bb.round().inflate(2), bg);
 		}
 	}
 
@@ -1139,8 +1142,8 @@ void font_renderer::trim_layout_cache()
 	std::erase_if(_layouts, [cutoff](const auto& kv) { return kv.second.used <= cutoff; });
 }
 
-IDWriteTextLayout* font_renderer::cached_layout(const std::string_view text, const render::text_style style,
-                                                const bool for_draw)
+font_renderer::layout_entry* font_renderer::cached_layout(const std::string_view text, const render::text_style style,
+                                                          const bool for_draw)
 {
 	core::assert_true(!_ui_thread_only || platform::is_ui_thread());
 
@@ -1151,7 +1154,7 @@ IDWriteTextLayout* font_renderer::cached_layout(const std::string_view text, con
 	if (found != _layouts.end())
 	{
 		found->second.used = ++_layout_clock;
-		return found->second.layout.Get();
+		return &found->second;
 	}
 
 	const auto textw = core::utf8_to_utf16(text);
@@ -1191,7 +1194,9 @@ IDWriteTextLayout* font_renderer::cached_layout(const std::string_view text, con
 	auto& entry = _layouts[layout_key{std::string(text), style, for_draw}];
 	entry.layout = layout;
 	entry.used = ++_layout_clock;
-	return entry.layout.Get();
+	entry.max_width = 0.0f;
+	entry.max_height = 0.0f;
+	return &entry;
 }
 
 core::sizei font_renderer::measure(const std::string_view text, const render::text_style style, const int width,
@@ -1199,11 +1204,22 @@ core::sizei font_renderer::measure(const std::string_view text, const render::te
 {
 	if (height == 0) height = 1000;
 
-	auto* const layout = cached_layout(text, style, false);
-	if (!layout) return {};
+	auto* const entry = cached_layout(text, style, false);
+	if (!entry || !entry->layout) return {};
 
-	layout->SetMaxWidth(static_cast<float>(width));
-	layout->SetMaxHeight(static_cast<float>(height));
+	auto* const layout = entry->layout.Get();
+	const auto w = static_cast<float>(width);
+	const auto h = static_cast<float>(height);
+	if (entry->max_width != w)
+	{
+		layout->SetMaxWidth(w);
+		entry->max_width = w;
+	}
+	if (entry->max_height != h)
+	{
+		layout->SetMaxHeight(h);
+		entry->max_height = h;
+	}
 
 	DWRITE_TEXT_METRICS metrics{};
 
@@ -1212,10 +1228,38 @@ core::sizei font_renderer::measure(const std::string_view text, const render::te
 	return {measured_width(layout, metrics), core::round_up(metrics.height)};
 }
 
-void font_renderer::draw(render::draw_context* dc, IDWriteTextRenderer* tr, const std::string_view text,
-                         const core::recti bounds, const render::text_style style, const core::color color,
-                         const core::color bg)
+void font_renderer::draw(const core::function_ref<void(core::recti, core::color)> draw_bg, IDWriteTextRenderer* tr,
+                         const std::string_view text, const core::recti bounds, const render::text_style style,
+                         const core::color /*color*/, const core::color bg)
 {
-	auto* const layout = cached_layout(text, style, true);
-	if (layout) draw(dc, tr, layout, bounds, color, bg);
+	auto* const entry = cached_layout(text, style, true);
+	if (!entry || !entry->layout) return;
+
+	auto* const layout = entry->layout.Get();
+	const auto w = static_cast<float>(bounds.width());
+	const auto h = static_cast<float>(bounds.height());
+	if (entry->max_width != w)
+	{
+		layout->SetMaxWidth(w);
+		entry->max_width = w;
+	}
+	if (entry->max_height != h)
+	{
+		layout->SetMaxHeight(h);
+		entry->max_height = h;
+	}
+
+	if (bg.a > 0.0f)
+	{
+		DWRITE_TEXT_METRICS m{};
+		const auto hr = layout->GetMetrics(&m);
+
+		if (SUCCEEDED(hr))
+		{
+			const core::rectd bb{bounds.left + m.left, bounds.top + m.top, m.width, m.height};
+			draw_bg(bb.round().inflate(2), bg);
+		}
+	}
+
+	layout->Draw(nullptr, tr, static_cast<float>(bounds.left), static_cast<float>(bounds.top));
 }

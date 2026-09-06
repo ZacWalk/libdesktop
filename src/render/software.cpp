@@ -153,9 +153,9 @@ render::draw_context_device_ptr render::create_surface_context(const core::surfa
 {
 	if (!target) return {};
 
-	const auto context = render::create_software_draw_context(render::create_text_engine(render::default_font_size),
-	                                                          std::make_shared<surface_present_target>(target),
-	                                                          render::default_font_size);
+	auto context = render::create_software_draw_context(render::create_text_engine(render::default_font_size),
+	                                                    std::make_shared<surface_present_target>(target),
+	                                                    render::default_font_size);
 	if (context && !target->empty()) context->begin_draw(target->dimensions(), render::default_font_size, {});
 	return context;
 }

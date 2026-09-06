@@ -533,9 +533,7 @@ std::vector<std::string> platform::installed_image_extensions()
 					{
 						const auto end = extensions.find_first_of(L",;\0", start);
 						auto extension = extensions.substr(start, end - start);
-						extension.erase(std::remove_if(extension.begin(), extension.end(),
-						                               [](const wchar_t c) { return c == L'*' || std::iswspace(c); }),
-						                extension.end());
+						std::erase_if(extension, [](const wchar_t c) { return c == L'*' || std::iswspace(c); });
 						std::ranges::transform(extension, extension.begin(),
 						                       [](const wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
 						if (!extension.empty()) result.push_back(core::utf16_to_utf8(extension));
@@ -548,8 +546,8 @@ std::vector<std::string> platform::installed_image_extensions()
 		component->Release();
 		component = nullptr;
 	}
-	std::sort(result.begin(), result.end());
-	result.erase(std::unique(result.begin(), result.end()), result.end());
+	std::ranges::sort(result);
+	result.erase(std::ranges::unique(result).begin(), result.end());
 	return result;
 }
 

@@ -40,86 +40,6 @@ namespace
 		    .count();
 	}
 
-	// Threads that replay a frame's bands beside the thread rendering it. Made on the first frame worth sharing and
-	// kept for the process - a frame is a few milliseconds, far too short to start threads for - and never destroyed,
-	// so nothing depends on the order of static teardown.
-	class band_workers final
-	{
-		std::vector<std::thread> _threads;
-		std::mutex _mutex;
-		std::condition_variable _wake;
-		std::condition_variable _finished;
-		const std::function<void(int)>* _job = nullptr;
-		std::atomic_int _next = 0;
-		int _count = 0;
-		int _running = 0;
-		uint64_t _generation = 0;
-		std::atomic_bool _busy = false;
-
-		void work()
-		{
-			uint64_t seen = 0;
-			std::unique_lock lock(_mutex);
-
-			for (;;)
-			{
-				_wake.wait(lock, [&] { return _generation != seen; });
-				seen = _generation;
-				const auto* const job = _job;
-				const auto count = _count;
-				lock.unlock();
-
-				for (auto i = _next.fetch_add(1); i < count; i = _next.fetch_add(1)) (*job)(i);
-
-				lock.lock();
-				if (--_running == 0) _finished.notify_one();
-			}
-		}
-
-	public:
-		explicit band_workers(const int threads)
-		{
-			for (auto i = 0; i < threads; ++i)
-			{
-				_threads.emplace_back([this]
-				{
-					core::set_thread_description("software render");
-					work();
-				});
-			}
-		}
-
-		int threads() const { return static_cast<int>(_threads.size()) + 1; }
-
-		// Runs job(i) for every i below count on the workers and the calling thread, and returns once every one has
-		// run; false, having run none, while another thread's frame has them.
-		bool run(const int count, const std::function<void(int)>& job)
-		{
-			if (_busy.exchange(true)) return false;
-
-			{
-				const std::lock_guard lock(_mutex);
-				_job = &job;
-				_count = count;
-				_next = 0;
-				_running = static_cast<int>(_threads.size());
-				++_generation;
-			}
-
-			_wake.notify_all();
-			for (auto i = _next.fetch_add(1); i < count; i = _next.fetch_add(1)) job(i);
-
-			{
-				std::unique_lock lock(_mutex);
-				_finished.wait(lock, [&] { return _running == 0; });
-				_job = nullptr;
-			}
-
-			_busy = false;
-			return true;
-		}
-	};
-
 	// The threads to replay a frame on, the rendering one included: half the processor's, up to eight - bands are
 	// memory-bound, and the rest of the machine has work of its own - or LIBDESKTOP_RENDER_THREADS.
 	std::atomic_int forced_threads = 0;
@@ -142,34 +62,28 @@ namespace
 		return threads;
 	}
 
-	band_workers* workers_for(const int threads)
-	{
-		if (threads < 2) return nullptr;
-		static std::mutex made;
-		static band_workers* pool = nullptr;
-		const std::lock_guard lock(made);
-		if (!pool) pool = new band_workers(std::max(1, render_threads() - 1));
-		return pool;
-	}
-
 	// Below this many pixels, work is done on the thread that asks: waking the others costs more than it saves.
 	constexpr int64_t shared_pixels = 512 * 512;
 
-	// Runs rows(first, last) over ranges that together cover [0, count) once each: on the band threads, where there
-	// are pixels enough to repay waking them and they are free, else on this one.
+	// Runs rows(first, last) over ranges that together cover [0, count) once each: on the shared worker pool where
+	// there are pixels enough to repay waking helpers, else on this thread.
 	template <typename Rows> void share_rows(const int count, const int64_t pixels, Rows&& rows)
 	{
 		const auto threads = pixels >= shared_pixels ? render_threads() : 1;
 
-		if (auto* const workers = workers_for(threads))
+		if (threads > 1)
 		{
 			const auto chunk = std::max(16, count / (threads * 4));
 			const auto chunks = (count + chunk - 1) / chunk;
-			const std::function<void(int)> job = [&](const int i)
+			if (chunks > 1)
 			{
-				rows(i * chunk, std::min(count, (i + 1) * chunk));
-			};
-			if (chunks > 1 && workers->run(chunks, job)) return;
+				platform::parallel_for(static_cast<size_t>(chunks), [&](const size_t i)
+				{
+					const auto first = static_cast<int>(i) * chunk;
+					rows(first, std::min(count, first + chunk));
+				}, static_cast<size_t>(threads));
+				return;
+			}
 		}
 
 		rows(0, count);
@@ -249,6 +163,10 @@ namespace
 	{
 	public:
 		core::surface_ptr _surface = std::make_shared<core::surface>();
+		// Retained NV12/P010 source: drawn 1:1 directly into each band's output rows without an intermediate
+		// full-frame BGRA copy, and lazily converted into _surface only for scaled, translucent or rotated draws.
+		core::const_surface_ptr _yuv;
+		bool _yuv_converted = false;
 		// A wide source as it was given, for the graded draw; _surface holds it at a byte a channel.
 		core::const_surface_ptr _wide;
 		std::unique_ptr<render::surface_scaler> _scaler;
@@ -261,11 +179,21 @@ namespace
 		bool _display_valid = false;
 		bool _display_high_quality = false;
 
-		software_texture() = default;
+		software_texture() noexcept : render::texture(render::resource_backend::software) {}
 
 		~software_texture() override { _scaler.reset(); }
 
-		bool is_valid() const override { return core::is_valid(_surface); }
+		bool is_valid() const override { return core::is_valid(_yuv) || core::is_valid(_surface); }
+
+		// Lazily convert retained NV12/P010 to BGRA when a draw cannot take the direct band conversion path.
+		// Caller must hold _texture_mutex.
+		bool ensure_bgra_locked()
+		{
+			if (!_yuv || _yuv_converted) return core::is_valid(_surface);
+			if (update_yuv(*_yuv) == render::texture_update_result::failed) return false;
+			_yuv_converted = true;
+			return core::is_valid(_surface);
+		}
 
 		// Convert an NV12/P010 (YUV 4:2:0) source into the stored BGRA surface. The CPU canvas can only
 		// present BGRA, so YUV frames/images that would be colour-converted on the GPU are converted here.
@@ -305,9 +233,32 @@ namespace
 		                                     const core::orientation orientation, const uint8_t* pixels,
 		                                     const size_t stride, const size_t buffer_size) override
 		{
-			if (dimensions.cx < 1 || dimensions.cy < 1 || !pixels || stride == 0)
+			const auto addressable = format == core::pixel_format::bgrx8 || format == core::pixel_format::bgra8 ||
+			                         format == core::pixel_format::rgbx16 || format == core::pixel_format::rgba16;
+			if (dimensions.cx < 1 || dimensions.cy < 1 || !pixels || stride == 0 || !addressable)
 			{
 				return render::texture_update_result::failed;
+			}
+
+			const auto pixel_bytes = static_cast<size_t>(core::surface::calc_bytes_per_pixel(format));
+			const auto width_z = static_cast<size_t>(dimensions.cx);
+			const auto height_z = static_cast<size_t>(dimensions.cy);
+			if (pixel_bytes == 0 || width_z > std::numeric_limits<size_t>::max() / pixel_bytes)
+			{
+				return render::texture_update_result::failed;
+			}
+
+			const auto row_bytes = width_z * pixel_bytes;
+			if (stride < row_bytes) return render::texture_update_result::failed;
+
+			if (buffer_size != 0)
+			{
+				if (height_z - 1_z > (std::numeric_limits<size_t>::max() - row_bytes) / stride)
+				{
+					return render::texture_update_result::failed;
+				}
+				const auto required = (height_z - 1_z) * stride + row_bytes;
+				if (buffer_size < required) return render::texture_update_result::failed;
 			}
 
 			if (core::is_wide(format))
@@ -315,25 +266,25 @@ namespace
 				auto wide = std::make_shared<core::surface>();
 				if (!wide->alloc(dimensions, format, orientation)) return render::texture_update_result::failed;
 
-				const auto rows = std::min(static_cast<size_t>(dimensions.cy),
-				                           buffer_size ? buffer_size / stride : dimensions.cy);
+				const auto copy_bytes = std::min(wide->stride(), row_bytes);
 
-				for (size_t y = 0; y < rows; ++y)
+				for (size_t y = 0; y < height_z; ++y)
 				{
-					memcpy(wide->pixels_line(static_cast<int>(y)), pixels + y * stride,
-					       std::min(wide->stride(), stride));
+					memcpy(wide->pixels_line(static_cast<int>(y)), pixels + y * stride, copy_bytes);
 				}
 
 				return update(core::const_surface_ptr(std::move(wide)));
 			}
 
 			const upload_timer timer(dimensions);
+			const auto was_empty = !is_valid();
+			_yuv.reset();
+			_yuv_converted = false;
 			_wide.reset();
 			_display_valid = false; // source changed - drop the display-scaled cache
 
-			const auto result = (_surface->empty() || _surface->dimensions() != dimensions)
-			                        ? render::texture_update_result::tex_created
-			                        : render::texture_update_result::tex_updated;
+			const auto result = (was_empty || _dimensions != dimensions) ? render::texture_update_result::tex_created
+			                                                             : render::texture_update_result::tex_updated;
 
 			// alloc returns null rather than throwing when the buffer cannot be reserved, and the
 			// copy below writes straight into it.
@@ -342,15 +293,14 @@ namespace
 				return render::texture_update_result::failed;
 			}
 
-			const auto copy_stride = std::min(_surface->stride(), stride);
-			const auto rows = static_cast<int>(
-				std::min(static_cast<size_t>(dimensions.cy), buffer_size ? buffer_size / stride : dimensions.cy));
+			const auto copy_bytes = std::min(_surface->stride(), row_bytes);
 
-			share_rows(rows, static_cast<int64_t>(dimensions.cx) * rows, [&](const int first, const int last)
+			share_rows(dimensions.cy, static_cast<int64_t>(dimensions.cx) * dimensions.cy,
+			           [&](const int first, const int last)
 			{
 				for (auto y = first; y < last; ++y)
 				{
-					memcpy(_surface->pixels_line(y), pixels + static_cast<size_t>(y) * stride, copy_stride);
+					memcpy(_surface->pixels_line(y), pixels + static_cast<size_t>(y) * stride, copy_bytes);
 				}
 			});
 
@@ -371,6 +321,10 @@ namespace
 				return update(prepared);
 			}
 
+			const auto was_empty = !is_valid();
+			_yuv.reset();
+			_yuv_converted = false;
+
 			if (!_scaler && render::make_surface_scaler) _scaler = render::make_surface_scaler();
 
 			// A hardware picture is downloaded and converted below on the UI thread, which would repeat
@@ -383,8 +337,6 @@ namespace
 			// The first frame must report tex_created like the two overloads above: tex_updated maps to a
 			// redraw, which replays the scene recorded before this texture existed, so the video would never
 			// be drawn at all.
-			const auto was_empty = _surface->empty();
-
 			if (_scaler)
 			{
 				const upload_timer timer({frame->picture().width, frame->picture().height});
@@ -411,8 +363,19 @@ namespace
 
 				if (fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010)
 				{
+					const upload_timer timer(s->dimensions());
+					const auto was_empty = !is_valid();
+					const auto dims = s->dimensions();
+					const auto result = (was_empty || _dimensions != dims) ? render::texture_update_result::tex_created
+					                                                       : render::texture_update_result::tex_updated;
 					_wide.reset();
-					return update_yuv(*s);
+					_display_valid = false;
+					_yuv = s;
+					_yuv_converted = false;
+					_dimensions = dims;
+					_format = core::pixel_format::bgrx8;
+					_orientation = s->orientation();
+					return result;
 				}
 
 				if (core::is_wide(fmt))
@@ -544,6 +507,8 @@ namespace
 	class software_vertices final : public render::vertices
 	{
 	public:
+		software_vertices() noexcept : render::vertices(render::resource_backend::software) {}
+
 		std::vector<core::recti> _rects;
 		std::vector<core::color> _colors;
 		std::vector<software_polygon> _polygons;
@@ -566,7 +531,7 @@ namespace
 
 			for (const auto& r : rects)
 			{
-				_rects.emplace_back(r.bounds);
+				_rects.emplace_back(r.bounds.offset(_origin));
 				_colors.emplace_back(r.fill);
 			}
 		}
@@ -578,10 +543,25 @@ namespace
 			_colors.clear();
 			_polygons.resize(polygons.size());
 
+			const auto shifted = _origin.x != 0 || _origin.y != 0;
+			std::vector<core::pointd> moved_outline;
+
 			auto kept = 0u;
 			for (const auto& polygon : polygons)
 			{
-				if (_polygons[kept].prepare(polygon.outline, polygon.style)) ++kept;
+				if (shifted)
+				{
+					moved_outline.clear();
+					moved_outline.reserve(polygon.outline.size());
+					for (const auto pt : polygon.outline) moved_outline.emplace_back(pt.offset(_origin.x, _origin.y));
+					auto style = polygon.style;
+					style.fill = style.fill.offset(_origin.x, _origin.y);
+					if (_polygons[kept].prepare(moved_outline, style)) ++kept;
+				}
+				else if (_polygons[kept].prepare(polygon.outline, polygon.style))
+				{
+					++kept;
+				}
 			}
 
 			_polygons.resize(kept);
@@ -637,13 +617,7 @@ namespace
 		}
 	};
 
-	// The band this thread is replaying, for a draw that re-enters the context during replay - a text engine painting
-	// the box behind its text - to draw into at once.
-	thread_local replay_state* current_replay = nullptr;
-
-	class software_draw_context final :
-		public render::draw_context_device,
-		public std::enable_shared_from_this<software_draw_context>
+	class software_draw_context final
 	{
 	public:
 		render::software_text_engine_ptr _text;
@@ -669,16 +643,81 @@ namespace
 			image
 		};
 
+		enum class cmd_kind : uint8_t
+		{
+			custom,
+			push_clip,
+			pop_clip,
+			clear,
+			fill_rect,
+			rounded_rect,
+			line,
+			fill_ellipse,
+			draw_ellipse,
+			border,
+			placed_text,
+			texture
+		};
+
 		struct scene_command
 		{
 			// What the command can touch, so one beyond the band being replayed is spared the call;
 			// empty for one that must always run, as a clip change must.
 			core::recti bounds;
-			std::function<void(replay_state&)> run;
+			cmd_kind op = cmd_kind::custom;
 			stage kind = stage::raster;
+			uint8_t aux = 0; // flag / texture_sampler
+			union payload_t
+			{
+				struct
+				{
+					core::recti r0;
+					core::color c0;
+					double d0;
+					uint32_t u0;
+				} shape;
+				struct
+				{
+					core::pointd p0;
+					core::pointd p1;
+					core::color c0;
+					float width;
+				} line;
+				struct
+				{
+					core::recti r0;
+					core::recti r1;
+					core::color c0;
+					core::color c1;
+				} border;
+				struct
+				{
+					core::recti src;
+					core::recti visible;
+					float alpha;
+					uint32_t tex_index;
+				} tex;
+				struct
+				{
+					uint32_t first;
+					uint32_t last;
+				} text;
+				uint32_t custom_index;
+
+				payload_t() noexcept : custom_index(0) {}
+			} p;
 		};
+		static_assert(std::is_trivially_destructible_v<scene_command>);
 
 		std::vector<scene_command> _scene;
+		std::vector<software_texture_ptr> _scene_textures;
+		std::vector<std::function<void(replay_state&)>> _custom_runs;
+		// Per-band CSR command index built once per multi-band frame so each worker visits only commands hitting its
+		// band instead of scanning the full scene vector on every band.
+		std::vector<uint32_t> _band_counts;
+		std::vector<uint32_t> _band_offsets;
+		std::vector<uint32_t> _band_write;
+		std::vector<uint32_t> _band_indices;
 		// One for each band of a frame replayed on several threads, and one for a frame replayed on this one.
 		std::vector<replay_state> _band_states;
 		replay_state _serial_state;
@@ -715,7 +754,7 @@ namespace
 			if (_text) _text->base_font_size(base_font_size);
 		}
 
-		~software_draw_context() override { free_buffer(); }
+		~software_draw_context() { free_buffer(); }
 
 		void free_buffer()
 		{
@@ -771,23 +810,17 @@ namespace
 			sync_canvas();
 		}
 
-		// The band this thread is replaying for this context, or null while recording.
-		replay_state* replaying() const
-		{
-			return current_replay && current_replay->owner == this ? current_replay : nullptr;
-		}
-
 		// draw_context_device -------------------------------------------------------------------
 
-		bool is_valid() const override { return _buffer.bits != nullptr; }
+		bool is_valid() const { return _buffer.bits != nullptr; }
 
-		void reset_damage(const core::recti region) override
+		void reset_damage(const core::recti region)
 		{
 			const core::recti client(0, 0, _client_extent.cx, _client_extent.cy);
 			_damage = region.is_empty() || _layered ? client : region.intersection(client);
 		}
 
-		void begin_draw(const core::sizei client_extent, const int base_font_size, const core::recti damage) override
+		core::recti begin_draw(const core::sizei client_extent, const int base_font_size, const core::recti damage)
 		{
 			// Through update_font_size, not a bare assignment: recording the size here without
 			// discarding the text renderers would leave them built at the previous size while
@@ -812,6 +845,87 @@ namespace
 			// the clip captured by draw_texture see the window, not the band replay happens to be in.
 			_canvas._clip = _damage;
 			_scene.clear();
+			_scene_textures.clear();
+			_custom_runs.clear();
+			return _damage;
+		}
+
+		void execute_command(const scene_command& command, replay_state& state) const
+		{
+			switch (command.op)
+			{
+			case cmd_kind::push_clip:
+				state.clip_stack.push_back(state.canvas._clip);
+				state.canvas._clip = state.canvas._clip.intersection(command.p.shape.r0);
+				break;
+			case cmd_kind::pop_clip:
+				if (!state.clip_stack.empty())
+				{
+					state.canvas._clip = state.clip_stack.back();
+					state.clip_stack.pop_back();
+				}
+				break;
+			case cmd_kind::clear:
+				if (command.aux != 0 && command.p.shape.c0.a <= 0.0f) state.canvas.clear(command.p.shape.c0);
+				else state.canvas.fill_rect(command.p.shape.r0, command.p.shape.c0);
+				break;
+			case cmd_kind::fill_rect: state.canvas.fill_rect(command.p.shape.r0, command.p.shape.c0); break;
+			case cmd_kind::rounded_rect:
+				state.canvas.fill_rounded_rect(command.p.shape.r0, command.p.shape.c0,
+				                               static_cast<int>(command.p.shape.u0));
+				break;
+			case cmd_kind::line:
+				state.canvas.draw_line(command.p.line.p0, command.p.line.p1, command.p.line.c0, command.p.line.width);
+				break;
+			case cmd_kind::fill_ellipse: state.canvas.fill_ellipse(command.p.shape.r0, command.p.shape.c0); break;
+			case cmd_kind::draw_ellipse:
+				state.canvas.draw_ellipse(command.p.shape.r0, command.p.shape.c0, command.p.shape.d0);
+				break;
+			case cmd_kind::border:
+				state.canvas.fill_border_gradient(command.p.border.r0, command.p.border.r1, command.p.border.c0,
+				                                  command.p.border.c1);
+				break;
+			case cmd_kind::placed_text:
+				for (auto i = command.p.text.first; i < command.p.text.last; ++i)
+				{
+					const auto& g = _placed[i];
+					state.canvas.blend_glyph(g.at.x, g.at.y, g.bitmap->coverage.data(), g.bitmap->extent, g.color);
+				}
+				break;
+			case cmd_kind::texture:
+				draw_texture_impl(state.canvas, _scene_textures[command.p.tex.tex_index], command.bounds,
+				                  command.p.tex.src, command.p.tex.alpha,
+				                  static_cast<render::texture_sampler>(command.aux), command.p.tex.visible);
+				break;
+			case cmd_kind::custom: _custom_runs[command.p.custom_index](state); break;
+			}
+		}
+
+		void replay_command(const scene_command& command, const core::recti band, replay_state& state) const
+		{
+			if (!command.bounds.is_empty() && !command.bounds.intersects(band)) return;
+
+			++state.commands;
+			if (command.kind == stage::raster)
+			{
+				execute_command(command, state);
+				return;
+			}
+
+			const auto started = now_ns();
+			execute_command(command, state);
+			const auto spent = now_ns() - started;
+
+			if (command.kind == stage::text)
+			{
+				state.text_ns += spent;
+				++state.text_draws;
+			}
+			else
+			{
+				state.image_ns += spent;
+				++state.image_draws;
+			}
 		}
 
 		// Replay the recorded command list into the buffer, clipped to band. Called for every band of every
@@ -820,7 +934,8 @@ namespace
 		// software_texture. Correct to clip because every primitive derives its colour, coverage and source
 		// mapping from its own bounds and uses the clip only as a write mask, which is also why a command
 		// whose bounds miss the band can be passed over - and why bands may replay on several threads at once.
-		void replay_scene(const core::recti band, replay_state& state) const
+		void replay_scene(const core::recti band, replay_state& state,
+		                  const std::span<const uint32_t> indices = {}) const
 		{
 			state.owner = this;
 			state.canvas = _canvas;
@@ -838,40 +953,13 @@ namespace
 					core::color(render::scene_clear_shade, render::scene_clear_shade, render::scene_clear_shade, 1.0f));
 			}
 
-			struct replay_scope
+			if (!indices.empty())
 			{
-				replay_state* previous;
-				~replay_scope() { current_replay = previous; }
-			} scope{current_replay};
-			current_replay = &state;
-
-			// A re-entrant draw during replay runs immediately (see record_or_run) and never appends, so the scene
-			// is the same from the first command to the last.
-			for (const auto& command : _scene)
+				for (const auto index : indices) replay_command(_scene[index], band, state);
+			}
+			else
 			{
-				if (!command.bounds.is_empty() && !command.bounds.intersects(band)) continue;
-
-				++state.commands;
-				if (command.kind == stage::raster)
-				{
-					command.run(state);
-					continue;
-				}
-
-				const auto started = now_ns();
-				command.run(state);
-				const auto spent = now_ns() - started;
-
-				if (command.kind == stage::text)
-				{
-					state.text_ns += spent;
-					++state.text_draws;
-				}
-				else
-				{
-					state.image_ns += spent;
-					++state.image_draws;
-				}
+				for (const auto& command : _scene) replay_command(command, band, state);
 			}
 		}
 
@@ -934,28 +1022,112 @@ namespace
 				return core::recti(region.left, top, region.right, std::min(region.bottom, top + rows));
 			};
 
-			auto* const workers = bands > 1 ? workers_for(threads) : nullptr;
-			auto shared = false;
+			if (bands > 1 && _scene.size() >= 64)
+			{
+				const auto band_count = static_cast<size_t>(bands);
+				_band_counts.assign(band_count, 0);
 
-			if (workers)
+				for (const auto& command : _scene)
+				{
+					if (command.bounds.is_empty())
+					{
+						for (auto& c : _band_counts) ++c;
+					}
+					else if (command.bounds.intersects(region))
+					{
+						const auto b0 = std::max(0, (command.bounds.top - region.top) / rows);
+						const auto b1 = std::min(bands - 1, (command.bounds.bottom - 1 - region.top) / rows);
+						for (auto b = b0; b <= b1; ++b) ++_band_counts[static_cast<size_t>(b)];
+					}
+				}
+
+				_band_offsets.resize(band_count + 1);
+				uint32_t total = 0;
+				for (size_t b = 0; b < band_count; ++b)
+				{
+					_band_offsets[b] = total;
+					total += _band_counts[b];
+				}
+				_band_offsets[band_count] = total;
+				_band_write.assign(_band_offsets.begin(), _band_offsets.begin() + static_cast<ptrdiff_t>(band_count));
+				_band_indices.resize(total);
+
+				for (uint32_t ci = 0; ci < static_cast<uint32_t>(_scene.size()); ++ci)
+				{
+					const auto& command = _scene[ci];
+					if (command.bounds.is_empty())
+					{
+						for (size_t b = 0; b < band_count; ++b) _band_indices[_band_write[b]++] = ci;
+					}
+					else if (command.bounds.intersects(region))
+					{
+						const auto b0 = std::max(0, (command.bounds.top - region.top) / rows);
+						const auto b1 = std::min(bands - 1, (command.bounds.bottom - 1 - region.top) / rows);
+						for (auto b = b0; b <= b1; ++b) _band_indices[_band_write[static_cast<size_t>(b)]++] = ci;
+					}
+				}
+
+				const auto bucket = [&](const size_t i) -> std::span<const uint32_t>
+				{
+					const auto start = _band_offsets[i];
+					const auto end = _band_offsets[i + 1];
+					return {_band_indices.data() + start, end - start};
+				};
+
+				if (threads > 1)
+				{
+					_band_states.resize(band_count);
+					for (auto& state : _band_states) state.reset();
+					auto& states = _band_states;
+					platform::parallel_for(band_count, [this, &states, &band, &bucket](const size_t i)
+					{
+						const auto slice = bucket(i);
+						if (!slice.empty()) replay_scene(band(static_cast<int>(i)), states[i], slice);
+						else
+						{
+							// Even an empty band still needs the neutral pre-clear when the scene does not open opaque.
+							if (!_layered && !_scene_opens_opaque)
+							{
+								auto canvas = _canvas;
+								canvas._clip = band(static_cast<int>(i));
+								canvas.clear(core::color(render::scene_clear_shade, render::scene_clear_shade,
+								                         render::scene_clear_shade, 1.0f));
+							}
+						}
+					}, static_cast<size_t>(threads));
+
+					for (const auto& state : states) cost.add(state);
+					cost.threads = std::min(threads, bands);
+				}
+				else
+				{
+					_serial_state.reset();
+					for (size_t i = 0; i < band_count; ++i)
+					{
+						const auto slice = bucket(i);
+						if (!slice.empty()) replay_scene(band(static_cast<int>(i)), _serial_state, slice);
+						else if (!_layered && !_scene_opens_opaque)
+						{
+							auto canvas = _canvas;
+							canvas._clip = band(static_cast<int>(i));
+							canvas.clear(core::color(render::scene_clear_shade, render::scene_clear_shade,
+							                         render::scene_clear_shade, 1.0f));
+						}
+					}
+					cost.add(_serial_state);
+				}
+			}
+			else if (bands > 1 && threads > 1)
 			{
 				_band_states.resize(static_cast<size_t>(bands));
 				for (auto& state : _band_states) state.reset();
 				auto& states = _band_states;
-				const std::function<void(int)> job = [this, &states, &band](const int i)
-				{
-					replay_scene(band(i), states[static_cast<size_t>(i)]);
-				};
-				shared = workers->run(bands, job);
-
-				if (shared)
-				{
-					for (const auto& state : states) cost.add(state);
-					cost.threads = std::min(workers->threads(), bands);
-				}
+				platform::parallel_for(static_cast<size_t>(bands), [this, &states, &band](const size_t i)
+				{ replay_scene(band(static_cast<int>(i)), states[i]); }, static_cast<size_t>(threads));
+				for (const auto& state : states) cost.add(state);
+				cost.threads = std::min(threads, bands);
 			}
-
-			if (!shared)
+			else
 			{
 				_serial_state.reset();
 				for (auto i = 0; i < bands; ++i) replay_scene(band(i), _serial_state);
@@ -967,13 +1139,22 @@ namespace
 			return cost;
 		}
 
-		// Append a draw command that touches no more than bounds while recording, or run it immediately
-		// when called re-entrantly during replay (so it does not mutate the _scene vector that
-		// replay_scene() is iterating). Empty bounds always run.
-		template <typename F> void record_or_run(const core::recti bounds, F&& f, const stage kind = stage::raster)
+		// Append a draw command that touches no more than bounds. Empty bounds always run.
+		template <typename F> void record_custom(const core::recti bounds, F&& f, const stage kind = stage::raster)
 		{
-			if (auto* const state = replaying()) f(*state);
-			else _scene.push_back({bounds.is_empty() ? core::recti{} : bounds, std::forward<F>(f), kind});
+			scene_command cmd;
+			cmd.bounds = bounds.is_empty() ? core::recti{} : bounds;
+			cmd.op = cmd_kind::custom;
+			cmd.kind = kind;
+			cmd.p.custom_index = static_cast<uint32_t>(_custom_runs.size());
+			_custom_runs.emplace_back(std::forward<F>(f));
+			_scene.push_back(cmd);
+		}
+
+		void record_cmd(scene_command cmd)
+		{
+			if (cmd.bounds.is_empty()) cmd.bounds = {};
+			_scene.push_back(cmd);
 		}
 
 		// What a primitive between two points, and as wide as width, can touch.
@@ -988,10 +1169,80 @@ namespace
 			        limit(std::ceil(std::max(a.X, b.X) + reach)), limit(std::ceil(std::max(a.Y, b.Y) + reach))};
 		}
 
+		void submit(const render::draw_list& list)
+		{
+			for (const auto& cmd : list.cmds)
+			{
+				switch (cmd.op)
+				{
+				case render::draw_op::clear: clear(cmd.p.shape.color); break;
+				case render::draw_op::fill_rect: draw_rect(cmd.p.shape.rect, cmd.p.shape.color); break;
+				case render::draw_op::rounded_rect:
+					draw_rounded_rect(cmd.p.shape.rect, cmd.p.shape.color, static_cast<int>(cmd.p.shape.extra));
+					break;
+				case render::draw_op::polygon:
+					draw_polygon(list.points_of(cmd.p.polygon.first, cmd.p.polygon.count),
+					             list.polygon_styles[cmd.p.polygon.style_index]);
+					break;
+				case render::draw_op::line:
+					draw_line(cmd.p.line.a, cmd.p.line.b, cmd.p.line.color, cmd.p.line.width);
+					break;
+				case render::draw_op::polyline:
+					draw_polyline(list.points_of(cmd.p.polyline.first, cmd.p.polyline.count), cmd.p.polyline.color,
+					              cmd.p.polyline.width);
+					break;
+				case render::draw_op::ellipse:
+					draw_ellipse(cmd.p.shape.rect, cmd.p.shape.color, cmd.p.shape.extra);
+					break;
+				case render::draw_op::fill_ellipse: fill_ellipse(cmd.p.shape.rect, cmd.p.shape.color); break;
+				case render::draw_op::text:
+					draw_text(list.text_of(cmd), cmd.p.text.bounds, cmd.font, static_cast<render::text_style>(cmd.aux),
+					          cmd.p.text.color, cmd.p.text.bg, cmd.pad1);
+					break;
+				case render::draw_op::text_highlights:
+					draw_text(list.text_of(cmd), list.highlights_of(cmd), cmd.p.text.bounds, cmd.font,
+					          static_cast<render::text_style>(cmd.aux), cmd.p.text.color, cmd.p.text.bg, cmd.pad1);
+					break;
+				case render::draw_op::text_layout:
+					draw_text(list.text_layouts[cmd.p.layout.layout_index], cmd.p.layout.bounds, cmd.p.layout.color,
+					          cmd.p.layout.bg, cmd.pad1);
+					break;
+				case render::draw_op::border:
+					draw_border(cmd.p.border.inside, cmd.p.border.outside, cmd.p.border.c_inside,
+					            cmd.p.border.c_outside);
+					break;
+				case render::draw_op::texture_rect:
+					draw_texture(list.textures[cmd.p.tex.tex_index], cmd.p.tex.dst, cmd.p.tex.alpha,
+					             static_cast<render::texture_sampler>(cmd.aux));
+					break;
+				case render::draw_op::texture_src:
+					draw_texture(list.textures[cmd.p.tex.tex_index], cmd.p.tex.dst, cmd.p.tex.src, cmd.p.tex.alpha,
+					             static_cast<render::texture_sampler>(cmd.aux), cmd.p.tex.radius);
+					break;
+				case render::draw_op::texture_quad:
+					draw_texture(list.textures[cmd.p.tex_quad.tex_index], list.quads[cmd.p.tex_quad.quad_index],
+					             cmd.p.tex_quad.src, cmd.p.tex_quad.alpha,
+					             static_cast<render::texture_sampler>(cmd.aux));
+					break;
+				case render::draw_op::texture_transform:
+					draw_texture(list.textures[cmd.p.tex_quad.tex_index], list.quads[cmd.p.tex_quad.quad_index],
+					             cmd.p.tex_quad.src, cmd.p.tex_quad.alpha,
+					             static_cast<render::texture_sampler>(cmd.aux),
+					             list.transforms[cmd.p.tex_quad.transform_index]);
+					break;
+				case render::draw_op::panorama: break;
+				case render::draw_op::vertices: draw_vertices(list.vertices[cmd.p.index]); break;
+				case render::draw_op::push_clip: clip_bounds(cmd.p.shape.rect); break;
+				case render::draw_op::pop_clip: restore_clip(); break;
+				}
+			}
+		}
+
 		// A CPU backend has no device to lose, so a frame it cannot present is dropped rather than
 		// reported: the caller's remedy for a failure is to fall back to this backend.
-		render::present_result render() override
+		render::present_result render(const render::draw_list& list)
 		{
+			if (!list.empty()) submit(list);
 			if (!_target || _client_extent.is_empty()) return {};
 			const auto started = now_ns();
 
@@ -1045,22 +1296,24 @@ namespace
 			core::record_peak(perf.threads_peak, static_cast<uint32_t>(cost.threads));
 		}
 
-		void resize(const core::sizei client_extent) override
+		void resize(const core::sizei client_extent)
 		{
 			_client_extent = client_extent;
 			ensure_buffer(buffer_extent_for(client_extent));
 		}
 
-		void destroy() override
+		void destroy()
 		{
 			_scene.clear();
+			_scene_textures.clear();
+			_custom_runs.clear();
 			_placed.clear();
 			// The engine's glyph caches go with the context; nothing measures through a destroyed one.
 			_text.reset();
 			free_buffer();
 		}
 
-		void update_font_size(const int base_font_size) override
+		void update_font_size(const int base_font_size)
 		{
 			// Only rebuild when the size actually changes: this runs on every options change, and
 			// discarding the engine's fonts re-rasterises every glyph the next frame needs.
@@ -1069,105 +1322,79 @@ namespace
 			if (_text) _text->base_font_size(base_font_size);
 		}
 
-		void set_layer_alpha(const int a) override { _layer_alpha = std::clamp(a, 0, 255); }
+		void set_layer_alpha(const int a) { _layer_alpha = std::clamp(a, 0, 255); }
 
 		// clip ----------------------------------------------------------------------------------
 
-		core::recti clip_bounds() const override
+		void clip_bounds(const core::recti r)
 		{
-			const auto* const state = replaying();
-			return state ? state->canvas._clip : _canvas._clip;
-		}
-
-		void clip_bounds(const core::recti r) override
-		{
-			// A re-entrant clip during replay must apply immediately; appending here would grow the
-			// command list that replay_scene() is iterating and re-apply the clip on every later frame.
-			if (auto* const state = replaying())
-			{
-				state->clip_stack.push_back(state->canvas._clip);
-				state->canvas._clip = state->canvas._clip.intersection(r);
-				return;
-			}
-
-			// Maintain the clip during recording so clip_bounds() queries are correct, and record the
-			// same operation so it is re-applied identically during replay.
 			_clip_stack.push_back(_canvas._clip);
 			_canvas._clip = _canvas._clip.intersection(r);
 
-			_scene.push_back({{},
-			                  [r](replay_state& state)
-			{
-				state.clip_stack.push_back(state.canvas._clip);
-				state.canvas._clip = state.canvas._clip.intersection(r);
-			}});
+			scene_command cmd;
+			cmd.op = cmd_kind::push_clip;
+			cmd.p.shape.r0 = r;
+			_scene.push_back(cmd);
 		}
 
-		void restore_clip() override
+		void restore_clip()
 		{
-			if (auto* const state = replaying())
-			{
-				if (!state->clip_stack.empty())
-				{
-					state->canvas._clip = state->clip_stack.back();
-					state->clip_stack.pop_back();
-				}
-
-				return;
-			}
-
 			if (!_clip_stack.empty())
 			{
 				_canvas._clip = _clip_stack.back();
 				_clip_stack.pop_back();
 			}
 
-			_scene.push_back({{},
-			                  [](replay_state& state)
-			{
-				if (!state.clip_stack.empty())
-				{
-					state.canvas._clip = state.clip_stack.back();
-					state.clip_stack.pop_back();
-				}
-			}});
+			scene_command cmd;
+			cmd.op = cmd_kind::pop_clip;
+			_scene.push_back(cmd);
 		}
 
 		// primitives ----------------------------------------------------------------------------
 
-		void clear(const core::color c) override
+		void clear(const core::color c)
 		{
 			const core::recti bounds(0, 0, _client_extent.cx, _client_extent.cy);
 
 			// Recorded as the first command, opaque, and covering the whole client: the neutral pre-clear in
 			// replay_scene cannot survive it, so replay_scene skips it.
-			if (_scene.empty() && !replaying() && c.a >= 1.0f)
+			if (_scene.empty() && c.a >= 1.0f)
 			{
 				_scene_opens_opaque = true;
 			}
 
-			record_or_run({}, [layered = _layered, bounds, c](replay_state& state)
-			{
-				// fill_rect quite rightly ignores zero-alpha paint, but a layered render-target clear must
-				// discard the previous popup before the next shadow is replayed.
-				if (layered && c.a <= 0.0f) state.canvas.clear(c);
-				else state.canvas.fill_rect(bounds, c);
-			});
+			scene_command cmd;
+			cmd.op = cmd_kind::clear;
+			cmd.aux = _layered ? 1u : 0u;
+			cmd.p.shape.r0 = bounds;
+			cmd.p.shape.c0 = c;
+			record_cmd(cmd);
 		}
 
-		void draw_rect(const core::recti bounds, const core::color c) override
+		void draw_rect(const core::recti bounds, const core::color c)
 		{
 			if (bounds.is_empty()) return;
-			record_or_run(bounds, [bounds, c](replay_state& state) { state.canvas.fill_rect(bounds, c); });
+			scene_command cmd;
+			cmd.bounds = bounds;
+			cmd.op = cmd_kind::fill_rect;
+			cmd.p.shape.r0 = bounds;
+			cmd.p.shape.c0 = c;
+			record_cmd(cmd);
 		}
 
-		void draw_line(const core::pointd a, const core::pointd b, const core::color c, const double width) override
+		void draw_line(const core::pointd a, const core::pointd b, const core::color c, const double width)
 		{
-			record_or_run(span_bounds(a, b, width),
-			              [a, b, c, width](replay_state& state) { state.canvas.draw_line(a, b, c, width); });
+			scene_command cmd;
+			cmd.bounds = span_bounds(a, b, width);
+			cmd.op = cmd_kind::line;
+			cmd.p.line.p0 = a;
+			cmd.p.line.p1 = b;
+			cmd.p.line.c0 = c;
+			cmd.p.line.width = static_cast<float>(width);
+			record_cmd(cmd);
 		}
 
-		void draw_polyline(const std::span<const core::pointd> points, const core::color c, const double width) override
+		void draw_polyline(const std::span<const core::pointd> points, const core::color c, const double width)
 		{
 			if (points.empty()) return;
 
@@ -1176,57 +1403,77 @@ namespace
 				bounds = bounds.make_union(span_bounds(points[i], points[i + 1 < points.size() ? i + 1 : i], width));
 
 			std::vector<core::pointd> copy(points.begin(), points.end());
-			record_or_run(bounds, [points = std::move(copy), c, width](replay_state& state)
+			record_custom(bounds, [points = std::move(copy), c, width](replay_state& state)
 			{ state.canvas.draw_polyline(std::span<const core::pointd>(points), c, width); });
 		}
 
-		void draw_ellipse(const core::recti bounds, const core::color c, const double width) override
+		void draw_ellipse(const core::recti bounds, const core::color c, const double width)
 		{
 			if (bounds.is_empty()) return;
-			record_or_run(bounds.inflate(1),
-			              [bounds, c, width](replay_state& state) { state.canvas.draw_ellipse(bounds, c, width); });
+			scene_command cmd;
+			cmd.bounds = bounds.inflate(1);
+			cmd.op = cmd_kind::draw_ellipse;
+			cmd.p.shape.r0 = bounds;
+			cmd.p.shape.c0 = c;
+			cmd.p.shape.d0 = width;
+			record_cmd(cmd);
 		}
 
-		void fill_ellipse(const core::recti bounds, const core::color c) override
+		void fill_ellipse(const core::recti bounds, const core::color c)
 		{
 			if (bounds.is_empty()) return;
-			record_or_run(bounds.inflate(1),
-			              [bounds, c](replay_state& state) { state.canvas.fill_ellipse(bounds, c); });
+			scene_command cmd;
+			cmd.bounds = bounds.inflate(1);
+			cmd.op = cmd_kind::fill_ellipse;
+			cmd.p.shape.r0 = bounds;
+			cmd.p.shape.c0 = c;
+			record_cmd(cmd);
 		}
 
 		// The hardware backend inflates by 2, fills the body with c.emphasize() and lets the circle
 		// pixel shader fade the outside away: the visible shape is a rounded rect whose edge sits at
 		// 0.833 * (radius + 2) from the corner centres, which is what is reproduced here. The four
 		// corner vertices that carry the un-emphasized colour are all in the faded-out region.
-		void draw_rounded_rect(const core::recti bounds, const core::color c, const int radius) override
+		void draw_rounded_rect(const core::recti bounds, const core::color c, const int radius)
 		{
 			const auto edge = 0.83333f * (radius + 2);
 			const auto grow = std::max(0, core::round(edge - radius));
 			const auto r = core::round(edge);
 
-			record_or_run(bounds.inflate(grow + 1), [bounds, c, grow, r](replay_state& state)
-			{ state.canvas.fill_rounded_rect(bounds.inflate(grow), c.emphasize(), r); });
+			scene_command cmd;
+			cmd.bounds = bounds.inflate(grow + 1);
+			cmd.op = cmd_kind::rounded_rect;
+			cmd.p.shape.r0 = bounds.inflate(grow);
+			cmd.p.shape.c0 = c.emphasize();
+			cmd.p.shape.u0 = static_cast<uint32_t>(std::max(0, r));
+			record_cmd(cmd);
 		}
 
-		void draw_polygon(const std::span<const core::pointd> outline, const render::polygon_style& style) override
+		void draw_polygon(const std::span<const core::pointd> outline, const render::polygon_style& style)
 		{
 			auto polygon = std::make_shared<software_polygon>();
 			if (!polygon->prepare(outline, style)) return;
 
 			const auto bounds = polygon->bounds;
-			record_or_run(bounds, [polygon = std::move(polygon)](replay_state& state) { polygon->draw(state.canvas); });
+			record_custom(bounds, [polygon = std::move(polygon)](replay_state& state) { polygon->draw(state.canvas); });
 		}
 
 		void draw_border(const core::recti inside, const core::recti outside, const core::color c_inside,
-		                 const core::color c_outside) override
+		                 const core::color c_outside)
 		{
-			record_or_run(outside, [inside, outside, c_inside, c_outside](replay_state& state)
-			{ state.canvas.fill_border_gradient(inside, outside, c_inside, c_outside); });
+			scene_command cmd;
+			cmd.bounds = outside;
+			cmd.op = cmd_kind::border;
+			cmd.p.border.r0 = inside;
+			cmd.p.border.r1 = outside;
+			cmd.p.border.c0 = c_inside;
+			cmd.p.border.c1 = c_outside;
+			record_cmd(cmd);
 		}
 
-		void draw_vertices(const render::vertices_ptr& v) override
+		void draw_vertices(const render::vertices_ptr& v)
 		{
-			auto vv = std::dynamic_pointer_cast<software_vertices>(v);
+			auto vv = render::resource_cast<software_vertices, render::resource_backend::software>(v);
 			if (!vv) return;
 
 			// Capture the vertices object (not a snapshot) and read its geometry at replay time. The
@@ -1234,7 +1481,7 @@ namespace
 			// redraw() (which replays without re-recording), so replay must see the latest bars - the
 			// same way a video texture updated in place is re-sampled on replay. What it covers changes
 			// with it, so it always runs.
-			record_or_run({}, [vv = std::move(vv)](replay_state& state)
+			record_custom({}, [vv = std::move(vv)](replay_state& state)
 			{
 				const auto& canvas = state.canvas;
 
@@ -1274,11 +1521,11 @@ namespace
 			});
 		}
 
-		render::vertices_ptr create_vertices() override { return std::make_shared<software_vertices>(); }
+		render::vertices_ptr create_vertices() { return std::make_shared<software_vertices>(); }
 
 		// textures ------------------------------------------------------------------------------
 
-		render::texture_ptr create_texture() override
+		render::texture_ptr create_texture()
 		{
 			core::assert_true(platform::is_ui_thread());
 			return std::make_shared<software_texture>();
@@ -1291,7 +1538,78 @@ namespace
 		                       const core::recti dst, const core::recti src, const float alpha,
 		                       const render::texture_sampler sampler, const core::recti visible) const
 		{
-			if (!t || !core::is_valid(t->_surface)) return;
+			if (!t) return;
+
+			if (t->_yuv)
+			{
+				const auto& yuv = *t->_yuv;
+				const auto yuv_dims = yuv.dimensions();
+				if (src.extent() == dst.extent() && canvas._opaque && alpha >= 0.999f && src.left >= 0 &&
+				    src.top >= 0 && src.right <= yuv_dims.cx && src.bottom <= yuv_dims.cy)
+				{
+					const auto r = dst.intersection(canvas._clip);
+					if (r.is_empty()) return;
+
+					const auto mat = core::compute_yuv_matrix(yuv.color_space());
+					const auto p010 = yuv.format() == core::pixel_format::p010;
+					const auto norm = p010 ? (1.0f / 65472.0f) : (1.0f / 255.0f);
+					const auto& kernels = render::raster::best();
+					const auto yuv_stride = yuv.stride();
+					const auto* const y_base = yuv.pixels();
+					const auto* const c_base = y_base + yuv_stride * static_cast<size_t>(yuv_dims.cy);
+					const auto src_x = r.left - dst.left + src.left;
+					const auto src_y0 = r.top - dst.top + src.top;
+					const auto width = r.width();
+					const auto odd_x = (src_x & 1) != 0;
+					thread_local std::vector<uint32_t> yuv_row_scratch;
+					if (odd_x) yuv_row_scratch.resize(static_cast<size_t>(width) + 2);
+
+					for (auto y = r.top; y < r.bottom; ++y)
+					{
+						const auto sy = src_y0 + (y - r.top);
+						const auto* const y_row = y_base + static_cast<size_t>(sy) * yuv_stride;
+						const auto* const c_row = c_base + static_cast<size_t>(sy >> 1) * yuv_stride;
+						auto* const out = std::bit_cast<uint32_t*>(canvas.pixel(r.left, y));
+
+						if (!odd_x)
+						{
+							if (p010)
+							{
+								kernels.p010_row(out, std::bit_cast<const uint16_t*>(y_row) + src_x,
+								                 std::bit_cast<const uint16_t*>(c_row) + src_x, width, mat.m, norm);
+							}
+							else
+							{
+								kernels.nv12_row(out, y_row + src_x, c_row + src_x, width, mat.m, norm);
+							}
+						}
+						else
+						{
+							const auto aligned_x = src_x - 1;
+							const auto count = width + 1;
+							if (p010)
+							{
+								kernels.p010_row(yuv_row_scratch.data(),
+								                 std::bit_cast<const uint16_t*>(y_row) + aligned_x,
+								                 std::bit_cast<const uint16_t*>(c_row) + aligned_x, count, mat.m, norm);
+							}
+							else
+							{
+								kernels.nv12_row(yuv_row_scratch.data(), y_row + aligned_x, c_row + aligned_x, count,
+								                 mat.m, norm);
+							}
+							memcpy(out, yuv_row_scratch.data() + 1, static_cast<size_t>(width) * 4);
+						}
+					}
+
+					return;
+				}
+
+				const std::scoped_lock lock(_texture_mutex);
+				if (!t->ensure_bgra_locked()) return;
+			}
+
+			if (!core::is_valid(t->_surface)) return;
 
 			const auto has_alpha = t->_surface->format() == core::pixel_format::bgra8;
 			const auto src_dims = t->_surface->dimensions();
@@ -1311,7 +1629,7 @@ namespace
 			{
 				// The copy is made, and drawn from, one band at a time: another band could otherwise remake it under
 				// this one's draw.
-				const std::lock_guard lock(_texture_mutex);
+				const std::scoped_lock lock(_texture_mutex);
 				const auto& scaled = t->display_scaled(dst.extent(), sampler == render::texture_sampler::bicubic);
 
 				if (core::is_valid(scaled) && scaled->dimensions() == dst.extent())
@@ -1325,23 +1643,40 @@ namespace
 		}
 
 		void draw_texture(const render::texture_ptr& t, const core::recti dst, const float alpha,
-		                  const render::texture_sampler sampler) override
+		                  const render::texture_sampler sampler)
 		{
 			if (!t) return;
-			auto tt = std::dynamic_pointer_cast<software_texture>(t);
+			auto tt = render::resource_cast<software_texture, render::resource_backend::software>(t);
 			const core::recti src(core::pointi(0, 0), t->dimensions());
-			const auto visible = _canvas._clip;
-			record_or_run(dst, [this, tt = std::move(tt), dst, src, alpha, sampler, visible](replay_state& state)
-			{ draw_texture_impl(state.canvas, tt, dst, src, alpha, sampler, visible); }, stage::image);
+			scene_command cmd;
+			cmd.bounds = dst;
+			cmd.op = cmd_kind::texture;
+			cmd.kind = stage::image;
+			cmd.aux = static_cast<uint8_t>(sampler);
+			cmd.p.tex.src = src;
+			cmd.p.tex.visible = _canvas._clip;
+			cmd.p.tex.alpha = alpha;
+			cmd.p.tex.tex_index = static_cast<uint32_t>(_scene_textures.size());
+			_scene_textures.push_back(std::move(tt));
+			_scene.push_back(cmd);
 		}
 
 		void draw_texture(const render::texture_ptr& t, const core::recti dst, const core::recti src, const float alpha,
-		                  const render::texture_sampler sampler, const float /*radius*/) override
+		                  const render::texture_sampler sampler, const float /*radius*/)
 		{
-			auto tt = std::dynamic_pointer_cast<software_texture>(t);
-			const auto visible = _canvas._clip;
-			record_or_run(dst, [this, tt = std::move(tt), dst, src, alpha, sampler, visible](replay_state& state)
-			{ draw_texture_impl(state.canvas, tt, dst, src, alpha, sampler, visible); }, stage::image);
+			if (!t) return;
+			auto tt = render::resource_cast<software_texture, render::resource_backend::software>(t);
+			scene_command cmd;
+			cmd.bounds = dst;
+			cmd.op = cmd_kind::texture;
+			cmd.kind = stage::image;
+			cmd.aux = static_cast<uint8_t>(sampler);
+			cmd.p.tex.src = src;
+			cmd.p.tex.visible = _canvas._clip;
+			cmd.p.tex.alpha = alpha;
+			cmd.p.tex.tex_index = static_cast<uint32_t>(_scene_textures.size());
+			_scene_textures.push_back(std::move(tt));
+			_scene.push_back(cmd);
 		}
 
 		static core::recti quad_bounds(const core::quadd& q)
@@ -1352,23 +1687,30 @@ namespace
 		}
 
 		void draw_texture(const render::texture_ptr& t, const core::quadd& dst, const core::recti src,
-		                  const float alpha, const render::texture_sampler sampler) override
+		                  const float alpha, const render::texture_sampler sampler)
 		{
-			auto tt = std::dynamic_pointer_cast<software_texture>(t);
+			auto tt = render::resource_cast<software_texture, render::resource_backend::software>(t);
 			const auto visible = _canvas._clip;
-			record_or_run(quad_bounds(dst),
+			record_custom(quad_bounds(dst),
 			              [this, tt = std::move(tt), dst, src, alpha, sampler, visible](replay_state& state)
 			{
-				if (!tt || !core::is_valid(tt->_surface)) return;
+				if (!tt) return;
 
 				// A non-rotated / non-flipped quad is just a rectangle: take the faster rect path (which
-				// includes the swscale fast path for full-screen video).
+				// includes direct YUV conversion and the swscale fast path for full-screen video).
 				core::recti rect;
 				if (quad_upright_rect(dst, rect))
 				{
 					draw_texture_impl(state.canvas, tt, rect, src, alpha, sampler, visible);
 					return;
 				}
+
+				if (tt->_yuv)
+				{
+					const std::scoped_lock lock(_texture_mutex);
+					if (!tt->ensure_bgra_locked()) return;
+				}
+				if (!core::is_valid(tt->_surface)) return;
 
 				const auto has_alpha = tt->_surface->format() == core::pixel_format::bgra8;
 				state.canvas.blit_quad(*tt->_surface, src, dst, alpha, sampler, has_alpha);
@@ -1377,13 +1719,19 @@ namespace
 
 		void draw_texture(const render::texture_ptr& t, const core::quadd& dst, const core::recti src,
 		                  const float alpha, const render::texture_sampler sampler,
-		                  const render::texture_transform& transform) override
+		                  const render::texture_transform& transform)
 		{
-			auto tt = std::dynamic_pointer_cast<software_texture>(t);
-			record_or_run(quad_bounds(dst),
-			              [tt = std::move(tt), dst, src, alpha, sampler, transform](replay_state& state)
+			auto tt = render::resource_cast<software_texture, render::resource_backend::software>(t);
+			record_custom(quad_bounds(dst),
+			              [this, tt = std::move(tt), dst, src, alpha, sampler, transform](replay_state& state)
 			{
-				if (!tt || !core::is_valid(tt->_surface)) return;
+				if (!tt) return;
+				if (tt->_yuv)
+				{
+					const std::scoped_lock lock(_texture_mutex);
+					if (!tt->ensure_bgra_locked()) return;
+				}
+				if (!core::is_valid(tt->_surface)) return;
 				const auto& source = tt->_wide ? *tt->_wide : *tt->_surface;
 				state.canvas.blit_quad(source, src, dst, alpha, sampler, core::has_alpha(source.format()), &transform);
 			}, stage::image);
@@ -1391,21 +1739,30 @@ namespace
 
 		// text ----------------------------------------------------------------------------------
 
-		// The engine draws into the band's canvas, one string at a time whichever thread asks; a box it paints behind
-		// the text comes back through this context, into the same band.
+		static void fill_text_bg(const render::software_canvas& canvas, const core::recti bounds, const core::color c,
+		                         const int radius)
+		{
+			const auto edge = 0.83333f * (radius + 2);
+			const auto grow = std::max(0, core::round(edge - radius));
+			const auto r = core::round(edge);
+			canvas.fill_rounded_rect(bounds.inflate(grow), c.emphasize(), std::max(0, r));
+		}
+
+		// The engine draws into the band's canvas, one string at a time whichever thread asks.
 		template <typename Draw> void draw_text_in(replay_state& state, const core::recti bounds, Draw&& draw)
 		{
 			if (!_text || !state.canvas._clip.intersects(bounds)) return;
-			const std::lock_guard lock(_text_mutex);
+			const std::scoped_lock lock(_text_mutex);
 			draw(state.canvas);
 		}
 
-		// Text the engine laid out as it was recorded: its glyphs blended into whichever band they reach, on any thread,
-		// with nothing asked of the engine. False where the engine draws as each band replays instead: one that cannot
-		// place glyphs, and text the damage misses - not laid out for nothing, yet there should a redraw reach it.
+		// Text the engine laid out as it was submitted: its glyphs blended into whichever band they reach, on any
+		// thread, with nothing asked of the engine. False where the engine draws as each band replays instead: one
+		// that cannot place glyphs, and text the damage misses - not laid out for nothing, yet there should a redraw
+		// reach it.
 		template <typename Place> bool record_placed_text(const core::recti bounds, Place&& place)
 		{
-			if (!_text || replaying()) return false;
+			if (!_text) return false;
 
 			if (bounds.intersects(_damage) && _placed.size() < UINT32_MAX / 2)
 			{
@@ -1419,15 +1776,13 @@ namespace
 					const auto last = static_cast<uint32_t>(_placed.size());
 					if (first == last) return true;
 
-					record_or_run(bounds, [this, first, last](replay_state& state)
-					{
-						for (auto i = first; i < last; ++i)
-						{
-							const auto& g = _placed[i];
-							state.canvas.blend_glyph(g.at.x, g.at.y, g.bitmap->coverage.data(), g.bitmap->extent,
-							                         g.color);
-						}
-					}, stage::text);
+					scene_command cmd;
+					cmd.bounds = bounds;
+					cmd.op = cmd_kind::placed_text;
+					cmd.kind = stage::text;
+					cmd.p.text.first = first;
+					cmd.p.text.last = last;
+					record_cmd(cmd);
 					return true;
 				}
 
@@ -1439,73 +1794,102 @@ namespace
 		}
 
 		void draw_text(const std::string_view text, const core::recti bounds, const render::font_face font,
-		               const render::text_style style, const core::color c, const core::color bg) override
+		               const render::text_style style, const core::color c, const core::color bg, const int pad1)
 		{
 			if (bounds.is_empty()) return;
 
 			static const std::vector<render::text_highlight_t> none;
+			const auto record_bg = [this, pad1](const core::recti r, const core::color col)
+			{
+				draw_rounded_rect(r, col, pad1);
+			};
 			if (record_placed_text(bounds, [&](render::placed_glyphs& glyphs)
-			{ return _text->place_text(*this, text, none, bounds, font, style, c, bg, glyphs); }))
+			{ return _text->place_text(record_bg, text, none, bounds, font, style, c, bg, glyphs); }))
 				return;
 
-			record_or_run(bounds, [this, text = std::string(text), bounds, font, style, c, bg](replay_state& state)
+			record_custom(bounds,
+			              [this, text = std::string(text), bounds, font, style, c, bg, pad1](replay_state& state)
 			{
 				draw_text_in(state, bounds, [&](render::software_canvas& canvas)
-				{ _text->draw_text(*this, canvas, text, bounds, font, style, c, bg); });
+				{
+					const auto bg_fn = [&canvas, pad1](const core::recti r, const core::color col)
+					{
+						fill_text_bg(canvas, r, col, pad1);
+					};
+					_text->draw_text(bg_fn, canvas, text, bounds, font, style, c, bg);
+				});
 			}, stage::text);
 		}
 
-		void draw_text(const std::string_view text, const std::vector<render::text_highlight_t>& highlights,
+		void draw_text(const std::string_view text, const std::span<const render::text_highlight_t> highlights,
 		               const core::recti bounds, const render::font_face font, const render::text_style style,
-		               const core::color clr, const core::color bg) override
+		               const core::color clr, const core::color bg, const int pad1)
 		{
 			if (bounds.is_empty()) return;
 
+			const auto record_bg = [this, pad1](const core::recti r, const core::color col)
+			{
+				draw_rounded_rect(r, col, pad1);
+			};
 			if (record_placed_text(bounds, [&](render::placed_glyphs& glyphs)
-			{ return _text->place_text(*this, text, highlights, bounds, font, style, clr, bg, glyphs); }))
+			{ return _text->place_text(record_bg, text, highlights, bounds, font, style, clr, bg, glyphs); }))
 				return;
 
-			record_or_run(bounds,
-			              [this, text = std::string(text), highlights, bounds, font, style, clr,
-			               bg](replay_state& state)
+			record_custom(bounds,
+			              [this, text = std::string(text),
+			               highlights = std::vector<render::text_highlight_t>(highlights.begin(), highlights.end()),
+			               bounds, font, style, clr, bg, pad1](replay_state& state)
 			{
 				draw_text_in(state, bounds, [&](render::software_canvas& canvas)
-				{ _text->draw_text(*this, canvas, text, highlights, bounds, font, style, clr, bg); });
+				{
+					const auto bg_fn = [&canvas, pad1](const core::recti r, const core::color col)
+					{
+						fill_text_bg(canvas, r, col, pad1);
+					};
+					_text->draw_text(bg_fn, canvas, text, highlights, bounds, font, style, clr, bg);
+				});
 			},
 			              stage::text);
 		}
 
 		void draw_text(const render::text_layout_ptr& tl, const core::recti bounds, const core::color clr,
-		               const core::color bg) override
+		               const core::color bg, const int pad1)
 		{
 			core::assert_true(platform::is_ui_thread());
 			if (!tl || bounds.is_empty()) return;
 
+			const auto record_bg = [this, pad1](const core::recti r, const core::color col)
+			{
+				draw_rounded_rect(r, col, pad1);
+			};
 			if (record_placed_text(bounds, [&](render::placed_glyphs& glyphs)
-			{ return _text->place_text(*this, tl, bounds, clr, bg, glyphs); }))
+			{ return _text->place_text(record_bg, tl, bounds, clr, bg, glyphs); }))
 				return;
 
-			record_or_run(bounds, [this, tl, bounds, clr, bg](replay_state& state)
+			record_custom(bounds, [this, tl, bounds, clr, bg, pad1](replay_state& state)
 			{
 				draw_text_in(state, bounds, [&](render::software_canvas& canvas)
-				{ _text->draw_text(*this, canvas, tl, bounds, clr, bg); });
+				{
+					const auto bg_fn = [&canvas, pad1](const core::recti r, const core::color col)
+					{
+						fill_text_bg(canvas, r, col, pad1);
+					};
+					_text->draw_text(bg_fn, canvas, tl, bounds, clr, bg);
+				});
 			}, stage::text);
 		}
 
 		core::sizei measure_text(const std::string_view text, const render::font_face font,
-		                         const render::text_style style, const int width, const int height) override
+		                         const render::text_style style, const int width, const int height)
 		{
 			return _text ? _text->measure_text(text, font, style, width, height) : core::sizei{};
 		}
 
-		int text_line_height(const render::font_face font) override
-		{
-			return _text ? _text->text_line_height(font) : 0;
-		}
+		int text_line_height(const render::font_face font) { return _text ? _text->text_line_height(font) : 0; }
 
-		int text_baseline(const render::font_face font) override { return _text ? _text->text_baseline(font) : 0; }
+		int text_baseline(const render::font_face font) { return _text ? _text->text_baseline(font) : 0; }
 
-		render::text_layout_ptr create_text_layout(const render::font_face font) override
+		render::text_layout_ptr create_text_layout(const render::font_face font)
 		{
 			core::assert_true(platform::is_ui_thread());
 			return _text ? _text->create_text_layout(font) : nullptr;
@@ -1518,7 +1902,9 @@ render::draw_context_device_ptr render::create_software_draw_context(render::sof
                                                                      render::software_present_target_ptr target,
                                                                      const int base_font_size)
 {
-	return std::make_shared<software_draw_context>(std::move(text), std::move(target), base_font_size);
+	return make_draw_context_device(std::make_shared<software_draw_context>(std::move(text), std::move(target),
+	                                                                        base_font_size),
+	                                false);
 }
 
 void render::test_set_software_band_rows(const int rows)
@@ -1616,7 +2002,7 @@ render::software_present_probe render::probe_software_present()
 	{
 		ctx.begin_draw(client, render::default_font_size, damage);
 		ctx.clear(c);
-		ctx.render();
+		ctx.render({});
 	};
 
 	const auto reallocations = [&](const core::sizei client)

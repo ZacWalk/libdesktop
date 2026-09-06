@@ -46,7 +46,7 @@ namespace
 	{
 		view.bounds = {0, 0, extent.cx, extent.cy};
 		ui::test::fake_measure_context measure;
-		view.on_placed(measure);
+		view.send_event(ui::placed_event{&measure});
 		view.layout_list();
 	}
 
@@ -58,7 +58,7 @@ namespace
 		view.set_buffer(buffer, {});
 		view.bounds = {0, 0, extent.cx, extent.cy};
 		ui::test::fake_measure_context measure;
-		view.on_placed(measure);
+		view.send_event(ui::placed_event{&measure});
 		view.layout();
 		return buffer;
 	}
@@ -134,8 +134,8 @@ namespace
 
 		ui::test::fake_draw_context draw({0, 0, 300, 200});
 		view.paint(draw, true);
-		assert_equal(true, draw.drawn_text().find("a folder") != std::string::npos, "group is painted");
-		assert_equal(true, draw.drawn_text().find("a file") != std::string::npos, "row is painted");
+		assert_equal(true, draw.drawn_text().contains("a folder"), "group is painted");
+		assert_equal(true, draw.drawn_text().contains("a file"), "row is painted");
 
 		bool saw_group_color = false;
 		for (const auto& text : draw.texts)
@@ -162,8 +162,8 @@ namespace
 		size_list(clipped, {200, 200});
 		draw.reset();
 		clipped.paint(draw, false);
-		assert_equal(true, draw.drawn_text().find("...") != std::string::npos, "long row ellipsizes");
-		assert_equal(true, draw.drawn_text().find("live in") == std::string::npos, "ellipsis clips suffix");
+		assert_equal(true, draw.drawn_text().contains("..."), "long row ellipsizes");
+		assert_equal(true, !draw.drawn_text().contains("live in"), "ellipsis clips suffix");
 
 		list_probe hits(theme);
 		hits.add("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa needle bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
@@ -292,26 +292,26 @@ namespace
 		assert_equal(-1, view.column_at({5, view._header_height + 10}), "row is not header");
 
 		assert_equal(-1, view.sort_column(), "initially unsorted");
-		view.on_pointer_down({.loc = {rects[1].left + 5, 2}});
+		view.send_event(ui::pointer_down_event{{.loc = {rects[1].left + 5, 2}}});
 		assert_equal(1, view.sort_calls, "sort callback");
 		assert_equal(1, view.sorted_column, "sorted column");
 		assert_equal(true, view.sorted_ascending, "default ascending");
-		view.on_pointer_down({.loc = {rects[1].left + 5, 2}});
+		view.send_event(ui::pointer_down_event{{.loc = {rects[1].left + 5, 2}}});
 		assert_equal(false, view.sort_ascending(), "second click reverses");
-		view.on_pointer_down({.loc = {rects[2].left + 5, 2}});
+		view.send_event(ui::pointer_down_event{{.loc = {rects[2].left + 5, 2}}});
 		assert_equal(2, view.sorted_column, "new column selected");
 		assert_equal(true, view.sorted_ascending, "new column restarts default");
 
 		ui::test::fake_draw_context draw({0, 0, 400, 200});
 		view.set_sort(2, false);
 		view.paint(draw, false);
-		assert_equal(true, draw.drawn_text().find("Sym") != std::string::npos, "header text");
-		assert_equal(true, draw.drawn_text().find("AAPL") != std::string::npos, "first cell");
-		assert_equal(true, draw.drawn_text().find("182.40") != std::string::npos, "second cell");
-		assert_equal(true, draw.drawn_text().find("+1.2%") != std::string::npos, "third cell");
+		assert_equal(true, draw.drawn_text().contains("Sym"), "header text");
+		assert_equal(true, draw.drawn_text().contains("AAPL"), "first cell");
+		assert_equal(true, draw.drawn_text().contains("182.40"), "second cell");
+		assert_equal(true, draw.drawn_text().contains("+1.2%"), "third cell");
 		bool sorted_marked = false;
 		for (const auto& text : draw.texts)
-			if (text.text.find("Chg% ▼") != std::string::npos) sorted_marked = true;
+			if (text.text.contains("Chg% ▼")) sorted_marked = true;
 		assert_equal(true, sorted_marked, "sort marker");
 		bool coloured = false;
 		for (const auto& text : draw.texts)
@@ -324,7 +324,7 @@ namespace
 		numeric.set_columns({{"Sym", 40, false, true}, {"Price", 30, true, false}});
 		size_list(numeric);
 		const auto numeric_rects = numeric.column_rects(300);
-		numeric.on_pointer_down({.loc = {numeric_rects[1].left + 5, 2}});
+		numeric.send_event(ui::pointer_down_event{{.loc = {numeric_rects[1].left + 5, 2}}});
 		assert_equal(false, numeric.sorted_ascending, "numeric default descending");
 	}
 
@@ -346,14 +346,17 @@ namespace
 		for (int i = 0; i < 4; ++i) view.add(std::format("row {}", i));
 		size_list(view);
 		view.set_selected(1);
-		view.on_key('C', {.control = true});
+		const auto primary = platform::key_state::primary_only();
+		auto primary_shift = primary;
+		primary_shift.shift = true;
+		view.send_event(ui::key_event{platform::key::c, primary});
 		assert_equal_strict("row 1", view.board, "control copy");
 		view.board.clear();
 		view.navigate_next(true, false, true);
-		view.on_key('C', {.control = true});
+		view.send_event(ui::key_event{platform::key::c, primary});
 		assert_equal_strict("row 1\r\nrow 2", view.board, "range copy");
 		view.board.clear();
-		view.on_key('C', {.control = true, .shift = true});
+		view.send_event(ui::key_event{platform::key::c, primary_shift});
 		assert_equal_strict("", view.board, "shift copy is not swallowed");
 
 		view.set_selected(0);
@@ -392,10 +395,10 @@ namespace
 		assert_equal(39, csv.table().col_widths[2], "CSV last column fills the viewport");
 		ui::test::fake_draw_context draw({0, 0, 480, 320});
 		csv.paint(draw, false);
-		assert_equal(true, draw.drawn_text().find("name") != std::string::npos, "CSV header");
-		assert_equal(true, draw.drawn_text().find("widget") != std::string::npos, "CSV row");
-		assert_equal(true, draw.drawn_text().find("the long one") != std::string::npos, "CSV long cell");
-		assert_equal(true, draw.drawn_text().find("------") != std::string::npos, "CSV separator");
+		assert_equal(true, draw.drawn_text().contains("name"), "CSV header");
+		assert_equal(true, draw.drawn_text().contains("widget"), "CSV row");
+		assert_equal(true, draw.drawn_text().contains("the long one"), "CSV long cell");
+		assert_equal(true, draw.drawn_text().contains("------"), "CSV separator");
 		assert_equal(3u, static_cast<unsigned>(buffer->size()), "CSV line count");
 		assert_equal(true, csv.text_at({0, 0}).y >= 0, "CSV hit line");
 		assert_equal(0, csv.text_at({0, 100}).x, "CSV left hit");
@@ -415,21 +418,21 @@ namespace
 		show_document(csv, host, "a,b\n\"say \"\"hi\"\"\",z");
 		quote_draw.reset();
 		csv.paint(quote_draw, false);
-		assert_equal(true, quote_draw.drawn_text().find("say \"hi\"") != std::string::npos, "CSV unescapes quotes");
-		assert_equal(true, quote_draw.drawn_text().find("\"\"") == std::string::npos, "CSV draws quote once");
+		assert_equal(true, quote_draw.drawn_text().contains("say \"hi\""), "CSV unescapes quotes");
+		assert_equal(true, !quote_draw.drawn_text().contains("\"\""), "CSV draws quote once");
 
 		ui::hex_view hex(host, theme);
 		show_document(hex, host, std::string("0123456789ABCDEF") + "\n" + std::string("AB\x01"));
 		ui::test::fake_draw_context hex_draw({0, 0, 640, 320});
 		hex.paint(hex_draw, false);
 		const auto hex_text = hex_draw.drawn_text();
-		assert_equal(true, hex_text.find("00000000") != std::string::npos, "hex first offset");
-		assert_equal(true, hex_text.find("00000010") != std::string::npos, "hex second offset");
-		assert_equal(true, hex_text.find("30 31 32 33") != std::string::npos, "hex values");
-		assert_equal(true, hex_text.find("0123456789ABCDEF") != std::string::npos, "hex ASCII");
-		assert_equal(true, hex_text.find("41 42 01") != std::string::npos, "hex control value");
-		assert_equal(true, hex_text.find("AB.") != std::string::npos, "hex control rendering");
-		assert_equal(true, hex_text.find('\x01') == std::string::npos, "hex hides control byte");
+		assert_equal(true, hex_text.contains("00000000"), "hex first offset");
+		assert_equal(true, hex_text.contains("00000010"), "hex second offset");
+		assert_equal(true, hex_text.contains("30 31 32 33"), "hex values");
+		assert_equal(true, hex_text.contains("0123456789ABCDEF"), "hex ASCII");
+		assert_equal(true, hex_text.contains("41 42 01"), "hex control value");
+		assert_equal(true, hex_text.contains("AB."), "hex control rendering");
+		assert_equal(true, !hex_text.contains('\x01'), "hex hides control byte");
 
 		// Narrower than its columns, it scrolls them sideways rather than cutting the bytes as text off.
 		show_document(hex, host, std::string("0123456789ABCDEF"), {240, 200});
@@ -443,7 +446,7 @@ namespace
 			return -1;
 		};
 		const auto before = first_x();
-		(void)hex.on_wheel({.loc = {100, 100}, .delta = -120, .keys = {.shift = true}});
+		(void)hex.send_event(ui::wheel_event{{.loc = {100, 100}, .delta = -120, .keys = {.shift = true}}});
 		assert_equal(true, first_x() < before, "and Shift with the wheel moves its columns along");
 	}
 
@@ -456,7 +459,7 @@ namespace
 		view.add("first row");
 		view.bounds = {100, 50, 400, 250};
 		ui::test::fake_measure_context measure;
-		view.on_placed(measure);
+		view.send_event(ui::placed_event{&measure});
 		view.layout_list();
 
 		ui::test::fake_draw_context draw({0, 0, 640, 480});
@@ -483,10 +486,10 @@ namespace
 	void should_resize_list_columns_without_sorting()
 	{
 		const ui::view_theme theme;
-		auto view = std::make_shared<list_probe>(theme);
+		auto view = std::make_unique<list_probe>(theme);
 		ui::test::fake_control_host host;
-		auto input = std::make_shared<ui::input_manager>(&host);
-		view->found(input, {}, true);
+		auto input = std::make_unique<ui::input_manager>(host);
+		view->found(*input, {}, true);
 		view->set_columns({{"Name", 1}, {"Value", 1}, {"Other", 1}});
 		auto row = std::make_shared<ui::list_item>();
 		row->cells = {{"alpha"}, {"123"}, {"x"}};
@@ -494,25 +497,26 @@ namespace
 		view->layout(host.measure_context, {0, 0, 480, 200});
 		const auto before = view->column_rects(480);
 		const core::pointi divider{before[0].right, 4};
-		view->on_pointer_down({.loc = divider});
+		view->send_event(ui::pointer_down_event{{.loc = divider}});
 		assert_equal(true, host.captured, "list divider captures the pointer");
-		view->on_pointer_move({.loc = {divider.x + 40, 1000}, .captured = true});
+		view->send_event(ui::pointer_move_event{{.loc = {divider.x + 40, 1000}, .captured = true}});
 		assert_equal(before[0].width() + 40, view->column_rects(480)[0].width(),
 		             "list drag resizes outside its header");
 		assert_equal(-1, view->sort_column(), "divider drag never sorts rows");
-		view->on_key(platform::keys::ESCAPE, {});
+		view->send_event(ui::key_event{platform::key::escape, {}});
 		assert_equal(false, host.captured, "Escape releases pointer capture");
 		assert_equal(before[0].width(), view->column_rects(480)[0].width(), "Escape restores list columns");
-		view->on_pointer_up({.loc = {divider.x + 40, 4}});
+		view->send_event(ui::pointer_up_event{{.loc = {divider.x + 40, 4}}});
 		assert_equal(before[0].width(), view->column_rects(480)[0].width(), "cancelled release does not resize");
-		view->on_double_click({.loc = divider});
+		view->send_event(ui::double_click_event{{.loc = divider}});
 		assert_equal(5 * 8 + theme.padding_x * 2, view->column_rects(480)[0].width(), "list fit measures its cells");
 		view->set_selected(0);
 		assert_equal_strict("alpha\t123\tx", view->selected_rows_text(), "column resizing preserves row copy");
-		view->lost(input.get());
+		// Its window gone, the view measures with the context its layout is given.
+		input.reset();
 		ui::test::fake_measure_context scaled;
 		scaled.scale_factor = 2.0;
-		view->on_placed(scaled);
+		view->send_event(ui::placed_event{&scaled});
 		assert_equal((5 * 8 + theme.padding_x * 2) * 2, view->column_rects(480)[0].width(),
 		             "user-sized list columns follow the layout context's DPI without a frame");
 	}
@@ -532,23 +536,79 @@ namespace
 		const auto x = (2 + width + 3) * view.font_extent().cx;
 		const auto y = view.font_extent().cy / 2;
 		assert_equal(true, view.cursor_at({x, y}) == platform::cursor::left_right, "CSV header divider");
-		view.on_pointer_down({.loc = {x, y}});
-		view.on_pointer_move({.loc = {x + 24, y}, .captured = true});
-		view.on_pointer_up({.loc = {x + 24, y}});
+		view.send_event(ui::pointer_down_event{{.loc = {x, y}}});
+		view.send_event(ui::pointer_move_event{{.loc = {x + 24, y}, .captured = true}});
+		view.send_event(ui::pointer_up_event{{.loc = {x + 24, y}}});
 		assert_equal(width + 3, view.table().col_widths[0], "CSV resize follows the pointer");
 		assert_equal(false, buffer->has_selection(), "divider does not select a record");
 		assert_equal_strict(source, buffer->str(), "CSV source survives resizing");
-		view.on_double_click({.loc = {x + 24, y}});
+		view.send_event(ui::double_click_event{{.loc = {x + 24, y}}});
 		assert_equal(width, view.table().col_widths[0], "CSV divider fits content");
-		view.on_pointer_down({.loc = {x, y}});
-		view.on_pointer_move({.loc = {x - 10000, y}, .captured = true});
+		view.send_event(ui::pointer_down_event{{.loc = {x, y}}});
+		view.send_event(ui::pointer_move_event{{.loc = {x - 10000, y}, .captured = true}});
 		assert_equal(1, view.table().col_widths[0], "CSV column keeps one character");
-		view.on_key(platform::keys::ESCAPE, {});
+		view.send_event(ui::key_event{platform::key::escape, {}});
 		assert_equal(width, view.table().col_widths[0], "CSV Escape restores width");
-		view.on_pointer_down({.loc = {x, y}});
-		view.on_pointer_move({.loc = {x + 16, y}, .captured = true});
-		view.on_focus(false, false);
+		view.send_event(ui::pointer_down_event{{.loc = {x, y}}});
+		view.send_event(ui::pointer_move_event{{.loc = {x + 16, y}, .captured = true}});
+		view.send_event(ui::focus_event{false, false});
 		assert_equal(width, view.table().col_widths[0], "focus loss cancels a captured CSV divider");
+	}
+
+	void should_scroll_list_prelude_off_the_top()
+	{
+		struct prelude_list final : ui::list_view
+		{
+			using ui::list_view::_items;
+			int prelude_h = 80;
+			int drawn = 0;
+			core::recti last_drawn;
+			core::pointi last_click{-1, -1};
+
+			explicit prelude_list(const ui::view_theme& t) : ui::list_view(t) {}
+			int calc_prelude_height(int) const override { return prelude_h; }
+			void draw_prelude(render::draw_context&, const core::recti& r) const override
+			{
+				const_cast<prelude_list*>(this)->drawn += 1;
+				const_cast<prelude_list*>(this)->last_drawn = r;
+			}
+			bool on_prelude_pointer_down(core::pointi pt, const ui::pointer_down_event&) override
+			{
+				last_click = pt;
+				return true;
+			}
+		};
+
+		const ui::view_theme theme;
+		prelude_list view(theme);
+		for (int i = 0; i < 30; ++i)
+		{
+			auto item = std::make_shared<ui::list_item>();
+			item->text = "row " + std::to_string(i);
+			view._items.push_back(std::move(item));
+		}
+		ui::test::fake_measure_context mc;
+		view.layout(mc, {0, 0, 240, 200});
+		assert_equal(80, view.prelude_height(), "prelude reserves height above row 0");
+		assert_equal(true, view._items[0]->bounds.top >= 80, "row 0 starts below prelude");
+
+		ui::test::fake_draw_context dc({0, 0, 240, 200});
+		view.paint(dc, false);
+		assert_equal(1, view.drawn, "prelude draws at top scroll");
+		assert_equal(0, view.last_drawn.top, "prelude top sits at 0 before scrolling");
+
+		// Clicking inside the prelude dispatches to prelude hooks without selecting a row.
+		view.send_event(ui::pointer_down_event{{.loc = {40, 30}}});
+		view.send_event(ui::pointer_up_event{{.loc = {40, 30}}});
+		assert_equal(40, view.last_click.x, "prelude click x");
+		assert_equal(30, view.last_click.y, "prelude click y");
+		assert_equal(-1, view.selected_index(), "prelude click does not select list row");
+
+		// Scrolling past the prelude scrolls it completely off the top.
+		view.scroll_to(120);
+		view.drawn = 0;
+		view.paint(dc, false);
+		assert_equal(0, view.drawn, "scrolled-off prelude is skipped during paint");
 	}
 
 	// Every list selects by one set of rules: a click selects one alone, Ctrl toggles one, Shift takes the range
@@ -624,18 +684,17 @@ namespace
 	// Page Up and Page Down, the ends for Home and End, and from no entry the first; other keys move nothing.
 	void should_step_a_list_cursor_by_the_common_keys()
 	{
-		namespace keys = platform::keys;
-		assert_equal(0, ui::step_list_cursor(-1, 10, keys::DOWN, 4, false),
-		             "from no entry the keys start at the first");
-		assert_equal(9, ui::step_list_cursor(-1, 10, keys::END, 4, false), "and End at the last");
-		assert_equal(3, ui::step_list_cursor(2, 10, keys::DOWN, 4, false), "Down steps down a column");
-		assert_equal(-1, ui::step_list_cursor(2, 10, keys::RIGHT, 4, false), "where Right does nothing");
-		assert_equal(1, ui::step_list_cursor(2, 10, keys::LEFT, 4, true), "Left steps back along a row");
-		assert_equal(6, ui::step_list_cursor(2, 10, keys::NEXT, 4, true), "Page Down goes a page on");
-		assert_equal(0, ui::step_list_cursor(2, 10, keys::PRIOR, 4, true), "and Page Up no further than the first");
-		assert_equal(9, ui::step_list_cursor(9, 10, keys::DOWN, 4, false), "nor Down past the last");
-		assert_equal(0, ui::step_list_cursor(5, 10, keys::HOME, 4, false), "Home goes to the first");
-		assert_equal(-1, ui::step_list_cursor(5, 0, keys::HOME, 4, false), "and an empty list has nowhere to go");
+		using key = platform::key;
+		assert_equal(0, ui::step_list_cursor(-1, 10, key::down, 4, false), "from no entry the keys start at the first");
+		assert_equal(9, ui::step_list_cursor(-1, 10, key::end, 4, false), "and End at the last");
+		assert_equal(3, ui::step_list_cursor(2, 10, key::down, 4, false), "Down steps down a column");
+		assert_equal(-1, ui::step_list_cursor(2, 10, key::right, 4, false), "where Right does nothing");
+		assert_equal(1, ui::step_list_cursor(2, 10, key::left, 4, true), "Left steps back along a row");
+		assert_equal(6, ui::step_list_cursor(2, 10, key::page_down, 4, true), "Page Down goes a page on");
+		assert_equal(0, ui::step_list_cursor(2, 10, key::page_up, 4, true), "and Page Up no further than the first");
+		assert_equal(9, ui::step_list_cursor(9, 10, key::down, 4, false), "nor Down past the last");
+		assert_equal(0, ui::step_list_cursor(5, 10, key::home, 4, false), "Home goes to the first");
+		assert_equal(-1, ui::step_list_cursor(5, 0, key::home, 4, false), "and an empty list has nowhere to go");
 	}
 
 	// A press becomes a drag the same few pixels out whichever way it goes, and a drag held near an end carries the
@@ -688,4 +747,5 @@ void register_ui_list_view_tests(test_registry& tests)
 	tests.add(std::string("Should copy list rows with control and context"), should_copy_rows_with_control_and_context);
 	tests.add(std::string("Should draw CSV and hex views"), should_draw_csv_and_hex_views);
 	tests.add(std::string("Should draw a view where the tree places it"), should_draw_a_view_where_the_tree_places_it);
+	tests.add(std::string("Should scroll list prelude off the top"), should_scroll_list_prelude_off_the_top);
 }

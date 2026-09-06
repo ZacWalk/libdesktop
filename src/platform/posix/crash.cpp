@@ -11,7 +11,7 @@
 // handler run after a stack overflow. include/libdesktop/platform/crash.h is the contract, docs/platform.md the format.
 
 #include "libdesktop/platform.h"
-#include "libdesktop/platform/linux.h"
+#include "libdesktop/platform/posix.h"
 #include "system.h"
 #include "../crash_internal.h"
 
@@ -586,13 +586,9 @@ namespace
 
 		write_work(out);
 
-		out.line_end();
-		out.put("-- backtrace\n");
-		void* frames[max_frames];
-		const auto count = ::backtrace(frames, static_cast<int>(max_frames));
-		out.flush();
-		::backtrace_symbols_fd(frames, count, fd);
-
+		// Flush every strictly async-signal-safe section before calling glibc backtrace/backtrace_symbols_fd, which
+		// are primed at install time and guarded by the SIGALRM watchdog but may still contend on loader locks if the
+		// fault occurred inside the dynamic linker.
 		out.line_end();
 		out.put("-- log\n");
 		write_log_tail(out);
@@ -602,6 +598,20 @@ namespace
 
 		out.put("-- maps\n");
 		copy_file(out, platform::sys::memory_map_file(), max_maps_bytes);
+
+		out.line_end();
+		out.put("-- backtrace\n");
+		out.flush();
+		void* frames[max_frames];
+		const auto count = ::backtrace(frames, static_cast<int>(max_frames));
+		for (int i = 0; i < count; ++i)
+		{
+			out.put("0x");
+			out.hex(reinterpret_cast<uintptr_t>(frames[i]), 16);
+			out.put("\n");
+		}
+		out.flush();
+		::backtrace_symbols_fd(frames, count, fd);
 
 		out.put("-- end\n");
 		out.flush();
@@ -960,8 +970,7 @@ namespace
 			const auto key = line.substr(0, colon);
 			const auto value = line.substr(colon + 2);
 			const auto first_word = value.substr(0, value.find(' '));
-			const auto rest = value.find(' ') == std::string_view::npos ? std::string_view{}
-			                                                            : value.substr(value.find(' ') + 1);
+			const auto rest = !value.contains(' ') ? std::string_view{} : value.substr(value.find(' ') + 1);
 
 			if (key == "application") report.application = value;
 			else if (key == "executable") report.executable = value;
@@ -1253,7 +1262,7 @@ void platform::remove_crash_work(const crash_work_id id)
 	slot.state.compare_exchange_strong(before, (((before >> 2) + 1) << 2) | phase_free, std::memory_order_acq_rel);
 }
 
-void platform::test_linux_crash_handler(const linux_crash_test_options options)
+void platform::test_posix_crash_handler(const posix_crash_test_options options)
 {
 	g.in_handler = options.in_handler;
 	g.watchdog_seconds.store(options.watchdog_seconds, std::memory_order_relaxed);
@@ -1276,8 +1285,13 @@ void platform::detail::use_crash_stack()
 	usable = (usable + page - 1) / page * page;
 
 	// A page below the stack that nothing may touch, so an overflow in the handler is a fault, not a neighbour's memory.
-	auto* const memory = ::mmap(nullptr, usable + page, PROT_READ | PROT_WRITE,
-	                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	constexpr int stack_mmap_flags =
+#ifdef MAP_NORESERVE
+		MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#else
+		MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
+	auto* const memory = ::mmap(nullptr, usable + page, PROT_READ | PROT_WRITE, stack_mmap_flags, -1, 0);
 
 	if (memory == MAP_FAILED)
 	{

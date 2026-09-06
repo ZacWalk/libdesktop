@@ -7,6 +7,7 @@
 
 // Purpose: Draw the portable menu bar control, name keys as accelerators do, and wait for a chord's second key.
 
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/menu_bar.h"
 #include "controls_internal.h"
 
@@ -14,11 +15,11 @@ namespace
 {
 	constexpr int menu_title_padding = 8;
 
-	bool is_modifier(const char32_t key)
+	bool is_modifier(const platform::key key)
 	{
-		using namespace platform::keys;
-		return key == SHIFT || key == CONTROL || key == ALT || key == LWIN || key == RWIN ||
-		       (key >= LSHIFT && key <= RALT);
+		using enum platform::key;
+		return key == shift || key == control || key == alt || key == left_meta || key == right_meta ||
+		       (key >= left_shift && key <= right_alt);
 	}
 
 	class menu_bar_control final : public ui::control_with_features<menu_bar_control>
@@ -88,7 +89,7 @@ namespace
 			return -1;
 		}
 
-		int title_for_mnemonic(const char32_t key) const
+		int title_for_mnemonic(const platform::key key) const
 		{
 			for (int i = 0; i < static_cast<int>(_menus.size()); ++i)
 			{
@@ -182,25 +183,25 @@ namespace
 			leave_menu_mode();
 		}
 
-		bool menu_key(const char32_t key)
+		bool menu_key(const platform::key key)
 		{
 			if (!_menu_mode) return false;
-			if (key == platform::keys::LEFT)
+			if (key == platform::key::left)
 			{
 				move_title(-1);
 				return true;
 			}
-			if (key == platform::keys::RIGHT)
+			if (key == platform::key::right)
 			{
 				move_title(1);
 				return true;
 			}
-			if (key == platform::keys::DOWN || key == platform::keys::RETURN)
+			if (key == platform::key::down || key == platform::key::enter)
 			{
 				open_title(_selected >= 0 ? _selected : first_title());
 				return true;
 			}
-			if (key == platform::keys::ESCAPE)
+			if (key == platform::key::escape)
 			{
 				leave_menu_mode();
 				return true;
@@ -217,6 +218,7 @@ namespace
 	public:
 		explicit menu_bar_control(std::vector<ui::command_ptr> menus) : _menus(std::move(menus))
 		{
+			traits.kind = ui::control_kind::menu_bar;
 			traits.focus_on_click = false;
 			traits.first_focus_candidate = false;
 		}
@@ -278,11 +280,11 @@ namespace
 			invalidate();
 		}
 
-		bool on_system_key(const char32_t key, const platform::key_state keys, const bool down)
+		bool on_system_key(const platform::key key, const platform::key_state keys, const bool down)
 		{
-			if (first_title() < 0) return false;
+			if (!platform::alt_activates_menu_bar || first_title() < 0) return false;
 
-			if (key == platform::keys::ALT)
+			if (key == platform::key::alt)
 			{
 				if (down)
 				{
@@ -310,7 +312,7 @@ namespace
 
 			if (down && _alt_pressed) _alt_used = true;
 
-			if (key == platform::keys::F10)
+			if (key == platform::key::f10)
 			{
 				if (down) enter_menu_mode();
 				return true;
@@ -337,26 +339,26 @@ namespace
 			return false;
 		}
 
-		bool on_key(const char32_t key, const platform::key_state) override { return menu_key(key); }
-
-		void on_pointer_down(const platform::pointer_event& e) override
+		bool on_event(const ui::control_event& event) override
 		{
-			if (_alt_pressed) _alt_used = true;
-			const auto title = title_at(e.loc);
-			if (!title_visible(title) || !_menus[static_cast<size_t>(title)]->enable) return;
-			enter_menu_mode();
-			_selected = title;
-			open_title(title);
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			if (!_menu_mode && !_menu_open) return;
-			const auto title = title_at(e.loc);
-			if (title < 0) return;
-			if (_menu_open && title != _selected)
-				if (auto* const h = host()) h->menu_title_hovered();
-			select_title(title);
+			return ui::dispatch(event, [this](const ui::key_event& e) -> bool { return menu_key(e.key); },
+			                    [this](const ui::pointer_down_event& e)
+			{
+				if (_alt_pressed) _alt_used = true;
+				const auto title = title_at(e.loc);
+				if (!title_visible(title) || !_menus[static_cast<size_t>(title)]->enable) return;
+				enter_menu_mode();
+				_selected = title;
+				open_title(title);
+			}, [this](const ui::pointer_move_event& e)
+			{
+				if (!_menu_mode && !_menu_open) return;
+				const auto title = title_at(e.loc);
+				if (title < 0) return;
+				if (_menu_open && title != _selected)
+					if (auto* const h = host()) h->menu_title_hovered();
+				select_title(title);
+			});
 		}
 
 		std::vector<ui::menu_bar_title> titles() const
@@ -380,35 +382,37 @@ namespace
 
 ui::control_ptr ui::make_menu_bar(std::vector<ui::command_ptr> menus)
 {
-	return std::make_shared<menu_bar_control>(std::move(menus));
+	return std::make_unique<menu_bar_control>(std::move(menus));
 }
 
 std::vector<ui::menu_bar_title> ui::menu_bar_titles(const control& bar)
 {
-	const auto* const menus = dynamic_cast<const menu_bar_control*>(&bar);
-	return menus ? menus->titles() : std::vector<menu_bar_title>{};
+	return bar.traits.kind == control_kind::menu_bar ? static_cast<const menu_bar_control&>(bar).titles()
+	                                                 : std::vector<menu_bar_title>{};
 }
 
-platform::keyboard_accelerator_t ui::pressed_key(const char32_t key, const platform::key_state keys)
+platform::keyboard_accelerator_t ui::pressed_key(const platform::key key, const platform::key_state keys)
 {
 	uint32_t state = 0;
 	if (keys.control) state |= platform::keyboard_accelerator_t::control;
 	if (keys.shift) state |= platform::keyboard_accelerator_t::shift;
 	if (keys.alt) state |= platform::keyboard_accelerator_t::alt;
+	if (keys.meta) state |= platform::keyboard_accelerator_t::meta;
 	return {key, state};
 }
 
-bool ui::accelerator_matches(const platform::keyboard_accelerator_t& accelerator, const char32_t key,
+bool ui::accelerator_matches(const platform::keyboard_accelerator_t& accelerator, const platform::key key,
                              const platform::key_state keys)
 {
-	const auto normalized = platform::keys::normalize_numpad(key);
-	const auto bound = platform::keys::normalize_numpad(accelerator.key);
-	if (bound == 0 || bound != normalized) return false;
+	const auto normalized = platform::normalize_numpad(key);
+	const auto bound = platform::normalize_numpad(accelerator.key);
+	if (bound == platform::key::none || bound != normalized) return false;
 
 	const auto state = accelerator.key_state;
 	return ((state & platform::keyboard_accelerator_t::control) != 0) == keys.control &&
 	       ((state & platform::keyboard_accelerator_t::shift) != 0) == keys.shift &&
-	       ((state & platform::keyboard_accelerator_t::alt) != 0) == keys.alt;
+	       ((state & platform::keyboard_accelerator_t::alt) != 0) == keys.alt &&
+	       ((state & platform::keyboard_accelerator_t::meta) != 0) == keys.meta;
 }
 
 std::string ui::format_chord(const platform::keyboard_accelerator_t& first,
@@ -417,7 +421,7 @@ std::string ui::format_chord(const platform::keyboard_accelerator_t& first,
 	return platform::format_keyboard_accelerator({first}) + " " + platform::format_keyboard_accelerator({second});
 }
 
-bool ui::key_chords::key(const char32_t key, const platform::key_state keys, const bindings& bound)
+bool ui::key_chords::key(const platform::key key, const platform::key_state keys, const bindings& bound)
 {
 	if (_held)
 	{
@@ -432,7 +436,7 @@ bool ui::key_chords::key(const char32_t key, const platform::key_state keys, con
 		const auto first = *_pending;
 		_pending.reset();
 		if (waiting) waiting({});
-		if (key == platform::keys::ESCAPE && !keys.control && !keys.shift && !keys.alt) return true;
+		if (key == platform::key::escape && !keys.has_command_modifier() && !keys.shift) return true;
 
 		const auto second = pressed_key(key, keys);
 		if (bound.complete && bound.complete(first, second)) _held = second;
@@ -456,4 +460,104 @@ void ui::key_chords::cancel()
 	if (!_pending) return;
 	_pending.reset();
 	if (waiting) waiting({});
+}
+
+namespace
+{
+	platform::app_menu_role infer_menu_role(const ui::command& cmd, const std::string_view clean_title)
+	{
+		const auto has_token = [](const std::string_view hay, const std::string_view needle)
+		{
+			return core::icmp(hay, needle) == 0;
+		};
+		if (has_token(cmd.id, "app_exit") || has_token(cmd.id, "file_exit") || has_token(cmd.id, "exit") ||
+		    has_token(cmd.id, "quit") || has_token(clean_title, "Exit") || has_token(clean_title, "Quit"))
+			return platform::app_menu_role::quit;
+		if (has_token(cmd.id, "app_about") || has_token(cmd.id, "help_about") || has_token(cmd.id, "about") ||
+		    (clean_title.size() >= 6 && core::icmp(clean_title.substr(0, 6), "About ") == 0))
+			return platform::app_menu_role::about;
+		if (has_token(cmd.id, "app_options") || has_token(cmd.id, "app_settings") || has_token(cmd.id, "options") ||
+		    has_token(cmd.id, "settings") || has_token(cmd.id, "preferences") || has_token(clean_title, "Options...") ||
+		    has_token(clean_title, "Settings...") || has_token(clean_title, "Preferences..."))
+			return platform::app_menu_role::settings;
+		return platform::app_menu_role::none;
+	}
+}
+
+std::vector<platform::app_menu_item> ui::build_app_menu_items(const std::span<const command_ptr> cmds)
+{
+	std::vector<platform::app_menu_item> out;
+	out.reserve(cmds.size());
+	for (const auto& cmd : cmds)
+	{
+		if (!cmd)
+		{
+			out.push_back({.separator = true});
+			continue;
+		}
+		ui::update_command(*cmd);
+		if (!cmd->visible) continue;
+
+		if (!cmd->buttons.empty())
+		{
+			auto sub = build_app_menu_items(cmd->buttons);
+			out.insert(out.end(), std::make_move_iterator(sub.begin()), std::make_move_iterator(sub.end()));
+			continue;
+		}
+
+		platform::app_menu_item item;
+		item.title = ui::parse_mnemonic(cmd->text).text;
+		item.id = cmd->id;
+		item.role = cmd->role != platform::app_menu_role::none ? cmd->role : infer_menu_role(*cmd, item.title);
+		item.enabled = cmd->enable;
+		item.checked = cmd->checked;
+		if (!cmd->accelerators.empty()) item.accelerator = cmd->accelerators.front();
+
+		item.on_update = [cmd](platform::app_menu_item& target)
+		{
+			ui::update_command(*cmd);
+			target.title = ui::parse_mnemonic(cmd->text).text;
+			target.enabled = cmd->enable && cmd->visible;
+			target.checked = cmd->checked;
+			if (!cmd->accelerators.empty()) target.accelerator = cmd->accelerators.front();
+			else target.accelerator.reset();
+		};
+
+		if (cmd->menu)
+		{
+			item.children = build_app_menu_items(cmd->menu());
+			item.on_open = [cmd]
+			{
+				return build_app_menu_items(cmd->menu());
+			};
+		}
+		else
+		{
+			item.invoke = [cmd]
+			{
+				ui::run_command(cmd);
+			};
+		}
+		out.push_back(std::move(item));
+	}
+	return out;
+}
+
+void ui::publish_app_menu_bar(const std::span<const command_ptr> menus)
+{
+	if (!platform::has_global_menu_bar()) return;
+	const auto items = build_app_menu_items(menus);
+	platform::set_app_menu_bar(items);
+}
+
+void ui::publish_app_menu_bar(const command_ptr& menu)
+{
+	if (!menu || !platform::has_global_menu_bar()) return;
+	const std::array<command_ptr, 1> menus{menu};
+	publish_app_menu_bar(menus);
+}
+
+void ui::publish_app_menu_bar(const command_set& commands)
+{
+	publish_app_menu_bar(commands.menus());
 }

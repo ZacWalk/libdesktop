@@ -234,15 +234,18 @@ static void should_assign_a_picture_another_holds()
 	nv12.chroma = chroma.data();
 	nv12.chroma_stride = 4;
 	assert_equal(true, copy.assign(nv12), "NV12 with its chroma elsewhere is copied");
-	assert_equal(true, std::memcmp(copy.view().chroma, chroma.data(), 4) == 0, "its chroma after its luma");
+	const auto* const copied_chroma = copy.view().chroma;
+	assert_equal(true, copied_chroma != nullptr && std::memcmp(copied_chroma, chroma.data(), 4) == 0,
+	             "its chroma after its luma");
 	assert_equal(true, copy.color_space() == core::color_space::rec601_limited, "in the range the view says");
 
 	copy.color_space(core::color_space::rec2020_full);
 	copy.chroma_siting(core::chroma_siting::left);
 	core::surface clone;
 	assert_equal(true, clone.assign(copy.view()), "a surface provides a view that can be copied");
-	assert_equal(true, clone.color_space() == core::color_space::rec2020_full &&
-	                       clone.chroma_siting() == core::chroma_siting::left,
+	assert_equal(true,
+	             clone.color_space() == core::color_space::rec2020_full &&
+	                 clone.chroma_siting() == core::chroma_siting::left,
 	             "the copy keeps the matrix, range and siting");
 
 	const auto before = copy.pixels();
@@ -750,11 +753,52 @@ static void should_resize_wide_surfaces()
 	assert_equal(true, e[4] > 1000 && e[4] < 2000, "with values between its samples");
 }
 
+static void should_reject_overflowing_stride_and_draw_bounds()
+{
+	assert_equal(0, core::calc_stride(0, 4), "zero width produces zero stride");
+	assert_equal(0, core::calc_stride(-4, 4), "negative width produces zero stride");
+	assert_equal(0, core::calc_stride(4, 0), "zero bpp produces zero stride");
+	assert_equal(0, core::calc_stride(INT_MAX, 4), "overflowing width produces zero stride");
+	assert_equal(0, core::calc_stride(INT_MAX / 4 + 1, 4), "near-overflowing width produces zero stride");
+
+	bool threw = false;
+	try
+	{
+		core::surface huge;
+		(void)huge.alloc(INT_MAX, 1, core::pixel_format::bgra8);
+	}
+	catch (const core::app_exception&)
+	{
+		threw = true;
+	}
+	assert_equal(true, threw, "alloc throws on overflowing stride");
+
+	core::surface dst;
+	core::surface src;
+	assert_equal(true, dst.alloc(4, 4, core::pixel_format::bgra8) != nullptr, "dst allocated");
+	assert_equal(true, src.alloc(2, 2, core::pixel_format::bgra8) != nullptr, "src allocated");
+	for (int y = 0; y < 4; ++y)
+		for (int x = 0; x < 4; ++x) dst.set_pixel(x, y, 0xff112233u);
+	for (int y = 0; y < 2; ++y)
+		for (int x = 0; x < 2; ++x) src.set_pixel(x, y, 0xffddeeffu);
+
+	// Signed int addition INT_MAX + 2 wraps negative; draw must still reject it.
+	dst.draw(src, {INT_MAX, 0}, {0, 0, 2, 2});
+	dst.draw(src, {0, INT_MAX}, {0, 0, 2, 2});
+	assert_equal(0xff112233u, dst.get_pixel(0, 0), "overflowing draw location leaves dst intact");
+
+	// Valid in-bounds draw still works cleanly.
+	dst.draw(src, {2, 2}, {0, 0, 2, 2});
+	assert_equal(0xffddeeffu, dst.get_pixel(2, 2), "valid draw copies pixels");
+	assert_equal(0xff112233u, dst.get_pixel(1, 2), "and leaves neighbours intact");
+}
+
 void register_render_surface_tests(test_registry& tests)
 {
 	tests.add("Should unpremultiply surface alpha"s, should_unpremultiply_surface_alpha);
 	tests.add("Should leave planar surfaces to planar readers"s, should_leave_planar_surfaces_to_planar_readers);
 	tests.add("Should draw only inside both surfaces"s, should_draw_only_inside_both_surfaces);
+	tests.add("Should reject overflowing stride and draw bounds"s, should_reject_overflowing_stride_and_draw_bounds);
 	tests.add("Should view packed and planar surfaces"s, should_view_packed_and_planar_surfaces);
 	tests.add("Should cross to views of the same shape"s, should_cross_to_views_of_the_same_shape);
 	tests.add("Should assign a picture another holds"s, should_assign_a_picture_another_holds);

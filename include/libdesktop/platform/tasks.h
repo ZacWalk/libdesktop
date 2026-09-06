@@ -19,15 +19,37 @@
 
 namespace platform
 {
-	// Work for a worker of the shared four-worker pool, started on first use: false, and nothing runs, for empty work
-	// or once the process has closed.
-	bool run_async(std::function<void()> task);
+	// Priority of work submitted to the shared worker pool: higher-priority tasks are taken before lower ones.
+	enum class task_priority : uint8_t
+	{
+		interactive,
+		normal,
+		background,
+		bulk,
+	};
 
-	// Runs body for every index below count, spread over the machine's processors, and returns once each has run. The
-	// calling thread takes a share, so a call made where every worker is busy - a worker's own included - still
-	// finishes, on the caller alone at worst. A body that throws ends no other; the first exception is rethrown here
-	// once every index has run. Its own pool, not run_async's, so long tasks there never hold it up.
-	void parallel_for(size_t count, const std::function<void(size_t)>& body);
+	// Work for a worker of the shared idle-shrinking pool, started on demand: false, and nothing runs, for empty work
+	// or once the process has closed.
+	bool run_async(core::move_only_function<void()> task, task_priority priority = task_priority::normal);
+
+	// Submits work to the shared pool for the given thread purpose (worker or COM STA shell) at priority.
+	bool run_on_pool(core::move_only_function<void()> task, thread_purpose purpose,
+	                 task_priority priority = task_priority::normal);
+
+	// Runs body for every index below count, spread over the shared pool (capped at max_threads when non-zero), and
+	// returns once each has run. The calling thread takes a share, so a call made where every worker is busy - a
+	// worker's own included - still finishes, on the caller alone at worst. A body that throws ends no other; the first
+	// exception is rethrown here once every index has run.
+	void parallel_for(size_t count, core::function_ref<void(size_t)> body, size_t max_threads = 0);
+
+	// Number of live OS threads currently held by the shared worker pools (drops to zero once idle).
+	size_t worker_pool_thread_count();
+
+	// Upper bound on worker threads in the shared worker pool.
+	size_t worker_pool_max_threads();
+
+	// How long an idle worker thread waits before exiting and releasing its stack and thread-local caches.
+	void set_worker_pool_idle_timeout(std::chrono::milliseconds timeout);
 
 	// Where work runs: background, on a worker of the shared pool, and foreground, on the UI thread after what is
 	// already queued for it - run_async and run_ui. Code handed one, rather than calling those itself, runs under a test
@@ -35,8 +57,8 @@ namespace platform
 	// Each answers whether it took the work: false for empty work, or once the process has closed.
 	struct executor
 	{
-		std::function<bool(std::function<void()>)> background{};
-		std::function<bool(std::function<void()>)> foreground{};
+		std::function<bool(core::move_only_function<void()>)> background{};
+		std::function<bool(core::move_only_function<void()>)> foreground{};
 
 		// run_async and run_ui.
 		[[nodiscard]] static executor process();
@@ -58,7 +80,7 @@ namespace platform
 	class work_queue
 	{
 	public:
-		using work = std::function<void()>;
+		using work = core::move_only_function<void()>;
 
 		explicit work_queue(std::string name = {});
 		~work_queue();
@@ -86,16 +108,12 @@ namespace platform
 	// What an application learns of its workers' work, to count it: each batch a thread takes from a queue, named as
 	// the queue is, before and after it runs, and each piece - how long it waited after it was due, and how long it
 	// ran. Called on the threads that run the work.
-	class work_observer
+	struct work_observer
 	{
-	public:
-		virtual ~work_observer() = default;
-		virtual void batch_begins(std::string_view /*queue*/, size_t /*count*/) {}
-		virtual void ran(std::string_view /*queue*/, std::chrono::microseconds /*waited*/,
-		                 std::chrono::microseconds /*ran*/)
-		{
-		}
-		virtual void batch_ends(std::string_view /*queue*/) {}
+		std::function<void(std::string_view queue, size_t count)> batch_begins{};
+		std::function<void(std::string_view queue, std::chrono::microseconds waited, std::chrono::microseconds ran)>
+			ran{};
+		std::function<void(std::string_view queue)> batch_ends{};
 	};
 
 	struct worker_options
@@ -120,17 +138,46 @@ namespace platform
 	// deserve its own. A piece that throws is logged, and the rest run. Its threads stop taking work when stop is
 	// called, or the process closes - what waits then would run against what is being torn down - and stop joins them,
 	// unless called on one; its queues are closed then, what they hold dropped.
-	class worker
+	class worker final
 	{
 	public:
-		virtual ~worker() = default;
-		virtual void stop() = 0;
+		~worker();
+		worker(const worker&) = delete;
+		worker& operator=(const worker&) = delete;
+
+		void stop();
+
+	private:
+		struct impl;
+		explicit worker(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend std::unique_ptr<worker> start_worker(const std::vector<work_queue*>&, worker_options);
+		friend std::unique_ptr<worker> start_strand(const std::vector<work_queue*>&, struct strand_options);
 	};
 
 	using worker_ptr = std::unique_ptr<worker>;
 
 	// Null where a thread cannot be made, or the process has closed.
-	worker_ptr start_worker(std::vector<work_queue*> queues, worker_options options);
+	worker_ptr start_worker(const std::vector<work_queue*>& queues, worker_options options);
+
+	// Options for a pooled strand: serves one or more work_queues on the shared worker pool without owning dedicated
+	// OS threads when idle. max_concurrency == 1 (default) guarantees strict serial execution; higher values allow
+	// bounded parallelism across the shared pool.
+	struct strand_options
+	{
+		std::string name{};
+		task_priority priority = task_priority::normal;
+		thread_purpose purpose = thread_purpose::worker;
+		int max_concurrency = 1;
+		// Runs on the executing thread after each drained batch (for example, flushing batched writes).
+		std::function<void()> after_batch{};
+		std::shared_ptr<work_observer> observer{};
+	};
+
+	// Serves queues on the shared pool with zero idle threads; stops taking work when stopped or when the process
+	// closes, and stop() waits for in-flight tasks before returning.
+	worker_ptr start_strand(const std::vector<work_queue*>& queues, strand_options options = {});
 
 	// What a serial executor does with work that waits when it stops: runs it first, or drops it.
 	enum class pending_work
@@ -143,14 +190,24 @@ namespace platform
 	// and every other worker - an encoder's, a recording's - until stop, the process closing or not, so what finishes
 	// a file still runs at shutdown. stop runs what waits first, or drops it - the first stop decides - and joins the
 	// thread unless called by the work itself; letting it go stops it, running what waits.
-	class serial_executor
+	class serial_executor final
 	{
 	public:
-		virtual ~serial_executor() = default;
-		virtual bool post(std::function<void()> work) = 0;
-		virtual bool replace(std::function<void()> work) = 0;
-		virtual bool replace_after(std::chrono::milliseconds delay, std::function<void()> work) = 0;
-		virtual void stop(pending_work pending = pending_work::run) = 0;
+		~serial_executor();
+		serial_executor(const serial_executor&) = delete;
+		serial_executor& operator=(const serial_executor&) = delete;
+
+		bool post(core::move_only_function<void()> work);
+		bool replace(core::move_only_function<void()> work);
+		bool replace_after(std::chrono::milliseconds delay, core::move_only_function<void()> work);
+		void stop(pending_work pending = pending_work::run);
+
+	private:
+		struct impl;
+		explicit serial_executor(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend std::unique_ptr<serial_executor> create_serial_executor(std::string_view, thread_purpose);
 	};
 
 	using serial_executor_ptr = std::unique_ptr<serial_executor>;
@@ -163,27 +220,40 @@ namespace platform
 	// ready for its purpose and named. The loop asks stopping() as it goes and waits through wait, which wake, stop
 	// or the process closing ends early. stop asks the loop to end and joins the thread, unless called by the loop
 	// itself; request_stop asks without waiting for it; letting it go stops it too.
-	class worker_thread
+	class worker_thread final
 	{
 	public:
-		virtual ~worker_thread() = default;
+		~worker_thread();
+		worker_thread(const worker_thread&) = delete;
+		worker_thread& operator=(const worker_thread&) = delete;
+
 		// The loop should end: stop was called, or the process has closed.
-		virtual bool stopping() const = 0;
+		bool stopping() const;
 		// Waits up to timeout, or until woken or stopped: true when woken since the last wait.
-		virtual bool wait(std::chrono::milliseconds timeout) = 0;
-		virtual void wake() = 0;
-		virtual void request_stop() = 0;
-		virtual void stop() = 0;
+		bool wait(std::chrono::milliseconds timeout);
+		void wake();
+		void request_stop();
+		void stop();
 		// Set while the thread is woken or asked to stop, for a wait of the platform's own - an audio output's or stream's
 		// wait_for_buffer - to end on as wait does. Only wait clears it, so a loop that waits the platform's way alone takes
 		// each wake with wait({}); until then each such wait ends at once.
-		virtual const core::thread_event& wake_event() const = 0;
+		const core::thread_event& wake_event() const;
+
+	private:
+		struct impl;
+		worker_thread(std::shared_ptr<impl> state, bool owns_thread) noexcept;
+		std::shared_ptr<impl> _impl;
+		bool _owns_thread = false;
+
+		friend std::unique_ptr<worker_thread> start_thread(std::string_view,
+		                                                   core::move_only_function<void(worker_thread&)>,
+		                                                   thread_purpose);
 	};
 
 	using worker_thread_ptr = std::unique_ptr<worker_thread>;
 
 	// Null where the thread cannot be made, or the process has closed.
-	worker_thread_ptr start_thread(std::string_view name, std::function<void(worker_thread&)> loop,
+	worker_thread_ptr start_thread(std::string_view name, core::move_only_function<void(worker_thread&)> loop,
 	                               thread_purpose purpose = thread_purpose::worker);
 
 	// Runs every queued run_ui callback on the calling thread, for headless code and tests. Given a timeout, it first

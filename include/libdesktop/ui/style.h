@@ -86,16 +86,35 @@ namespace ui
 			failed
 		};
 
+		// True when the active palette's view surface is light (luma >= 128).
+		[[nodiscard]] inline bool is_light() noexcept
+		{
+			const auto bg = colors.view_background;
+			const auto luma = (core::get_r(bg) * 299 + core::get_g(bg) * 587 + core::get_b(bg) * 114) / 1000;
+			return luma >= 128;
+		}
+
 		// A tone's text colour. Normal answers 0, which leaves text the colour it would have been.
 		[[nodiscard]] inline core::color32 tone_text(const tone t)
 		{
+			const auto light = is_light();
+
 			switch (t)
 			{
-			case tone::muted: return core::darken(colors.view_text, 0.22f);
-			case tone::accent: return core::lighten(colors.dialog_selected_background, 0.55f);
-			case tone::caution: return core::lighten(colors.important_background, 0.55f);
-			case tone::succeeded: return core::lighten(colors.success_background, 0.55f);
-			case tone::failed: return core::lighten(colors.warning_background, 0.55f);
+			case tone::muted:
+				return light ? core::lighten(colors.view_text, 0.35f) : core::darken(colors.view_text, 0.22f);
+			case tone::accent:
+				return light ? core::darken(colors.dialog_selected_background, 0.25f)
+				             : core::lerp(colors.dialog_selected_background, 0x00ffffffu, 0.50f);
+			case tone::caution:
+				return light ? core::darken(colors.important_background, 0.25f)
+				             : core::lerp(colors.important_background, 0x00ffffffu, 0.50f);
+			case tone::succeeded:
+				return light ? core::darken(colors.success_background, 0.25f)
+				             : core::lerp(colors.success_background, 0x00ffffffu, 0.50f);
+			case tone::failed:
+				return light ? core::darken(colors.warning_background, 0.25f)
+				             : core::lerp(colors.warning_background, 0x00ffffffu, 0.50f);
 			case tone::normal: break;
 			}
 

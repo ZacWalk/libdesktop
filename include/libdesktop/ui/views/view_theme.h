@@ -71,6 +71,20 @@ namespace ui
 		core::color32 handle_hover = view_colors::handle_hover_color;
 		core::color32 handle_tracking = view_colors::handle_tracking_color;
 		core::color32 focus_handle = view_colors::focus_handle_color;
+		// A list's rows: under the pointer, selected, and selected while the list has the keyboard - handle_hover,
+		// handle and focus_handle where zero, which are also the scrollbars' colours.
+		core::color32 row_hover = 0;
+		core::color32 row_selected = 0;
+		core::color32 row_selected_focus = 0;
+		// The band behind the caret's line while the text has the keyboard; tool_background darkened where zero.
+		core::color32 current_line = 0;
+
+		[[nodiscard]] core::color32 row_hover_color() const { return row_hover ? row_hover : handle_hover; }
+		[[nodiscard]] core::color32 row_selected_color(const bool focused) const
+		{
+			if (focused) return row_selected_focus ? row_selected_focus : focus_handle;
+			return row_selected ? row_selected : handle;
+		}
 
 		[[nodiscard]] virtual core::color32 style_color(text_style s) const;
 		// What the overview of a document beside its scrollbar draws a style in: muted, so it guides the eye to the

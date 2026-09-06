@@ -9,7 +9,7 @@
 
 #include "libdesktop/render.h"
 #include "libdesktop/platform/win32.h"
-#include "libdesktop/render/win32.h"
+#include "internal.h"
 
 bool is_device_loss_error(const HRESULT hr)
 {
@@ -21,6 +21,7 @@ namespace render::detail
 {
 	bool backend_startup(bool use_gpu);
 	void backend_shutdown();
+	bool backend_recover_gpu();
 	bool backend_downgrade();
 	bool backend_gpu_active();
 	factories_ptr backend_factories();
@@ -47,11 +48,22 @@ namespace
 
 		return {round_up(extent.cx), round_up(extent.cy)};
 	}
+
+	// The dirty rects a D3D11 frame renders and presents: none for the whole frame. Outside the device class, since
+	// Clang cannot use a nested class's member initializers - as a default argument does - before its enclosing class
+	// is complete.
+	struct d3d_damage_plan
+	{
+		std::array<core::recti, 2> rects{};
+		int count = 0;
+
+		std::span<const core::recti> span() const { return {rects.data(), static_cast<size_t>(count)}; }
+	};
 }
 
 namespace render
 {
-	class window_device_win final : public window_device
+	struct window_device::impl final
 	{
 		platform::window& _window;
 		double _scale = 1.0;
@@ -59,6 +71,7 @@ namespace render
 		factories_ptr _factories;
 		draw_context_device_ptr _context;
 		ComPtr<IDXGISwapChain> _swap_chain;
+		ComPtr<IDXGISwapChain1> _swap_chain1;
 
 		core::sizei _extent;
 		core::sizei _buffer_extent;
@@ -66,6 +79,8 @@ namespace render
 		bool _device_loss_handled = false;
 		bool _present_occluded = false;
 		bool _hidden_standby = false;
+		int _full_frames_needed = swap_buffer_count;
+		core::recti _prev_damage;
 
 		int font_size_for_window() const { return core::round(_scale * static_cast<double>(render::base_font_size())); }
 
@@ -88,10 +103,13 @@ namespace render
 		{
 			_context.reset();
 			_swap_chain.Reset();
+			_swap_chain1.Reset();
 			_buffer_extent = {};
+			_full_frames_needed = swap_buffer_count;
+			_prev_damage = {};
 
 			bool d3d_failed = false;
-			const auto hwnd = std::any_cast<HWND>(_window.native_handle());
+			const auto hwnd = _window.native_handle().as<HWND>(platform::native_window_kind::win32);
 
 			if (_use_d3d && _factories && _factories->d3d_device && _factories->dxgi && hwnd)
 			{
@@ -116,7 +134,11 @@ namespace render
 					ComPtr<IDXGISwapChain1> swap_chain1;
 					hr = factory2->CreateSwapChainForHwnd(_factories->d3d_device.Get(), hwnd, &desc, nullptr, nullptr,
 					                                      &swap_chain1);
-					if (SUCCEEDED(hr)) _swap_chain = swap_chain1;
+					if (SUCCEEDED(hr))
+					{
+						_swap_chain1 = swap_chain1;
+						_swap_chain = swap_chain1;
+					}
 				}
 
 				if (SUCCEEDED(hr) && _swap_chain)
@@ -129,6 +151,7 @@ namespace render
 				{
 					core::log(__FUNCTION__, "Direct3D draw context unavailable - falling back to software rendering");
 					_swap_chain.Reset();
+					_swap_chain1.Reset();
 					d3d_failed = true;
 
 					// A failed context did not fault the process, so keep the crash guard from blaming a
@@ -204,13 +227,9 @@ namespace render
 			const auto reason = _swap_chain && SUCCEEDED(_swap_chain->GetDevice(IID_PPV_ARGS(&device))) && device
 			                        ? device->GetDeviceRemovedReason()
 			                        : hr;
-			core::log(
-				__FUNCTION__,
-				std::format(
-					"{} failed with HRESULT 0x{:08x}; device reason 0x{:08x}. Switching to CPU software rendering.",
-					operation, static_cast<uint32_t>(hr), static_cast<uint32_t>(reason)));
+			core::log(__FUNCTION__, std::format("{} failed with HRESULT 0x{:08x}; device reason 0x{:08x}.", operation,
+			                                    static_cast<uint32_t>(hr), static_cast<uint32_t>(reason)));
 
-			platform::fail_crash_guard(platform::crash_guard::gpu_render);
 			detail::device_lost();
 		}
 
@@ -223,7 +242,10 @@ namespace render
 			}
 
 			_swap_chain.Reset();
+			_swap_chain1.Reset();
 			_buffer_extent = {};
+			_full_frames_needed = swap_buffer_count;
+			_prev_damage = {};
 		}
 
 		void rebuild_device()
@@ -236,15 +258,86 @@ namespace render
 			_present_occluded = false;
 		}
 
-		void present()
+		// Plans 1 or 2 disjoint dirty rects to render & present on D3D11 (count == 0 means full frame), and
+		// records next_prev for the other flip-sequential back buffer. Keeping disjoint rects separate prevents
+		// two small updates at opposite corners (e.g. title-bar logo + right-side visualizer/video) from
+		// exploding into a full-screen bounding box.
+		d3d_damage_plan plan_d3d_damage(const core::recti requested, core::recti& next_prev) const
+		{
+			next_prev = {};
+			d3d_damage_plan plan;
+			if (!_swap_chain1 || _full_frames_needed > 0 || requested.is_empty() || _extent.is_empty()) return plan;
+
+			const core::recti client(_extent);
+			const auto req = requested.intersection(client);
+			if (req.is_empty()) return plan;
+
+			const auto prev = _prev_damage.intersection(client);
+			int64_t dirty_area = 0;
+
+			if (prev.is_empty())
+			{
+				plan.rects[0] = req;
+				plan.count = 1;
+				dirty_area = static_cast<int64_t>(req.width()) * req.height();
+			}
+			else if (req.intersects(prev))
+			{
+				const auto merged = req.make_union(prev).intersection(client);
+				plan.rects[0] = merged;
+				plan.count = 1;
+				dirty_area = static_cast<int64_t>(merged.width()) * merged.height();
+			}
+			else
+			{
+				plan.rects[0] = req;
+				plan.rects[1] = prev;
+				plan.count = 2;
+				dirty_area = static_cast<int64_t>(req.width()) * req.height() +
+				             static_cast<int64_t>(prev.width()) * prev.height();
+			}
+
+			const auto client_area = static_cast<int64_t>(client.width()) * client.height();
+			if (dirty_area * 4 >= client_area * 3) return {};
+
+			next_prev = req;
+			return plan;
+		}
+
+		void present(const d3d_damage_plan& dirty = {})
 		{
 			if (!_swap_chain) return;
+
+			// Pace visible windows to vblank so rapid input/redraws never spin past the monitor refresh rate;
+			// offscreen windows (headless tests and agent sessions) present immediately.
+			const UINT sync = _window.is_hidden_from_desktop() ? 0u : 1u;
 
 			HRESULT hr;
 			{
 				core::perf_timer timer(render::gpu_perf.present_us, &render::gpu_perf.present_max_us,
 				                       &render::gpu_perf.present_latency);
-				hr = _swap_chain->Present(0, 0);
+				if (_swap_chain1 && _full_frames_needed == 0 && dirty.count > 0)
+				{
+					RECT rects[2]{};
+					for (int i = 0; i < dirty.count; ++i)
+					{
+						rects[i] = {dirty.rects[i].left, dirty.rects[i].top, dirty.rects[i].right,
+						            dirty.rects[i].bottom};
+					}
+					DXGI_PRESENT_PARAMETERS params{static_cast<UINT>(dirty.count), rects, nullptr, nullptr};
+					hr = _swap_chain1->Present1(sync, 0, &params);
+					if (hr == DXGI_ERROR_INVALID_CALL)
+					{
+						_full_frames_needed = swap_buffer_count;
+						_prev_damage = {};
+						hr = _swap_chain->Present(sync, 0);
+					}
+				}
+				else
+				{
+					hr = _swap_chain->Present(sync, 0);
+					if (SUCCEEDED(hr) && _full_frames_needed > 0) --_full_frames_needed;
+				}
 			}
 
 			if (FAILED(hr))
@@ -263,7 +356,7 @@ namespace render
 		}
 
 	public:
-		window_device_win(platform::window& window, const device_options& options) :
+		impl(platform::window& window, const device_options& options) :
 			_window(window), _scale(window.scale()), _options(options), _factories(detail::backend_factories()),
 			_extent(window.client_extent()), _use_d3d(options.gpu && !options.layered)
 		{
@@ -274,7 +367,7 @@ namespace render
 			if (_context && !_extent.is_empty()) _context->resize(_extent);
 		}
 
-		~window_device_win() override
+		~impl()
 		{
 			if (_hidden_standby) _window.stop_timer(hidden_standby_timer_id);
 			detail::unregister_window_device(this);
@@ -282,7 +375,7 @@ namespace render
 			_factories.reset();
 		}
 
-		void paint(const core::recti damage, const std::function<void(draw_context_device&)>& draw) override
+		void paint(const core::recti damage, const core::function_ref<void(draw_context_device&)> draw)
 		{
 			detail::perf_tick();
 
@@ -295,24 +388,27 @@ namespace render
 			const auto was_hidden = _hidden_standby;
 			if (skip_hidden_frame()) return;
 			const auto actual_damage = was_hidden ? core::recti{} : damage;
+			core::recti next_prev;
+			const auto d3d_plan = _swap_chain ? plan_d3d_damage(actual_damage, next_prev) : d3d_damage_plan{};
 
 			core::bump(render::ui_perf.paints);
 			core::perf_timer timer(render::ui_perf.paint_us, &render::ui_perf.paint_max_us,
 			                       &render::ui_perf.paint_latency);
-			auto context = _context;
-			context->begin_draw(_extent, font_size_for_window(), actual_damage);
+			auto& context = *_context;
+			context.begin_draw(_extent, font_size_for_window(), _swap_chain ? core::recti{} : actual_damage);
+			if (_swap_chain) context.reset_damage_rects(d3d_plan.span());
 
 			{
 				core::perf_timer build(render::ui_perf.scene_build_us, &render::ui_perf.scene_build_max_us,
 				                       &render::ui_perf.scene_build_latency);
-				if (draw) draw(*context);
+				if (draw) draw(context);
 			}
 
 			const auto presented = [&context]
 			{
 				core::perf_timer backend(render::ui_perf.backend_render_us, &render::ui_perf.backend_render_max_us,
 				                         &render::ui_perf.backend_render_latency);
-				return context->render();
+				return context.render();
 			}();
 
 			if (presented.failed)
@@ -321,10 +417,11 @@ namespace render
 				return;
 			}
 
-			present();
+			if (_swap_chain) _prev_damage = next_prev;
+			present(d3d_plan);
 		}
 
-		void redraw(const core::recti changed) override
+		void redraw(const core::recti changed)
 		{
 			detail::perf_tick();
 			core::bump(render::ui_perf.redraws);
@@ -335,7 +432,10 @@ namespace render
 			}
 
 			if (skip_hidden_frame()) return;
-			_context->reset_damage(changed);
+			core::recti next_prev;
+			const auto d3d_plan = _swap_chain ? plan_d3d_damage(changed, next_prev) : d3d_damage_plan{};
+			if (_swap_chain) _context->reset_damage_rects(d3d_plan.span());
+			else _context->reset_damage(changed);
 			const auto presented = _context->render();
 			if (presented.failed)
 			{
@@ -343,15 +443,18 @@ namespace render
 				return;
 			}
 
-			present();
+			if (_swap_chain) _prev_damage = next_prev;
+			present(d3d_plan);
 		}
 
-		void resize(const core::sizei client, const bool minimized) override
+		void resize(const core::sizei client, const bool minimized)
 		{
 			const auto changed = _extent != client;
 			if (!changed) return;
 
 			_extent = client;
+			_full_frames_needed = swap_buffer_count;
+			_prev_damage = {};
 			if (_extent.is_empty() || minimized) return;
 
 			if (_swap_chain)
@@ -382,31 +485,70 @@ namespace render
 			_window.invalidate();
 		}
 
-		void scale_changed(const double scale) override
+		void scale_changed(const double scale)
 		{
 			_scale = scale;
 			update_font_and_metrics();
 			_window.invalidate();
 		}
 
-		bool timer(const uint32_t id) override
+		bool timer(const uint32_t id)
 		{
 			if (id != hidden_standby_timer_id) return false;
 			poll_hidden_standby();
 			return true;
 		}
 
-		void set_layer_alpha(const int alpha) override
+		void set_layer_alpha(const int alpha)
 		{
 			if (_context) _context->set_layer_alpha(alpha);
 		}
 
-		draw_context_device& context() override
+		core::surface_ptr capture() const { return platform::capture_window_surface(_window.native_handle()); }
+
+		draw_context_device& context()
 		{
 			core::assert_true(_context != nullptr);
 			return *_context;
 		}
 	};
+
+	window_device::window_device(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+	{
+	}
+	window_device::~window_device() = default;
+	void window_device::paint(const core::recti damage, const core::function_ref<void(draw_context_device&)> draw)
+	{
+		_impl->paint(damage, draw);
+	}
+	void window_device::redraw(const core::recti changed)
+	{
+		_impl->redraw(changed);
+	}
+	void window_device::resize(const core::sizei client, const bool minimized)
+	{
+		_impl->resize(client, minimized);
+	}
+	void window_device::scale_changed(const double scale)
+	{
+		_impl->scale_changed(scale);
+	}
+	bool window_device::timer(const uint32_t id)
+	{
+		return _impl->timer(id);
+	}
+	void window_device::set_layer_alpha(const int alpha)
+	{
+		_impl->set_layer_alpha(alpha);
+	}
+	core::surface_ptr window_device::capture() const
+	{
+		return _impl->capture();
+	}
+	draw_context_device& window_device::context()
+	{
+		return _impl->context();
+	}
 }
 
 namespace render::detail
@@ -437,6 +579,11 @@ namespace render::detail
 		}
 	}
 
+	bool backend_recover_gpu()
+	{
+		return process_factories && process_factories->recover_gpu();
+	}
+
 	bool backend_downgrade()
 	{
 		if (!process_factories || process_factories->software_mode) return false;
@@ -457,5 +604,5 @@ namespace render::detail
 
 render::window_device_ptr render::create_window_device(platform::window& window, const render::device_options& options)
 {
-	return std::make_shared<render::window_device_win>(window, options);
+	return window_device_ptr(new window_device(std::make_unique<window_device::impl>(window, options)));
 }

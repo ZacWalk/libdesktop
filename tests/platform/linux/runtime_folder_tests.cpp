@@ -80,13 +80,14 @@ namespace
 
 	void should_put_a_socket_where_its_path_fits()
 	{
-		// A runtime folder so deep that a socket's name does not fit beneath it.
+		// A runtime folder so deep that a socket's name does not fit beneath it, and private, as a runtime folder must
+		// be, however deep the run's own folder already is.
 		auto folder = std::string(temps.next_folder("deep-runtime").text());
-		while (folder.size() < 100)
+		do
 		{
 			folder += "/" + std::string(40, 'r');
 			assert_equal(0, ::mkdir(folder.c_str(), 0700), "a deeper folder is made");
-		}
+		} while (folder.size() < 100);
 		const environment_override flatpak("FLATPAK_ID", nullptr);
 		const environment_override runtime("XDG_RUNTIME_DIR", folder.c_str());
 		const auto temporary = std::format("/tmp/libdesktop-{}/", ::geteuid());

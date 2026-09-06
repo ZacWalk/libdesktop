@@ -9,85 +9,115 @@
 // backend's process_spawn gives on a thread for each.
 
 #include "libdesktop/platform.h"
-#include "crash_internal.h"
 #include "process_internal.h"
 
-#include <array>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 namespace
 {
 	class line_child_process final : public platform::child_process
 	{
-		platform::process_ptr _process;
-		platform::child_process_callbacks _callbacks;
-		std::shared_ptr<std::atomic_bool> _cancelled = std::make_shared<std::atomic_bool>(false);
-		std::atomic_int _streams_left{2};
-		std::thread _stdout;
-		std::thread _stderr;
-
-		void read_lines(const bool error_stream)
+		struct pump_state
 		{
-			platform::detail::use_crash_stack();
-			platform::line_splitter splitter;
-			std::array<char, 4096> buffer{};
-			const auto emit = [this, error_stream](const std::string_view line)
+			platform::process_ptr process;
+			platform::child_process_callbacks callbacks;
+			std::atomic_bool cancelled{false};
+			std::mutex done_mutex;
+			std::condition_variable done_cv;
+			bool finished = false;
+		};
+
+		std::shared_ptr<pump_state> _state;
+
+		static void run_pump(const std::shared_ptr<pump_state>& state)
+		{
+			platform::line_splitter stdout_splitter;
+			platform::line_splitter stderr_splitter;
+
+			const auto emit = [&state](const bool error_stream, const std::string_view line)
 			{
-				const auto state = _cancelled;
-				const auto callback = error_stream ? _callbacks.on_stderr_line : _callbacks.on_stdout_line;
+				const auto& callback = error_stream ? state->callbacks.on_stderr_line : state->callbacks.on_stdout_line;
 				if (!callback) return;
 				platform::run_ui([state, callback, line = std::string(line)]
 				{
-					if (!state->load()) callback(line);
+					if (!state->cancelled.load()) callback(line);
 				});
 			};
-			for (;;)
+
+			platform::detail::pump_child_output(state->process,
+			                                    [&](const bool error_stream, const std::string_view chunk)
 			{
-				const auto read = platform::detail::read_child_output(_process, error_stream, buffer.data(),
-				                                                      buffer.size());
-				if (!read) break;
-				splitter.feed(std::string_view(buffer.data(), read), emit);
-			}
-			splitter.flush(emit);
-			if (_streams_left.fetch_sub(1) == 1)
+				auto& splitter = error_stream ? stderr_splitter : stdout_splitter;
+				splitter.feed(chunk, [&](const std::string_view line) { emit(error_stream, line); });
+			}, state->cancelled);
+
+			stdout_splitter.flush([&](const std::string_view line) { emit(false, line); });
+			stderr_splitter.flush([&](const std::string_view line) { emit(true, line); });
+
+			while (platform::process_alive(state->process) && !state->cancelled.load())
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+			if (const auto callback = state->callbacks.on_exit)
 			{
-				while (platform::process_alive(_process) && !_cancelled->load())
-					std::this_thread::sleep_for(std::chrono::milliseconds(20));
-				const auto callback = _callbacks.on_exit;
-				const auto state = _cancelled;
-				if (callback)
+				const auto exit_code = platform::detail::process_exit_code(state->process);
+				const auto completed = [state, callback, exit_code]
 				{
-					const auto exit_code = platform::detail::process_exit_code(_process);
-					const auto completed = [state, callback, exit_code]
-					{
-						if (!state->load()) callback(exit_code);
-					};
-					// Unlike a line of output, losing the exit notification leaves the command running in the UI.
-					while (!state->load() && !platform::run_ui(completed))
-					{
-						if (platform::is_closing()) break;
-						std::this_thread::sleep_for(std::chrono::milliseconds(20));
-					}
+					if (!state->cancelled.load()) callback(exit_code);
+				};
+				// Unlike a line of output, losing the exit notification leaves the command running in the UI.
+				while (!state->cancelled.load() && !platform::run_ui(completed))
+				{
+					if (platform::is_closing()) break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
 				}
 			}
 		}
 
+		// Marks the pump finished when destroyed, so even if the task pool discards the queued pump during shutdown
+		// without running it, ~line_child_process never waits forever.
+		struct pump_completion
+		{
+			std::shared_ptr<pump_state> state;
+
+			explicit pump_completion(std::shared_ptr<pump_state> s) noexcept : state(std::move(s)) {}
+			pump_completion(const pump_completion&) = delete;
+			pump_completion& operator=(const pump_completion&) = delete;
+			pump_completion(pump_completion&&) = delete;
+			pump_completion& operator=(pump_completion&&) = delete;
+
+			~pump_completion()
+			{
+				if (!state) return;
+				{
+					std::scoped_lock lock(state->done_mutex);
+					state->finished = true;
+				}
+				state->done_cv.notify_all();
+			}
+		};
+
 	public:
 		line_child_process(platform::process_ptr process, platform::child_process_callbacks callbacks) :
-			_process(std::move(process)), _callbacks(std::move(callbacks))
+			_state(std::make_shared<pump_state>())
 		{
-			_stdout = std::thread([this] { read_lines(false); });
-			_stderr = std::thread([this] { read_lines(true); });
+			_state->process = std::move(process);
+			_state->callbacks = std::move(callbacks);
+
+			auto completion = std::make_shared<pump_completion>(_state);
+			(void)platform::run_async([completion = std::move(completion)] { run_pump(completion->state); },
+			                          platform::task_priority::normal);
 		}
 
 		~line_child_process() override
 		{
-			_cancelled->store(true);
-			platform::process_terminate(_process);
-			platform::process_close_input(_process);
-			if (_stdout.joinable()) _stdout.join();
-			if (_stderr.joinable()) _stderr.join();
+			_state->cancelled.store(true);
+			platform::process_terminate(_state->process);
+			platform::process_close_input(_state->process);
+			std::unique_lock lock(_state->done_mutex);
+			_state->done_cv.wait(lock, [this] { return _state->finished; });
 		}
 
 		bool write_line(const std::string_view text) override
@@ -95,25 +125,27 @@ namespace
 			if (text.find_first_of("\r\n") != std::string_view::npos) return false;
 			std::string line(text);
 			line.push_back('\n');
-			return platform::process_write(_process, line);
+			return platform::process_write(_state->process, line);
 		}
 
-		void close_input() override { platform::process_close_input(_process); }
-		void terminate() override { platform::process_terminate(_process); }
-		bool is_running() const override { return platform::process_alive(_process); }
+		void close_input() override { platform::process_close_input(_state->process); }
+		void terminate() override { platform::process_terminate(_state->process); }
+		bool is_running() const override { return platform::process_alive(_state->process); }
 	};
 }
 
 platform::child_process_ptr platform::spawn_child_process(const core::file_path& exe,
                                                           const std::span<const std::string> args,
                                                           const core::file_path& working_dir,
-                                                          child_process_callbacks callbacks)
+                                                          child_process_callbacks callbacks,
+                                                          const std::span<const std::string> env)
 {
 	if (exe.is_empty()) return nullptr;
 	process_options options;
 	options.exe = exe.str();
 	options.cwd = working_dir.str();
 	options.args.assign(args.begin(), args.end());
+	options.env.assign(env.begin(), env.end());
 	auto process = process_spawn(options);
 	return process ? std::make_unique<line_child_process>(std::move(process), std::move(callbacks)) : nullptr;
 }

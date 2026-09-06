@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "libdesktop/ui/controls.h"
 #include "libdesktop/ui/elements.h"
 
 namespace ui
@@ -30,15 +31,15 @@ namespace ui
 		static constexpr double max_ratio = 0.95;
 		static constexpr int min_pane_size = 24;
 
-		split_element(element_ptr first, element_ptr second, orientation orient = orientation::vertical,
-		              double initial_ratio = 0.5, const view_theme* theme = nullptr);
-		split_element(orientation orient, double initial_ratio = 0.5, element_ptr first = {}, element_ptr second = {},
-		              const view_theme* theme = nullptr);
-		split_element(element_ptr first, element_ptr second, orientation orient, double initial_ratio,
+		// The panes are borrowed from what owns them, which may let either go first, and the bar drawn in theme's
+		// handle colours, or the standard ones.
+		split_element(element* first, element* second, orientation orient = orientation::vertical,
+		              double initial_ratio = 0.5);
+		split_element(element* first, element* second, orientation orient, double initial_ratio,
 		              const view_theme& theme);
-		split_element(orientation orient, double initial_ratio, element_ptr first, element_ptr second,
-		              const view_theme& theme);
-		split_element(orientation orient, double initial_ratio, const view_theme& theme);
+		split_element(element* first, element* second, orientation orient, double initial_ratio,
+		              const view_theme&& theme) = delete;
+		explicit split_element(orientation orient, double initial_ratio = 0.5);
 		~split_element() override;
 
 		split_element(const split_element&) = delete;
@@ -51,10 +52,16 @@ namespace ui
 		// at the pane's right edge, which the pane - a view_base - draws as its scroll_column. While the pane scrolls,
 		// the column's upper half resizes the panes and the track in its lower half scrolls the pane; while it does
 		// not, the whole column resizes them; and the wheel anywhere on it scrolls the pane. A first pane that is no
-		// view, or a horizontal split, keeps the plain bar.
+		// view, unless it names the view it holds through scrolled_view, or a horizontal split, keeps the plain bar.
 		void bar_scrolls_first(bool scrolls);
 		[[nodiscard]] bool bar_scrolls_first() const noexcept { return _scroll_bar; }
-		// Where a press resizes the panes: the whole bar, or the upper half of a scrolling pane's column.
+		// The view the column scrolls where the first pane is not that view but holds it against its right edge and
+		// bottom, under a header of its own, as a sidebar holds its list under its tabs: the column runs the split's
+		// whole height, the handle reaching down beside the header to the view's track, and the first pane draws the
+		// column's background beside its header. Borrowed from what owns it; null, the default, for the first pane.
+		void scrolled_view(view_base* view);
+		[[nodiscard]] view_base* scrolled_view() const noexcept { return _scrolled.get(); }
+		// Where a press resizes the panes: the whole bar, or a scrolling pane's column down to its track.
 		[[nodiscard]] core::recti resize_rect(core::recti bounds) const noexcept;
 
 		[[nodiscard]] int split_pos(core::recti bounds) const noexcept;
@@ -74,18 +81,19 @@ namespace ui
 		[[nodiscard]] double ratio() const noexcept { return _ratio; }
 		void ratio(double value) noexcept;
 		[[nodiscard]] orientation split_orientation() const noexcept { return _orient; }
-		[[nodiscard]] const element_ptr& first() const noexcept { return _first; }
-		[[nodiscard]] const element_ptr& second() const noexcept { return _second; }
-		void children(element_ptr first, element_ptr second) noexcept;
+		[[nodiscard]] element* first() const noexcept { return _first.get(); }
+		[[nodiscard]] element* second() const noexcept { return _second.get(); }
+		void children(element* first, element* second);
 
 		core::sizei measure(render::measure_context& mc, int width_limit) const override;
 		void layout(render::measure_context& mc, core::recti bounds_in) override;
 		void render(render::draw_context& dc, core::pointi element_offset) const override;
+		void visit_children(core::function_ref<void(element&)> visit) const override;
 
 	private:
 		class split_grip;
 
-		// The first pane, while the bar is its scrollbar column
+		// The view the bar is the scrollbar column of: the first pane, or the view it holds
 		[[nodiscard]] view_base* carried() const noexcept;
 		[[nodiscard]] int column_width() const noexcept;
 
@@ -98,13 +106,64 @@ namespace ui
 		// A scrollbar's width at the scale last laid out, which the column takes
 		int _scroll_width = 0;
 
-		// The panes remain ordinary elements, so controls beneath either side are
-		// still found by the frame's normal tree walk.
-		element_ptr _first;
-		element_ptr _second;
-		std::shared_ptr<split_grip> _grip;
-		const view_theme* _theme = nullptr;
-		// The pane last given the column, which gives it back when it stops being first
-		view_base* _columned = nullptr;
+		// The panes remain ordinary elements owned elsewhere, so controls beneath either side are still found by the
+		// frame's normal tree walk and may be swapped; one its owner lets go of is left out.
+		platform::borrowed<element> _first;
+		platform::borrowed<element> _second;
+		std::unique_ptr<split_grip> _grip;
+		const view_theme& _theme;
+		// The view the first pane holds that the column scrolls, null for the first pane itself
+		platform::borrowed<view_base> _scrolled;
+		// The pane last given the column, which gives it back when it stops being carried
+		platform::borrowed<view_base> _columned;
+		void release_columned() noexcept;
+	};
+
+	// A single vertical column control combining Diffractor's splitter handle (upper half, or full column when not
+	// scrollable) with ui::scroller (lower half when scrollable). Hosted as a ui::control inside any frame_host so
+	// input_manager owns pointer capture across sibling panes and window boundaries without losing drag focus.
+	class split_scroll_control final : public control
+	{
+	public:
+		struct events
+		{
+			std::function<int()> read_position;
+			std::function<void(int position, bool tracking)> apply_position;
+			std::function<void()> on_commit;
+			std::function<void(int scroll_y)> apply_scroll;
+			std::function<bool(const platform::wheel_event&)> on_wheel;
+		};
+
+		explicit split_scroll_control(events e);
+
+		// Syncs the column's scrollbar geometry and marks from the adjacent pane's current content and viewport.
+		void sync_scroll(core::sizei content_extent, core::recti client_bounds, int offset_y,
+		                 std::vector<int> mark_centres = {}, core::color32 mark_color = 0);
+
+		[[nodiscard]] const scroller& scroll_bar() const noexcept { return _scroller; }
+		[[nodiscard]] core::recti handle_bounds() const noexcept { return _handle_bounds; }
+		[[nodiscard]] bool tracking_split() const noexcept { return _tracking_split; }
+		[[nodiscard]] bool tracking_scroll() const noexcept { return _tracking_scroll; }
+		bool cancel_drag();
+
+		bool can_focus() const override { return false; }
+		platform::cursor cursor_at(core::pointi loc) const override;
+		core::sizei measure_content(render::measure_context& mc, int width_limit) const override;
+		void paint(render::draw_context& dc, bool focused) const override;
+		bool on_event(const control_event& e) override;
+
+	private:
+		void update_scroll_drag(int y);
+
+		events _events;
+		scroller _scroller;
+		core::recti _handle_bounds;
+		bool _hover_handle = false;
+		bool _tracking_split = false;
+		bool _tracking_scroll = false;
+		int _start_split = 0;
+		int _split_grab = 0;
+		int _start_scroll = 0;
+		int _scroll_grab = 0;
 	};
 }

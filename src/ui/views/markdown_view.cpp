@@ -35,14 +35,14 @@ namespace
 
 namespace ui
 {
-	markdown_view::markdown_view(view_host& host, const view_theme& th, view_context* context,
-	                             text_clipboard* clipboard) : read_only_doc_view(host, th, context, clipboard)
+	markdown_view::markdown_view(view_host& host, const view_theme& th, view_context& context,
+	                             text_clipboard& clipboard) : read_only_doc_view(host, th, context, clipboard)
 	{
 		_sel_margin = false;
 		_word_wrap = true;
 	}
 
-	markdown_view::markdown_view(const view_theme& th, view_context* context, text_clipboard* clipboard) :
+	markdown_view::markdown_view(const view_theme& th, view_context& context, text_clipboard& clipboard) :
 		read_only_doc_view(th, context, clipboard)
 	{
 		_sel_margin = false;
@@ -101,17 +101,6 @@ namespace ui
 		_lines.clear();
 		_total_content_height = 0;
 		read_only_doc_view::set_buffer(document, std::move(highlight));
-	}
-
-	void markdown_view::on_placed(render::measure_context& measure)
-	{
-		for (int level = 1; level <= heading_levels; ++level)
-		{
-			_heading_fonts[level - 1] = render::make_font(_theme.heading_font(level));
-			_heading_extent[level - 1] = measured_font(measure, _heading_fonts[level - 1]);
-		}
-
-		read_only_doc_view::on_placed(measure);
 	}
 
 	void markdown_view::layout()
@@ -309,51 +298,91 @@ namespace ui
 		else if (top < _scroll_offset.y) set_scroll_pixel(top);
 	}
 
-	void markdown_view::on_pointer_down(const platform::pointer_event& e)
+	bool markdown_view::on_event(const control_event& event)
 	{
-		_press_point = e.loc;
-		const auto [table, column] = divider_at(e.loc);
-		if (table >= 0 && _column_drag.begin(_tables[table].sizing, column, e.loc.x / std::max(1, _font_extent.cx)))
+		return ui::dispatch_or(event, [this](const control_event& e) { return read_only_doc_view::on_event(e); },
+		                       [this](const placed_event& e)
 		{
-			_resizing_table = table;
-			take_focus(false);
-			if (host()) host()->capture_pointer(true);
-			return;
-		}
-		read_only_doc_view::on_pointer_down({.loc = e.loc, .keys = e.keys});
-	}
+			auto& measure = e.mc();
+			for (int level = 1; level <= heading_levels; ++level)
+			{
+				_heading_fonts[level - 1] = render::make_font(_theme.heading_font(level));
+				_heading_extent[level - 1] = measured_font(measure, _heading_fonts[level - 1]);
+			}
 
-	void markdown_view::on_pointer_up(const platform::pointer_event& e)
-	{
-		if (_column_drag.active())
+			read_only_doc_view::on_event(e);
+		},
+		                       [this](const pointer_down_event& e)
 		{
-			if (_column_drag.update(_tables[_resizing_table].sizing, e.loc.x / std::max(1, _font_extent.cx)))
-				columns_changed();
-			_column_drag.finish();
-			_resizing_table = -1;
-			if (host()) host()->capture_pointer(false);
-			return;
-		}
-		const auto on_scrollbar = _vscroll.tracking || _hscroll.tracking || on_vertical_scrollbar(e.loc);
-		const auto slop = std::max(2, _font_extent.cx / 2);
-		const auto moved = std::abs(e.loc.x - _press_point.x) > slop || std::abs(e.loc.y - _press_point.y) > slop;
-
-		read_only_doc_view::on_pointer_up({.loc = e.loc, .keys = e.keys});
-
-		if (!_on_link || on_scrollbar || moved || !_doc || _doc->has_selection()) return;
-		if (const auto target = link_at(e.loc); !target.empty()) _on_link(target);
-	}
-
-	void markdown_view::on_pointer_move(const platform::pointer_event& e)
-	{
-		if (_column_drag.active())
+			_press_point = e.loc;
+			const auto [table, column] = divider_at(e.loc);
+			if (table >= 0 && _column_drag.begin(_tables[table].sizing, column, e.loc.x / std::max(1, _font_extent.cx)))
+			{
+				_resizing_table = table;
+				take_focus(false);
+				if (host()) host()->capture_pointer(true);
+				return;
+			}
+			read_only_doc_view::on_event(pointer_down_event{{.loc = e.loc, .keys = e.keys}});
+		},
+		                       [this](const pointer_up_event& e)
 		{
-			if (!e.captured) cancel_column_drag();
-			else if (_column_drag.update(_tables[_resizing_table].sizing, e.loc.x / std::max(1, _font_extent.cx)))
-				columns_changed();
-			return;
-		}
-		read_only_doc_view::on_pointer_move({.loc = e.loc, .captured = e.captured});
+			if (_column_drag.active())
+			{
+				if (_column_drag.update(_tables[_resizing_table].sizing, e.loc.x / std::max(1, _font_extent.cx)))
+					columns_changed();
+				_column_drag.finish();
+				_resizing_table = -1;
+				if (host()) host()->capture_pointer(false);
+				return;
+			}
+			const auto on_scrollbar = _vscroll.tracking || _hscroll.tracking || on_vertical_scrollbar(e.loc);
+			const auto slop = std::max(2, _font_extent.cx / 2);
+			const auto moved = std::abs(e.loc.x - _press_point.x) > slop || std::abs(e.loc.y - _press_point.y) > slop;
+
+			read_only_doc_view::on_event(pointer_up_event{{.loc = e.loc, .keys = e.keys}});
+
+			if (!_on_link || on_scrollbar || moved || !_doc || _doc->has_selection()) return;
+			if (const auto target = link_at(e.loc); !target.empty()) _on_link(target);
+		},
+		                       [this](const pointer_move_event& e)
+		{
+			if (_column_drag.active())
+			{
+				if (!e.captured) cancel_column_drag();
+				else if (_column_drag.update(_tables[_resizing_table].sizing, e.loc.x / std::max(1, _font_extent.cx)))
+					columns_changed();
+				return;
+			}
+			read_only_doc_view::on_event(pointer_move_event{{.loc = e.loc, .captured = e.captured}});
+		},
+		                       [this](const capture_lost_event& e)
+		{
+			cancel_column_drag();
+			read_only_doc_view::on_event(e);
+		},
+		                       [this](const double_click_event& e)
+		{
+			const auto [table, column] = divider_at(e.loc);
+			if (column >= 0)
+			{
+				_column_drag.finish();
+				_resizing_table = -1;
+				if (host()) host()->capture_pointer(false);
+				if (_tables[table].sizing.fit(column)) columns_changed();
+				return;
+			}
+			read_only_doc_view::on_event(double_click_event{{.loc = e.loc, .keys = e.keys}});
+		},
+		                       [this](const key_event& e) -> bool
+		{
+			if (e.key == platform::key::escape && cancel_column_drag()) return true;
+			return read_only_doc_view::on_event(e);
+		}, [this](const focus_event& e)
+		{
+			if (!e.focused) cancel_column_drag();
+			read_only_doc_view::on_event(e);
+		});
 	}
 
 	platform::cursor markdown_view::cursor_at(const core::pointi point) const
@@ -435,7 +464,7 @@ namespace ui
 
 		const auto count = laid_out_lines();
 		if (count <= 0) return {};
-		if (on_text && on_vertical_scrollbar(point)) return {};
+		if (on_text != nullptr && on_vertical_scrollbar(point)) return {};
 
 		text_location location{0, client_to_line(point)};
 		const auto& metrics = _lines[location.y];
@@ -855,38 +884,6 @@ namespace ui
 		if (host()) host()->capture_pointer(false);
 		columns_changed();
 		return true;
-	}
-
-	void markdown_view::on_capture_lost()
-	{
-		cancel_column_drag();
-		read_only_doc_view::on_capture_lost();
-	}
-
-	void markdown_view::on_double_click(const platform::pointer_event& e)
-	{
-		const auto [table, column] = divider_at(e.loc);
-		if (column >= 0)
-		{
-			_column_drag.finish();
-			_resizing_table = -1;
-			if (host()) host()->capture_pointer(false);
-			if (_tables[table].sizing.fit(column)) columns_changed();
-			return;
-		}
-		read_only_doc_view::on_double_click({.loc = e.loc, .keys = e.keys});
-	}
-
-	bool markdown_view::on_key(const char32_t key, const platform::key_state keys)
-	{
-		if (key == platform::keys::ESCAPE && cancel_column_drag()) return true;
-		return read_only_doc_view::on_key(key, keys);
-	}
-
-	void markdown_view::on_focus(const bool focused, const bool select_all)
-	{
-		if (!focused) cancel_column_drag();
-		read_only_doc_view::on_focus(focused, select_all);
 	}
 
 	int markdown_view::table_row_visual_rows(const int line_index, const table_layout::table_block& table) const

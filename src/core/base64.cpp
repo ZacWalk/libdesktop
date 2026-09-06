@@ -27,43 +27,47 @@ static bool is_base64(const uint8_t c)
 	return isalnum(c) || c == '+' || c == '/';
 }
 
-std::string base64_encode(const uint8_t* bytes_to_encode, size_t len)
+std::string base64_encode(const uint8_t* bytes_to_encode, const size_t len)
 {
+	if (!bytes_to_encode || len == 0) return {};
+
+	const size_t out_len = ((len + 2) / 3) * 4;
 	std::string ret;
-	int i = 0;
-
-	uint8_t char_array_3[3];
-	uint8_t char_array_4[4];
-
-	while (len--)
+	ret.resize_and_overwrite(out_len, [bytes_to_encode, len](char* dst, const size_t cap) noexcept
 	{
-		char_array_3[i++] = *bytes_to_encode++;
-
-		if (i == 3)
+		char* out = dst;
+		size_t i = 0;
+		for (; i + 3 <= len; i += 3)
 		{
-			char_array_4[0] = (char_array_3[0] & 0xfc) >> 2;
-			char_array_4[1] = ((char_array_3[0] & 0x03) << 4) + ((char_array_3[1] & 0xf0) >> 4);
-			char_array_4[2] = ((char_array_3[1] & 0x0f) << 2) + ((char_array_3[2] & 0xc0) >> 6);
-			char_array_4[3] = char_array_3[2] & 0x3f;
-
-			for (i = 0; i < 4; i++) ret += base64_chars[char_array_4[i]];
-			i = 0;
+			const uint32_t v = (static_cast<uint32_t>(bytes_to_encode[i]) << 16) |
+			                   (static_cast<uint32_t>(bytes_to_encode[i + 1]) << 8) |
+			                   static_cast<uint32_t>(bytes_to_encode[i + 2]);
+			*out++ = base64_chars[(v >> 18) & 0x3f];
+			*out++ = base64_chars[(v >> 12) & 0x3f];
+			*out++ = base64_chars[(v >> 6) & 0x3f];
+			*out++ = base64_chars[v & 0x3f];
 		}
-	}
 
-	if (i)
-	{
-		for (auto j = i; j < 3; j++) char_array_3[j] = '\0';
+		if (const size_t rem = len - i; rem == 1)
+		{
+			const uint32_t v = static_cast<uint32_t>(bytes_to_encode[i]) << 16;
+			*out++ = base64_chars[(v >> 18) & 0x3f];
+			*out++ = base64_chars[(v >> 12) & 0x3f];
+			*out++ = '=';
+			*out++ = '=';
+		}
+		else if (rem == 2)
+		{
+			const uint32_t v = (static_cast<uint32_t>(bytes_to_encode[i]) << 16) |
+			                   (static_cast<uint32_t>(bytes_to_encode[i + 1]) << 8);
+			*out++ = base64_chars[(v >> 18) & 0x3f];
+			*out++ = base64_chars[(v >> 12) & 0x3f];
+			*out++ = base64_chars[(v >> 6) & 0x3f];
+			*out++ = '=';
+		}
 
-		char_array_4[0] = (char_array_3[0] & 0xfc) >> 2;
-		char_array_4[1] = ((char_array_3[0] & 0x03) << 4) + ((char_array_3[1] & 0xf0) >> 4);
-		char_array_4[2] = ((char_array_3[1] & 0x0f) << 2) + ((char_array_3[2] & 0xc0) >> 6);
-		char_array_4[3] = char_array_3[2] & 0x3f;
-
-		for (auto j = 0; j < i + 1; j++) ret += base64_chars[char_array_4[j]];
-
-		while (i++ < 3) ret += '=';
-	}
+		return std::min(static_cast<size_t>(out - dst), cap);
+	});
 
 	return ret;
 }
@@ -71,12 +75,14 @@ std::string base64_encode(const uint8_t* bytes_to_encode, size_t len)
 std::vector<uint8_t> base64_decode(const char* encoded_string, size_t in_len)
 {
 	auto i = 0;
-	auto in_ = 0;
+	size_t in_ = 0;
 	uint8_t char_array_4[4], char_array_3[3];
 
 	std::vector<uint8_t> result;
+	if (!encoded_string || in_len == 0) return result;
+	result.reserve((in_len / 4) * 3);
 
-	while (in_len-- && encoded_string[in_] != '=' && is_base64(encoded_string[in_]))
+	while (in_len-- && encoded_string[in_] != '=' && is_base64(static_cast<uint8_t>(encoded_string[in_])))
 	{
 		char_array_4[i++] = encoded_string[in_];
 		in_++;

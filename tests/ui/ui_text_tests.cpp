@@ -441,7 +441,10 @@ namespace
 	{
 		const ui::view_theme theme;
 		using style = ui::text_style;
-		const auto brightness = [](const core::color32 c) { return core::get_r(c) + core::get_g(c) + core::get_b(c); };
+		const auto brightness = [](const core::color32 c)
+		{
+			return core::get_r(c) + core::get_g(c) + core::get_b(c);
+		};
 		const auto plain = theme.map_color(style::normal_text);
 		assert_equal(true, core::get_r(plain) == core::get_g(plain) && core::get_g(plain) == core::get_b(plain),
 		             "plain text is grey in the overview");
@@ -479,8 +482,8 @@ namespace
 		assert_equal(7, kinds, "markdown block kinds");
 		assert_equal(true, italic, "markdown italic span");
 		assert_equal(true, bold, "markdown bold span");
-		assert_equal(true, all.find("Title") != std::string::npos, "markdown heading text");
-		assert_equal(true, all.find('*') == std::string::npos, "markdown markers removed");
+		assert_equal(true, all.contains("Title"), "markdown heading text");
+		assert_equal(true, !all.contains('*'), "markdown markers removed");
 
 		const auto linked = md::parse("see [the docs](https://example.invalid/x) here");
 		bool found_link = false;
@@ -542,14 +545,14 @@ namespace
 		std::string text;
 		for (const auto& parsed : reduced_doc.lines)
 			for (const auto& span : parsed.spans) text += span.text;
-		assert_equal(true, text.find("Heading") != std::string::npos, "HTML heading");
-		assert_equal(true, text.find('<') == std::string::npos, "HTML tags removed");
+		assert_equal(true, text.contains("Heading"), "HTML heading");
+		assert_equal(true, !text.contains('<'), "HTML tags removed");
 
 		const auto scripted = md::parse(md::from_html("<p>safe</p><script>alert(1)</script>"));
 		text.clear();
 		for (const auto& parsed : scripted.lines)
 			for (const auto& span : parsed.spans) text += span.text;
-		assert_equal(true, text.find("alert") == std::string::npos, "script removed");
+		assert_equal(true, !text.contains("alert"), "script removed");
 	}
 
 	void should_keep_markdown_document_text_alive()
@@ -562,8 +565,8 @@ namespace
 		std::string all;
 		for (const auto& line : document.lines)
 			for (const auto& span : line.spans) all += span.text;
-		assert_equal(true, all.find("owned") != std::string::npos, "owned Markdown heading");
-		assert_equal(true, all.find("must survive") != std::string::npos, "owned Markdown body");
+		assert_equal(true, all.contains("owned"), "owned Markdown heading");
+		assert_equal(true, all.contains("must survive"), "owned Markdown body");
 		assert_equal(true, ui::md::parse("").empty(), "empty Markdown document");
 	}
 

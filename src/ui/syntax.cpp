@@ -97,6 +97,8 @@ namespace ui::syntax
 	{
 		cpp,
 		rust,
+		csharp,
+		typescript,
 		python,
 		ps1
 	};
@@ -114,45 +116,87 @@ namespace ui::syntax
 		if (text.size() > 30) return word_kind::none;
 		if (lang == syntax_lang::rust)
 		{
-			static const std::unordered_set<std::string_view> control = {
-				"break", "continue", "else", "for", "if", "in", "loop", "match", "return", "while", "yield", "await"};
+			static const std::unordered_set<std::string_view> control = {"break",  "continue", "else",  "for",
+			                                                             "if",     "in",       "loop",  "match",
+			                                                             "return", "while",    "yield", "await"};
 			static const std::unordered_set<std::string_view> keywords =
-				{"as",     "const",  "crate",   "enum",     "extern", "false", "fn",   "impl",     "let",
-			     "mod",    "move",   "mut",     "pub",      "ref",    "self",  "Self", "static",   "struct",
-			     "super",  "trait",  "true",    "type",     "unsafe", "use",   "where", "async",   "dyn",
-			     "abstract", "become", "box",   "do",       "final",  "macro", "override", "priv", "typeof",
-			     "unsized", "virtual", "try"};
+				{"as",   "const", "crate",  "enum",     "extern", "false",  "fn",      "impl",     "let",    "mod",
+			     "move", "mut",   "pub",    "ref",      "self",   "Self",   "static",  "struct",   "super",  "trait",
+			     "true", "type",  "unsafe", "use",      "where",  "async",  "dyn",     "abstract", "become", "box",
+			     "do",   "final", "macro",  "override", "priv",   "typeof", "unsized", "virtual",  "try"};
+			if (control.contains(text)) return word_kind::control;
+			return keywords.contains(text) ? word_kind::keyword : word_kind::none;
+		}
+		if (lang == syntax_lang::csharp)
+		{
+			static const std::unordered_set<std::string_view> control = {
+				"await", "break", "case",   "catch",  "continue", "default", "do",   "else",  "finally",
+				"for",   "foreach", "goto", "if",     "return",   "switch",  "throw", "try",  "while",
+				"yield", "using"};
+			static const std::unordered_set<std::string_view> keywords = {
+				"abstract", "as",       "async",     "base",      "bool",      "byte",     "char",      "checked",
+				"class",    "const",    "decimal",   "delegate",  "double",    "enum",     "event",     "explicit",
+				"extern",   "false",    "file",      "fixed",     "float",     "get",      "global",    "implicit",
+				"in",       "init",     "int",       "interface", "internal",  "is",       "lock",      "long",
+				"nameof",   "namespace","new",       "nint",      "not",       "nuint",    "null",      "object",
+				"operator", "or",       "out",       "override",  "params",    "partial",  "private",   "protected",
+				"public",   "readonly", "record",    "ref",       "required",  "sbyte",    "scoped",    "sealed",
+				"set",      "short",    "sizeof",    "stackalloc","static",    "string",   "struct",    "this",
+				"true",     "typeof",   "uint",      "ulong",     "unchecked", "unsafe",   "ushort",    "var",
+				"virtual",  "void",     "volatile",  "when",      "where",     "with"};
+			if (control.contains(text)) return word_kind::control;
+			return keywords.contains(text) ? word_kind::keyword : word_kind::none;
+		}
+		if (lang == syntax_lang::typescript)
+		{
+			static const std::unordered_set<std::string_view> control = {
+				"as",     "await",  "break",  "case",    "catch",   "continue", "default", "do",
+				"else",   "export", "finally","for",     "from",    "if",       "import",  "return",
+				"switch", "throw",  "try",    "while",   "with",    "yield"};
+			static const std::unordered_set<std::string_view> keywords = {
+				"abstract", "any",       "async",    "bigint",    "boolean",   "class",     "const",     "constructor",
+				"declare",  "delete",    "enum",     "extends",   "false",     "function",  "get",       "implements",
+				"in",       "infer",     "instanceof","interface","is",        "keyof",     "let",       "module",
+				"namespace","never",     "new",      "null",      "number",    "object",    "override",  "private",
+				"protected","public",    "readonly", "satisfies", "set",       "static",    "string",    "super",
+				"symbol",   "this",      "true",     "type",      "typeof",    "undefined", "unique",    "unknown",
+				"var",      "void"};
 			if (control.contains(text)) return word_kind::control;
 			return keywords.contains(text) ? word_kind::keyword : word_kind::none;
 		}
 		if (lang == syntax_lang::python)
 		{
-			static const std::unordered_set<std::string_view> control = {
-				"break", "continue", "elif",  "else", "except", "finally", "for",  "if",   "pass",  "raise",
-				"return", "try",     "while", "with", "yield",  "import",  "from", "as",   "await"};
-			static const std::unordered_set<std::string_view> keywords = {
-				"False",  "None", "True", "and",    "assert", "async", "class", "def",
-				"del",    "global", "in", "is",     "lambda", "nonlocal", "not", "or"};
+			static const std::unordered_set<std::string_view> control = {"break",  "continue", "elif",   "else",
+			                                                             "except", "finally",  "for",    "if",
+			                                                             "pass",   "raise",    "return", "try",
+			                                                             "while",  "with",     "yield",  "import",
+			                                                             "from",   "as",       "await"};
+			static const std::unordered_set<std::string_view> keywords = {"False",  "None",     "True",  "and",
+			                                                              "assert", "async",    "class", "def",
+			                                                              "del",    "global",   "in",    "is",
+			                                                              "lambda", "nonlocal", "not",   "or"};
 			if (control.contains(text)) return word_kind::control;
 			return keywords.contains(text) ? word_kind::keyword : word_kind::none;
 		}
 		if (lang == syntax_lang::ps1)
 		{
-			static const std::unordered_set<std::string_view, ascii_ihash, ascii_ieq> control = {
-				"break", "catch",  "continue", "do",    "else", "elseif", "exit",  "finally", "for",
-				"foreach", "if",   "return",   "switch", "throw", "trap",  "try",  "until",   "while"};
+			static const std::unordered_set<std::string_view, ascii_ihash, ascii_ieq> control =
+				{"break",   "catch", "continue", "do",     "else",  "elseif", "exit", "finally", "for",
+			     "foreach", "if",    "return",   "switch", "throw", "trap",   "try",  "until",   "while"};
 			static const std::unordered_set<std::string_view, ascii_ihash, ascii_ieq> keywords =
-				{"begin",    "class",  "data",    "define",       "dynamicparam", "end",      "enum",
-			     "filter",   "from",   "function", "hidden",      "in",           "inlinescript", "parallel",
-			     "param",    "process", "sequence", "using",      "var",          "workflow"};
+				{"begin",  "class",   "data",     "define", "dynamicparam", "end",          "enum",
+			     "filter", "from",    "function", "hidden", "in",           "inlinescript", "parallel",
+			     "param",  "process", "sequence", "using",  "var",          "workflow"};
 			if (control.contains(text)) return word_kind::control;
 			return keywords.contains(text) ? word_kind::keyword : word_kind::none;
 		}
 
-		static const std::unordered_set<std::string_view> control = {
-			"break",  "case",     "catch",     "co_await", "co_return", "co_yield", "continue", "default",
-			"do",     "else",     "for",       "goto",     "if",        "return",   "switch",   "throw",
-			"try",    "while",    "__except",  "__finally", "__leave",  "__try"};
+		static const std::unordered_set<std::string_view> control = {"break",     "case",     "catch",    "co_await",
+		                                                             "co_return", "co_yield", "continue", "default",
+		                                                             "do",        "else",     "for",      "goto",
+		                                                             "if",        "return",   "switch",   "throw",
+		                                                             "try",       "while",    "__except", "__finally",
+		                                                             "__leave",   "__try"};
 		static const std::unordered_set<std::string_view> keywords = {
 			"__asm",
 			"__based",
@@ -262,17 +306,65 @@ namespace ui::syntax
 	// std::string(...) and the like
 	static bool is_std_type(const std::string_view text)
 	{
-		static const std::unordered_set<std::string_view> types = {
-			"allocator",     "any",           "array",         "atomic",        "basic_string",  "bitset",
-			"byte",          "deque",         "duration",      "error_code",    "exception",     "fstream",
-			"function",      "ifstream",      "initializer_list", "invalid_argument", "istream", "istringstream",
-			"list",          "logic_error",   "map",           "multimap",      "multiset",      "mutex",
-			"ofstream",      "optional",      "ostream",       "ostringstream", "out_of_range",  "pair",
-			"path",          "priority_queue", "queue",        "recursive_mutex", "reference_wrapper", "regex",
-			"runtime_error", "set",           "shared_mutex",  "shared_ptr",    "span",          "stack",
-			"string",        "string_view",   "stringstream",  "thread",        "time_point",    "tuple",
-			"u16string",     "u32string",     "u8string",      "unique_ptr",    "unordered_map", "unordered_set",
-			"variant",       "vector",        "weak_ptr",      "wstring",       "wstring_view"};
+		static const std::unordered_set<std::string_view> types = {"allocator",
+		                                                           "any",
+		                                                           "array",
+		                                                           "atomic",
+		                                                           "basic_string",
+		                                                           "bitset",
+		                                                           "byte",
+		                                                           "deque",
+		                                                           "duration",
+		                                                           "error_code",
+		                                                           "exception",
+		                                                           "fstream",
+		                                                           "function",
+		                                                           "ifstream",
+		                                                           "initializer_list",
+		                                                           "invalid_argument",
+		                                                           "istream",
+		                                                           "istringstream",
+		                                                           "list",
+		                                                           "logic_error",
+		                                                           "map",
+		                                                           "multimap",
+		                                                           "multiset",
+		                                                           "mutex",
+		                                                           "ofstream",
+		                                                           "optional",
+		                                                           "ostream",
+		                                                           "ostringstream",
+		                                                           "out_of_range",
+		                                                           "pair",
+		                                                           "path",
+		                                                           "priority_queue",
+		                                                           "queue",
+		                                                           "recursive_mutex",
+		                                                           "reference_wrapper",
+		                                                           "regex",
+		                                                           "runtime_error",
+		                                                           "set",
+		                                                           "shared_mutex",
+		                                                           "shared_ptr",
+		                                                           "span",
+		                                                           "stack",
+		                                                           "string",
+		                                                           "string_view",
+		                                                           "stringstream",
+		                                                           "thread",
+		                                                           "time_point",
+		                                                           "tuple",
+		                                                           "u16string",
+		                                                           "u32string",
+		                                                           "u8string",
+		                                                           "unique_ptr",
+		                                                           "unordered_map",
+		                                                           "unordered_set",
+		                                                           "variant",
+		                                                           "vector",
+		                                                           "weak_ptr",
+		                                                           "wstring",
+		                                                           "wstring_view"};
 		return types.contains(text);
 	}
 
@@ -319,6 +411,7 @@ namespace ui::syntax
 	static constexpr int COOKIE_EXT_COMMENT = 0x0004;
 	static constexpr int COOKIE_STRING = 0x0008;
 	static constexpr int COOKIE_CHAR = 0x0010;
+	static constexpr int COOKIE_TEMPLATE = 0x0020;
 
 	// Highlighter contract: every highlight_* function resets nActualItems to 0 and then fills buf.
 	static void add_block(const std::span<text_block> buf, int& nActualItems, const int pos, const style colorindex)
@@ -351,6 +444,8 @@ namespace ui::syntax
 
 	static constexpr syntax_rules cpp_rules{syntax_lang::cpp, "//", "/*", "*/", '\\', true, false, true};
 	static constexpr syntax_rules rust_rules{syntax_lang::rust, "//", "/*", "*/", '\\', false, false, false};
+	static constexpr syntax_rules csharp_rules{syntax_lang::csharp, "//", "/*", "*/", '\\', true, false, false};
+	static constexpr syntax_rules ts_rules{syntax_lang::typescript, "//", "/*", "*/", '\\', false, false, false};
 	static constexpr syntax_rules python_rules{syntax_lang::python, "#", {}, {}, '\\', false, false, false};
 	static constexpr syntax_rules ps1_rules{syntax_lang::ps1, "#", "<#", "#>", '`', false, true, false};
 
@@ -446,6 +541,12 @@ namespace ui::syntax
 		case syntax_lang::rust:
 			return word == "struct" || word == "enum" || word == "trait" || word == "impl" || word == "type" ||
 			       word == "mod" || word == "union";
+		case syntax_lang::csharp:
+			return word == "class" || word == "struct" || word == "record" || word == "interface" || word == "enum" ||
+			       word == "delegate" || word == "namespace" || word == "new" || word == "is" || word == "as";
+		case syntax_lang::typescript:
+			return word == "class" || word == "interface" || word == "type" || word == "enum" || word == "namespace" ||
+			       word == "extends" || word == "implements" || word == "new";
 		case syntax_lang::python: return word == "class";
 		case syntax_lang::ps1: return false;
 		}
@@ -470,13 +571,14 @@ namespace ui::syntax
 			if (word.front() == '$') return style::code_identifier;
 			if (context.after_bracket) return style::code_type;
 			// Verb-Noun is a command, whatever it is spelled with
-			if (word.find('-') != std::string_view::npos) return style::code_function;
+			if (word.contains('-')) return style::code_function;
 			return next_char == '(' && next == end ? style::code_function : style::normal_text;
 		}
 
 		if (introduces_type(lang, context.previous_word)) return style::code_type;
 		if ((lang == syntax_lang::python && context.previous_word == "def") ||
-		    (lang == syntax_lang::rust && context.previous_word == "fn"))
+		    (lang == syntax_lang::rust && context.previous_word == "fn") ||
+		    (lang == syntax_lang::typescript && context.previous_word == "function"))
 			return style::code_function;
 		if (is_constant_name(word)) return style::code_constant;
 		// std::string(...) is still the type, constructed
@@ -490,7 +592,8 @@ namespace ui::syntax
 		if (lang == syntax_lang::python && start > 0 && line[start - 1] == '@') return style::code_function;
 		if (next_char == ':' && next + 1 < len && line[next + 1] == ':') return style::code_type;
 
-		if (lang == syntax_lang::cpp || lang == syntax_lang::rust)
+		if (lang == syntax_lang::cpp || lang == syntax_lang::rust || lang == syntax_lang::csharp ||
+		    lang == syntax_lang::typescript)
 		{
 			if (next_char == '<' && next == end) return style::code_type;
 			if (lang == syntax_lang::cpp)
@@ -539,11 +642,14 @@ namespace ui::syntax
 		auto raw_directive = false;
 		word_context context;
 
-		const auto add = [&](const int pos, const style s) { add_block(buf, nActualItems, pos, s); };
+		const auto add = [&](const int pos, const style s)
+		{
+			add_block(buf, nActualItems, pos, s);
+		};
 
 		// A line that starts inside a construct starts in its colour
 		if (dwCookie & (COOKIE_COMMENT | COOKIE_EXT_COMMENT)) add(0, style::code_comment);
-		else if (dwCookie & (COOKIE_CHAR | COOKIE_STRING)) add(0, style::code_string);
+		else if (dwCookie & (COOKIE_CHAR | COOKIE_STRING | COOKIE_TEMPLATE)) add(0, style::code_string);
 		else add(0, style::normal_text);
 
 		auto i = 0;
@@ -553,9 +659,9 @@ namespace ui::syntax
 
 			if (dwCookie & COOKIE_COMMENT) break;
 
-			if (dwCookie & (COOKIE_STRING | COOKIE_CHAR))
+			if (dwCookie & (COOKIE_STRING | COOKIE_CHAR | COOKIE_TEMPLATE))
 			{
-				const auto quote = (dwCookie & COOKIE_STRING) ? '"' : '\'';
+				const auto quote = (dwCookie & COOKIE_TEMPLATE) ? '`' : ((dwCookie & COOKIE_STRING) ? '"' : '\'');
 				if (c == rules.escape && i + 1 < len)
 				{
 					add(i, style::code_escape);
@@ -567,7 +673,7 @@ namespace ui::syntax
 				}
 				if (c == quote)
 				{
-					dwCookie &= ~(COOKIE_STRING | COOKIE_CHAR);
+					dwCookie &= ~(COOKIE_STRING | COOKIE_CHAR | COOKIE_TEMPLATE);
 					add(i + 1, style::normal_text);
 				}
 				++i;
@@ -625,6 +731,15 @@ namespace ui::syntax
 					continue;
 				}
 				if (!is_space32(c)) first_char = false;
+			}
+
+			if (rules.lang == syntax_lang::typescript && c == '`')
+			{
+				add(i, style::code_string);
+				dwCookie |= COOKIE_TEMPLATE;
+				context = {};
+				++i;
+				continue;
 			}
 
 			if (c == '"' || (c == '\'' && !(rules.lang == syntax_lang::rust && i + 2 < len &&
@@ -726,7 +841,7 @@ namespace ui::syntax
 			++i;
 		}
 
-		if (!rules.line_continuation || line_view[len - 1] != '\\') dwCookie &= COOKIE_EXT_COMMENT;
+		if (!rules.line_continuation || line_view[len - 1] != '\\') dwCookie &= (COOKIE_EXT_COMMENT | COOKIE_TEMPLATE);
 
 		return dwCookie;
 	}
@@ -937,6 +1052,18 @@ namespace ui::syntax
 		return extensions.contains(ext);
 	}
 
+	static bool is_csharp_extension(const std::string_view ext)
+	{
+		static const std::set<std::string_view, ascii_iless> extensions = {"cs"};
+		return extensions.contains(ext);
+	}
+
+	static bool is_ts_extension(const std::string_view ext)
+	{
+		static const std::set<std::string_view, ascii_iless> extensions = {"ts", "tsx", "js", "jsx", "mjs", "cjs"};
+		return extensions.contains(ext);
+	}
+
 	static bool is_cpp_extension(const std::string_view ext)
 	{
 		static const std::set<std::string_view, ascii_iless> extensions = {"c",   "cpp", "cxx", "cc",  "h", "hh",
@@ -950,6 +1077,8 @@ namespace ui::syntax
 		if (!ext.empty() && ext.starts_with('.')) ext = ext.substr(1);
 		if (is_cpp_extension(ext)) return language::cpp;
 		if (is_rust_extension(ext)) return language::rust;
+		if (is_csharp_extension(ext)) return language::csharp;
+		if (is_ts_extension(ext)) return language::typescript;
 		if (is_python_extension(ext)) return language::python;
 		if (is_ps1_extension(ext)) return language::powershell;
 		return language::plain;
@@ -971,6 +1100,8 @@ namespace ui::syntax
 		{
 		case language::cpp: return code(cpp_rules);
 		case language::rust: return code(rust_rules);
+		case language::csharp: return code(csharp_rules);
+		case language::typescript: return code(ts_rules);
 		case language::python: return code(python_rules);
 		case language::powershell: return code(ps1_rules);
 		case language::markdown: return highlight_markdown;

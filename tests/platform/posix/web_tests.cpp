@@ -54,7 +54,7 @@ namespace
 
 			if (address != nullptr)
 			{
-				const auto is_v6 = std::string_view(address).find(':') != std::string_view::npos;
+				const auto is_v6 = std::string_view(address).contains(':');
 				storage.ss_family = static_cast<sa_family_t>(is_v6 ? AF_INET6 : AF_INET);
 				auto* const bytes = is_v6 ? static_cast<void*>(&reinterpret_cast<sockaddr_in6*>(&storage)->sin6_addr)
 				                          : static_cast<void*>(&reinterpret_cast<sockaddr_in*>(&storage)->sin_addr);
@@ -152,7 +152,13 @@ namespace
 		assert_equal(false, online(fake_interfaces().add(IFF_UP, "192.168.1.20")), "a cable pulled out");
 		assert_equal(false, online(fake_interfaces().add(IFF_RUNNING, "192.168.1.20")), "an interface that is down");
 		assert_equal(false, online(fake_interfaces().add(up)), "no address");
-		assert_equal(false, online(fake_interfaces().add(up, nullptr, AF_PACKET)), "a hardware address is not one");
+#ifdef AF_PACKET
+		constexpr int hardware_family = AF_PACKET;
+#else
+		constexpr int hardware_family = AF_LINK;
+#endif
+		assert_equal(false, online(fake_interfaces().add(up, nullptr, hardware_family)),
+		             "a hardware address is not one");
 		assert_equal(false, online(fake_interfaces().add(up, "169.254.3.4")), "the address nothing assigned");
 		assert_equal(false, online(fake_interfaces().add(up, "fe80::1")), "the address every interface has");
 		assert_equal(false, online(fake_interfaces().add(up, "0.0.0.0")), "an unspecified address");
@@ -327,9 +333,7 @@ namespace
 		assert_equal_strict(folder.combine_file("app.bin").str(), result.path.str(), "of where the file is");
 		assert_equal_strict("abc", read_test_file(result.path), "which is the file published");
 		assert_equal(1, static_cast<int>(files_in(folder)), "and nothing else is left beside it");
-		assert_equal(true,
-		             server.requests().size() == 2 &&
-		                 server.requests()[0].request_line.find(".sha256") != std::string::npos,
+		assert_equal(true, server.requests().size() == 2 && server.requests()[0].request_line.contains(".sha256"),
 		             "the digest was asked for first");
 
 		// A file that is not the one published is not handed over, and the one already there is not replaced.

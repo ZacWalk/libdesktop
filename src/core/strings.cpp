@@ -12,10 +12,13 @@
 #include "libdesktop/core/util.h"
 #include "libdesktop/core/strings.h"
 
+#include <charconv>
+#include <cmath>
 #include <cstdarg>
+#include <locale>
 
-df_assert_pod(core::part_t);
-df_assert_pod(core::cached);
+core_assert_pod(core::part_t);
+core_assert_pod(core::cached);
 static_assert(sizeof(core::cached) == sizeof(uint32_t), "core::cached must stay a 32-bit handle");
 
 // Constant-initialized to the empty record so a handle used before anything is interned still
@@ -161,14 +164,15 @@ std::string core::print(const std::string_view svformat, ...)
 	va_list argListCopy;
 	va_copy(argListCopy, argList);
 	const auto* const format = std::bit_cast<const char*>(szFormat.c_str());
-	const auto result_length = _vscprintf(format, argList);
+	const auto result_length = std::vsnprintf(nullptr, 0, format, argList);
 	std::string result;
 
 	if (result_length > 0)
 	{
-		result.resize(result_length + 1, 0);
-		vsprintf_s(std::bit_cast<char*>(result.data()), result_length + 1, format, argListCopy);
-		result.resize(result_length);
+		result.resize(static_cast<size_t>(result_length) + 1, 0);
+		std::vsnprintf(std::bit_cast<char*>(result.data()), static_cast<size_t>(result_length) + 1, format,
+		               argListCopy);
+		result.resize(static_cast<size_t>(result_length));
 	}
 
 	va_end(argListCopy);
@@ -183,14 +187,15 @@ std::string core::print(__in_z __format_string const char* szFormat, ...)
 	va_list argListCopy;
 	va_copy(argListCopy, argList);
 	const auto* const format = std::bit_cast<const char*>(szFormat);
-	const auto result_length = _vscprintf(format, argList);
+	const auto result_length = std::vsnprintf(nullptr, 0, format, argList);
 	std::string result;
 
 	if (result_length > 0)
 	{
-		result.resize(result_length + 1, 0);
-		vsprintf_s(std::bit_cast<char*>(result.data()), result_length + 1, format, argListCopy);
-		result.resize(result_length);
+		result.resize(static_cast<size_t>(result_length) + 1, 0);
+		std::vsnprintf(std::bit_cast<char*>(result.data()), static_cast<size_t>(result_length) + 1, format,
+		               argListCopy);
+		result.resize(static_cast<size_t>(result_length));
 	}
 
 	va_end(argListCopy);
@@ -288,7 +293,7 @@ struct string_index_t
 
 		copy->len = static_cast<uint32_t>(len);
 		copy->ihash = core::fnv1a_i(sv);
-		memcpy_s(copy->sz, allocation - offsetof(core::cached_string_storage_t, sz), sv.data(), len * sizeof(char));
+		if (len > 0) std::memcpy(copy->sz, sv.data(), len * sizeof(char));
 		copy->sz[len] = 0;
 
 		const auto offset = static_cast<size_t>(std::bit_cast<const uint8_t*>(copy) - _pool.base);
@@ -642,7 +647,7 @@ bool core::is_quote(const char c)
 }
 
 void core::split2(const std::string_view text, const bool detect_quotes,
-                  const std::function<void(std::string_view)>& inserter, const std::function<bool(char)>& pred)
+                  const core::function_ref<void(std::string_view)> inserter, const core::function_ref<bool(char)> pred)
 {
 	if (!text.empty())
 	{
@@ -899,8 +904,8 @@ std::string core::quote_if_white_space(const std::string_view s)
 {
 	if (core::need_quotes(s))
 	{
-		const auto no_dquote = s.find('"') == std::string_view::npos;
-		const auto no_squote = s.find('\'') == std::string_view::npos;
+		const auto no_dquote = !s.contains('"');
+		const auto no_squote = !s.contains('\'');
 
 		if (no_dquote || no_squote)
 		{
@@ -926,71 +931,62 @@ std::string core::to_string(const bool v)
 	return std::string(v ? w.text_true : w.text_false);
 }
 
+namespace
+{
+	template <std::integral T> std::string format_decimal(const T v)
+	{
+		char buffer[64];
+		const auto [end, ec] = std::to_chars(buffer, buffer + sizeof(buffer), v, 10);
+		return ec == std::errc{} ? std::string(buffer, end) : std::string{};
+	}
+}
+
 std::string core::to_string(const int v)
 {
-	static constexpr int size = 64;
-	char result[size];
-	result[0] = 0;
-	_itoa_s(v, std::bit_cast<char*>(static_cast<char*>(result)), size, 10);
-	return result;
+	return format_decimal(v);
 }
 
 std::string core::to_string(const uint32_t v)
 {
-	static constexpr int size = 64;
-	char result[size];
-	result[0] = 0;
-	_ultoa_s(v, std::bit_cast<char*>(static_cast<char*>(result)), size, 10);
-	return result;
+	return format_decimal(v);
 }
 
-#if !DF_LONG_IS_INT64
+#if !CORE_LONG_IS_INT64
 std::string core::to_string(const long v)
 {
-	static constexpr int size = 64;
-	char result[size];
-	result[0] = 0;
-	_ltoa_s(v, std::bit_cast<char*>(static_cast<char*>(result)), size, 10);
-	return result;
+	return format_decimal(v);
+}
+
+std::string core::to_string(const unsigned long v)
+{
+	return format_decimal(v);
 }
 #endif
 
 std::string core::to_string(const int64_t v)
 {
-	static constexpr int size = 128;
-	char result[size];
-	result[0] = 0;
-	_i64toa_s(v, std::bit_cast<char*>(static_cast<char*>(result)), size, 10);
-	return result;
+	return format_decimal(v);
 }
 
 std::string core::to_string(const uint64_t v)
 {
-	static constexpr int size = 128;
-	char result[size];
-	result[0] = 0;
-	_ui64toa_s(v, std::bit_cast<char*>(static_cast<char*>(result)), size, 10);
-	return result;
+	return format_decimal(v);
 }
 
-#if DF_LONG_IS_INT64
+#if CORE_LONG_IS_INT64
 std::string core::to_string(const unsigned long long v)
 {
-	return to_string(static_cast<uint64_t>(v));
+	return format_decimal(static_cast<uint64_t>(v));
 }
 #endif
 
 std::string core::to_string(const double v, int num_digits)
 {
-	std::string result;
-	// Room for any double: the fixed form of the largest has 309 integer digits. _fcvt_s treats a
-	// buffer too small for the value as an invalid parameter and ends the process, and a value from
-	// a file's metadata can be as large as the file says.
-	static constexpr int size = 309 + 40;
+	if (!std::isfinite(v)) return {};
+
+	// Room for any double: the fixed form of the largest has 309 integer digits plus sign, point and decimals.
+	static constexpr size_t size = 309 + 64;
 	char text[size];
-	text[0] = 0;
-	int decimal = 0;
-	int sign = 0;
 	bool strip_trailing_zeros = false;
 	// The app never calls std::locale::global, so resolve the separator once instead of per call.
 	static const auto sep = std::use_facet<std::numpunct<char>>(std::locale()).decimal_point();
@@ -1000,41 +996,30 @@ std::string core::to_string(const double v, int num_digits)
 		num_digits = 6;
 		strip_trailing_zeros = true;
 	}
-
-	if (0 == _fcvt_s(std::bit_cast<char*>(static_cast<char*>(text)), size, v, num_digits, &decimal, &sign))
+	else if (num_digits < 0)
 	{
-		if (v < 0.0)
-		{
-			result += '-';
-		}
+		num_digits = 0;
+	}
 
-		if (num_digits > 0 && decimal >= 1)
-		{
-			result.append(text, text + decimal);
-			result += sep;
-			result.append(text + decimal);
-		}
-		else if (decimal < 1)
-		{
-			result += '0';
-			result += sep;
-			for (auto i = 0; i > decimal; i--) result += '0';
-			result += text;
-		}
-		else
-		{
-			result = text;
-			strip_trailing_zeros = false;
-		}
+	// Normalise -0.0 to 0.0 to match the prior (v < 0.0) sign rule.
+	const double value = v == 0.0 ? 0.0 : v;
+	const auto [end, ec] = std::to_chars(text, text + size, value, std::chars_format::fixed, num_digits);
+	if (ec != std::errc{}) return {};
 
-		if (strip_trailing_zeros)
-		{
-			const auto last_non_zero = result.find_last_not_of('0');
+	std::string result(text, end);
 
-			if (last_non_zero != std::string::npos && result[last_non_zero] != sep)
-			{
-				result.resize(last_non_zero + 1);
-			}
+	if (sep != '.')
+	{
+		if (const auto dot = result.find('.'); dot != std::string::npos) result[dot] = sep;
+	}
+
+	if (strip_trailing_zeros && num_digits > 0)
+	{
+		const auto last_non_zero = result.find_last_not_of('0');
+
+		if (last_non_zero != std::string::npos && result[last_non_zero] != sep)
+		{
+			result.resize(last_non_zero + 1);
 		}
 	}
 
@@ -1071,26 +1056,13 @@ std::string core::format_count(const uint64_t total, const bool show_zero)
 
 std::string core::format_seconds(const int val)
 {
-	char sz[64] = {0};
-
 	const auto secs = val % 60;
 	const auto mins = val / 60 % 60;
 	const auto hours = val / (60 * 60);
 
-	if (hours)
-	{
-		sprintf_s(sz, "%d:%02d:%02d", hours, mins, secs);
-	}
-	else if (mins)
-	{
-		sprintf_s(sz, "%d:%02d", mins, secs);
-	}
-	else
-	{
-		_itoa_s(val, sz, 64, 10);
-	}
-
-	return std::string(sz);
+	if (hours) return std::format("{}:{:02}:{:02}", hours, mins, secs);
+	if (mins) return std::format("{}:{:02}", mins, secs);
+	return std::to_string(val);
 }
 
 int32_t core::to_int(const std::string_view sv)

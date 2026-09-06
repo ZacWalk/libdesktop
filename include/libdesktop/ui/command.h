@@ -51,13 +51,13 @@ namespace ui
 		bool rounded_corners = false;
 		bool select_all_on_focus = false;
 		render::font_face font = render::font_face::dialog;
-		std::function<bool(char32_t c, platform::key_state keys)> capture_key_down{};
+		std::function<bool(platform::key k, platform::key_state keys)> capture_key_down{};
 		std::vector<std::string> auto_complete_list{};
 		std::string cue{};
 		// Keys the edit's owner works something of its own with - a list of suggestions it shows - which the edit
 		// takes before the application, as it does those of the list it drops down itself: Escape, Tab, Return, Up
 		// and Down. Its capture_key_down is then given them.
-		std::function<bool(char32_t c, platform::key_state keys)> claims_key{};
+		std::function<bool(platform::key k, platform::key_state keys)> claims_key{};
 		// A key the edit has no use for - an application's shortcut - is offered to the application after the edit,
 		// outside a dialog.
 		bool forwards_unhandled_keys = false;
@@ -117,6 +117,9 @@ namespace ui
 		// The window's own button it is, which a toolbar draws as a shape where its icon is none. A toolbar button for
 		// maximize or restore is the frame's maximize caption button, the one Windows 11 offers snap layouts over.
 		caption_glyph caption = caption_glyph::none;
+		// Standard application-menu role (About, Settings, Quit) hoisted into the macOS Application menu regardless of
+		// localized label text. When left none, publish_app_menu_bar infers common English ids/titles.
+		platform::app_menu_role role = platform::app_menu_role::none;
 
 		bool text_can_change = false;
 		bool icon_can_change = false;

@@ -10,7 +10,7 @@
 // replaces nothing where renames always replace, and a commit held to a file its name may no longer hold.
 
 #include "libdesktop/platform.h"
-#include "libdesktop/platform/linux.h"
+#include "libdesktop/platform/posix.h"
 #include "platform/test_support.h"
 #include "test.h"
 
@@ -36,8 +36,8 @@ namespace
 		assert_equal(true, platform::file_attributes(root).identity.valid, "a folder has one too");
 
 		const auto listed = platform::iterate_file_items(root, true);
-		const auto found =
-			std::ranges::find_if(listed.files, [](const auto& item) { return item.name.sv() == "renamed.jpg"; });
+		const auto found = std::ranges::find_if(listed.files,
+		                                        [](const auto& item) { return item.name.sv() == "renamed.jpg"; });
 		assert_equal(true, found != listed.files.end() && found->attributes.identity == before.identity,
 		             "and a folder's listing gives the same");
 
@@ -68,8 +68,7 @@ namespace
 			assert_equal(true, token != nullptr, "a token pins the file");
 			if (!token) return;
 			assert_equal(true, platform::move_file(token, destination, true).success(), "the token renames it");
-			assert_equal(true, !platform::exists(source) && read_test_file(destination) == "pinned",
-			             "to its new name");
+			assert_equal(true, !platform::exists(source) && read_test_file(destination) == "pinned", "to its new name");
 			assert_equal(true, token->path() == destination, "and names it where it now is");
 			assert_equal(true, platform::move_file(token, source, true).success(), "so it renames it again");
 			assert_equal(true, platform::move_file(token, destination, true).success(), "and again");
@@ -108,7 +107,8 @@ namespace
 		write_test_file(child, "child");
 		const auto folder_token = platform::open_file_lock(core::file_path(folder.text()));
 		if (!folder_token) return;
-		assert_equal(true, platform::delete_file(folder_token).failed(), "a folder's token refuses one that holds files");
+		assert_equal(true, platform::delete_file(folder_token).failed(),
+		             "a folder's token refuses one that holds files");
 		platform::delete_file(child);
 		assert_equal(true, platform::delete_file(folder_token).success(), "and removes it once it is empty");
 		assert_equal(false, platform::exists(folder), "so it is gone");
@@ -120,8 +120,8 @@ namespace
 		const auto source = root.combine_file("source.txt");
 		const auto destination = root.combine_file("destination.txt");
 		write_test_file(source, "original");
-		platform::test_linux_move_file_failures({true, true});
-		const core::scope_exit restore([] { platform::test_linux_clear_move_file_failures(); });
+		platform::test_posix_move_file_failures({true, true});
+		const core::scope_exit restore([] { platform::test_posix_clear_move_file_failures(); });
 		const auto refused = platform::move_file(source, destination, true, false);
 		assert_equal(true, refused.failed() && static_cast<bool>(refused.error),
 		             "the unavailable rename retains its error");
@@ -129,7 +129,8 @@ namespace
 		             "rename-only never falls back to copying");
 		assert_equal(true, platform::move_file(source, destination, true).success(),
 		             "the existing move policy still copies");
-		assert_equal(true, !platform::exists(source) && platform::exists(destination), "the default completes the move");
+		assert_equal(true, !platform::exists(source) && platform::exists(destination),
+		             "the default completes the move");
 		assert_equal_strict("original", read_test_file(destination), "the copied contents are intact");
 	}
 
@@ -139,8 +140,8 @@ namespace
 	{
 		const auto root = temps.next_folder("linked-commit");
 		const auto destination = root.combine_file("photo.jpg");
-		platform::test_linux_move_file_failures({true, false});
-		const core::scope_exit restore([] { platform::test_linux_clear_move_file_failures(); });
+		platform::test_posix_move_file_failures({true, false});
+		const core::scope_exit restore([] { platform::test_posix_clear_move_file_failures(); });
 
 		platform::atomic_file_writer_options options;
 		const auto commit = [&options](const core::file_path& path, const std::string_view text)
@@ -246,7 +247,8 @@ namespace
 void register_posix_files_tests(test_registry& tests)
 {
 	tests.add("Should know a file by its identity"s, should_know_a_file_by_its_identity);
-	tests.add("Should move and delete only the file a token pinned"s, should_move_and_delete_only_the_file_a_token_pinned);
+	tests.add("Should move and delete only the file a token pinned"s,
+	          should_move_and_delete_only_the_file_a_token_pinned);
 	tests.add("Should allow the caller to own copy fallback"s, should_allow_the_caller_to_own_copy_fallback);
 	tests.add("Should commit without replacing where renames replace"s,
 	          should_commit_without_replacing_where_renames_replace);

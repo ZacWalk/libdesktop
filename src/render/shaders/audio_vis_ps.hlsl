@@ -53,23 +53,29 @@ float4 main(PS_INPUT input) : SV_Target
 	const float2 h = float2(input.tex_size.x * block_width, input.tex_size.y);
 	const float r = min(h.x * corner_round, h.y);
 	const float distance = rounded_box(p, h, r);
-
-	// The surface: level across the face, rounding over into the sides within the bevel's reach of them.
-	const float slope = saturate(1.0f + distance / max(h.x * bevel_reach, 0.75f));
-	const float2 tilt = outward(p, h, r) * slope * 0.9f;
-	const float3 normal = float3(tilt, sqrt(saturate(1.0f - dot(tilt, tilt))));
-
-	const float diffuse = saturate(dot(normal, light));
-	const float glint = pow(saturate(dot(normal, halfway)), 40.0f);
-	const float across = p.x / max(h.x, 0.5f);
-	const float along = abs(p.y) / max(h.y, 0.5f);
-	const float sheen = exp(-pow((across + 0.35f) / 0.3f, 2.0f)) * (1.0f - slope);
-
-	float3 glass = input.c.rgb * (0.55f + 0.6f * diffuse) * (1.0f - 0.15f * along * along);
-	glass = saturate(glass + sheen * 0.16f + glint * 0.7f);
-
 	const float cover = saturate(0.5f - distance);
-	const float body = cover * saturate(0.3f + 0.7f * input.c.a + glint * 0.4f);
+
+	float3 glass = float3(0.0f, 0.0f, 0.0f);
+	float body = 0.0f;
+
+	// Outer shadow cells (~70% of visualizer pixels) have cover == 0 and need none of the bevel/glint math.
+	[branch] if (cover > 0.0f)
+	{
+		// The surface: level across the face, rounding over into the sides within the bevel's reach of them.
+		const float slope = saturate(1.0f + distance / max(h.x * bevel_reach, 0.75f));
+		const float2 tilt = outward(p, h, r) * slope * 0.9f;
+		const float3 normal = float3(tilt, sqrt(saturate(1.0f - dot(tilt, tilt))));
+
+		const float diffuse = saturate(dot(normal, light));
+		const float glint = pow(saturate(dot(normal, halfway)), 40.0f);
+		const float across = p.x / max(h.x, 0.5f);
+		const float along = abs(p.y) / max(h.y, 0.5f);
+		const float sheen = exp(-pow((across + 0.35f) / 0.3f, 2.0f)) * (1.0f - slope);
+
+		glass = input.c.rgb * (0.55f + 0.6f * diffuse) * (1.0f - 0.15f * along * along);
+		glass = saturate(glass + sheen * 0.16f + glint * 0.7f);
+		body = cover * saturate(0.3f + 0.7f * input.c.a + glint * 0.4f);
+	}
 
 	// (1 - d^2)^3 falls away as a blurred edge does, level where the shadow is deepest and where it ends.
 	const float d = max(rounded_box(p - shadow_offset, h, r), 0.0f) / shadow_fade;

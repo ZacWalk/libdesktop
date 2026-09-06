@@ -8,7 +8,9 @@
 // Purpose: Whether the storage behind a folder seeks for free, as the kernel's block layer says of its device in /sys.
 
 #include "libdesktop/platform.h"
+#include <fstream>
 #include "libdesktop/platform/storage.h"
+#include <fstream>
 
 #include <sys/stat.h>
 #include <sys/sysmacros.h>

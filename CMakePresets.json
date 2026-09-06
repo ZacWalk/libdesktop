@@ -32,14 +32,69 @@
       "displayName": "Release (x64)",
       "inherits": "base",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "linux-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++"
+      }
+    },
+    {
+      "name": "linux-debug",
+      "displayName": "Linux Debug (x64)",
+      "inherits": "linux-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "linux-release",
+      "displayName": "Linux Release (x64)",
+      "inherits": "linux-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "macos-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0"
+      }
+    },
+    {
+      "name": "macos-debug",
+      "displayName": "macOS Debug",
+      "inherits": "macos-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "macos-release",
+      "displayName": "macOS Release",
+      "inherits": "macos-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     }
   ],
   "buildPresets": [
-    { "name": "debug", "configurePreset": "debug" },
-    { "name": "release", "configurePreset": "release" }
+    { "name": "debug", "configurePreset": "debug", "nativeToolOptions": ["-k", "0"] },
+    { "name": "release", "configurePreset": "release", "nativeToolOptions": ["-k", "0"] },
+    { "name": "linux-debug", "configurePreset": "linux-debug", "nativeToolOptions": ["-k", "0"] },
+    { "name": "linux-release", "configurePreset": "linux-release", "nativeToolOptions": ["-k", "0"] },
+    { "name": "macos-debug", "configurePreset": "macos-debug", "nativeToolOptions": ["-k", "0"] },
+    { "name": "macos-release", "configurePreset": "macos-release", "nativeToolOptions": ["-k", "0"] }
   ],
   "testPresets": [
-    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true, "verbosity": "verbose" } },
-    { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true, "verbosity": "verbose" } }
+    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
+    { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
+    { "name": "linux-debug", "configurePreset": "linux-debug", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
+    { "name": "linux-release", "configurePreset": "linux-release", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
+    { "name": "macos-debug", "configurePreset": "macos-debug", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
+    { "name": "macos-release", "configurePreset": "macos-release", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } }
   ]
 }

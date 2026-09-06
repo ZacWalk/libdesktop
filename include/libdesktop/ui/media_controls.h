@@ -137,7 +137,7 @@ namespace ui
 	// Where a key the scrubber has moves the playhead: Left and Right a step - one second with Ctrl - and so do , and .,
 	// the keys under < and >, pressed alone; Page Up and Page Down a tenth of the timeline and at least ten seconds,
 	// Home and End to either end. Nothing for any other key, or a timeline of no length.
-	std::optional<double> scrubber_key_seek(char32_t key, platform::key_state keys, double position, double start,
+	std::optional<double> scrubber_key_seek(platform::key key, platform::key_state keys, double position, double start,
 	                                        double end, double step = default_media_seek_step);
 	// Where turning the wheel over the scrubber moves the playhead: a step on for each notch turned away from the user
 	// or to the right, and a step back for each the other way. Nothing for no notch, or a timeline of no length.
@@ -145,7 +145,7 @@ namespace ui
 	                                          double step = default_media_seek_step);
 
 	class media_transport;
-	using media_transport_ptr = std::shared_ptr<media_transport>;
+	using media_transport_ptr = std::unique_ptr<media_transport>;
 
 	// The playhead's track, with the time played and the length beside it. A press seeks there and a drag scrubs
 	// through what it passes; the pointer resting over it shows the time there in a bubble, and the wheel turned over it
@@ -172,15 +172,7 @@ namespace ui
 		core::sizei measure_content(render::measure_context& mc, int width_limit) const override;
 		void paint(render::draw_context& dc, bool focused) const override;
 		bool can_focus() const override;
-		bool on_key(char32_t key, platform::key_state keys) override;
-		void on_pointer_down(const platform::pointer_event& /*e*/) override;
-		void on_pointer_move(const platform::pointer_event& /*e*/) override;
-		void on_pointer_up(const platform::pointer_event& /*e*/) override;
-		void on_pointer_leave(const platform::pointer_event& /*e*/) override;
-		void on_capture_lost() override;
-		bool on_wheel(const platform::wheel_event& e) override;
-		void on_focus(bool focused, bool select_all) override;
-		void on_placed(render::measure_context& mc) override;
+		bool on_event(const control_event& e) override;
 
 	private:
 		void drag_to(int x, bool scrubbing);
@@ -196,14 +188,13 @@ namespace ui
 		int _hover_x = 0;
 		mutable int _label_width = 0;
 		bubble_window_ptr _bubble;
-		std::shared_ptr<element> _preview;
 	};
 
 	// A player's controls in a row: play or pause, the scrubber taking what the row leaves, mute and the volume, and
 	// the streams the file offers where it offers a choice. An owner places it like any element, offers it among its
 	// elements so its frame gives its controls the pointer and the keyboard, and updates it as playback moves; it
 	// gives up the volume first, then the streams, as it narrows.
-	class media_transport final : public element, public std::enable_shared_from_this<media_transport>
+	class media_transport final : public element
 	{
 	public:
 		media_transport(const media_icons& icons, media_transport_events events, media_text text);
@@ -211,14 +202,14 @@ namespace ui
 		void update(const media_transport_state& state);
 		const media_transport_state& state() const;
 		// The frame the scrubber's bubble is shown from: its owner's.
-		void tooltip_frame(const frame_ptr& frame);
+		void tooltip_frame(const ui::frame& frame);
 		// How far the scrubber's keys and the wheel turned over it step the playhead, in seconds:
 		// default_media_seek_step until an owner sets its own.
 		void seek_step(double seconds);
 		// The picture the owner had none of when asked now has one.
 		void preview_ready();
 
-		const std::shared_ptr<media_scrubber>& scrubber() const { return _scrubber; }
+		const std::unique_ptr<media_scrubber>& scrubber() const { return _scrubber; }
 		const command_ptr& play_command() const { return _play; }
 		const command_ptr& mute_command() const { return _mute; }
 		const command_ptr& streams_command() const { return _streams; }
@@ -229,7 +220,7 @@ namespace ui
 		core::sizei measure(render::measure_context& mc, int width_limit) const override;
 		void layout(render::measure_context& mc, core::recti bounds_in) override;
 		void render(render::draw_context& dc, core::pointi element_offset) const override;
-		void visit_children(const std::function<void(const element_ptr&)>& visit) const override;
+		void visit_children(core::function_ref<void(element&)> visit) const override;
 
 	private:
 		void refresh_commands(bool resize);
@@ -243,7 +234,7 @@ namespace ui
 		toolbar_ptr _sound_bar;
 		toolbar_ptr _streams_bar;
 		slider_control_ptr _volume;
-		std::shared_ptr<media_scrubber> _scrubber;
+		std::unique_ptr<media_scrubber> _scrubber;
 		bool _show_volume = true;
 		bool _show_streams = true;
 		bool _refreshed = false;

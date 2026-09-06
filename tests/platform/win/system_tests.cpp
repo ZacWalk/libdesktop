@@ -12,6 +12,8 @@
 
 #include <dwmapi.h>
 
+#include <algorithm>
+
 using namespace std::literals;
 
 namespace
@@ -635,7 +637,7 @@ namespace
 		void write_pixels(const std::span<uint8_t> pixels) const override
 		{
 			constexpr uint8_t bgra[] = {0, 0, 255, 255, 255, 0, 0, 128};
-			std::copy(std::begin(bgra), std::end(bgra), pixels.begin());
+			std::ranges::copy(bgra, pixels.begin());
 		}
 
 		bool offers_png() const override { return true; }
@@ -707,7 +709,8 @@ static void should_read_the_pixels_a_copy_offers()
 	assert_equal(true, bgra_of(from_png) == std::vector<uint8_t>{0, 0, 255, 255, 255, 0, 0, 128},
 	             "into its pixels, alpha included");
 
-	const auto bitmap = platform::probe_paste_bitmap(std::make_shared<png_clipboard_image>(std::vector<uint8_t>(64, 0x42)));
+	const auto bitmap = platform::probe_paste_bitmap(
+		std::make_shared<png_clipboard_image>(std::vector<uint8_t>(64, 0x42)));
 	const auto from_bitmap = bitmap ? bitmap->image() : nullptr;
 	assert_equal(true, from_bitmap && from_bitmap->dimensions() == core::sizei{2, 1}, "the bitmap is read instead");
 	assert_equal(true, bgra_of(from_bitmap) == std::vector<uint8_t>{0, 0, 255, 255, 255, 0, 0, 255},
@@ -1032,15 +1035,15 @@ static void should_keep_offscreen_windows_out_of_the_shell()
 	assert_equal(true, platform::is_ui_thread(), "native windows use the registered UI thread");
 	const auto foreground = GetForegroundWindow();
 	platform::window_options options;
-	options.kind = platform::window_kind::app;
+	options.spec = platform::app_window_spec{};
 	options.offscreen = true;
 	options.client_size = {240, 160};
-	const auto events = std::make_shared<platform::window_events>();
+	platform::window_events events;
 	const auto window = platform::create_window(options, events);
 	assert_equal(true, window != nullptr, "a real offscreen application window is created");
 	if (!window) return;
 	const core::scope_exit destroy([&] { window->destroy(); });
-	const auto native = std::any_cast<HWND>(window->native_handle());
+	const auto native = window->native_handle().as<HWND>(platform::native_window_kind::win32);
 	const auto style = GetWindowLongPtrW(native, GWL_EXSTYLE);
 	assert_equal(false, (style & WS_EX_APPWINDOW) != 0, "an offscreen window has no taskbar button");
 	assert_equal(true, (style & WS_EX_TOOLWINDOW) != 0, "nor an Alt+Tab entry");
@@ -1065,31 +1068,32 @@ static void should_keep_offscreen_windows_out_of_the_shell()
 static void should_present_without_a_taskbar_button_or_the_keyboard()
 {
 	platform::window_options app_options;
-	app_options.kind = platform::window_kind::app;
+	app_options.spec = platform::app_window_spec{};
 	app_options.offscreen = true;
 	app_options.client_size = {240, 160};
-	const auto events = std::make_shared<platform::window_events>();
+	platform::window_events events;
 	const auto app = platform::create_window(app_options, events);
 	assert_equal(true, app != nullptr, "an application window is created");
 	if (!app) return;
 	const core::scope_exit destroy_app([&] { app->destroy(); });
 
 	platform::window_options options;
-	options.kind = platform::window_kind::presentation;
+	options.spec = platform::presentation_window_spec{};
 	options.parent = app.get();
 	const auto presentation = platform::create_window(options, events);
 	assert_equal(true, presentation != nullptr, "a presentation is created");
 	if (!presentation) return;
 	const core::scope_exit destroy([&] { presentation->destroy(); });
 
-	const auto native = std::any_cast<HWND>(presentation->native_handle());
+	const auto native = presentation->native_handle().as<HWND>(platform::native_window_kind::win32);
 	const auto style = GetWindowLongPtrW(native, GWL_STYLE);
 	const auto ex_style = GetWindowLongPtrW(native, GWL_EXSTYLE);
 	assert_equal(true, (style & WS_POPUP) != 0 && (style & WS_CAPTION) != WS_CAPTION,
 	             "it is a window of its own without a caption");
 	assert_equal(true, (ex_style & WS_EX_TOOLWINDOW) != 0, "with no taskbar button");
 	assert_equal(true, (ex_style & WS_EX_NOACTIVATE) != 0, "that never activates");
-	assert_equal(true, GetWindow(native, GW_OWNER) == std::any_cast<HWND>(app->native_handle()),
+	assert_equal(true,
+	             GetWindow(native, GW_OWNER) == app->native_handle().as<HWND>(platform::native_window_kind::win32),
 	             "owned by the application's window");
 
 	// Placed without being shown, so the test puts nothing on a screen.
@@ -1118,8 +1122,8 @@ std::optional<int> run_inherited_pipe_child(const int argc, char* argv[])
 	startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
 	startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
 	PROCESS_INFORMATION process{};
-	if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
-	                    &startup, &process))
+	if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup,
+	                    &process))
 		return 1;
 	CloseHandle(process.hThread);
 	CloseHandle(process.hProcess);
@@ -1135,16 +1139,15 @@ static void should_keep_resize_edges_separate_from_scroll_controls()
 		platform::hit_region hit_test(core::pointi) override { return platform::hit_region::control; }
 	};
 	platform::window_options options;
-	options.kind = platform::window_kind::app;
+	options.spec = platform::app_window_spec{.drawn_caption = true};
 	options.offscreen = true;
-	options.drawn_caption = true;
 	options.client_size = {640, 320};
-	const auto events = std::make_shared<drawn_content>();
+	drawn_content events;
 	const auto window = platform::create_window(options, events);
 	assert_equal(true, window != nullptr, "a real custom-caption window is created");
 	if (!window) return;
 	const core::scope_exit destroy([&] { window->destroy(); });
-	const auto native = std::any_cast<HWND>(window->native_handle());
+	const auto native = window->native_handle().as<HWND>(platform::native_window_kind::win32);
 	const auto hit = [&](const core::pointi pt)
 	{
 		const auto screen = window->client_to_screen(pt);
@@ -1178,30 +1181,27 @@ static void should_take_posted_input_through_the_message_queue()
 	public:
 		std::vector<std::string> heard;
 
-		bool key_down(const char32_t key, const platform::key_state keys, const bool system) override
+		bool on_event(const platform::window_event& event) override
 		{
-			heard.push_back(std::format("down {}{}{}", static_cast<uint32_t>(key), keys.repeat ? " repeat" : "",
-			                            system ? " system" : ""));
-			return true;
+			return platform::dispatch_window_event(event,
+			                                       [this](const platform::window_key_down_event& e) -> bool
+			{
+				heard.push_back(std::format("down {}{}{}", static_cast<uint32_t>(e.key), e.keys.repeat ? " repeat" : "",
+				                            e.system ? " system" : ""));
+				return true;
+			}, [this](const platform::window_key_up_event& e) -> bool
+			{
+				heard.push_back(std::format("up {}{}", static_cast<uint32_t>(e.key), e.system ? " system" : ""));
+				return true;
+			}, [this](const platform::window_pointer_event& e) {
+				if (e.action == platform::pointer_action::move)
+					heard.push_back(std::format("move {} {}", e.loc.x, e.loc.y));
+				else if (e.action == platform::pointer_action::down)
+					heard.push_back(std::format("press {} {}", e.loc.x, e.loc.y));
+				else if (e.action == platform::pointer_action::up)
+					heard.push_back(std::format("release {} {}", e.loc.x, e.loc.y));
+			}, [this](const platform::window_focus_event& e) { heard.push_back(e.has_focus ? "focus" : "blur"); });
 		}
-		bool key_up(const char32_t key, platform::key_state, const bool system) override
-		{
-			heard.push_back(std::format("up {}{}", static_cast<uint32_t>(key), system ? " system" : ""));
-			return true;
-		}
-		void pointer_move(const core::pointi loc, platform::key_state) override
-		{
-			heard.push_back(std::format("move {} {}", loc.x, loc.y));
-		}
-		void pointer_down(platform::pointer_button, const core::pointi loc, platform::key_state) override
-		{
-			heard.push_back(std::format("press {} {}", loc.x, loc.y));
-		}
-		void pointer_up(platform::pointer_button, const core::pointi loc, platform::key_state) override
-		{
-			heard.push_back(std::format("release {} {}", loc.x, loc.y));
-		}
-		void focus_changed(const bool has_focus) override { heard.push_back(has_focus ? "focus" : "blur"); }
 	};
 
 	const auto deliver = []
@@ -1211,17 +1211,17 @@ static void should_take_posted_input_through_the_message_queue()
 	};
 
 	platform::window_options options;
-	options.kind = platform::window_kind::app;
+	options.spec = platform::app_window_spec{};
 	options.offscreen = true;
 	options.client_size = {240, 160};
-	const auto events = std::make_shared<recorded_events>();
+	recorded_events events;
 	const auto window = platform::create_window(options, events);
 	assert_equal(true, window != nullptr, "a real offscreen application window is created");
 	if (!window) return;
 	const core::scope_exit destroy([&] { window->destroy(); });
 	window->show(true);
 	deliver();
-	events->heard.clear();
+	events.heard.clear();
 
 	assert_equal(true, window->is_hidden_from_desktop(), "an offscreen window is kept from the desktop");
 	const auto placement = window->placement();
@@ -1229,20 +1229,23 @@ static void should_take_posted_input_through_the_message_queue()
 	             "and returns, when restored, to where it is");
 
 	assert_equal(true, window->post_focus(true), "the keyboard arriving is queued");
-	assert_equal(true, window->post_key('A', true, false) && window->post_key('A', true, true), "a key and its repeat");
-	assert_equal(true, window->post_key('A', false, false), "and its release");
-	assert_equal(true, window->post_key(platform::keys::ALT, true, false) && window->post_key('X', true, false),
+	assert_equal(true,
+	             window->post_key(platform::key::a, true, false) && window->post_key(platform::key::a, true, true),
+	             "a key and its repeat");
+	assert_equal(true, window->post_key(platform::key::a, false, false), "and its release");
+	assert_equal(true,
+	             window->post_key(platform::key::alt, true, false) && window->post_key(platform::key::x, true, false),
 	             "a key with Alt held");
-	window->post_key('X', false, false);
-	window->post_key(platform::keys::ALT, false, false);
+	window->post_key(platform::key::x, false, false);
+	window->post_key(platform::key::alt, false, false);
 	assert_equal(true, window->post_pointer(platform::pointer_action::move, platform::pointer_button::left, {20, 30}),
 	             "the pointer moving");
 	window->post_pointer(platform::pointer_action::down, platform::pointer_button::left, {20, 30});
 	window->post_pointer(platform::pointer_action::up, platform::pointer_button::left, {21, 31});
-	assert_equal(true, events->heard.empty(), "nothing arrives until the queue is read");
+	assert_equal(true, events.heard.empty(), "nothing arrives until the queue is read");
 
 	deliver();
-	const auto alt = static_cast<uint32_t>(platform::keys::ALT);
+	const auto alt = static_cast<uint32_t>(platform::key::alt);
 	// Windows reports Alt's own release as a system key, as it does the keyboard's.
 	const std::vector<std::string> expected{"focus",
 	                                        "down 65",
@@ -1255,10 +1258,10 @@ static void should_take_posted_input_through_the_message_queue()
 	                                        "move 20 30",
 	                                        "press 20 30",
 	                                        "release 21 31"};
-	assert_equal(true, events->heard == expected,
+	assert_equal(true, events.heard == expected,
 	             "each arrives through the queue, in order, as the keyboard and mouse send it");
-	if (events->heard != expected)
-		for (const auto& heard : events->heard) std::printf("  heard: %s\n", heard.c_str());
+	if (events.heard != expected)
+		for (const auto& heard : events.heard) std::printf("  heard: %s\n", heard.c_str());
 }
 
 // Windows reports AltGr as Ctrl+Alt. A key-down is AltGr typing where the layout types a character for it with
@@ -1270,23 +1273,26 @@ static void should_tell_alt_graph_typing_from_a_ctrl_alt_shortcut()
 	{
 		std::vector<platform::key_state> downs;
 
-		bool key_down(char32_t, const platform::key_state keys, bool) override
+		bool on_event(const platform::window_event& event) override
 		{
-			downs.push_back(keys);
-			return true;
+			return platform::dispatch_window_event(event, [this](const platform::window_key_down_event& e) -> bool
+			{
+				downs.push_back(e.keys);
+				return true;
+			});
 		}
 	};
 
 	platform::window_options options;
-	options.kind = platform::window_kind::app;
+	options.spec = platform::app_window_spec{};
 	options.offscreen = true;
 	options.client_size = {120, 80};
-	const auto events = std::make_shared<key_events>();
+	key_events events;
 	const auto window = platform::create_window(options, events);
 	assert_equal(true, window != nullptr, "a window takes the keys");
 	if (!window) return;
 	const core::scope_exit destroy([&] { window->destroy(); });
-	const auto native = std::any_cast<HWND>(window->native_handle());
+	const auto native = window->native_handle().as<HWND>(platform::native_window_kind::win32);
 
 	BYTE saved[256]{};
 	assert_equal(true, GetKeyboardState(saved) != FALSE, "the thread's key state is read");
@@ -1302,7 +1308,7 @@ static void should_tell_alt_graph_typing_from_a_ctrl_alt_shortcut()
 	{
 		const auto scan = MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, layout);
 		SendMessageW(native, WM_KEYDOWN, key, MAKELPARAM(1, scan));
-		return !events->downs.empty() && events->downs.back().alt_graph;
+		return !events.downs.empty() && events.downs.back().alt_graph;
 	};
 
 	assert_equal(false, press(VK_F5), "Ctrl+Alt+F5 types nothing on any layout, so it is a shortcut");
@@ -1322,6 +1328,97 @@ static void should_tell_alt_graph_typing_from_a_ctrl_alt_shortcut()
 	held[VK_MENU] = held[VK_RMENU] = 0;
 	SetKeyboardState(held.data());
 	assert_equal(false, press('A'), "and Ctrl without Alt is a shortcut whatever the layout");
+}
+
+static void should_delete_the_crash_dump_once_crash_returns()
+{
+	struct crashing_application final : platform::process_events
+	{
+		core::file_path given;
+		bool dump_there = false;
+		core::file_path keep_at;
+
+		void crash(const core::file_path dump_file_path) override
+		{
+			given = dump_file_path;
+			dump_there = platform::exists(dump_file_path);
+			if (!keep_at.is_empty()) platform::move_file(dump_file_path, keep_at, true);
+		}
+
+		void save_recovery_state() override {}
+	};
+
+	const auto written_dump = []
+	{
+		const auto path = temps.next_path(".dmp");
+		write_test_file(path, "MDMP");
+		return path;
+	};
+
+	crashing_application dropping;
+	const auto dropped = written_dump();
+	report_crash(dropping, dropped, true);
+	assert_equal(true, dropping.given == dropped && dropping.dump_there, "the application is given the dump");
+	assert_equal(false, platform::exists(dropped), "which is deleted when crash returns");
+
+	crashing_application keeping;
+	keeping.keep_at = temps.next_path(".dmp");
+	const auto kept = written_dump();
+	report_crash(keeping, kept, true);
+	assert_equal(true, platform::exists(keeping.keep_at), "a dump the application moved is kept");
+
+	crashing_application unwritten;
+	const auto failed = written_dump();
+	report_crash(unwritten, failed, false);
+	assert_equal(true, unwritten.given.is_empty(), "a crash with no dump is reported without one");
+	assert_equal(false, platform::exists(failed), "and the file the write left is deleted first");
+}
+
+static void should_offer_each_drag_format_once()
+{
+	const auto dir = temps.next_folder("drag-formats");
+	assert_equal(true, platform::create_folder(dir).success(), "drag folder is created");
+	const auto file1 = dir.combine_file("first.jpg");
+	const auto file2 = dir.combine_file("second.jpg");
+	write_test_file(file1, "a");
+	write_test_file(file2, "b");
+
+	const std::vector<core::file_path> files{file1, file2};
+	const std::vector<core::folder_path> folders;
+	const auto probe = platform::probe_drag_data_object(files, folders);
+
+	assert_equal(true, probe.advertises_hdrop, "advertises CF_HDROP");
+	assert_equal(true, probe.advertises_shell_id_list, "advertises CFSTR_SHELLIDLIST");
+	assert_equal(true, probe.hdrop_enum_index >= 0, "CF_HDROP is enumerated");
+	assert_equal(true, probe.shell_id_list_enum_index >= 0, "CFSTR_SHELLIDLIST is enumerated");
+	assert_equal(true, probe.hdrop_enum_index < probe.shell_id_list_enum_index,
+	             "CF_HDROP enumerated before CFSTR_SHELLIDLIST");
+	assert_equal(2, probe.hdrop_count, "CF_HDROP yields 2 files");
+	assert_equal(2, probe.shell_id_list_count, "CFSTR_SHELLIDLIST yields 2 items");
+	assert_equal(2, static_cast<int>(probe.hdrop_paths.size()), "CF_HDROP resolved path count");
+	assert_equal(2, static_cast<int>(probe.shell_id_list_paths.size()), "CFSTR_SHELLIDLIST resolved path count");
+
+	const auto contains_name = [](const std::vector<std::wstring>& paths, const wchar_t* name)
+	{
+		return std::ranges::any_of(paths, [name](const std::wstring& p)
+		{
+			auto lower = p;
+			std::ranges::transform(lower, lower.begin(), towlower);
+			return lower.contains(name);
+		});
+	};
+
+	assert_equal(true, contains_name(probe.hdrop_paths, L"first.jpg"), "CF_HDROP resolves first.jpg");
+	assert_equal(true, contains_name(probe.hdrop_paths, L"second.jpg"), "CF_HDROP resolves second.jpg");
+	assert_equal(true, contains_name(probe.shell_id_list_paths, L"first.jpg"), "SHELLIDLIST resolves first.jpg");
+	assert_equal(true, contains_name(probe.shell_id_list_paths, L"second.jpg"), "SHELLIDLIST resolves second.jpg");
+}
+
+static void should_classify_mapi_results()
+{
+	assert_equal(true, platform::classify_mapi_result(0) == platform::mail_result::sent, "MAPI success");
+	assert_equal(true, platform::classify_mapi_result(1) == platform::mail_result::canceled, "MAPI user abort");
+	assert_equal(true, platform::classify_mapi_result(3) == platform::mail_result::failed, "MAPI login failure");
 }
 
 void register_platform_system_win_tests(test_registry& tests)
@@ -1375,4 +1472,7 @@ void register_platform_system_win_tests(test_registry& tests)
 	tests.add("Should keep move failures and rename nonempty trees"s,
 	          should_keep_move_failures_and_rename_nonempty_trees);
 	tests.add("Should send web requests to and from long paths"s, should_send_web_requests_to_and_from_long_paths);
+	tests.add("Should delete the crash dump once crash returns"s, should_delete_the_crash_dump_once_crash_returns);
+	tests.add("Should offer each drag format once"s, should_offer_each_drag_format_once);
+	tests.add("Should classify MAPI results"s, should_classify_mapi_results);
 }

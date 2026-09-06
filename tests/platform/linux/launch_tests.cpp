@@ -10,10 +10,20 @@
 // none.
 
 #include "desktop_internal.h"
+#include <fstream>
+#include <sstream>
 #include "platform/posix/environment_override.h"
+#include <fstream>
+#include <sstream>
 #include "platform/posix/launch_support.h"
+#include <fstream>
+#include <sstream>
 #include "platform/test_support.h"
+#include <fstream>
+#include <sstream>
 #include "test.h"
+#include <fstream>
+#include <sstream>
 
 #include <unistd.h>
 
@@ -139,6 +149,52 @@ printf '%s\n' "$identity" "$in" "$out" "$err" > '{}')script",
 		assert_equal(false, platform::open(picture), "a file is not opened where xdg-open is not installed");
 		assert_equal(false, platform::open("https://example.com/"), "nor an address");
 	}
+
+	// The console open_terminal plans starts in the folder with the words planned for it: here a stand-in for xterm,
+	// the only console on PATH, and then for one $TERMINAL names, each recording where it started and what it was given.
+	void should_open_a_console_in_a_folder()
+	{
+		const auto programs = temps.next_folder("console-programs");
+		const auto record = programs.combine_file("record.txt");
+		const auto body = std::format(R"sh(printf '%s\n' "$(pwd -P)" "$@" > '{}')sh", record.str());
+		make_script(programs, "xterm", body);
+		const auto chosen = make_script(temps.next_folder("console-chosen"), "my-console", body);
+
+		const auto folder = temps.next_folder("console's folder");
+		const auto started_in = std::filesystem::canonical(platform::to_stream_path(folder)).string();
+		const environment_override path("PATH", std::string(programs.text()).c_str());
+		const auto read = [&]
+		{
+			const auto text = wait_for_file(record);
+			platform::delete_file(record);
+			return text.value_or("");
+		};
+
+		{
+			const environment_override terminal("TERMINAL", nullptr);
+			assert_equal(true, platform::open_terminal(folder, "make # all", "Build"), "xterm is started");
+			assert_equal_strict(std::format("{}\n-T\nBuild\n-e\nsh\n-c\nmake # all\nexec \"${{SHELL:-sh}}\"\n",
+			                                started_in),
+			                    read(), "what it records", "is the folder it started in, its title and the command");
+
+			assert_equal(false, platform::open_terminal(folder.combine("missing")),
+			             "no console opens where no folder is");
+			assert_equal(false, platform::open_terminal(core::folder_path()), "nor without a folder");
+		}
+		{
+			const environment_override terminal("TERMINAL", chosen.str().c_str());
+			assert_equal(true, platform::open_terminal(folder), "the console $TERMINAL names is started");
+			assert_equal_strict(std::format("{}\n", started_in), read(), "what it records",
+			                    "is the folder it started in alone, with no title or command to give it");
+		}
+		{
+			const environment_override terminal("TERMINAL", nullptr);
+			const environment_override nowhere("PATH", std::string(folder.text()).c_str());
+			assert_equal(false, platform::open_terminal(folder, "make"), "nothing opens where no console is installed");
+		}
+		std::this_thread::sleep_for(100ms);
+		assert_equal(false, platform::exists(record), "and none of those that failed was started");
+	}
 }
 
 void register_linux_launch_tests(test_registry& tests)
@@ -147,4 +203,5 @@ void register_linux_launch_tests(test_registry& tests)
 	tests.add("Should start a program in a session of its own", should_start_a_program_in_a_session_of_its_own);
 	tests.add("Should hand a location to the desktop's handler", should_hand_a_location_to_the_desktops_handler);
 	tests.add("Should not open without a handler", should_not_open_without_a_handler);
+	tests.add("Should open a console in a folder", should_open_a_console_in_a_folder);
 }

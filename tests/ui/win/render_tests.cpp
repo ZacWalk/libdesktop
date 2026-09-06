@@ -3,7 +3,7 @@
 #include "libdesktop/platform/win32.h"
 #include "libdesktop/render.h"
 #include "libdesktop/render/software.h"
-#include "libdesktop/render/win32.h"
+#include "win/internal.h"
 #include "libdesktop/ui.h"
 #include "test.h"
 

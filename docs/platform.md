@@ -3,15 +3,16 @@
 What an application asks of the operating system. platform never draws:
 `render` binds a device to a window, and the window's events go to `ui`'s
 frames or to an application that draws for itself. Windows has a Win32 backend;
-Linux builds SDL3's windows and desktop over POSIX services, with what only
-Linux has beneath them ([the backends Linux builds](#the-backends-linux-builds)).
+Linux and macOS build SDL3's windows and desktop over POSIX services, with what
+only each Unix has beneath them
+([the Unix backends](#the-unix-backends-linux-and-macos)).
 
 ## Using it
 
 `libdesktop_add_app()` links it ([below](#libdesktop_add_app-and-embedded-resources));
 a console tool links `libdesktop::platform` itself. `libdesktop/platform.h`
 brings in core and every platform header except `platform/storage.h` and the
-semi-public `platform/win32.h` and `platform/linux.h`.
+semi-public `platform/win32.h` and `platform/posix.h`.
 
 On Linux:
 
@@ -19,11 +20,10 @@ On Linux:
   its PulseAudio, ALSA and PipeWire backends only where their development
   packages are installed when it is configured.
 - The web client is the system's libcurl, 7.85 or later
-  (`libcurl4-openssl-dev` to build), and JPEG decoding the system's
-  libjpeg-turbo (`libjpeg-turbo8-dev`); the Flatpak runtime ships both.
-- Phones and cameras are the system's libmtp, linked shared since it is
-  LGPL-2.1 (`libmtp-dev`); a Flatpak builds it in and needs `--device=all` to
-  reach USB.
+  (`libcurl4-openssl-dev` to build). JPEG decoding uses a caller-provided static
+  JPEG target when `LIBDESKTOP_JPEG_TARGET` is set (e.g. `libfiles::jpeg`,
+  bypassing `dlopen`/`dlsym`), or else the system's libjpeg-turbo
+  (`libjpeg-turbo8-dev`); the Flatpak runtime ships both.
 
 On Windows `LIBDESKTOP_STORE_PACKAGE` defines `WINSTORE` for a Store package,
 which updates itself: `download_and_verify`, `install` and crash dumps are left
@@ -36,16 +36,16 @@ Each header's comments are its reference.
 
 | Header | What it holds |
 |---|---|
-| `platform/app.h` | `platform::app`, `run`, `quit`, `pump_events`, the frame delay, `run_ui`, modal loops, shutdown hooks |
+| `platform/app.h` | `platform::app`, `run`, zero-inheritance `run_app`, `quit`, `pump_events`, the frame delay, `run_ui`, modal loops, shutdown hooks |
 | `platform/tasks.h` | The worker pool (`run_async`) and `parallel_for`, `executor`, work queues and their workers, serial executors, worker threads, pumping UI tasks |
 | `platform/process.h` | Child processes, by line or as binary streams; `find_executable`, `quote_command_arg`; the console |
 | `platform/resources.h` | The data files `EMBED` compiled into the executable |
 | `platform/window.h` | `create_window`, `window_options`, `window_events`, `window`, placement and work areas |
-| `platform/input.h` | libdesktop's key codes (`keys::`, `inline constexpr`), `key_state`, keyboard accelerators and their text, cursors, the wheel |
-| `platform/file.h` | Known and local folders; opening, hashing and mapping files; moving, copying and deleting them, to the wastebasket where asked; atomic writers and how they publish, canonical and contained paths, `buffered_file`, whole files as blobs or JSON |
+| `platform/input.h` | Strong `enum class platform::key : uint16_t`, `key_state`, keyboard accelerators (`primary` and `standard_shortcut`), `alt_activates_menu_bar`, cursors, the wheel |
+| `platform/file.h` | Known and local folders; opening, hashing and mapping files; moving, copying and deleting them, to the wastebasket where asked; atomic writers and how they publish, canonical and contained paths, `buffered_file`, `read_file` / `read_text_file` / `read_json_file` returning `core::expected`, and legacy whole-file helpers |
 | `platform/settings.h` | The settings store and its typed values, a folder of the application's, an overlay in memory, and the crash guards kept in it |
 | `platform/clipboard.h` | The clipboard and dragged files: text, files and pictures put on it and pasted, and the data a paste or a drop works from |
-| `platform/drives.h` | The drives a machine has, ejecting them, and phones and cameras reached as portable devices |
+| `platform/drives.h` | The drives a machine has, and ejecting them |
 | `platform/storage.h` | What kind of storage backs a path, before concurrent reads are scheduled on it |
 | `platform/threads.h` | `thread_init`, the UI thread, and waits on events |
 | `platform/system.h` | The system and the process: name and identity, memory, display refresh, the user, the environment, the session's lock, the command line, the caret's blink |
@@ -60,12 +60,14 @@ Each header's comments are its reference.
 | `platform/text.h` | URLs, code pages and transcoding to UTF-8, UTF-16, Unicode normalisation |
 | `platform/environment.h` | The platform identity `environment()` reports, and its packed form |
 | `platform/win32.h` | Semi-public, including `<windows.h>`: the main window's `HWND`, conversions for shell APIs, COM helpers, the registry store, MAPI's result codes and test seams, for an application's own Windows code |
-| `platform/linux.h` | Semi-public, with no system header: the test seams of the backends Linux builds - file, settings and crash failures staged on purpose, the hooks before a copy, claim or replace, and the text clipboard a test installs - for an application's own Linux tests |
+| `platform/posix.h` | Semi-public, with no system header: the test seams of the SDL and POSIX backends (Linux and macOS) - file, settings and crash failures staged on purpose, the hooks before a copy, claim or replace, and the text clipboard a test installs |
+| `platform/test_support.h` | For tests, in `platform::test`: `temp_files`, the paths a test run makes, in a folder of the run's own that the run removes, and that the next run removes when a killed one could not |
 
 ## The application
 
 The application owns `main` and returns `platform::run(app, argc, argv)`, which
-drives a `platform::app` on the UI thread:
+drives a `platform::app` on the UI thread. The application is the caller's - a
+local of `main` - so everything it makes goes before it does:
 
 1. Start the log, then `pre_init()`. Windows turns on per-monitor DPI awareness,
    Winsock, COM and OLE; Linux sets the C.UTF-8 character locale. Crash handling
@@ -79,28 +81,44 @@ drives a `platform::app` on the UI thread:
    print - stdout output goes to stderr from then on - reads a line at a time
    once `init()` returns, runs each tool on the UI thread and quits at the end
    of input. A process with no stdin or stdout fails. `is_agent_session()` says
-   whether one is served; ui's agent host ([agent.md](agent.md)) makes the
+   whether one is served; ui's agent host ([mcp.md](mcp.md)) makes the
    server and its tools.
 3. Linux opens the display, failing without one. Then `load_settings()` with
    `platform::settings()`, and `init()`, which makes the windows, shown once it
    returns.
 4. The loop: `main_loop()` where `owns_loop()` is true, else `run`'s own, which
-   calls `idle()` and `frame_tick()`, reports `folder_changed` and
-   `system_event`, and runs what `run_ui` queued. Input that keeps arriving - a
-   drag, a held wheel - holds it on messages for at most a frame before
-   `idle()` runs, so queued UI work is not held for the whole gesture. A request
-   to end the session, and in a `ui` application closing the main window, asks
-   `can_exit()` first.
+   calls `idle()` and `frame_tick()`, reports `folder_changed`, `open_files`
+   (for Finder "Open With" and Dock drops on macOS, falling back to a window
+   drop when unhandled) and `system_event`, and runs what `run_ui` queued. Input
+   that keeps arriving - a drag, a held wheel - holds it on messages for at most
+   a frame before `idle()` runs, so queued UI work is not held for the whole
+   gesture. A request to end the session, and in a `ui` application closing the
+   main window, asks `can_exit()` first.
 5. `exit()`, then `final_exit()` and the shutdown hooks (the renderer's among
    them); the log closes last. Windows tears COM down after the hooks; on Linux
    the windows have closed and SDL has quit before `final_exit`.
 
 The frame delay is 200 ms until `set_frame_delay` changes it ([Time](#time)).
 On Windows a crash writes a minidump and calls `crash()` on the first thread to
-fault; a thread that faults while that report is written waits, a minute at
-most, rather than end the process under it. `save_recovery_state()` and
+fault, then deletes the dump, which an application that keeps it moves first; a
+thread that faults while that report is written waits, a minute at most, rather
+than end the process under it. `save_recovery_state()` and
 `restart_command_line()` serve Windows' recovery. On Linux a fatal signal writes
 a report, which the next start finds ([crash reports](#crash-reports)).
+
+Every event the platform hands the application - a window's message, a task
+`run_ui` queued, a tick, a system event - runs inside a `dispatch_scope`, and so
+does input given from outside (`ui::send_pointer` and its kin). An
+object derived from `deferred_deletion` - a window, and ui's elements,
+controllers, frames and hosts - that is deleted while one is open is destroyed
+once the outermost has returned, so a handler may let go of the object it is
+running in; it hears `released()` at once, so nothing finds it or is called back
+from it meanwhile. Deleted outside any event, it goes at once. What may outlive
+it is made safe through it: `guard(f)` is a callable that does nothing -
+answering a value-initialised result - once it has been let go of, and a
+`borrowed<T>` of it - a part a bar shows, a pane a split lays out - answers null
+from then on, so neither dangles. It is let go of as it is deleted, before any
+wait, or as it is destroyed in place, as a member is.
 
 `monitor_folders` names the folders whose changes reach `folder_changed`. A
 folder watched with its subfolders reports a change as the subfolder it is in,
@@ -157,9 +175,9 @@ reads it, and every duration handed to the library is a `std::chrono` duration:
   the clock or an audio stream; its `wait()` says how long until the next
   ([ui.md](ui.md#the-shell)).
 - **The user's activity.** `seconds_since_user_action()` is the time since a
-  key, a button, the pointer or a touch in one of the application's windows -
-  except Left and Right, which step through what is shown - or input sent as
-  the user's. `note_user_action()` counts input the platform does not see.
+  key, a button, the pointer or a touch in one of the application's windows,
+  or input sent as the user's. `note_user_action()` counts input the platform
+  does not see.
 - **Waits and timers.** `pump_ui_tasks`, `wait_for`, a worker's `wait`,
   `serial_executor::replace_after`, `run_modal_loop`, a dialog's
   `wait_for_close`, an audio output's or stream's `wait_for_buffer` and
@@ -172,9 +190,9 @@ reads it, and every duration handed to the library is a `std::chrono` duration:
 
 | What | Name |
 |---|---|
-| The log | `<stem>.log`, and the run before as `<stem>.previous.log`: beside the executable when that folder is writable, otherwise in app data. Each line is flushed as it is written, so a process that is ended rather than closed leaves its log |
+| The log | `<stem>.log`, and the run before as `<stem>.previous.log`: beside the executable when that folder is writable on Windows and Linux, otherwise in app data (always in app data on macOS so signed `.app` bundles are never modified). Each line is flushed as it is written, so a process that is ended rather than closed leaves its log |
 | Settings | `<stem>.ini` in app data, or in the folder `use_settings_folder` names; on Windows the key `HKEY_CURRENT_USER\Software\<name>` instead of app data when it already exists, so existing users keep their settings (never in a Store package) |
-| App data and cache | `%LOCALAPPDATA%\<name>`; `$XDG_DATA_HOME/<stem>` and `$XDG_CACHE_HOME/<stem>`. `known_path` makes each where it is missing, so the log opens there on a first run |
+| App data and cache | `%LOCALAPPDATA%\<name>`; `$XDG_DATA_HOME/<stem>` and `$XDG_CACHE_HOME/<stem>` on Linux; `~/Library/Application Support/<stem>` and `~/Library/Caches/<stem>` on macOS. `known_path` makes each where it is missing, so the log opens there on a first run |
 | Temporary files (`temp_file`) | `<stem>_…` |
 | The window's application ID | `core::app_id()`: `<stem>` unless the application sets another with `core::set_app_id`; Linux's Wayland `app_id` and X11 `WM_CLASS` |
 | The startup scope | Windows: the mutex `Local\<name>StartupScope`; Linux: the lock `<name>StartupScope` |
@@ -187,7 +205,9 @@ reads it, and every duration handed to the library is a `std::chrono` duration:
 
 `create_window(options, events)` makes a native window - the application's, a
 dialog, a popup, a child or a presentation - or null when the system refuses
-one. `window_options::client_size` and `minimum_client` are physical pixels;
+one. The window is the caller's (`window_ptr`, a `std::unique_ptr`) and reports
+to `events`, which outlives it; a window refers to its parent by the parent's
+native handle, found again when it is needed. `window_options::client_size` and `minimum_client` are physical pixels;
 closing is the handler's decision. Windows gives a child window its own surface
 and SDL does not, so on Linux `child_windows()` answers false and a caller
 composes child regions into the parent's surface.
@@ -235,15 +255,19 @@ registers it, and a standalone host or test runner calls
 `platform::set_ui_thread()` at startup. COM initialisation with `thread_init`
 alone registers no UI thread.
 
-Key codes are `char32_t` throughout the window and modal-filter APIs and carry
-Win32 virtual keys on both platforms (`platform::keys::`, letters `U'A'` to
-`U'Z'`). They are not typed text: F1 to F12 and the numeric keypad share values
-with lower-case ASCII, so a key code is never case-folded.
-`platform::format_keyboard_accelerator` writes a shortcut's modifiers in
-Windows' order, Ctrl+Alt+Shift. `platform::keys::format` names a key in the
-platform's translatable words, and the same in every language the number pad
-(`num0` to `num9`, `num+`, `num-`, `num*`, `num/`, `num.`), punctuation, by what
-it types, `apps`, `pause`, `caps-lock`, `num-lock` and `scroll-lock`.
+Key codes are the strong `enum class platform::key : uint16_t` throughout the
+window and modal-filter APIs (`platform::key::a` to `platform::key::z`,
+`platform::key::d0` to `platform::key::d9`, `platform::key::enter`,
+`platform::key::escape`, `platform::key::left_bracket`, etc.). They are never
+typed text and cannot be mixed with Unicode `char32_t` characters or
+case-folded; `platform::key_from_ascii` and `platform::key_to_ascii` convert
+explicitly where ASCII letters or digits are mapped.
+`platform::format_keyboard_accelerator` writes a shortcut's modifiers in order,
+and `platform::format_key` names a key in the platform's translatable words,
+and the same in every language the number pad (`num0` to `num9`, `num+`,
+`num-`, `num*`, `num/`, `num.`), punctuation, by what it types, `apps`,
+`pause`, `caps-lock`, `num-lock` and `scroll-lock`. Uncommitted IME and
+dead-key preedit arrives as `platform::window_text_editing_event`.
 
 On both systems `screen_to_client` undoes `client_to_screen`; `placement()` is
 where a window returns when restored - while maximized, minimized or full screen
@@ -268,18 +292,22 @@ streams to EOF or cancellation.
 
 ```cmake
 libdesktop_add_app(<target> [CONSOLE]
-    SOURCES <files> [ICON <file.ico>] [ICON_BITMAP <file.bmp>] [DESCRIPTION "<text>"] [OUTPUT_NAME <name>]
-    [VERSION <a.b.c>] [COMPANY "<text>"] [MANIFEST <file> | NONE] [EMBED <files>])
+    SOURCES <files> [ICON <file.ico>] [ICON_BITMAP <file.bmp>] [ICON_ICNS <file.icns>] [BUNDLE_ID <id>]
+    [DESCRIPTION "<text>"] [OUTPUT_NAME <name>] [VERSION <a.b.c>] [COMPANY "<text>"]
+    [MANIFEST <file> | NONE] [EMBED <files>])
 ```
 
 It makes a Windows-subsystem executable whose entry point is `main` (`CONSOLE`
 keeps the console), generates its version resource, manifest and icon (icon 1,
-which the shell and the windows show), and links `libdesktop::platform`. The
-manifest selects per-monitor-V2 DPI awareness, UTF-8 as the ANSI code page,
-long paths, the segment heap and Common Controls 6, which task dialogs need:
-without it `show_choice` answers 0. An application needs no resource script and
-includes none of libdesktop's: the cursors are compiled into platform, the
-shaders into render.
+which the shell and the windows show), and links `libdesktop::platform`. On
+macOS, GUI targets are built as `MACOSX_BUNDLE`s with a generated `Info.plist`
+(high-resolution capable, minimum macOS 12.0, `BUNDLE_ID` or
+`org.libdesktop.<target>`) and bundle `ICON_ICNS` (or `app-icon.icns` beside
+`ICON`) into `Contents/Resources/`. The manifest selects per-monitor-V2 DPI
+awareness, UTF-8 as the ANSI code page, long paths, the segment heap and Common
+Controls 6, which task dialogs need: without it `show_choice` answers 0. An
+application needs no resource script and includes none of libdesktop's: the
+cursors are compiled into platform, the shaders into render.
 
 `EMBED` compiles each file into a generated translation unit that registers it
 before `main`; the application reads it back by name on every platform:
@@ -297,22 +325,24 @@ resource tracks the ICO as a build dependency; the Windows backend uses resource
 application's colour artwork is a 32-bit V4 BMP embedded as `app-icon.bmp` on
 every platform: on Linux SDL decodes its explicit alpha masks and sets the X11
 window icon, with no image-decoder dependency, and `platform::load_app_icon()`
-decodes it on either platform for a drawn title bar. `libdesktop_add_app`
+decodes it on every platform for a drawn title bar. `libdesktop_add_app`
 embeds `ICON_BITMAP` under that name, or else the `app-icon.bmp` the icon
-generator writes beside `ICON`, so an application names its icon once for both
-platforms; one that embeds its own `app-icon.bmp` keeps it. Wayland takes its
-icon from a matching desktop launcher instead. The window's application ID -
-Wayland's `app_id`, X11's `WM_CLASS` - is `core::app_id()`, which the launcher's
+generator writes beside `ICON`, so an application names its icon once for every
+platform; one that embeds its own `app-icon.bmp` keeps it. Wayland takes its
+icon from a matching desktop launcher instead, and macOS bundles `ICON_ICNS`
+(or `app-icon.icns` beside `ICON`). The window's application ID - Wayland's
+`app_id`, X11's `WM_CLASS` - is `core::app_id()`, which the launcher's
 filename, less `.desktop`, must match.
 
-`tools/iconlib.py` is a small Python vector rasteriser and PNG/BMP/ICO writer
-using only the standard library. Application repositories keep a byte-identical
-copy beside their own `tools/generate_icon.py`, so a fresh clone regenerates
-its icons with no sibling source, font, Pillow or network; update the copies
-together. Generators draw each ICO frame at its own size (16, 20, 24, 32, 40,
-48, 64, 128 and 256); `--output <file.png> --size <pixels>` exports another
-size, and `--check` compares generated bytes without writing. Binary Git
-attributes preserve the artwork and the vendored helper exactly.
+`tools/iconlib.py` is a small Python vector rasteriser and PNG/BMP/ICO/ICNS
+writer using only the standard library. Application repositories keep a
+byte-identical copy beside their own `tools/generate_icon.py`, so a fresh clone
+regenerates its icons with no sibling source, font, Pillow or network; update
+the copies together. Generators draw each ICO frame at its own size (16, 20,
+24, 32, 40, 48, 64, 128 and 256) and write PNG-in-ICNS bundles across
+16..1024; `--output <file.png|file.icns> --size <pixels>` exports another
+format or size, and `--check` compares generated bytes without writing. Binary
+Git attributes preserve the artwork and the vendored helper exactly.
 
 `python tools\test_iconlib.py` runs the renderer and file-format checks. On
 Windows, `python tools\check_ico.py <file.ico> ...` also decodes every frame
@@ -376,34 +406,6 @@ Windows' `create_registry_settings` are the backends themselves, for a test.
 
 The crash guards, kept in the store, record that a graphics subsystem was
 running, so the next launch can fall back.
-
-A phone or camera that a cable connects as a device rather than a drive - on
-Windows a portable device, speaking MTP or PTP - is reached by the id
-`portable_devices` gives it, never by a path; a mass-storage device, which is
-also a drive, is left to its path. `portable_device_files` walks only the
-folders named at the top of each of its storages, so listing a camera's `DCIM`
-does not walk the rest of a phone. `copy_from_portable_device` copies with the
-device opened once, to destinations that must not exist yet, stamping each with
-the device's times (which a device keeps in its own wall-clock time). A file
-the device will not give up, such as one kept only in the cloud, is reported
-and passed over; the copy stops only when cancelled or when what it writes
-cannot be written. Each call opens the device and lets it go, so any thread may
-ask. A device that will not open - a phone still locked or asking how to
-connect, or on Linux one the file manager holds or this account may not use -
-is listed anyway, with `unavailable` saying why in a sentence the application
-can show; it lists no files until it opens, and a copy from it fails with the
-same sentence.
-
-On Linux a portable device is one libmtp detects, named by its friendly name,
-else its maker and model. Its id is `mtp:` with its USB vendor and product ids
-and its serial number or, where it has none, the place it is plugged in, so a
-phone keeps its id from one port to the next. libmtp shares neither a device
-between threads nor its interface between handles, so one call holds a device
-at a time: a second waits, giving up when its token cancels, while a listing
-never waits on a copy. A copy is written under a hidden name beside its
-destination, flushed, given the device's modified date and renamed into place
-only if nothing has taken the name; libmtp gives no creation date, so `created`
-is 0.
 
 ### Writing a file atomically
 
@@ -497,15 +499,34 @@ destination through the token.
 
 ## Tasks
 
-Work runs off the UI thread in four shapes:
+Work runs off the UI thread in five shapes:
 
-- `run_async` hands work to a shared pool of four workers, whose tasks may
-  overlap; `parallel_for(count, body)` spreads one job over the processors.
-- A `work_queue` holds work for a worker that `start_worker` makes to serve it,
-  with the policies a queue of requests needs.
-- A `serial_executor` is a queue with its own thread.
+- `run_async` and `run_on_pool` submit work to the shared priority-aware,
+  idle-shrinking worker pool (capped near `hardware_concurrency`, retiring
+  idle threads automatically to zero). `parallel_for(count, body, max_threads)`
+  spreads one job over the same shared pool and the calling thread.
+- `start_strand(queues, options)` serves one or more `work_queue`s on the
+  shared pool with zero dedicated threads when idle, preserving serial ordering
+  (or bounded `max_concurrency`) and priority across queues.
+- `start_worker(queues, options)` dedicates OS thread(s) to queues when thread
+  affinity is required (such as a single-thread database connection).
+- A `serial_executor` is a dedicated queue and thread that can drain past
+  shutdown until `stop()`.
 - `start_thread` gives a long-running loop of the application's - an
   emulator's, a player's - a thread.
+
+`read_files_async` reads a batch of files concurrently into memory (using
+`FILE_FLAG_OVERLAPPED` and an I/O completion port on a single loop on Windows,
+and the shared pool on POSIX) without spawning a thread per file.
+
+A `ui_scope` an object owns queues what should run only while the object is
+there: its `run_ui` queues as `platform::run_ui` does, from any thread, and
+`guard(f)` is a callable that does nothing - answering a value-initialised
+result - once the scope has gone, for a callback a worker, a shared command or a
+later event calls. So queued work may capture its owner by reference; the scope
+is made, destroyed and run on the UI thread. A `deferred_deletion` - in ui an
+element, controller, frame or host - needs none: its own `guard(f)` is the same,
+and `platform::run_ui(guard(f))` queues ([the application](#the-application)).
 
 Each answers whether it took the work (false for empty work, and once the
 process has closed) and logs what a piece throws. Outside `platform::run`'s
@@ -623,9 +644,9 @@ waits plainly.
   answers as cancelled - a message box `none`, a choice 0 - and the properties
   sheet, the disc burner and the share sheet are not opened. Nor does a session
   open another program, a folder or a web page - `open`, `run`,
-  `show_in_file_browser`, an Open with handler - which would open on the user's
-  desktop, beyond the session, until the application allows it with
-  `allow_agent_to_open`, as its client grants; each skipped is logged.
+  `open_terminal`, `show_in_file_browser`, an Open with handler - which would
+  open on the user's desktop, beyond the session, until the application allows
+  it with `allow_agent_to_open`, as its client grants; each skipped is logged.
 - What the system puts up itself while a call into it waits - the shell's
   confirmation, or an error such as a file another program holds - cannot be
   skipped, since the call goes on only once it is answered. `system_prompts`
@@ -649,6 +670,13 @@ waits plainly.
   quoted for `CommandLineToArgvW` on Windows, passed as its own word on Linux -
   where `run(exe, command_line)` passes a command line the platform splits as
   it does its own.
+- `open_terminal(folder, command, title)` opens the system's console in a
+  folder: Windows Terminal, else PowerShell in a console window of its own, on
+  Windows; Terminal on macOS; on Linux `$TERMINAL`, else the first of
+  `x-terminal-emulator` and the desktops' consoles installed. A command runs in
+  PowerShell, given it encoded so that nothing in it is misquoted, or in `sh`,
+  which hands over to the user's shell once it ends, and the console stays
+  open; `plan_terminal` is the program and words it would start, for a test.
 - A picture put on the clipboard on Windows is offered as a bitmap and a
   device-independent bitmap, made when a target asks, and - when its
   `clipboard_image` offers one - in the registered `PNG` format browsers, Office
@@ -699,10 +727,10 @@ room with its `wait_for_buffer`, as a thread feeding an output does.
 
 `load_image_file` and `load_image_memory` decode with what the system has: WIC
 on Windows; on Linux SDL3's PNG and BMP decoders and libjpeg-turbo
-([below](#the-backends-linux-builds)). `encode_png` writes packed pixels, a
+([below](#the-unix-backends-linux-and-macos)). `encode_png` writes packed pixels, a
 `core::surface_view`, as a PNG - a bgrx8 view's picture opaque, whatever its
 fourth bytes hold - and is what an agent's screenshot is saved as
-([agent.md](agent.md#screenshots)): on Windows WIC, unfiltered or with its
+([mcp.md](mcp.md#screenshots)): on Windows WIC, unfiltered or with its
 adaptive row filters, whichever comes out smaller, an opaque picture without
 its alpha; on Linux SDL3's PNG writer, which writes alpha whatever the picture
 and deflates quickly. Codec libraries are
@@ -715,9 +743,10 @@ extended-path files, dialogs, the escaped INI store, WinINet and WinHTTP,
 clipboard text, known folders and the WASAPI endpoint - which asks nothing of
 an application ([AGENTS.md](../AGENTS.md#where-code-goes)).
 
-## The backends Linux builds
+## The Unix backends (Linux and macOS)
 
-Linux builds three of platform's backend folders, each over the one below:
+Linux and macOS build three of platform's backend folders, each over the one
+below:
 
 - `src/platform/sdl/` - what any SDL3 desktop shares: the event loop and the
   windows (`app.cpp`, `window.cpp`), audio, the clipboard and dropped files,
@@ -729,23 +758,33 @@ Linux builds three of platform's backend folders, each over the one below:
   crash reports, and the stand-ins for what the desktop lacks (`desktop.cpp`);
 - `src/platform/linux/` - what only Linux has: the mount table and the drives
   read from it, the freedesktop.org Trash, the file managers' clipboard formats,
-  X11's session lock and wake-up guard, phones and cameras over libmtp, and
-  Linux's half of each seam.
+  X11's session lock and wake-up guard, and Linux's half of each seam;
+- `src/platform/macos/` - what only macOS has: AppKit/CoreServices desktop
+  integration (`desktop_services.mm`: Finder Trash via `NSFileManager`, native
+  file clipboard via `NSPasteboard` `NSURL`s, `NSOpenPanel`/`NSSavePanel` file
+  pickers, `NSStatusItem` tray, `NSSpellChecker`, Finder reveal / Open With /
+  eject via `NSWorkspace`, `NSSharingServicePicker`, the global `NSMenu` bar
+  with `NSMenuDelegate::menuNeedsUpdate:` and Application-menu hoisting,
+  `NSWindowStyleMaskFullSizeContentView` traffic-light insets,
+  `NSWindow.appearance` for `set_dark_caption`, and Dock reopen handling),
+  `FSEvents` folder watching (`folder_watcher.cpp`), Apple `ImageIO` JPEG
+  decoding (`image.mm`), `CGSessionCopyCurrentDictionary` screen-lock queries
+  (`session.mm`), `getfsstat`/`IOKit` mounts and storage probes (`mounts.cpp`,
+  `storage.cpp`), Mach-O `LC_UUID` crash identity (`crash.cpp`), and Darwin
+  seams (`system.cpp`).
 
 A seam is one small call the SDL and POSIX folders make where each Unix answers
 its own way - a wake event, a pipe or socket made close-on-exec as it is made, a
 rename that never replaces, a file's birth time, the user's folders, the
 session's runtime folder, the desktop's opener, a folder watcher, the
-wastebasket, the clipboard's file formats, and what a crash report reads of a
-thread and the program. Each is declared in `src/platform/posix/system.h`, with
-what a macOS implementation would use, and implemented in `linux/system.cpp`,
-`folder_watcher.cpp`, `crash.cpp`, `clipboard_formats.cpp`, `trash.cpp` and
-`x11_guard.cpp`; core's are in `src/core/posix/system.h`. On Linux a seam makes
+wastebasket, the clipboard's file formats, native caption/appearance hooks,
+native pickers, and what a crash report reads of a thread and the program. Each
+is declared in `src/platform/posix/system.h` and implemented in both `linux/`
+and `macos/`; core's are in `src/core/posix/system.h`. On Linux a seam makes
 the atomic call: `pipe2`, `accept4` and `SOCK_CLOEXEC` make a descriptor
 close-on-exec in the call that makes it, so no fork on another thread takes it
-in between. The SDL and POSIX folders make no call only Linux has, so another
-system's backend is a folder beside `linux/`; CMake picks `win` on Windows and
-`sdl`, `posix` and `linux` on Linux, and stops on any other system.
+in between. CMake picks `win` on Windows, `sdl` + `posix` + `linux` on Linux,
+and `sdl` + `posix` + `macos` on macOS, and stops on any other system.
 
 Files: creation time comes from birth-time metadata where the file system has
 it, and an absent one stays absent; a directory move needs an atomic no-replace
@@ -953,7 +992,9 @@ in `linux/trash.cpp`: a folder whole, by one rename, never by copying.
 ## Crash reports
 
 On Windows a crash is reported in process: the exception filter `run` installs
-writes a minidump and calls `process_events::crash`. A Linux process that dies
+writes a minidump to a temporary file, calls `process_events::crash` with it and
+deletes it when that returns, so an application that keeps the dump moves it
+(`report_crash` in `platform/win32.h`). A Linux process that dies
 of SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS or SIGTRAP (how AArch64
 delivers a `__builtin_trap`) has no such place to stand, so `platform::run`
 holds a `crash_reporter` (`platform/crash.h`; a host that does not call `run`
@@ -965,14 +1006,16 @@ handler that was there before is put back first and so still gets it. A
 reporter that cannot write the folder installs nothing, and
 `crash_reporting()` says so.
 
-- **The handler** calls only what a signal handler may: it reads static storage
-  and uses `open`, `read`, `write`, `close`, `rename`, `prctl`, `backtrace` and
-  `backtrace_symbols_fd` - the installer calls each once first, so libgcc is
-  loaded and nothing binds late - and it allocates nothing and takes no lock.
-  One thread claims the report; a thread that faults meanwhile waits for it,
-  and one that faults in the handler itself ends the process at once. An alarm
-  ends the process with the signal after ten seconds, so a crash never leaves a
-  frozen window.
+- **The handler** writes every strictly async-signal-safe section first -
+  reading static storage and using `open`, `read`, `write`, `close`, `rename`
+  and `prctl` - and flushes them before calling `backtrace` and
+  `backtrace_symbols_fd`. The installer calls both once first so libgcc is
+  loaded and nothing binds late, raw frame addresses are flushed before
+  `backtrace_symbols_fd`, and an alarm ends the process with the signal after
+  ten seconds, so a crash never leaves a frozen window even if glibc's loader
+  lock was held. One thread claims the report; a thread that faults meanwhile
+  waits for it, and one that faults in the handler itself ends the process at
+  once.
 - **Stack overflows** are reported because the handler runs on a stack of its
   own: the main thread's from install, a thread's from its `thread_init`, and
   every thread libdesktop starts - the worker pool, serial executors, the folder
@@ -983,7 +1026,7 @@ reporter that cannot write the folder installs nothing, and
   (`application`, `executable`, `kernel`, `build-id`, `load-base`, `started`,
   `process`, `time`, `uptime`, `signal`, `code`, `address`, `thread`,
   `thread-name`, `pc`, `sp`), then sections, each a line `-- name` - `text`,
-  `work`, `backtrace`, `log`, `status`, `maps` - and last `-- end`. The
+  `work`, `log`, `status`, `maps`, `backtrace` - and last `-- end`. The
   `build-id` is the executable's GNU build id, naming the binary whose symbols
   resolve the addresses; `load-base` and `pc` give the offset. `text` and each
   `work` are as long as their heading says (`-- work <thread> <length>`),
@@ -1057,9 +1100,10 @@ The backends' own tests are in folders named as theirs are:
 - `tests/platform/linux/` holds what only Linux has: the mount table - where
   the drive list and `is_network_location` agree on every mount - the Trash,
   phones and cameras over a fake device, the runtime folder instance sockets
-  and locks live in, what `/proc` shows of a program started and what
-  `xdg-open` is handed, the freedesktop clipboard formats as pure functions and
-  as SDL's clipboard holds them, a download's folder from `$XDG_DOWNLOAD_DIR`,
+  and locks live in, what `/proc` shows of a program started, what `xdg-open`
+  is handed and what a console `open_terminal` starts is given, the
+  freedesktop clipboard formats as pure functions and as SDL's clipboard holds
+  them, a download's folder from `$XDG_DOWNLOAD_DIR`,
   and crash reports: child processes of the test program that fault for real (a
   null write, an abort, an illegal instruction, a division, a sent signal, a
   fault on a worker, stack overflows on the main thread, a `thread_init`
@@ -1097,8 +1141,10 @@ Under the same label:
 
 ## Known gaps
 
-- Some desktop integration is missing on Linux: the stand-ins
-  [above](#the-backends-linux-builds) answer as failures or absences.
+- Some desktop integration is missing on Linux (and `begin_file_drag`,
+  `movie_writer`, `can_print`, `can_show_file_properties` and `can_send_mail`
+  are unavailable on macOS too): the stand-ins
+  [above](#the-unix-backends-linux-and-macos) answer as failures or absences.
 - Linux decodes PNG, JPEG and BMP alone, where WIC also decodes GIF, TIFF and
   ICO among others.
 - Menus and completion popups are untried on a desktop Wayland compositor,
@@ -1122,6 +1168,5 @@ Under the same label:
   its own to open, such as a service's or a disconnected remote one's.
 - A key `post_key` queues on Linux types no text, as SDL's text is an event of
   its own.
-- The window classes are named `LIBDESKTOP_*` whichever application registers
-  them, and the Windows backend's `#pragma comment(lib)` directives name
-  several libraries it does not use.
+- The Windows backend's `#pragma comment(lib)` directives name several
+  libraries it does not use.

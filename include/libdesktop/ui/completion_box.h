@@ -226,11 +226,11 @@ namespace ui
 		mutable std::vector<render::text_highlight_t> _highlights;
 	};
 
-	using completion_list_ptr = std::shared_ptr<completion_list>;
+	using completion_list_ptr = std::unique_ptr<completion_list>;
 
 	// A window of its own showing a completion list under a control. It takes no keyboard focus, so typing carries on
 	// in the control while the list follows it, and a press on a row is handed back to its owner.
-	class completion_popup final : public frame_host, public std::enable_shared_from_this<completion_popup>
+	class completion_popup final : public frame_host
 	{
 	public:
 		struct events
@@ -238,7 +238,8 @@ namespace ui
 			std::function<void(int row)> chosen;
 		};
 
-		completion_popup(completion_list_ptr list, events e);
+		// list is its owner's, which outlives the popup.
+		completion_popup(completion_list& list, events e);
 		~completion_popup() override;
 
 		completion_popup(const completion_popup&) = delete;
@@ -257,31 +258,28 @@ namespace ui
 		[[nodiscard]] bool visible() const { return _visible; }
 		[[nodiscard]] const frame_ptr& frame() const { return _frame; }
 		[[nodiscard]] core::recti bounds() const { return _bounds; }
-		[[nodiscard]] const completion_list_ptr& list() const { return _list; }
+		[[nodiscard]] completion_list& list() const { return _list; }
 		void invalidate() const;
 
 		void on_window_layout(render::measure_context& mc, core::sizei extent, bool is_minimized) override;
 		void on_window_paint(render::draw_context& dc) override;
-		void on_pointer_move(const platform::pointer_event& /*e*/) override;
-		void on_pointer_leave(const platform::pointer_event& /*e*/) override;
-		void on_pointer_down(const platform::pointer_event& /*e*/) override;
-		bool on_wheel(const platform::wheel_event& /*e*/) override;
+		bool on_event(const frame_event& e) override;
 
 	private:
 		[[nodiscard]] core::recti place(const control& anchor, int min_width) const;
 
-		completion_list_ptr _list;
+		completion_list& _list;
 		events _events;
 		frame_ptr _frame;
 		core::recti _bounds;
 		bool _visible = false;
 	};
 
-	using completion_popup_ptr = std::shared_ptr<completion_popup>;
+	using completion_popup_ptr = std::unique_ptr<completion_popup>;
 
 	// An edit with completions: it owns the edit, the list, the popup and the session, asks the session's provider as
 	// the user types and acts on the keys the session answers.
-	class completion_box final : public std::enable_shared_from_this<completion_box>
+	class completion_box final
 	{
 	public:
 		struct options
@@ -317,14 +315,14 @@ namespace ui
 			std::function<void(end_reason)> ended;
 		};
 
-		static std::shared_ptr<completion_box> make(options o, events e,
+		static std::unique_ptr<completion_box> make(options o, events e,
 		                                            platform::executor executor = platform::executor::process());
 
 		completion_box(const completion_box&) = delete;
 		completion_box& operator=(const completion_box&) = delete;
 		~completion_box();
 
-		[[nodiscard]] const edit_ptr& edit() const { return _edit; }
+		[[nodiscard]] ui::edit* edit() const { return _edit.get(); }
 		[[nodiscard]] const completion_list_ptr& list() const { return _list; }
 		[[nodiscard]] const completion_popup_ptr& popup() const { return _popup; }
 		[[nodiscard]] const completion_session& session() const { return _session; }
@@ -355,11 +353,11 @@ namespace ui
 
 		// The edit's keys, its typing and a click on a row of the popup: public so a test can work the box without a
 		// window. key answers whether the box took the key; one it leaves goes to the edit, and then the application.
-		bool key(char32_t key, platform::key_state keys);
+		bool key(platform::key key, platform::key_state keys);
 		// Whether the box takes key before the application does: Escape, Return and the arrows up and down, and Tab
 		// while a session is under way. Without one, a box with a default provider begins one for them, so Enter and
 		// Escape always answer, and the arrows ask for the list.
-		[[nodiscard]] bool claims_key(char32_t key, platform::key_state keys) const;
+		[[nodiscard]] bool claims_key(platform::key key, platform::key_state keys) const;
 		void typed(std::string_view text);
 		void choose(int row);
 
@@ -392,7 +390,9 @@ namespace ui
 		bool _active = false;
 		// Results have come since the session began, so the popup shows.
 		bool _answered = false;
+		// An answer coming back from the worker finds the box only while it is there.
+		platform::ui_scope _scope;
 	};
 
-	using completion_box_ptr = std::shared_ptr<completion_box>;
+	using completion_box_ptr = std::unique_ptr<completion_box>;
 }

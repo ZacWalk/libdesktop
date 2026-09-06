@@ -10,8 +10,11 @@
 // it uses.
 
 #include "libdesktop/platform.h"
+#include <fstream>
 #include "../posix/desktop_internal.h"
+#include <fstream>
 #include "../posix/system.h"
+#include <fstream>
 
 #include <cerrno>
 #include <climits>
@@ -24,8 +27,10 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
+#ifndef LIBDESKTOP_STATIC_JPEG
 // jpeglib.h needs FILE and size_t declared before it.
 #include <jpeglib.h>
+#endif
 
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1 << 0)
@@ -216,7 +221,7 @@ std::optional<std::string> platform::sys::session_folder()
 	// app. The runtime folder above it on the host is private, so the folder itself need not be.
 	const auto* const app = std::getenv("FLATPAK_ID");
 	const std::string_view id = app ? app : "";
-	if (!id.empty() && id != "." && id != ".." && id.find('/') == std::string_view::npos)
+	if (!id.empty() && id != "." && id != ".." && !id.contains('/'))
 	{
 		auto shared = std::format("{}/app/{}", base, id);
 		if (posix_detail::owned_folder(shared, true, false)) return shared;
@@ -230,11 +235,13 @@ std::string_view platform::sys::desktop_opener()
 	return "xdg-open";
 }
 
+#ifndef LIBDESKTOP_STATIC_JPEG
 // The soname of the ABI jpeglib.h describes.
 const char* platform::sys::libjpeg_library()
 {
 	return JPEG_LIB_VERSION >= 80 ? "libjpeg.so.8" : JPEG_LIB_VERSION >= 70 ? "libjpeg.so.7" : "libjpeg.so.62";
 }
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // What Linux says of the process

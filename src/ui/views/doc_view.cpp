@@ -8,6 +8,7 @@
 // Purpose: Layout, input, selection, editing support and drawing for text-buffer document controls.
 
 #include "libdesktop/ui/views/doc_view.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/text/table_layout.h"
 
 #include <algorithm>
@@ -36,20 +37,6 @@ namespace
 		return text.size();
 	}
 
-	template <typename Scrollbar>
-	void draw_scrollbar(Scrollbar& scrollbar, render::draw_context& draw, const core::recti bounds,
-	                    const ui::view_theme& theme)
-	{
-		if constexpr (requires { scrollbar.draw(draw, bounds, theme); }) scrollbar.draw(draw, bounds, theme);
-		else scrollbar.draw(draw, bounds);
-	}
-
-	template <typename Scrollbar> void set_scrollbar_scale(Scrollbar& scrollbar, const double scale)
-	{
-		if constexpr (requires { scrollbar.set_dpi_scale(scale); }) scrollbar.set_dpi_scale(scale);
-		else scrollbar.set_scale(scale);
-	}
-
 	std::shared_ptr<ui::command> view_command(const std::string_view text, std::function<void()> invoke,
 	                                          const bool enabled)
 	{
@@ -60,28 +47,63 @@ namespace
 		return result;
 	}
 
-	template <typename Scrollbar>
-	void begin_scrollbar_tracking(Scrollbar& scrollbar, const core::pointi point, const core::recti bounds,
+	void begin_scrollbar_tracking(ui::scrollbar& scrollbar, const core::pointi point, const core::recti bounds,
 	                              ui::control_host* host, const bool whole_track = false)
 	{
 		if (whole_track ? !scrollbar.can_scroll() || !bounds.contains(point) : !scrollbar.hit_test(point, bounds))
 			return;
 		scrollbar.tracking = true;
-		scrollbar.tracking_start_mouse = scrollbar.orient == Scrollbar::orientation::vertical ? point.y : point.x;
+		scrollbar.tracking_start_mouse = scrollbar.orient == ui::scrollbar::orientation::vertical ? point.y : point.x;
 		scrollbar.tracking_start_pos = scrollbar.position;
 		if (host) host->capture_pointer(true);
 	}
+	class null_view_host final : public ui::view_host
+	{
+	public:
+		void invalidate_lines(int, int) override {}
+		void lines_changed(int, int) override {}
+		void line_count_changed(int, int) override {}
+		void ensure_visible(const ui::text_location&) override {}
+		void invalidate_view() override {}
+		void invalidate_layout() override {}
+		void invalidate_caret() override {}
+		void invalidate_scrollbar() override {}
+		void invalidate_status() override {}
+	};
+
+	class null_view_context final : public ui::view_context
+	{
+	public:
+		std::vector<ui::command_ptr> popup_menu_items(ui::doc_view& view, const core::pointi& at) override
+		{
+			(void)at;
+			return view.default_popup_menu();
+		}
+	};
 }
 
 namespace ui
 {
-	doc_view::doc_view(view_host& host, const view_theme& th, view_context* context, text_clipboard* clipboard) :
-		control_with_features(host, th, context, clipboard), _highlight(syntax::for_language(syntax::language::plain))
+	view_context& view_context::none()
+	{
+		static null_view_context context;
+		return context;
+	}
+
+	view_host& doc_view::default_view_host()
+	{
+		static null_view_host host;
+		return host;
+	}
+
+	doc_view::doc_view(view_host& host, const view_theme& th, view_context& context, text_clipboard& clipboard) :
+		control_with_features(th), _host(host), _context(context), _clipboard(clipboard),
+		_highlight(syntax::for_language(syntax::language::plain))
 	{
 	}
 
-	doc_view::doc_view(const view_theme& th, view_context* context, text_clipboard* clipboard) :
-		control_with_features(th, context, clipboard), _highlight(syntax::for_language(syntax::language::plain))
+	doc_view::doc_view(const view_theme& th, view_context& context, text_clipboard& clipboard) :
+		doc_view(default_view_host(), th, context, clipboard)
 	{
 	}
 
@@ -90,9 +112,65 @@ namespace ui
 		stop_caret_blink();
 	}
 
+	render::font_face doc_view::body_face() const
+	{
+		if (!_body_face_valid)
+		{
+			_body_face = render::make_font(body_font_desc());
+			_body_face_valid = true;
+		}
+		return _body_face;
+	}
+
+	std::string_view doc_view::status_text() const
+	{
+		return _context.status_text();
+	}
+
+	int doc_view::message_bar_height() const
+	{
+		return status_text().empty() ? 0 : _font_extent.cy + _font_extent.cy / 2;
+	}
+
+	void doc_view::on_escape()
+	{
+		_context.on_escape();
+	}
+
+	void doc_view::zoom(const int delta)
+	{
+		_context.on_zoom(delta);
+	}
+
+	bool doc_view::copy_text_to_clipboard()
+	{
+		const auto text = select_text();
+		return !text.empty() && set_clipboard(text);
+	}
+
+	std::string doc_view::clipboard_text() const
+	{
+		if (const auto text = _clipboard.text()) return *text;
+		return {};
+	}
+
+	bool doc_view::set_clipboard(const std::string_view text) const
+	{
+		return _clipboard.set_text(text);
+	}
+
+	void doc_view::scroll_to_top()
+	{
+		_scroll_offset = {};
+		recalc_horz_scrollbar();
+		recalc_vert_scrollbar();
+		_host.invalidate_status();
+		invalidate();
+	}
+
 	std::vector<command_ptr> doc_view::on_popup_menu(const core::pointi client_pt)
 	{
-		return _context ? _context->popup_menu_items(*this, client_pt) : default_popup_menu();
+		return _context.popup_menu_items(*this, client_pt);
 	}
 
 	std::vector<command_ptr> doc_view::default_popup_menu()
@@ -118,6 +196,8 @@ namespace ui
 
 	void doc_view::set_buffer(const text_buffer_ptr& document, highlight_fn highlight)
 	{
+		// What was said about the lines of another text says nothing of these
+		if (document != _doc) _annotations.clear();
 		_scroll_offset = {};
 		_doc = document;
 		_highlight = highlight ? std::move(highlight) : syntax::for_language(syntax::language::plain);
@@ -317,188 +397,288 @@ namespace ui
 		draw_view(draw);
 	}
 
-	void doc_view::on_focus(const bool focused, const bool select_all_on_focus)
+	bool doc_view::on_event(const control_event& event)
 	{
-		text_view::on_focus(focused, select_all_on_focus);
-		_focused = focused;
-		if (focused)
+		return ui::dispatch(
+			event,
+			[this](const focus_event& e)
 		{
-			if (select_all_on_focus) select_all();
-			start_caret_blink();
-		}
-		else
+			_focused = e.focused;
+			_caret_visible = e.focused;
+			if (e.focused)
+			{
+				if (e.select_all) select_all();
+				start_caret_blink();
+			}
+			else
+			{
+				clear_composition();
+				stop_caret_blink();
+				cancel_text_drag();
+				if (_drag_selection)
+				{
+					_drag_selection = false;
+					_drag_sel_timer = 0;
+				}
+			}
+			_host.invalidate_status();
+			invalidate_selection();
+			update_caret();
+			invalidate();
+		},
+			[this](const keyboard_event& e)
 		{
-			stop_caret_blink();
-			cancel_text_drag();
+			if (!e.has_keyboard) clear_composition();
+			if (!e.has_keyboard && !_focused) stop_caret_blink();
+			if (auto* const h = host())
+				h->text_input(e.has_keyboard && _focused && has_caret(), caret_bounds().offset(origin()));
+		},
+			[this](const key_event& e) -> bool
+		{
+			const auto key = e.key;
+			const auto keys = e.keys;
+			const auto handle_common_key = [this](const platform::key code, const platform::key_state mods)
+			{
+				if (code == platform::key::escape)
+				{
+					on_escape();
+					return true;
+				}
+
+				if (mods.primary() && !mods.shift && !mods.alt)
+				{
+					if (code == platform::key::equal || code == platform::key::numpad_add)
+					{
+						zoom(2);
+						return true;
+					}
+					if (code == platform::key::minus || code == platform::key::numpad_subtract)
+					{
+						zoom(-2);
+						return true;
+					}
+
+					switch (code)
+					{
+					case platform::key::a: select_all_text(); return true;
+					case platform::key::c: (void)copy_text_to_clipboard(); return true;
+					case platform::key::x: (void)cut_text_to_clipboard(); return true;
+					case platform::key::v: (void)paste_text_from_clipboard(); return true;
+					default: break;
+					}
+				}
+
+				if (!mods.has_command_modifier() && !mods.shift)
+				{
+					if (code == platform::key::up)
+					{
+						scroll_by(-1);
+						return true;
+					}
+					if (code == platform::key::down)
+					{
+						scroll_by(1);
+						return true;
+					}
+					if (code == platform::key::page_up)
+					{
+						scroll_by(-_screen_lines);
+						return true;
+					}
+					if (code == platform::key::page_down)
+					{
+						scroll_by(_screen_lines);
+						return true;
+					}
+				}
+
+				return false;
+			};
+
+			if (!_doc || !has_caret()) return handle_common_key(key, keys);
+			const bool ctrl = keys.primary();
+			const bool shift = keys.shift;
+			auto handled = [this]
+			{
+				reset_caret_blink();
+				return true;
+			};
+
+			if (key == platform::key::escape && (_drag_text || _drag_text_pending))
+			{
+				cancel_text_drag();
+				return handled();
+			}
+
+			// clang-format off
+			if (key == platform::key::left && !ctrl && !shift) { _doc->move_char_left(false); return handled(); }
+			if (key == platform::key::left && !ctrl && shift) { _doc->move_char_left(true); return handled(); }
+			if (key == platform::key::right && !ctrl && !shift) { _doc->move_char_right(false); return handled(); }
+			if (key == platform::key::right && !ctrl && shift) { _doc->move_char_right(true); return handled(); }
+			if (key == platform::key::left && ctrl && !shift) { _doc->move_word_left(false); return handled(); }
+			if (key == platform::key::left && ctrl && shift) { _doc->move_word_left(true); return handled(); }
+			if (key == platform::key::right && ctrl && !shift) { _doc->move_word_right(false); return handled(); }
+			if (key == platform::key::right && ctrl && shift) { _doc->move_word_right(true); return handled(); }
+			if (key == platform::key::up && !ctrl && !shift) { _doc->move_lines(-1, false); return handled(); }
+			if (key == platform::key::up && !ctrl && shift) { _doc->move_lines(-1, true); return handled(); }
+			if (key == platform::key::down && !ctrl && !shift) { _doc->move_lines(1, false); return handled(); }
+			if (key == platform::key::down && !ctrl && shift) { _doc->move_lines(1, true); return handled(); }
+			if (key == platform::key::up && ctrl) { wrap_scroll_by(-1); return handled(); }
+			if (key == platform::key::down && ctrl) { wrap_scroll_by(1); return handled(); }
+			if (key == platform::key::page_up && !shift) { _doc->move_lines(-_screen_lines, false); return handled(); }
+			if (key == platform::key::page_up && shift) { _doc->move_lines(-_screen_lines, true); return handled(); }
+			if (key == platform::key::page_down && !shift) { _doc->move_lines(_screen_lines, false); return handled(); }
+			if (key == platform::key::page_down && shift) { _doc->move_lines(_screen_lines, true); return handled(); }
+			if (key == platform::key::end && !ctrl && !shift) { _doc->move_line_end(false); return handled(); }
+			if (key == platform::key::end && !ctrl && shift) { _doc->move_line_end(true); return handled(); }
+			if (key == platform::key::home && !ctrl && !shift) { _doc->move_line_home(false); return handled(); }
+			if (key == platform::key::home && !ctrl && shift) { _doc->move_line_home(true); return handled(); }
+			if (key == platform::key::home && ctrl && !shift) { _doc->move_doc_home(false); return handled(); }
+			if (key == platform::key::home && ctrl && shift) { _doc->move_doc_home(true); return handled(); }
+			if (key == platform::key::end && ctrl && !shift) { _doc->move_doc_end(false); return handled(); }
+			if (key == platform::key::end && ctrl && shift) { _doc->move_doc_end(true); return handled(); }
+			// clang-format on
+
+			return handle_common_key(key, keys);
+		},
+			[this](const pointer_down_event& e)
+		{
+			take_focus(false);
+			on_left_button_down(e.loc, e.keys);
+		},
+			[this](const pointer_move_event& e)
+		{
+			_drag_point = e.loc;
+			if (!_doc) return;
+
+			if (_vscroll.tracking)
+			{
+				set_scroll_pixel(_vscroll.track_to(e.loc, vertical_scroll_rect()));
+				update_caret();
+				return;
+			}
+			if (_hscroll.tracking)
+			{
+				scroll_to_char(std::clamp(_hscroll.track_to(e.loc, client_rect()), 0, std::max(0, line_chars() - 1)));
+				update_caret();
+				return;
+			}
+
+			if (_drag_text_pending)
+			{
+				const auto slop = std::max(4, _font_extent.cx / 2);
+				if (std::abs(e.loc.x - _drag_text_origin.x) > slop || std::abs(e.loc.y - _drag_text_origin.y) > slop)
+				{
+					_drag_text_pending = false;
+					_drag_text = true;
+				}
+			}
+			if (_drag_text)
+			{
+				_drop_location = client_to_text(e.loc);
+				if (auto* const h = host()) h->set_cursor(platform::cursor::move);
+				invalidate();
+				return;
+			}
 			if (_drag_selection)
 			{
-				_drag_selection = false;
-				_drag_sel_timer = 0;
-			}
-		}
-		invalidate_selection();
-		update_caret();
-		invalidate();
-	}
-
-	bool doc_view::on_text(const std::string_view)
-	{
-		return false;
-	}
-
-	bool doc_view::on_key(const char32_t key, const platform::key_state keys)
-	{
-		if (!_doc) return text_view::on_key(key, keys);
-		const bool ctrl = keys.control;
-		const bool shift = keys.shift;
-		auto handled = [this]
-		{
-			reset_caret_blink();
-			return true;
-		};
-
-		if (key == platform::keys::ESCAPE && (_drag_text || _drag_text_pending))
-		{
-			cancel_text_drag();
-			return handled();
-		}
-
-		// clang-format off
-		if (key == platform::keys::LEFT && !ctrl && !shift) { _doc->move_char_left(false); return handled(); }
-		if (key == platform::keys::LEFT && !ctrl && shift) { _doc->move_char_left(true); return handled(); }
-		if (key == platform::keys::RIGHT && !ctrl && !shift) { _doc->move_char_right(false); return handled(); }
-		if (key == platform::keys::RIGHT && !ctrl && shift) { _doc->move_char_right(true); return handled(); }
-		if (key == platform::keys::LEFT && ctrl && !shift) { _doc->move_word_left(false); return handled(); }
-		if (key == platform::keys::LEFT && ctrl && shift) { _doc->move_word_left(true); return handled(); }
-		if (key == platform::keys::RIGHT && ctrl && !shift) { _doc->move_word_right(false); return handled(); }
-		if (key == platform::keys::RIGHT && ctrl && shift) { _doc->move_word_right(true); return handled(); }
-		if (key == platform::keys::UP && !ctrl && !shift) { _doc->move_lines(-1, false); return handled(); }
-		if (key == platform::keys::UP && !ctrl && shift) { _doc->move_lines(-1, true); return handled(); }
-		if (key == platform::keys::DOWN && !ctrl && !shift) { _doc->move_lines(1, false); return handled(); }
-		if (key == platform::keys::DOWN && !ctrl && shift) { _doc->move_lines(1, true); return handled(); }
-		if (key == platform::keys::UP && ctrl) { wrap_scroll_by(-1); return handled(); }
-		if (key == platform::keys::DOWN && ctrl) { wrap_scroll_by(1); return handled(); }
-		if (key == platform::keys::PRIOR && !shift) { _doc->move_lines(-_screen_lines, false); return handled(); }
-		if (key == platform::keys::PRIOR && shift) { _doc->move_lines(-_screen_lines, true); return handled(); }
-		if (key == platform::keys::NEXT && !shift) { _doc->move_lines(_screen_lines, false); return handled(); }
-		if (key == platform::keys::NEXT && shift) { _doc->move_lines(_screen_lines, true); return handled(); }
-		if (key == platform::keys::END && !ctrl && !shift) { _doc->move_line_end(false); return handled(); }
-		if (key == platform::keys::END && !ctrl && shift) { _doc->move_line_end(true); return handled(); }
-		if (key == platform::keys::HOME && !ctrl && !shift) { _doc->move_line_home(false); return handled(); }
-		if (key == platform::keys::HOME && !ctrl && shift) { _doc->move_line_home(true); return handled(); }
-		if (key == platform::keys::HOME && ctrl && !shift) { _doc->move_doc_home(false); return handled(); }
-		if (key == platform::keys::HOME && ctrl && shift) { _doc->move_doc_home(true); return handled(); }
-		if (key == platform::keys::END && ctrl && !shift) { _doc->move_doc_end(false); return handled(); }
-		if (key == platform::keys::END && ctrl && shift) { _doc->move_doc_end(true); return handled(); }
-		// clang-format on
-
-		return text_view::on_key(key, keys);
-	}
-
-	void doc_view::on_pointer_down(const platform::pointer_event& e)
-	{
-		take_focus(false);
-		on_left_button_down(e.loc, e.keys);
-	}
-
-	void doc_view::on_pointer_move(const platform::pointer_event& e)
-	{
-		_drag_point = e.loc;
-		if (!_doc) return;
-
-		if (_vscroll.tracking)
-		{
-			set_scroll_pixel(_vscroll.track_to(e.loc, vertical_scroll_rect()));
-			update_caret();
-			return;
-		}
-		if (_hscroll.tracking)
-		{
-			scroll_to_char(std::clamp(_hscroll.track_to(e.loc, client_rect()), 0, std::max(0, line_chars() - 1)));
-			update_caret();
-			return;
-		}
-
-		if (_drag_text_pending)
-		{
-			const auto slop = std::max(4, _font_extent.cx / 2);
-			if (std::abs(e.loc.x - _drag_text_origin.x) > slop || std::abs(e.loc.y - _drag_text_origin.y) > slop)
-			{
-				_drag_text_pending = false;
-				_drag_text = true;
-			}
-		}
-		if (_drag_text)
-		{
-			_drop_location = client_to_text(e.loc);
-			if (auto* const h = host()) h->set_cursor(platform::cursor::move);
-			invalidate();
-			return;
-		}
-		if (_drag_selection)
-		{
-			const bool on_margin = e.loc.x < margin_width();
-			const auto position = client_to_text(e.loc);
-			if (_line_selection)
-			{
-				if (on_margin)
+				const bool on_margin = e.loc.x < margin_width();
+				const auto position = client_to_text(e.loc);
+				if (_line_selection)
 				{
-					_doc->select(_doc->line_selection(position, true));
-					return;
+					if (on_margin)
+					{
+						_doc->select(_doc->line_selection(position, true));
+						return;
+					}
+					_line_selection = _word_selection = false;
 				}
-				_line_selection = _word_selection = false;
+				_doc->select(_word_selection ? _doc->word_selection(position, true)
+				                             : _doc->pos_selection(position, true));
 			}
-			_doc->select(_word_selection ? _doc->word_selection(position, true) : _doc->pos_selection(position, true));
-		}
 
-		if (!_drag_selection)
+			if (!_drag_selection)
+			{
+				bool redraw = _vscroll.set_hover(on_vertical_scrollbar(e.loc));
+				redraw |= _hscroll.set_hover(_hscroll.hit_test(e.loc, scrollbar_rect()));
+				if (redraw) invalidate();
+			}
+			update_cursor(e.loc);
+		}, [this](const pointer_up_event& e) { on_left_button_up(e.loc, e.keys); },
+			[this](const double_click_event& e) { on_left_button_double_click(e.loc, e.keys); },
+			[this](const pointer_leave_event&)
 		{
-			bool redraw = _vscroll.set_hover(on_vertical_scrollbar(e.loc));
-			redraw |= _hscroll.set_hover(_hscroll.hit_test(e.loc, scrollbar_rect()));
+			_vscroll.hover_tracking = false;
+			bool redraw = _vscroll.set_hover(false);
+			redraw |= _hscroll.set_hover(false);
 			if (redraw) invalidate();
-		}
-		update_cursor(e.loc);
-	}
-
-	void doc_view::on_pointer_up(const platform::pointer_event& e)
-	{
-		on_left_button_up(e.loc, e.keys);
-	}
-
-	void doc_view::on_double_click(const platform::pointer_event& e)
-	{
-		on_left_button_double_click(e.loc, e.keys);
-	}
-
-	void doc_view::on_pointer_leave(const platform::pointer_event& /*e*/)
-	{
-		_vscroll.hover_tracking = false;
-		bool redraw = _vscroll.set_hover(false);
-		redraw |= _hscroll.set_hover(false);
-		if (redraw) invalidate();
-	}
-
-	// A selection being dragged keeps what it reached, and text being dragged is dropped nowhere.
-	void doc_view::on_capture_lost()
-	{
-		text_view::on_capture_lost();
-		cancel_text_drag();
-		_drag_selection = false;
-		_drag_sel_timer = 0;
-	}
-
-	bool doc_view::on_wheel(const platform::wheel_event& e)
-	{
-		if (e.keys.control)
+		},
+			// A selection being dragged keeps what it reached, and text being dragged is dropped nowhere.
+			[this](const capture_lost_event& e)
 		{
-			if (_context) _context->on_zoom(e.delta > 0 ? 2 : -2);
+			view_base::on_event(e);
+			cancel_text_drag();
+			_drag_selection = false;
+			_drag_sel_timer = 0;
+		},
+			[this](const wheel_event& e) -> bool
+		{
+			if (e.keys.primary())
+			{
+				_context.on_zoom(e.delta > 0 ? 2 : -2);
+				return true;
+			}
+			if (e.axis == platform::wheel_axis::horizontal)
+			{
+				if (e.delta == 0) return false;
+				const auto step = e.delta / 40;
+				const auto chars = step != 0 ? step : (e.delta > 0 ? 1 : -1);
+				const auto max_char = std::max(0, line_chars() - _screen_chars + 2);
+				const auto target = std::clamp(scroll_char() + chars, 0, max_char);
+				if (target == scroll_char()) return false;
+				scroll_to_char(target);
+				update_caret();
+				return true;
+			}
+			if (!can_scroll()) return false;
+			set_scroll_pixel(_scroll_offset.y - wheel_scroll_pixels(e.delta));
+			update_caret();
 			return true;
-		}
-		if (!can_scroll()) return false;
-		if (_word_wrap && !_wrap_line_y.empty()) set_scroll_pixel(_scroll_offset.y - e.delta * _font_extent.cy);
-		else set_scroll_pixel(_scroll_offset.y - e.delta * _font_extent.cy);
-		update_caret();
-		return true;
+		},
+			[this](const blink_event&)
+		{
+			if (!has_caret() || !_focused) return;
+			_caret_visible = !_caret_visible;
+			invalidate(caret_bounds());
+		},
+			[this](const scale_changed_event& e)
+		{
+			view_base::on_event(e);
+			_body_face_valid = false;
+			if (auto* const mc = metrics()) on_event(placed_event{mc});
+			_minimap.free_graphics_resources();
+			mark_wrap_dirty_all();
+			layout();
+			invalidate();
+		}, [this](const placed_event& e)
+		{
+			view_base::on_event(e);
+			auto& measure = e.mc();
+			_body_face_valid = false;
+			const auto face = body_font();
+			const auto measured = measure.measure_text("M", face, render::text_style::single_line, 10000);
+			_font_extent.cx = std::max(1, measured.cx);
+			_font_extent.cy = std::max(1, measure.text_line_height(face));
+			if (measured.cy > 0) _font_extent.cy = std::max(_font_extent.cy, measured.cy);
+			_screen_lines = std::max(0, _view_extent.cy / _font_extent.cy);
+			_hscroll.set_dpi_scale(measure.scale_factor);
+			_vscroll.set_dpi_scale(measure.scale_factor);
+			mark_wrap_dirty_all();
+			layout();
+			recalc_vert_scrollbar();
+			recalc_horz_scrollbar();
+			_host.invalidate_scrollbar();
+		});
 	}
 
 	std::vector<command_ptr> doc_view::context_commands(const core::pointi point)
@@ -511,10 +691,9 @@ namespace ui
 	{
 		if (!_doc) return platform::cursor::normal;
 		const auto scrollbar = scrollbar_rect();
-		if (on_vertical_scrollbar(point) || _hscroll.hit_test(point, scrollbar))
-			return platform::cursor::normal;
-		if (point.x < margin_width() || _doc->is_inside_selection(client_to_text(point)) || !allows_drag_selection() ||
-		    _drag_text)
+		if (on_vertical_scrollbar(point) || _hscroll.hit_test(point, scrollbar)) return platform::cursor::normal;
+		if (point.x < margin_width() || annotation_at(point) >= 0 || _doc->is_inside_selection(client_to_text(point)) ||
+		    !allows_drag_selection() || _drag_text)
 			return platform::cursor::normal;
 		return platform::cursor::text_select;
 	}
@@ -528,44 +707,15 @@ namespace ui
 		return {point.x, point.y, point.x + 2, point.y + _font_extent.cy};
 	}
 
-	void doc_view::blink()
-	{
-		if (!has_caret() || !_focused) return;
-		_caret_visible = !_caret_visible;
-		invalidate(caret_bounds());
-	}
-
 	void doc_view::on_control_tick()
 	{
 		if (_drag_selection && _doc) on_timer_drag_selection();
 	}
 
-	void doc_view::scale_changed()
-	{
-		text_view::scale_changed();
-		_minimap.free_graphics_resources();
-		mark_wrap_dirty_all();
-		layout();
-		invalidate();
-	}
-
 	void doc_view::dispatch_event(const element_event& event)
 	{
 		if (event.type == element_event_type::free_graphics_resources) _minimap.free_graphics_resources();
-		text_view::dispatch_event(event);
-	}
-
-	void doc_view::on_placed(render::measure_context& measure)
-	{
-		text_view::on_placed(measure);
-		_font_extent.cx = std::max(1, _font_extent.cx);
-		_font_extent.cy = std::max(1, _font_extent.cy);
-		set_scrollbar_scale(_hscroll, measure.scale_factor);
-		set_scrollbar_scale(_vscroll, measure.scale_factor);
-		mark_wrap_dirty_all();
-		layout();
-		recalc_vert_scrollbar();
-		recalc_horz_scrollbar();
+		view_base::dispatch_event(event);
 	}
 
 	void doc_view::show_minimap(const bool show)
@@ -582,6 +732,122 @@ namespace ui
 		recalc_vert_scrollbar();
 		recalc_horz_scrollbar();
 		invalidate();
+	}
+
+	void doc_view::set_minimap_markers(std::vector<minimap_marker> markers)
+	{
+		std::ranges::sort(markers, [](const minimap_marker& a, const minimap_marker& b)
+		{ return a.line < b.line || (a.line == b.line && a.side < b.side); });
+		_minimap_markers = std::move(markers);
+		if (const auto rail = minimap_rail(); !rail.is_empty()) invalidate(rail);
+	}
+
+	void doc_view::set_annotations(std::vector<line_annotation> annotations)
+	{
+		if (annotations.empty() && _annotations.empty()) return;
+		std::ranges::stable_sort(annotations, {}, &line_annotation::line);
+		_annotations = std::move(annotations);
+		recalc_vert_scrollbar();
+		_host.invalidate_scrollbar();
+		invalidate();
+	}
+
+	int doc_view::annotation_rows_through(const int line_index) const
+	{
+		if (_annotations.empty()) return 0;
+		return static_cast<int>(std::ranges::upper_bound(_annotations, line_index, {}, &line_annotation::line) -
+		                        _annotations.begin());
+	}
+
+	int doc_view::annotation_rows_at(const int line_index) const
+	{
+		if (_annotations.empty()) return 0;
+		const auto [first, last] = std::ranges::equal_range(_annotations, line_index, {}, &line_annotation::line);
+		return static_cast<int>(last - first);
+	}
+
+	int doc_view::annotation_at(const core::pointi client_pt) const
+	{
+		if (_annotations.empty() || !_doc || _doc->empty() || _font_extent.cy <= 0) return -1;
+		if (client_pt.y < text_top() || client_pt.x >= client_rect().right) return -1;
+		const auto content_y = client_pt.y - text_top() + _scroll_offset.y - top_content_padding();
+		if (content_y < 0) return -1;
+		const auto row = content_y / _font_extent.cy;
+		// A row an annotation takes counts as the line before it, so the one it belongs to is that line or the next
+		const auto line_count = static_cast<int>(_doc->size());
+		const auto before = std::clamp(visual_row_to_line_index(row), 0, line_count - 1);
+		for (const auto candidate : {before, before + 1})
+		{
+			if (candidate >= line_count) break;
+			const auto rows = annotation_rows_at(candidate);
+			if (rows == 0) continue;
+			const auto text_row = (line_offset(candidate) - top_content_padding()) / _font_extent.cy;
+			if (row >= text_row - rows && row < text_row)
+				return annotation_rows_through(candidate) - rows + (row - (text_row - rows));
+		}
+		return -1;
+	}
+
+	void doc_view::draw_annotations(render::draw_context& draw, const int line_index, const int line_y,
+	                                const core::recti& client) const
+	{
+		const auto rows = annotation_rows_at(line_index);
+		if (rows == 0) return;
+		const auto row_h = _font_extent.cy;
+		const auto top = line_y - rows * row_h;
+		if (top >= client.bottom || line_y <= text_top()) return;
+
+		// The message starts where the line's text does, under the code it is about
+		int indent = 0;
+		if (line_index >= 0 && line_index < static_cast<int>(_doc->size()))
+		{
+			(*_doc)[line_index].render(_render_buf);
+			const auto tab = std::max(1, _doc->tab_size());
+			for (const auto c : _render_buf)
+			{
+				if (c == ' ') ++indent;
+				else if (c == '\t') indent += tab - indent % tab;
+				else break;
+			}
+		}
+		const auto left = std::max(text_left(), text_left() + (indent - scroll_char()) * _font_extent.cx);
+		const auto bar = std::max(2, _font_extent.cx / 3);
+		// In the lists' face, not the code's, so it reads as a message about the code rather than as more of it
+		const auto font = render::make_font(_theme.list_font);
+		const auto text_height = std::min(row_h, draw.text_line_height(font));
+		const auto first = annotation_rows_through(line_index) - rows;
+		const render::scoped_clip clip(draw,
+		                               {client.left, std::max(client.top, text_top()), client.right, client.bottom});
+		for (int i = 0; i < rows; ++i)
+		{
+			const auto& a = _annotations[static_cast<size_t>(first + i)];
+			const auto y = top + i * row_h;
+			const core::recti band{client.left, y, client.right, y + row_h};
+			const auto background = a.background ? a.background : _theme.style_color(text_style::sel_margin);
+			draw.draw_rect(band, core::color(background));
+			if (a.accent) draw.draw_rect({band.left, band.top, band.left + bar, band.bottom}, core::color(a.accent));
+			const auto space = std::max(0, band.right - left - _font_extent.cx);
+			const auto shown = table_layout::fit_text(draw, a.text, space, font);
+			const auto text_top_y = y + (row_h - text_height) / 2;
+			draw.draw_text(shown, {left, text_top_y, band.right, text_top_y + text_height}, font,
+			               render::text_style::single_line, core::color(a.text_color ? a.text_color : _theme.text), {});
+		}
+	}
+
+	int doc_view::first_visible_line() const
+	{
+		if (!_doc || _doc->empty()) return 0;
+		const auto line_count = static_cast<int>(_doc->size());
+		int line = 0;
+		if (_word_wrap && !_wrap_line_y.empty())
+		{
+			const auto first_row = _font_extent.cy > 0
+			                           ? std::max(0, (_scroll_offset.y - top_content_padding()) / _font_extent.cy)
+			                           : 0;
+			line = visual_row_to_line_index(first_row);
+		}
+		else line = visual_row_to_line_index(std::max(0, scroll_line() - 1));
+		return std::clamp(line, 0, line_count - 1);
 	}
 
 	void doc_view::set_word_wrap(const bool wrap)
@@ -680,15 +946,22 @@ namespace ui
 
 	int doc_view::visual_row_to_line_index(const int visual_row) const
 	{
-		if (!_word_wrap || _wrap_line_y.empty() || !_doc) return visual_row;
-		const auto line_count = std::min(static_cast<int>(_doc->size()), static_cast<int>(_wrap_line_y.size()));
+		const auto wrapped = _word_wrap && !_wrap_line_y.empty();
+		if (!_doc || (!wrapped && _annotations.empty())) return visual_row;
+		const auto line_count = wrapped
+		                            ? std::min(static_cast<int>(_doc->size()), static_cast<int>(_wrap_line_y.size()))
+		                            : static_cast<int>(_doc->size());
 		if (line_count <= 0) return 0;
+		const auto row_of = [&](const int line)
+		{
+			return (wrapped ? _wrap_line_y[line] : line) + annotation_rows_through(line);
+		};
 		int lo = 0;
 		int hi = line_count - 1;
 		while (lo < hi)
 		{
 			const auto mid = (lo + hi + 1) / 2;
-			if (_wrap_line_y[mid] <= visual_row) lo = mid;
+			if (row_of(mid) <= visual_row) lo = mid;
 			else hi = mid - 1;
 		}
 		return lo;
@@ -709,7 +982,7 @@ namespace ui
 		if (_word_wrap && !_wrap_offsets.empty() && point.y >= 0 && point.y < static_cast<int>(_wrap_line_y.size()))
 		{
 			const auto sub_row = char_to_sub_row(point.y, point.x);
-			const auto cursor_vrow = _wrap_line_y[point.y] + sub_row;
+			const auto cursor_vrow = _wrap_line_y[point.y] + annotation_rows_through(point.y) + sub_row;
 			const auto cursor_top = line_offset_vrow(cursor_vrow);
 			const auto cursor_bottom = cursor_top + _font_extent.cy;
 			const auto visible_height = std::max(0, _view_extent.cy - text_top());
@@ -745,11 +1018,15 @@ namespace ui
 
 		const auto wrapped = _word_wrap && !_wrap_offsets.empty() && point.y >= 0 &&
 		                     point.y < static_cast<int>(_wrap_line_y.size());
-		const auto top = wrapped ? line_offset_vrow(_wrap_line_y[point.y] + char_to_sub_row(point.y, point.x))
+		const auto sub_row = wrapped ? char_to_sub_row(point.y, point.x) : 0;
+		const auto top = wrapped ? line_offset_vrow(_wrap_line_y[point.y] + annotation_rows_through(point.y) + sub_row)
 		                         : line_offset(point.y);
+		// A line's message comes into sight with it
+		const auto block_top = sub_row == 0 ? top - annotation_rows_at(point.y) * _font_extent.cy : top;
+		const auto block_height = top + _font_extent.cy - block_top;
 		const auto visible_height = std::max(0, _view_extent.cy - text_top());
-		if (top < _scroll_offset.y || top + _font_extent.cy > _scroll_offset.y + visible_height)
-			set_scroll_pixel(std::max(0, top - std::max(0, visible_height - _font_extent.cy) / 2));
+		if (block_top < _scroll_offset.y || top + _font_extent.cy > _scroll_offset.y + visible_height)
+			set_scroll_pixel(std::max(0, block_top - std::max(0, visible_height - block_height) / 2));
 		ensure_visible(point);
 	}
 
@@ -762,11 +1039,13 @@ namespace ui
 			return;
 		}
 
+		const auto annotation_rows = static_cast<int>(_annotations.size());
 		if (_word_wrap && _total_visual_rows > 0)
-			_content_extent.cy = top_content_padding() + _total_visual_rows * _font_extent.cy +
+			_content_extent.cy = top_content_padding() + (_total_visual_rows + annotation_rows) * _font_extent.cy +
 			                     bottom_content_padding();
 		else
-			_content_extent.cy = top_content_padding() + static_cast<int>(_doc->size()) * _font_extent.cy +
+			_content_extent.cy = top_content_padding() +
+			                     (static_cast<int>(_doc->size()) + annotation_rows) * _font_extent.cy +
 			                     bottom_content_padding();
 		_content_extent.cx = _view_extent.cx;
 
@@ -840,6 +1119,16 @@ namespace ui
 
 	void doc_view::line_count_changed(const int at, const int delta)
 	{
+		if (!_annotations.empty() && delta != 0)
+		{
+			// Lines after `at` were inserted or removed: a message goes with its line, and moves with those below
+			if (delta < 0)
+				std::erase_if(_annotations,
+				              [&](const line_annotation& a) { return a.line > at && a.line <= at - delta; });
+			for (auto& a : _annotations)
+				if (a.line > at) a.line += delta;
+			recalc_vert_scrollbar();
+		}
 		_map_rows = 0;
 		splice_minimap_cookies(at, delta);
 		mark_minimap_dirty(at, at + std::max(0, delta));
@@ -976,7 +1265,7 @@ namespace ui
 		if (_font_extent.cy <= 0 || line_count == 0) return 0;
 
 		const auto content_y = point.y - text_top() + _scroll_offset.y;
-		if (_word_wrap && !_wrap_line_y.empty())
+		if ((_word_wrap && !_wrap_line_y.empty()) || !_annotations.empty())
 		{
 			const auto visual_row = (content_y - top_content_padding()) / _font_extent.cy;
 			return std::clamp(visual_row_to_line_index(std::max(0, visual_row)), 0, line_count - 1);
@@ -1053,7 +1342,8 @@ namespace ui
 			const auto breaks = line_breaks(point.y);
 			const auto sub_row = char_to_sub_row(point.y, point.x);
 			const auto row_start = sub_row == 0 ? 0 : breaks[sub_row - 1];
-			result.y = line_offset_vrow(_wrap_line_y[point.y] + sub_row) - _scroll_offset.y + text_top();
+			result.y = line_offset_vrow(_wrap_line_y[point.y] + annotation_rows_through(point.y) + sub_row) -
+			           _scroll_offset.y + text_top();
 
 			const auto tab_size = _doc->tab_size();
 			(*_doc)[point.y].render(_render_buf);
@@ -1104,9 +1394,9 @@ namespace ui
 		if (_word_wrap && !_wrap_line_y.empty())
 		{
 			const auto index = std::clamp(line_index, 0, static_cast<int>(_wrap_line_y.size()) - 1);
-			return top_content_padding() + _wrap_line_y[index] * _font_extent.cy;
+			return top_content_padding() + (_wrap_line_y[index] + annotation_rows_through(index)) * _font_extent.cy;
 		}
-		return top_content_padding() + line_index * _font_extent.cy;
+		return top_content_padding() + (line_index + annotation_rows_through(line_index)) * _font_extent.cy;
 	}
 
 	int doc_view::line_offset_vrow(const int visual_row) const
@@ -1370,28 +1660,34 @@ namespace ui
 				                           : 0;
 				current_line = visual_row_to_line_index(first_row);
 			}
-			else current_line = std::max(0, scroll_line() - 1);
+			else current_line = visual_row_to_line_index(std::max(0, scroll_line() - 1));
 			current_line = std::clamp(current_line, 0, line_count - 1);
-			int y = line_offset(current_line) - _scroll_offset.y + text_top();
-			while (y < client.bottom && current_line < line_count)
+			while (current_line < line_count)
 			{
+				const auto y = line_offset(current_line) - _scroll_offset.y + text_top();
+				draw_annotations(draw, current_line, y, client);
+				if (y >= client.bottom) break;
 				const auto height = line_height(current_line);
 				if (y + height > clip.top && y < clip.bottom)
 				{
+					const auto custom_bg = line_bg_color(current_line);
+					if (custom_bg != _theme.style_color(text_style::normal_bkgnd) &&
+					    (!_focused || current_line != _doc->cursor_pos().y || custom_bg != document_focus_band_color()))
+						draw.draw_rect({margin_cx, y, client.right, y + height}, core::color(custom_bg));
 					draw_margin(draw, {0, y, margin_cx, y + height}, current_line, body_font());
 					draw_line(draw, {padding_left, y, client.right, y + height}, current_line, body_font());
 				}
 				++current_line;
-				y += height;
 			}
 		}
 
 		const auto scrollbar = scrollbar_rect();
-		draw_scrollbar(_hscroll, draw, scrollbar, _theme);
+		_hscroll.draw(draw, scrollbar, _theme);
 		draw_caret(draw);
 		draw_drop_marker(draw);
 		draw_vertical_scrollbar(draw);
 		draw_message_bar(draw);
+		draw_overlay(draw, client);
 	}
 
 	void doc_view::draw_drop_marker(render::draw_context& draw) const
@@ -1406,13 +1702,61 @@ namespace ui
 
 	void doc_view::draw_caret(render::draw_context& draw) const
 	{
-		if (!has_caret() || !_focused || !_caret_visible || !_doc) return;
+		if (!has_caret() || !_focused || !_doc) return;
 		const auto position = _doc->cursor_pos();
 		if (_doc->calc_offset(position.y, position.x) < scroll_char()) return;
 		const auto point = text_to_client(position);
-		const auto caret = core::recti(point.x, point.y, point.x + 2, point.y + _font_extent.cy);
 		const auto client = client_rect();
-		if (caret.top < client.bottom && caret.bottom > client.top) draw.draw_rect(caret, core::color(_theme.text));
+		if (point.y >= client.bottom || point.y + _font_extent.cy <= client.top) return;
+
+		auto caret_x = point.x;
+		if (!_composition.text.empty())
+		{
+			const auto max_w = std::numeric_limits<int>::max() / 4;
+			const auto font = body_font();
+			const auto comp_w =
+				std::max(1, draw.measure_text(_composition.text, font, render::text_style::single_line, max_w, 0).cx);
+			const core::recti comp_rect{point.x, point.y, point.x + comp_w, point.y + _font_extent.cy};
+			draw.draw_rect(comp_rect, core::color(_theme.style_color(text_style::normal_bkgnd)));
+			draw.draw_text(_composition.text, {point.x, point.y, point.x + comp_w + _font_extent.cy, comp_rect.bottom},
+			               font, render::text_style::single_line, core::color(_theme.text), {});
+			const auto thin = std::max(1, core::round(draw.scale_factor));
+			const auto ul_y = comp_rect.bottom - thin;
+			draw.draw_rect({point.x, ul_y, point.x + comp_w, ul_y + thin}, core::color(_theme.text).aa(0.65f));
+
+			const auto cp_to_byte = [](const std::string_view s, const int codepoints) noexcept -> size_t
+			{
+				if (codepoints <= 0) return 0;
+				int count = 0;
+				for (size_t i = 0; i < s.size(); ++i)
+				{
+					if (core::is_utf8_continuation(static_cast<unsigned char>(s[i]))) continue;
+					if (count++ == codepoints) return i;
+				}
+				return s.size();
+			};
+			const auto start_byte = cp_to_byte(_composition.text, _composition.start);
+			const auto prefix_w = start_byte > 0
+			                          ? draw.measure_text(std::string_view(_composition.text).substr(0, start_byte),
+			                                              font, render::text_style::single_line, max_w, 0)
+			                                .cx
+			                          : 0;
+			caret_x = point.x + prefix_w;
+			if (_composition.length > 0)
+			{
+				const auto end_byte = cp_to_byte(_composition.text, _composition.start + _composition.length);
+				const auto end_w = draw.measure_text(std::string_view(_composition.text).substr(0, end_byte), font,
+				                                     render::text_style::single_line, max_w, 0)
+				                       .cx;
+				const auto bold = std::max(2, core::round(2.0 * draw.scale_factor));
+				draw.draw_rect({point.x + prefix_w, comp_rect.bottom - bold, point.x + end_w, comp_rect.bottom},
+				               core::color(_theme.text));
+			}
+		}
+
+		if (!_caret_visible) return;
+		const auto caret = core::recti(caret_x, point.y, caret_x + 2, point.y + _font_extent.cy);
+		draw.draw_rect(caret, core::color(_theme.text));
 	}
 
 	void doc_view::start_caret_blink()
@@ -1485,6 +1829,18 @@ namespace ui
 		set_scroll_pixel(y * std::max(1, _font_extent.cy));
 	}
 
+	int doc_view::wheel_scroll_pixels(const int delta)
+	{
+		constexpr int detent = 120;
+		// A turn back the other way starts afresh, so what was carried does not eat into it
+		if ((delta > 0 && _wheel_remainder < 0) || (delta < 0 && _wheel_remainder > 0)) _wheel_remainder = 0;
+		const auto scaled = static_cast<int64_t>(delta) * wheel_lines_per_detent * std::max(1, _font_extent.cy) +
+		                    _wheel_remainder;
+		const auto pixels = scaled / detent;
+		_wheel_remainder = static_cast<int>(scaled - pixels * detent);
+		return static_cast<int>(pixels);
+	}
+
 	void doc_view::wrap_scroll_by(const int delta)
 	{
 		if (_word_wrap && !_wrap_line_y.empty() && can_scroll())
@@ -1555,7 +1911,7 @@ namespace ui
 	void doc_view::draw_vertical_scrollbar(render::draw_context& draw) const
 	{
 		if (const auto rail = minimap_rail(); !rail.is_empty()) draw_minimap(draw, rail);
-		else draw_scrollbar(_vscroll, draw, scrollbar_rect(), _theme);
+		else _vscroll.draw(draw, scrollbar_rect(), _theme);
 	}
 
 	void doc_view::mark_minimap_dirty(const int start, const int end)
@@ -1659,8 +2015,8 @@ namespace ui
 			const auto samples = std::min(3, end - begin);
 			for (auto i = 0; i < samples; ++i)
 			{
-				const auto row = begin + static_cast<int>(static_cast<int64_t>(2 * i + 1) * (end - begin) /
-				                                         (2 * samples));
+				const auto row = begin +
+				                 static_cast<int>(static_cast<int64_t>(2 * i + 1) * (end - begin) / (2 * samples));
 				const auto line = wrapped ? visual_row_to_line_index(row) : row;
 				const auto text = (*_doc)[line].view();
 				int start = 0;
@@ -1717,6 +2073,27 @@ namespace ui
 			update_minimap(map.extent(), rows, scroll_map::pixel_color(_theme.map_color(text_style::normal_text)));
 		if (_minimap.extent() == map.extent()) _minimap.draw(draw, map.top_left(), 1.0f);
 
+		// Overlay sorted minimap markers (diagnostics, diffs, live edits, breakpoints) collapsed to pixel rows.
+		if (!_minimap_markers.empty() && _doc)
+		{
+			const auto total_lines = static_cast<int>(_doc->size());
+			const auto tick_h = std::max(2, core::round(2 * _vscroll.dpi_scale));
+			const auto edge_w = std::max(3, core::round(4 * _vscroll.dpi_scale));
+			std::array<int, 3> last_y{-1, -1, -1};
+			for (const auto& m : _minimap_markers)
+			{
+				if (m.line < 0 || m.line >= total_lines) continue;
+				const auto side = m.side < 3 ? m.side : 2u;
+				const auto mrow = _word_wrap && _wrap_line_y.size() == _doc->size() + 1 ? _wrap_line_y[m.line] : m.line;
+				const auto my = track.top + scroll_map::project(mrow, rows, track.height());
+				if (my == last_y[side]) continue;
+				last_y[side] = my;
+				const auto left = side == 1 ? std::max(track.left, track.right - edge_w) : track.left;
+				const auto right = side == 0 ? std::min(track.right, track.left + edge_w) : track.right;
+				draw.draw_rect({left, my, right, std::min(my + tick_h, track.bottom)}, core::color(m.color));
+			}
+		}
+
 		const auto cursor = _doc->cursor_pos();
 		if (cursor.y < 0 || cursor.y >= static_cast<int>(_doc->size())) return;
 		const auto row = _word_wrap && _wrap_line_y.size() == _doc->size() + 1
@@ -1745,7 +2122,7 @@ namespace ui
 
 	core::color32 doc_view::document_focus_band_color() const
 	{
-		return core::darken(_theme.tool_background, 0.12f);
+		return _theme.current_line ? _theme.current_line : core::darken(_theme.tool_background, 0.12f);
 	}
 
 	int doc_view::focus_band_padding() const
@@ -1771,9 +2148,9 @@ namespace ui
 		// bar, with no box of its own in a shade the text's renderer picks.
 		const auto inset = _font_extent.cx;
 		const auto shown = table_layout::fit_text(draw, text, std::max(0, client.right - inset * 2), body_font());
-		const auto text_width =
-			draw.measure_text(shown, body_font(), render::text_style::single_line, std::numeric_limits<int>::max() / 4)
-				.cx;
+		const auto text_width = draw.measure_text(shown, body_font(), render::text_style::single_line,
+		                                          std::numeric_limits<int>::max() / 4)
+		                            .cx;
 		const auto text_x = std::max(inset, (client.right - text_width) / 2);
 		draw.draw_rect(bar, core::color(background));
 		draw.draw_text(shown, {text_x, pad_y, text_x + text_width, bar_height}, body_font(),
@@ -1823,6 +2200,12 @@ namespace ui
 	void doc_view::on_left_button_down(const core::pointi point, const platform::key_state keys)
 	{
 		if (!_doc) return;
+		if (on_overlay_click(point)) return;
+		if (const auto annotation = annotation_at(point); annotation >= 0)
+		{
+			on_annotation_click(annotation, point, keys);
+			return;
+		}
 		if (const auto rail = minimap_rail(); rail.contains(point))
 		{
 			const auto track = vertical_scroll_rect();
@@ -1830,7 +2213,8 @@ namespace ui
 			if (thumb.length > 0)
 			{
 				if (point.y < thumb.start || point.y >= thumb.start + thumb.length)
-					set_scroll_pixel(_vscroll.position_for_thumb(point.y - thumb.length / 2, track.top, track.height()));
+					set_scroll_pixel(
+						_vscroll.position_for_thumb(point.y - thumb.length / 2, track.top, track.height()));
 				begin_scrollbar_tracking(_vscroll, point, rail, host(), true);
 				invalidate(rail);
 			}
@@ -1850,8 +2234,8 @@ namespace ui
 			return;
 		}
 
-		if (allows_text_drag() && !keys.shift && !keys.control && point.x >= margin_width() && _doc->has_selection() &&
-		    _doc->is_inside_selection(client_to_text(point)))
+		if (allows_text_drag() && !keys.shift && !keys.primary() && point.x >= margin_width() &&
+		    _doc->has_selection() && _doc->is_inside_selection(client_to_text(point)))
 		{
 			_drag_text_pending = true;
 			_drag_text_origin = point;
@@ -1861,7 +2245,8 @@ namespace ui
 
 		if (point.x < margin_width())
 		{
-			if (keys.control) _doc->select(_doc->all());
+			if (on_margin_click(client_to_text(point).y, point, keys)) return;
+			if (keys.primary()) _doc->select(_doc->all());
 			else if (allows_drag_selection())
 			{
 				_doc->select(_doc->line_selection(client_to_text(point), keys.shift));
@@ -1875,11 +2260,11 @@ namespace ui
 		else if (allows_drag_selection())
 		{
 			const auto position = client_to_text(point);
-			_doc->select(keys.control ? _doc->word_selection(position, keys.shift)
-			                          : _doc->pos_selection(position, keys.shift));
+			_doc->select(keys.primary() ? _doc->word_selection(position, keys.shift)
+			                            : _doc->pos_selection(position, keys.shift));
 			_drag_sel_timer = 1;
 			if (auto* const h = host()) h->capture_pointer(true);
-			_word_selection = keys.control;
+			_word_selection = keys.primary();
 			_line_selection = false;
 			_drag_selection = true;
 		}
@@ -1909,7 +2294,7 @@ namespace ui
 		{
 			_drag_text = false;
 			if (auto* const h = host()) h->capture_pointer(false);
-			drop_selected_text(client_to_text(point), keys.control);
+			drop_selected_text(client_to_text(point), keys.word_modifier());
 			return;
 		}
 		if (_drag_selection)
@@ -1926,7 +2311,9 @@ namespace ui
 
 	void doc_view::on_left_button_double_click(const core::pointi point, const platform::key_state keys)
 	{
-		if (!_doc || _drag_selection || !allows_drag_selection() || minimap_rail().contains(point)) return;
+		if (!_doc || _drag_selection || !allows_drag_selection() || minimap_rail().contains(point) ||
+		    annotation_at(point) >= 0)
+			return;
 		_doc->select(_doc->word_selection(client_to_text(point), keys.shift));
 		_drag_sel_timer = 1;
 		if (auto* const h = host()) h->capture_pointer(true);
@@ -1937,7 +2324,7 @@ namespace ui
 
 	void doc_view::on_right_button_down(const core::pointi point, const platform::key_state)
 	{
-		if (!_doc || !allows_drag_selection() || minimap_rail().contains(point)) return;
+		if (!_doc || !allows_drag_selection() || minimap_rail().contains(point) || annotation_at(point) >= 0) return;
 		const auto position = client_to_text(point);
 		if (!_doc->is_inside_selection(position))
 		{

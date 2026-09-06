@@ -24,7 +24,7 @@
 #include "libdesktop/ui/views/scrollbar.h"
 #include "libdesktop/ui/views/split_element.h"
 #include "libdesktop/ui/views/view_base.h"
-#include "libdesktop/ui/views/text_view.h"
+#include "libdesktop/ui/views/view_context.h"
 #include "libdesktop/ui/views/doc_view.h"
 #include "libdesktop/ui/views/read_only_doc_view.h"
 #include "libdesktop/ui/views/edit_doc_view.h"

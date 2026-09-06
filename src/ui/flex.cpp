@@ -153,7 +153,7 @@ namespace ui
 		}
 	}
 
-	flex_layout_result calc_flex_layout(const std::vector<element_ptr>& elements, render::measure_context& mc,
+	flex_layout_result calc_flex_layout(const std::span<element* const> elements, render::measure_context& mc,
 	                                    const core::sizei available, const flex_container_layout& container)
 	{
 		flex_layout_result result;
@@ -410,11 +410,20 @@ namespace ui
 		return result;
 	}
 
-	core::sizei layout_flex_elements(const std::vector<element_ptr>& elements, render::measure_context& mc,
+	flex_layout_result calc_flex_layout(const std::span<const element_ptr> elements, render::measure_context& mc,
+	                                    const core::sizei available, const flex_container_layout& container)
+	{
+		std::vector<element*> raw;
+		raw.reserve(elements.size());
+		for (const auto& e : elements) raw.push_back(e.get());
+		return calc_flex_layout(std::span<element* const>(raw), mc, available, container);
+	}
+
+	core::sizei layout_flex_elements(const std::span<element* const> elements, render::measure_context& mc,
 	                                 const core::recti bounds, const flex_container_layout& container)
 	{
 #ifndef NDEBUG
-		core::assert_true(elements.size() == std::unordered_set<element_ptr>(elements.begin(), elements.end()).size());
+		core::assert_true(elements.size() == std::unordered_set<element*>(elements.begin(), elements.end()).size());
 #endif
 		const auto calculated = calc_flex_layout(elements, mc, bounds.extent(), container);
 		for (auto i = 0u; i < elements.size(); ++i)
@@ -422,5 +431,14 @@ namespace ui
 			elements[i]->layout(mc, calculated.layout_bounds[i].offset(bounds.top_left()));
 		}
 		return calculated.extent;
+	}
+
+	core::sizei layout_flex_elements(const std::span<const element_ptr> elements, render::measure_context& mc,
+	                                 const core::recti bounds, const flex_container_layout& container)
+	{
+		std::vector<element*> raw;
+		raw.reserve(elements.size());
+		for (const auto& e : elements) raw.push_back(e.get());
+		return layout_flex_elements(std::span<element* const>(raw), mc, bounds, container);
 	}
 }

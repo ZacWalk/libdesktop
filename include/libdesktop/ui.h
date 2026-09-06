@@ -18,5 +18,6 @@ namespace ui
 #include "libdesktop/ui/fwd.h"
 #include "libdesktop/ui/style.h"
 #include "libdesktop/ui/command.h"
+#include "libdesktop/ui/events.h"
 #include "libdesktop/ui/frame.h"
 #include "libdesktop/ui/app.h"

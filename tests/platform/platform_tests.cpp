@@ -5,6 +5,9 @@
 #include "test.h"
 
 #include <clocale>
+#ifndef _WIN32
+#include <SDL3/SDL.h>
+#endif
 
 void register_platform_machine_tests(test_registry& tests);
 void register_platform_system_tests(test_registry& tests);
@@ -40,7 +43,6 @@ void register_crash_guard_tests(test_registry& tests);
 std::optional<int> run_crash_test_child(int argc, char* argv[]);
 void register_mount_table_tests(test_registry& tests);
 void register_mounts_tests(test_registry& tests);
-void register_mtp_tests(test_registry& tests);
 void register_crash_tests(test_registry& tests);
 void register_trash_tests(test_registry& tests);
 void register_clipboard_format_tests(test_registry& tests);
@@ -78,7 +80,6 @@ static void register_tests(test_registry& tests)
 #ifdef __linux__
 	register_mount_table_tests(tests);
 	register_mounts_tests(tests);
-	register_mtp_tests(tests);
 	register_crash_tests(tests);
 	register_trash_tests(tests);
 	register_clipboard_format_tests(tests);
@@ -91,6 +92,10 @@ static void register_tests(test_registry& tests)
 int main(const int argc, char* argv[])
 {
 	platform::set_ui_thread();
+#ifndef _WIN32
+	// Latch SDL's main-thread identity before any test initializes SDL audio from a worker thread.
+	SDL_Init(0);
+#endif
 	if (const auto child = run_argument_record_child(argc, argv)) return *child;
 	if (const auto child = run_line_printing_child(argc, argv)) return *child;
 #ifdef _WIN32

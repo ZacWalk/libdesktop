@@ -169,7 +169,10 @@ static void should_answer_no_button_for_a_cancelled_choice()
 	assert_equal(true, offered.size() == 2 && offered[0] != IDCANCEL && offered[1] != IDCANCEL,
 	             "the dialog's buttons are numbered clear of the ids it answers itself");
 
-	platform::test_choice_dialog = [](const std::vector<int>& ids) { return ids.size() == 2 ? ids[1] : 0; };
+	platform::test_choice_dialog = [](const std::vector<int>& ids)
+	{
+		return ids.size() == 2 ? ids[1] : 0;
+	};
 	assert_equal(2, platform::show_choice(nullptr, definition), "a button pressed answers its own id");
 }
 

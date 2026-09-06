@@ -34,15 +34,17 @@ namespace platform
 	// 64-bit whole number, text, or bytes - as the registry and an INI file keep them: a flag as 0 or 1; a whole number
 	// of 32 bits or fewer, and an enumeration, as a 32-bit one and a wider one as 64-bit, a signed one as its two's
 	// complement; a floating-point number as the shortest text that reads back as it; and a list as its texts on one
-	// line as a versioned JSON array. Older quoted lists remain readable. A backend implements the four,
-	// which the typed calls are made of.
-	class setting_file
+	// line as a versioned JSON array. Older quoted lists remain readable. Backed by a closed variant of the OS backends
+	// plus the in-memory overlay (zero virtuals, zero manual ops tables).
+	class setting_file final
 	{
 	public:
-		virtual ~setting_file() = default;
+		~setting_file();
+		setting_file(const setting_file&) = delete;
+		setting_file& operator=(const setting_file&) = delete;
 
 		// The store was made by this run: there was nothing to read.
-		virtual bool root_created() const = 0;
+		bool root_created() const;
 
 		// Reads a value into value, which is left as it was - its default - where the store holds none, or one that
 		// does not read as T: false then.
@@ -76,17 +78,23 @@ namespace platform
 			return store_bytes(section, name, value);
 		}
 
-	protected:
-		// The four things a store keeps, which a backend implements. A load answers false where the store holds no such
-		// value under the name, leaving v as it was.
-		virtual bool store_u32(std::string_view section, std::string_view name, uint32_t v) = 0;
-		virtual bool store_u64(std::string_view section, std::string_view name, uint64_t v) = 0;
-		virtual bool store_text(std::string_view section, std::string_view name, std::string_view v) = 0;
-		virtual bool store_bytes(std::string_view section, std::string_view name, std::span<const uint8_t> v) = 0;
-		virtual bool load_u32(std::string_view section, std::string_view name, uint32_t& v) const = 0;
-		virtual bool load_u64(std::string_view section, std::string_view name, uint64_t& v) const = 0;
-		virtual bool load_text(std::string_view section, std::string_view name, std::string& v) const = 0;
-		virtual bool load_bytes(std::string_view section, std::string_view name, std::vector<uint8_t>& v) const = 0;
+	private:
+		struct impl;
+		explicit setting_file(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		bool store_u32(std::string_view section, std::string_view name, uint32_t v);
+		bool store_u64(std::string_view section, std::string_view name, uint64_t v);
+		bool store_text(std::string_view section, std::string_view name, std::string_view v);
+		bool store_bytes(std::string_view section, std::string_view name, std::span<const uint8_t> v);
+		bool load_u32(std::string_view section, std::string_view name, uint32_t& v) const;
+		bool load_u64(std::string_view section, std::string_view name, uint64_t& v) const;
+		bool load_text(std::string_view section, std::string_view name, std::string& v) const;
+		bool load_bytes(std::string_view section, std::string_view name, std::vector<uint8_t>& v) const;
+
+		friend std::shared_ptr<setting_file> overlay_settings(std::shared_ptr<setting_file>);
+		friend std::shared_ptr<setting_file> create_ini_file_settings(core::folder_path);
+		friend std::shared_ptr<setting_file> create_registry_settings(std::string_view);
 	};
 
 	using setting_file_ptr = std::shared_ptr<setting_file>;
@@ -103,9 +111,7 @@ namespace platform
 
 		template <std::floating_point T> bool setting_number(const std::string_view text, T& v)
 		{
-			const auto* const last = text.data() + text.size();
-			const auto [end, error] = std::from_chars(text.data(), last, v);
-			return error == std::errc{} && end == last;
+			return core::parse_floating_point(text, v);
 		}
 
 		std::string setting_list(const std::vector<std::string>& v);

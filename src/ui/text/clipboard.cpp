@@ -7,25 +7,15 @@
 
 // Purpose: Adapter from the UI clipboard seam to platform text clipboard services.
 
-#include "clipboard_internal.h"
+#include "libdesktop/ui/text/clipboard.h"
 #include "libdesktop/platform/clipboard.h"
 
 namespace ui
 {
-	namespace
+	text_clipboard& text_clipboard::system()
 	{
-		class system_text_clipboard final : public text_clipboard
-		{
-		public:
-			bool set_text(const std::string_view text) override { return platform::set_clipboard(text); }
-
-			std::optional<std::string> text() override { return platform::clipboard_text(); }
-		};
-	}
-
-	text_clipboard& detail::system_clipboard()
-	{
-		static system_text_clipboard clipboard;
+		static text_clipboard clipboard(nullptr, [](void*, const std::string_view value)
+		{ return platform::set_clipboard(value); }, [](void*) { return platform::clipboard_text(); });
 		return clipboard;
 	}
 }

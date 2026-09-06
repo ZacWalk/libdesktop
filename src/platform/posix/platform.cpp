@@ -11,7 +11,7 @@
 
 #include "libdesktop/platform.h"
 #include "../threads_internal.h"
-#include "libdesktop/platform/linux.h"
+#include "libdesktop/platform/posix.h"
 #include "libdesktop/core/cpu_features.h"
 #include "system.h"
 #include "move_internal.h"
@@ -87,35 +87,76 @@ namespace platform::detail
 	void pump_ui_wait();
 }
 
-// Provisional: a poll rather than a real multi-object wait. Each event owns its own condition
-// variable, so waiting on a set of them needs one shared condition; giving them that is part of
-// the same work as replacing the spin lock in this file. The poll is correct, just not efficient.
 uint32_t platform::detail::wait_events(const std::vector<std::reference_wrapper<const core::thread_event>>& events,
                                        const uint32_t timeout_ms)
 {
-	constexpr uint32_t poll_ms = 5;
-	const auto deadline = core::now_ms() + (timeout_ms == 0 ? 0 : timeout_ms);
+	const auto has_timeout = timeout_ms != 0 && timeout_ms != UINT32_MAX;
+	const auto deadline = has_timeout ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+	                                  : std::chrono::steady_clock::time_point::max();
 	const auto on_ui_thread = platform::is_ui_thread();
 
-	for (;;)
+	const auto poll_once = [&]() -> std::optional<uint32_t>
 	{
 		for (size_t i = 0; i < events.size(); ++i)
 		{
 			auto* const state = static_cast<core::detail::event_state*>(events[i].get()._h);
 			if (state == nullptr) continue;
 
-			std::unique_lock lock(state->mutex);
+			const std::lock_guard lock(state->mutex);
 			if (!state->signalled) continue;
 			if (!state->manual_reset) state->signalled = false;
 			return static_cast<uint32_t>(i);
 		}
+		return std::nullopt;
+	};
 
-		if (timeout_ms != 0 && core::now_ms() >= deadline) return wait_timed_out;
+	if (const auto ready = poll_once()) return *ready;
+	if (timeout_ms == 0) return wait_timed_out;
+
+	auto& hub = core::detail::event_wait_hub::get();
+	hub.waiters.fetch_add(1, std::memory_order_acq_rel);
+	const core::scope_exit leave_waiter([&hub] { hub.waiters.fetch_sub(1, std::memory_order_release); });
+
+	for (;;)
+	{
+		uint64_t seen = 0;
+		{
+			const std::lock_guard lock(hub.mutex);
+			seen = hub.generation;
+		}
+
+		if (const auto ready = poll_once()) return *ready;
 
 		// The UI thread handles what arrives while it waits, as Windows' does: what it waits for is often set by a task
 		// queued for it.
-		if (on_ui_thread) platform::detail::pump_ui_wait();
-		std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+		if (on_ui_thread)
+		{
+			platform::detail::pump_ui_wait();
+			if (const auto ready = poll_once()) return *ready;
+		}
+
+		const auto now = std::chrono::steady_clock::now();
+		if (has_timeout && now >= deadline) return wait_timed_out;
+
+		std::unique_lock lock(hub.mutex);
+		if (hub.generation != seen) continue;
+
+		if (on_ui_thread)
+		{
+			// On the UI thread, bound each wait slice so SDL window/UI events are pumped promptly while still waking
+			// immediately when any thread_event signals.
+			const auto ui_slice = now + std::chrono::milliseconds(10);
+			const auto until = has_timeout ? std::min(deadline, ui_slice) : ui_slice;
+			hub.cv.wait_until(lock, until, [&] { return hub.generation != seen; });
+		}
+		else if (has_timeout)
+		{
+			hub.cv.wait_until(lock, deadline, [&] { return hub.generation != seen; });
+		}
+		else
+		{
+			hub.cv.wait(lock, [&] { return hub.generation != seen; });
+		}
 	}
 }
 
@@ -324,7 +365,7 @@ std::string platform::user_language()
 
 namespace
 {
-	platform::linux_move_file_test_failures move_file_failures;
+	platform::posix_move_file_test_failures move_file_failures;
 }
 
 int platform::posix_detail::rename_no_replace(const int from_folder, const char* const from, const int to_folder,
@@ -479,14 +520,14 @@ platform::file_op_result platform::move_file(const core::folder_path existing, c
 	return {file_op_result_code::failed, std::format("Cannot atomically rename directory: {}", ::strerror(error))};
 }
 
-void platform::test_linux_move_file_failures(linux_move_file_test_failures failures)
+void platform::test_posix_move_file_failures(posix_move_file_test_failures failures)
 {
 	move_file_failures = failures;
 }
 
-void platform::test_linux_clear_move_file_failures()
+void platform::test_posix_clear_move_file_failures()
 {
-	test_linux_move_file_failures({});
+	test_posix_move_file_failures({});
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////

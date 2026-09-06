@@ -51,7 +51,7 @@ namespace
 	     0xdb, 0x00, 0x43, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x05, 0x03, 0x03, 0x05, 0x0a, 0x07, 0x06, 0x07,
 	     0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
 	     0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
-	     0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0xff,
+	     0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0xff,
 	     0xc0, 0x00, 0x11, 0x08, 0x00, 0x18, 0x00, 0x10, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
 	     0xff, 0xc4, 0x00, 0x16, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	     0x00, 0x00, 0x00, 0x09, 0x08, 0x0a, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -312,8 +312,21 @@ namespace
 		assert_equal(true, cmyk.success(), "an Adobe CMYK JPEG", cmyk.diagnostic);
 		assert_size(cmyk.image, 16, 8, "an Adobe CMYK JPEG");
 		if (!cmyk.image) return;
+#ifdef __APPLE__
+		// ImageIO converts CMYK through Apple's ColorSync Generic CMYK -> sRGB profile rather than naive
+		// subtractive RGB, so check dominant red/blue channels rather than pure 0xff0000 / 0x0000ff.
+		const auto red = cmyk.image->get_pixel(4, 4);
+		const auto blue = cmyk.image->get_pixel(12, 4);
+		assert_equal(true, (red >> 24) == 255 && ((red >> 16) & 0xff) > 180 && ((red >> 8) & 0xff) < 60 &&
+		                       (red & 0xff) < 60,
+		             "its red", std::format("got {:08x}", red));
+		assert_equal(true, (blue >> 24) == 255 && (blue & 0xff) > 100 && ((blue >> 16) & 0xff) < 80 &&
+		                       ((blue >> 8) & 0xff) < 100,
+		             "its blue", std::format("got {:08x}", blue));
+#else
 		assert_color(0xffff0000, cmyk.image->get_pixel(4, 4), jpeg_tolerance, "its red");
 		assert_color(0xff0000ff, cmyk.image->get_pixel(12, 4), jpeg_tolerance, "its blue");
+#endif
 	}
 
 	void should_probe_an_image_without_decoding_it()
@@ -478,8 +491,7 @@ namespace
 
 		const auto missing = platform::load_image_file(temps.folder().combine_file("missing.png"), {});
 		assert_equal(true, missing.error == platform::image_load_error::io_error, "a missing file");
-		assert_equal(true, missing.diagnostic.find("No such file") != std::string::npos, "says why",
-		             missing.diagnostic);
+		assert_equal(true, missing.diagnostic.contains("No such file"), "says why", missing.diagnostic);
 		assert_equal(true, platform::load_image_file(temps.folder().combine_file("missing.png")) == nullptr,
 		             "and decodes to nothing");
 
@@ -491,8 +503,9 @@ namespace
 		const auto preview = platform::load_compound_preview(compound, {});
 		assert_equal(true, preview.error == platform::image_load_error::unavailable,
 		             "a compound document's preview is not available");
-		assert_equal(true, platform::load_compound_preview(std::span<const uint8_t>{}, {}).error ==
-		                       platform::image_load_error::unavailable,
+		assert_equal(true,
+		             platform::load_compound_preview(std::span<const uint8_t>{}, {}).error ==
+		                 platform::image_load_error::unavailable,
 		             "not even to say it is empty");
 
 		const auto extensions = platform::installed_image_extensions();

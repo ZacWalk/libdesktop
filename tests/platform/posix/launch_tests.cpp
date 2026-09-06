@@ -89,7 +89,11 @@ namespace
 		{
 			const environment_override path("PATH", std::string(folder.text()).c_str());
 			assert_equal(false, platform::run("true"), "a name with no program in PATH");
+#ifdef __APPLE__
+			assert_equal(true, platform::run("/usr/bin/true"), "a path needs no PATH");
+#else
 			assert_equal(true, platform::run("/bin/true"), "a path needs no PATH");
+#endif
 		}
 	}
 

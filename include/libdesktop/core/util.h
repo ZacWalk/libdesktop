@@ -15,20 +15,25 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <expected>
 #include <format>
 #include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
-#include <sstream>
+#include <new>
+#include <numbers>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // SSE2 and SSE4.2 are properties of the processor, not of the compiler. GCC and Clang carry the
@@ -42,9 +47,11 @@
 
 #if defined(_MSC_VER) && defined(_M_ARM64)
 #define COMPILE_ARM_INTRINSIC
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#define COMPILE_ARM_INTRINSIC
 #endif
 
-constexpr std::size_t operator"" _z(const unsigned long long n)
+constexpr std::size_t operator""_z(const unsigned long long n)
 {
 	return static_cast<std::size_t>(n);
 }
@@ -52,26 +59,32 @@ constexpr std::size_t operator"" _z(const unsigned long long n)
 // Move-semantics contracts. std::is_move_constructible_v is also satisfied by a copy constructor,
 // so it proves nothing; declare the role a type plays instead.
 //
-//   df_assert_pod       passed and stored by value, no move required.
-//   df_assert_movable   relocation is noexcept, so container growth moves instead of copying.
-//   df_assert_move_only as movable, and a missing std::move fails to compile rather than
-//                       silently deep-copying a decoded buffer or scan result.
+//   core_assert_pod       passed and stored by value, no move required.
+//   core_assert_movable   relocation is noexcept, so container growth moves instead of copying.
+//   core_assert_move_only as movable, and a missing std::move fails to compile rather than
+//                         silently deep-copying a decoded buffer or scan result.
 //
-// df_assert_movable cannot be used on core::hash_map / core::hash_set or anything containing one:
+// core_assert_movable cannot be used on core::hash_map / core::hash_set or anything containing one:
 // the MSVC unordered containers do not declare a noexcept move constructor.
-#define df_assert_pod(T) static_assert(std::is_trivially_copyable_v<T>, #T " must remain trivially copyable")
+#define core_assert_pod(T) static_assert(std::is_trivially_copyable_v<T>, #T " must remain trivially copyable")
 
-#define df_assert_movable(T)                                                                                           \
+#define core_assert_movable(T)                                                                                         \
 	static_assert(std::is_nothrow_move_constructible_v<T>, #T " must be nothrow move constructible");                  \
 	static_assert(std::is_nothrow_move_assignable_v<T>, #T " must be nothrow move assignable")
 
-#define df_assert_move_only(T)                                                                                         \
-	df_assert_movable(T);                                                                                              \
+#define core_assert_move_only(T)                                                                                       \
+	core_assert_movable(T);                                                                                            \
 	static_assert(!std::is_copy_constructible_v<T>, #T " must not be copy constructible");                             \
 	static_assert(!std::is_copy_assignable_v<T>, #T " must not be copy assignable")
 
 namespace core
 {
+	template <class... Ts> struct overloaded : Ts...
+	{
+		using Ts::operator()...;
+	};
+	template <class... Ts> overloaded(Ts...) -> overloaded<Ts...>;
+
 	// The application registers its name before it uses the platform layer. Core owns the stored text.
 	void set_app_name(std::string_view name);
 	std::string_view app_name();
@@ -161,14 +174,8 @@ namespace core
 	constexpr uint32_t two_fifty_six_k = 1024 * 256;
 	constexpr uint32_t one_meg = 1024 * 1024;
 	constexpr uint32_t one_mega_pixel = 1024 * 1024;
-	constexpr double golden_ratio = 1.61803399;
+	constexpr double golden_ratio = std::numbers::phi;
 	constexpr uint64_t max_file_load_size = 1024ull * 1024ull * 16ull;
-	constexpr uint32_t max_thumbnails_to_display = 5u;
-
-	// Encoded thumbnails held across the whole result set. Fixed rather than scaled to the machine:
-	// what it buys is scroll-back without a database hop, and one screen of scroll-back is the same
-	// amount of work everywhere. At the 320x256 thumbnail size this is a few thousand items.
-	constexpr size_t max_thumbnail_bytes = 32ull * 1024ull * 1024ull;
 
 	class folder_path;
 	class file_path;
@@ -176,12 +183,18 @@ namespace core
 	class file_size;
 
 	// The macro prevents release builds from evaluating assertion expressions.
-#ifdef _DEBUG
+#if !defined(NDEBUG) || defined(_DEBUG)
 	constexpr void assert_true_impl(const bool should_be_true)
 	{
 		if (!should_be_true)
 		{
+#if defined(_MSC_VER)
 			__debugbreak();
+#elif defined(__clang__)
+			__builtin_debugtrap();
+#else
+			__builtin_trap();
+#endif
 		}
 	}
 #define assert_true(should_be_true) assert_true_impl(should_be_true)
@@ -191,11 +204,11 @@ namespace core
 	}
 
 #define assert_true(should_be_true) assert_true_impl()
-#endif //_DEBUG
+#endif // !defined(NDEBUG) || defined(_DEBUG)
 
 	struct free_delete
 	{
-		void operator()(void* x) const { _aligned_free(x); }
+		static void operator()(void* x) noexcept { core::aligned_free(x); }
 	};
 
 	template <typename T> using unique_alloc_ptr = std::unique_ptr<T, free_delete>;
@@ -203,20 +216,21 @@ namespace core
 	template <typename T> unique_alloc_ptr<T> unique_alloc(const size_t alloc_size)
 	{
 		if (alloc_size > std::numeric_limits<size_t>::max() - 16) return {};
-		return std::unique_ptr<T, free_delete>(static_cast<T*>(_aligned_malloc(alloc_size + 16, 16)));
+		return std::unique_ptr<T, free_delete>(static_cast<T*>(core::aligned_alloc(alloc_size + 16, 16)));
 	}
 
-	template <typename T> class releaser
+	template <typename T, typename F> class releaser
 	{
 	public:
-		releaser(T* ptr, std::function<void(T*)> destroy_func) :
-			ptr_(ptr), destroy_func_(std::move(destroy_func)) {} // Move the function for efficiency
+		releaser(T* ptr, F destroy_func) noexcept(std::is_nothrow_move_constructible_v<F>) :
+			ptr_(ptr), destroy_func_(std::move(destroy_func))
+		{
+		}
 
 		~releaser() { destroy_func_(ptr_); }
 
-		T* get() const { return ptr_; }
+		T* get() const noexcept { return ptr_; }
 
-		// Disable copying and moving (same as before)
 		releaser(const releaser&) = delete;
 		releaser& operator=(const releaser&) = delete;
 		releaser(releaser&&) = delete;
@@ -224,7 +238,7 @@ namespace core
 
 	private:
 		T* ptr_;
-		std::function<void(T*)> destroy_func_;
+		F destroy_func_;
 	};
 
 	// Zero-overhead scope guard: no std::function, no allocation, inlinable.
@@ -243,6 +257,245 @@ namespace core
 	private:
 		F _f;
 	};
+
+	// Non-owning, zero-allocation callable reference for synchronous callbacks such as tree walks.
+	template <typename Signature> class function_ref;
+
+	template <typename R, typename... Args> class function_ref<R(Args...)>
+	{
+		union storage_t
+		{
+			void* obj = nullptr;
+			void (*fn)();
+		};
+
+		storage_t _storage{};
+		R (*_thunk)(storage_t, Args...) = nullptr;
+
+	public:
+		constexpr function_ref() noexcept = default;
+		constexpr function_ref(std::nullptr_t) noexcept {}
+
+		constexpr function_ref(R (*fn)(Args...)) noexcept
+		{
+			if (fn)
+			{
+				_storage.fn = reinterpret_cast<void (*)()>(fn);
+				_thunk = [](const storage_t s, Args... args) -> R
+				{
+					return reinterpret_cast<R (*)(Args...)>(s.fn)(std::forward<Args>(args)...);
+				};
+			}
+		}
+
+		template <typename F>
+			requires(!std::is_same_v<std::remove_cvref_t<F>, function_ref> &&
+		             !std::is_same_v<std::remove_cvref_t<F>, std::nullptr_t> && std::is_invocable_r_v<R, F&, Args...>)
+		constexpr function_ref(F&& f) noexcept
+		{
+			_storage.obj = const_cast<void*>(static_cast<const void*>(std::addressof(f)));
+			_thunk = [](const storage_t s, Args... args) -> R
+			{
+				using Fn = std::remove_reference_t<F>;
+				if constexpr (std::is_void_v<R>)
+				{
+					std::invoke(*static_cast<Fn*>(s.obj), std::forward<Args>(args)...);
+				}
+				else
+				{
+					return std::invoke(*static_cast<Fn*>(s.obj), std::forward<Args>(args)...);
+				}
+			};
+		}
+
+		constexpr explicit operator bool() const noexcept { return _thunk != nullptr; }
+
+		R operator()(Args... args) const { return _thunk(_storage, std::forward<Args>(args)...); }
+	};
+
+#if defined(__cpp_lib_move_only_function) && __cpp_lib_move_only_function >= 202110L
+	// Thin wrapper over C++23 std::move_only_function that normalises an empty std::function into an empty
+	// move_only_function instead of wrapping an empty callable whose invocation throws std::bad_function_call.
+	template <typename Signature> class move_only_function;
+
+	template <typename R, typename... Args>
+	class move_only_function<R(Args...)> : public std::move_only_function<R(Args...)>
+	{
+		using base = std::move_only_function<R(Args...)>;
+
+		template <class T> struct is_std_function : std::false_type
+		{
+		};
+		template <class S> struct is_std_function<std::function<S>> : std::true_type
+		{
+		};
+
+	public:
+		using base::base;
+		using base::operator=;
+		using base::operator bool;
+		using base::operator();
+
+		constexpr move_only_function() noexcept = default;
+		move_only_function(move_only_function&&) noexcept = default;
+		move_only_function& operator=(move_only_function&&) noexcept = default;
+		move_only_function(const move_only_function&) = delete;
+		move_only_function& operator=(const move_only_function&) = delete;
+
+		template <typename F, typename Fn = std::decay_t<F>>
+			requires(is_std_function<Fn>::value && std::constructible_from<base, F>)
+		move_only_function(F&& f) : base(f ? base(std::forward<F>(f)) : base{})
+		{
+		}
+
+		template <typename F, typename Fn = std::decay_t<F>>
+			requires(is_std_function<Fn>::value && std::constructible_from<base, F>)
+		move_only_function& operator=(F&& f)
+		{
+			base::operator=(f ? base(std::forward<F>(f)) : base{});
+			return *this;
+		}
+	};
+#else
+#pragma push_macro("new")
+#undef new
+	// Move-only, small-buffer-optimized fallback for standard libraries that do not yet ship std::move_only_function
+	// (e.g. older AppleClang libc++). Accepts move-only callables without heap allocation up to 32 bytes.
+	template <typename Signature> class move_only_function;
+
+	template <typename R, typename... Args> class move_only_function<R(Args...)>
+	{
+		static constexpr size_t sbo_size = 32;
+		static constexpr size_t sbo_align = alignof(std::max_align_t);
+
+		struct ops_t
+		{
+			R (*invoke)(void*, Args...);
+			void (*move)(void* dst, void* src) noexcept;
+			void (*destroy)(void*) noexcept;
+		};
+
+		alignas(sbo_align) unsigned char _storage[sbo_size]{};
+		const ops_t* _ops = nullptr;
+
+		template <class F>
+		static constexpr bool is_inline = sizeof(F) <= sbo_size && alignof(F) <= sbo_align &&
+		                                  std::is_nothrow_move_constructible_v<F>;
+
+		template <class F> static const ops_t* ops_for() noexcept
+		{
+			if constexpr (is_inline<F>)
+			{
+				static constexpr ops_t ops{
+					[](void* p, Args... args) -> R
+				{
+					if constexpr (std::is_void_v<R>)
+						std::invoke(*std::launder(static_cast<F*>(p)), std::forward<Args>(args)...);
+					else return std::invoke(*std::launder(static_cast<F*>(p)), std::forward<Args>(args)...);
+				},
+					[](void* dst, void* src) noexcept
+				{
+					auto* s = std::launder(static_cast<F*>(src));
+					::new (dst) F(std::move(*s));
+					s->~F();
+				},
+					[](void* p) noexcept { std::launder(static_cast<F*>(p))->~F(); },
+				};
+				return &ops;
+			}
+			else
+			{
+				static constexpr ops_t ops{
+					[](void* p, Args... args) -> R
+				{
+					auto* fn = *std::launder(static_cast<F**>(p));
+					if constexpr (std::is_void_v<R>) std::invoke(*fn, std::forward<Args>(args)...);
+					else return std::invoke(*fn, std::forward<Args>(args)...);
+				},
+					[](void* dst, void* src) noexcept
+				{
+					auto** s = std::launder(static_cast<F**>(src));
+					::new (dst) F*(*s);
+					*s = nullptr;
+				},
+					[](void* p) noexcept
+				{
+					auto** s = std::launder(static_cast<F**>(p));
+					delete *s;
+				},
+				};
+				return &ops;
+			}
+		}
+
+		void reset() noexcept
+		{
+			if (_ops)
+			{
+				_ops->destroy(_storage);
+				_ops = nullptr;
+			}
+		}
+
+	public:
+		constexpr move_only_function() noexcept = default;
+		constexpr move_only_function(std::nullptr_t) noexcept {}
+
+		move_only_function(const move_only_function&) = delete;
+		move_only_function& operator=(const move_only_function&) = delete;
+
+		move_only_function(move_only_function&& other) noexcept : _ops(std::exchange(other._ops, nullptr))
+		{
+			if (_ops) _ops->move(_storage, other._storage);
+		}
+
+		move_only_function& operator=(move_only_function&& other) noexcept
+		{
+			if (this != &other)
+			{
+				reset();
+				_ops = std::exchange(other._ops, nullptr);
+				if (_ops) _ops->move(_storage, other._storage);
+			}
+			return *this;
+		}
+
+		move_only_function& operator=(std::nullptr_t) noexcept
+		{
+			reset();
+			return *this;
+		}
+
+		template <typename F, typename Fn = std::decay_t<F>>
+			requires(!std::is_same_v<Fn, move_only_function> && !std::is_same_v<Fn, std::nullptr_t> &&
+		             std::is_invocable_r_v<R, Fn&, Args...>)
+		move_only_function(F&& f)
+		{
+			if constexpr (std::is_pointer_v<Fn> || std::is_member_pointer_v<Fn>)
+			{
+				if (!f) return;
+			}
+			else if constexpr (requires { static_cast<bool>(f); } && std::is_same_v<Fn, std::function<R(Args...)>>)
+			{
+				if (!f) return;
+			}
+			if constexpr (is_inline<Fn>) ::new (_storage) Fn(std::forward<F>(f));
+			else ::new (_storage) Fn*(new Fn(std::forward<F>(f)));
+			_ops = ops_for<Fn>();
+		}
+
+		~move_only_function() { reset(); }
+
+		[[nodiscard]] explicit operator bool() const noexcept { return _ops != nullptr; }
+
+		R operator()(Args... args) { return _ops->invoke(_storage, std::forward<Args>(args)...); }
+	};
+#pragma pop_macro("new")
+#endif
+
+	// Standard C++23 expected / unexpected for explicit value-or-error returns.
+	using std::expected;
+	using std::unexpected;
 
 	using log_sink = void (*)(std::string_view line);
 	void set_log_sink(log_sink sink);
@@ -465,10 +718,12 @@ namespace core
 
 	struct no_copy
 	{
-		virtual ~no_copy() = default;
 		no_copy(const no_copy&) = delete;
 		no_copy& operator=(const no_copy&) = delete;
-		no_copy() = default;
+
+	protected:
+		constexpr no_copy() noexcept = default;
+		~no_copy() noexcept = default;
 	};
 
 	static constexpr int max_blob_size = 1024 * 1024 * 100;
@@ -774,7 +1029,7 @@ namespace core
 
 		constexpr explicit file_size(const double d) noexcept : _i(static_cast<uint64_t>(d)) {}
 
-#if !DF_LONG_IS_INT64
+#if !CORE_LONG_IS_INT64
 		constexpr explicit file_size(const long i) noexcept : _i(static_cast<uint64_t>(i)) {}
 
 		constexpr explicit file_size(const unsigned long i) noexcept : _i(static_cast<uint64_t>(i)) {}
@@ -885,7 +1140,7 @@ namespace core
 	public:
 		scope_locked_inc(std::atomic_int& i) : _i(i) { gauge_enter(_i); }
 
-		~scope_locked_inc() override { gauge_leave(_i); }
+		~scope_locked_inc() { gauge_leave(_i); }
 	};
 
 	struct int_counter
@@ -946,29 +1201,29 @@ namespace core
 		cancel_token(std::atomic_bool& f) : flag(&f) {}
 	};
 
-	inline uint32_t byteswap32(const uint32_t n)
+	constexpr uint32_t byteswap32(const uint32_t n) noexcept
 	{
-		return _byteswap_ulong(n);
+		return std::byteswap(n);
 	}
 
 	// Callers pass an offset into a file buffer, so the address carries no alignment guarantee.
-	inline uint32_t byteswap32(const uint8_t* addr)
+	inline uint32_t byteswap32(const uint8_t* addr) noexcept
 	{
 		uint32_t n;
 		std::memcpy(&n, addr, sizeof(n));
-		return _byteswap_ulong(n);
+		return std::byteswap(n);
 	}
 
-	inline uint16_t byteswap16(const uint16_t n)
+	constexpr uint16_t byteswap16(const uint16_t n) noexcept
 	{
-		return _byteswap_ushort(n);
+		return std::byteswap(n);
 	}
 
-	inline uint16_t byteswap16(const uint8_t* addr)
+	inline uint16_t byteswap16(const uint8_t* addr) noexcept
 	{
 		uint16_t n;
 		std::memcpy(&n, addr, sizeof(n));
-		return _byteswap_ushort(n);
+		return std::byteswap(n);
 	}
 
 	std::string url_extract(std::string_view text);

@@ -20,13 +20,19 @@ Each header's comments are its reference.
 | `ui/fwd.h` | The application's `icon_index`, forward declarations, pointer aliases |
 | `ui/style.h` | The palette (`style::colors`), the tones a row's text reads in, and the animation helpers |
 | `ui/command.h` | `command` and `run_command`, the one way a command runs; the keys a command shows; the styles of edits and toolbars, the spelling dictionary an edit is given, the chrome's glyphs and which caption button a command is |
-| `ui/frame.h` | `frame_host`, `frame_style`, `frame`, `window_frame`, `dialog_frame`, `create_app_frame`, the bubble, `null_frame`, saving and restoring the focus, and input given from outside |
+| `ui/events.h` | Typed event structs, unified `gesture_event`, `control_event`, `controller_event` and `frame_event` `std::variant`s, and compile-time checked `ui::dispatch` / `ui::dispatch_or` |
+| `ui/frame.h` | `frame_host` (with single virtual `on_event(const frame_event&)`), `frame_style`, `frame`, `window_frame`, `dialog_frame`, `create_app_frame`, the bubble, `null_frame`, saving and restoring the focus, and input given from outside |
 | `ui/app.h` | `ui::app`, the UI's part of the application |
 | `ui/elements.h` | Elements, flex layout, hit testing and controllers, `element_host`, the scroller and the named bands and marks on its bar, frame elements, the looks entries' states are drawn in, and text, link, icon, divider and padding elements |
 | `ui/table_element.h` | Element tables: ordinary tree-owned cells, shared column sizing, optional headings that sort the rows and resize the columns, and optional scrolling |
 | `ui/table_headings.h` | The band of headings any table draws over its rows: its look, the sort a click leaves, row sort keys, and the heading and divider controllers |
 | `ui/list_selection.h` | `list_selection`: which of a list's entries are selected, the keyboard's cursor and the anchor a range starts from, by the rules every list that selects follows; `is_drag` and `edge_scroll`: when a press becomes a drag and how fast a drag held at an end carries the list |
-| `ui/controls.h` | `control` and its kinds - buttons, edits, sliders, toolbars, date fields, drop-down lists, progress bars and tab strips - the tab view over its pages, the input manager, the drawn menu and bubble, and the window-free models they edit |
+| `ui/controls.h` | `control` and core drawn controls - buttons, edits, sliders, toolbars, date fields, drop-down lists and progress bars - mnemonic parsing, `walk_tree` and `on_control_used` |
+| `ui/edit_model.h` | Window-free control models tested without a window: `text_edit_model`, `date_edit_model`, slider track coordinate mapping and spelling word ranges |
+| `ui/menu.h` | The drawn menu: `menu_host`, `menu_session`, `menu_row_state`, `menu_level_state`, `open_menu_session` and `track_drawn_menu` |
+| `ui/bubble.h` | The drawn bubble: `bubble_ops`, `bubble_placement`, `place_bubble` and `create_drawn_bubble` |
+| `ui/tab_view.h` | `tab_strip` (`make_tab_strip`), `tab_view`, `tab_styles`, `tab_events` and `tab_page` |
+| `ui/input_manager.h` | Per-frame control input and focus management: `control_host`, `caption_button_tracker`, `is_tab_stop` and `input_manager` |
 | `ui/compose.h` | Composing an interface: `column`, `row` and `stack` of what they hold, `grow` and `item`, `spacer`, `divider` and `scroll`; `label`, `heading`, `text`, `link` and `icon`; and the controls, made here alone, with what they show and tell - `push_button`, `command_link`, `checkbox`, `radio_button`, `radio_group`, `text_input`, `text_area`, `slider`, `date_input`, `tabs`, `dropdown` and `progress` |
 | `ui/app_bars.h` | The toolbar areas an application draws round its content: `title_bar`, `status_bar`, `arrange_bar`, `arrange_title_bar`, the caption buttons, `command_tooltips` and `pointer_dwell` |
 | `ui/completion.h` | What a box with completions shows and where it comes from: `completion_item` and `completion_results`, the `completion_provider` that ranks items off the UI thread, and the `completion_router` that chooses a provider by a prefix |
@@ -35,11 +41,11 @@ Each header's comments are its reference.
 | `ui/dialogs.h` | The drawn form, message box and choice, shown over a frame on every platform, and `shown_dialogs`, the dialogs showing now |
 | `ui/media_controls.h` | A media player's controls: `media_transport` - play and pause, the scrubber, mute and the volume, the streams menu - and `media_previews`, the pictures the scrubber's bubble shows |
 | `ui/menu_bar.h` | `make_menu_bar`; the `command_set` an application's keys run commands through, with its two-key chords (`key_chords`); and `menu_bar_titles`, where a menu bar shows each title |
-| `ui/agent.h` | The agent mode: `agent_host`, the session's options and tiers, jobs, the tools any window answers, and the `agent_app` hooks an application answers ([agent.md](agent.md)) |
+| `ui/agent.h` | The agent mode: `agent_host`, the session's options and tiers, jobs, the tools any window answers, and the `agent_app` hooks an application answers ([mcp.md](mcp.md)) |
 | `ui/shell.h` | `shell`, the simple application, its `shell_options`, `key_input` and `step_pacer`; `canvas_element`, `surface_element` and `render_to_surface`; its agent mode, `serve_agent`; and `run`, which names an application and runs it |
 | `ui/text_types.h`, `ui/syntax.h` | Text locations, selections and styles, and the syntax highlighters: standard C++ alone |
 | `ui/text/*.h` | `text_buffer` and `text_line`, `view_host`, the Markdown model, table layout, spelling and the clipboard seam |
-| `ui/views/*.h`, `ui/views.h` | The text, document, list, CSV, hex and Markdown views, the flex document panel, the scroll bar, the splitter and `view_theme` |
+| `ui/views/*.h`, `ui/views.h` | The text, document, list, CSV, hex and Markdown views, the flex document panel, the scroll bar, the splitter, `view_theme` and `view_context` |
 | `ui/test_support.h` | Headless fakes, in `ui::test`: a fixed-grid measure context, a draw context that records - and one whose textures record what reaches them - a view host, a control host, a window that lays a tree out and gives its controls input, and a clipboard |
 
 ## The application
@@ -107,7 +113,7 @@ at its next paint. `initial_options()` lets an application settle its options
 from its command line or settings before the window is made - an offscreen test
 run, say. `serve_agent` turns on its agent mode from the command line, its
 commands named by their ids - its menus' rows without one by their rows - and
-its content listed as a whole, which a game's scene needs ([agent.md](agent.md)).
+its content listed as a whole, which a game's scene needs ([mcp.md](mcp.md)).
 
 A realtime application - a game, an emulator - sets
 `shell_options::steps_per_second`, and the shell owns the loop: it calls `step`
@@ -156,9 +162,11 @@ a headless capture.
 
 `ui/compose.h` builds an interface from what the library draws, so an
 application says what it shows rather than how to draw it, as
-[examples/hello](../examples/hello/main.cpp) does. Each function returns what it
-makes, of its own type, to go into the tree, or to keep for changing later; it
-is laid out, drawn and given input as any element is.
+[examples/hello](../examples/hello/main.cpp) does. Each function returns a
+uniquely owned `std::unique_ptr` of its concrete type to move into the tree;
+`ui::bind(raw_ptr, factory_call)` captures a non-owning pointer to a child while
+moving ownership into its parent container in one expression. Every composed
+element is laid out, drawn and given input as any element is.
 
 - `column` and `row` hold what they are given - elements, controls, vectors of
   them, and nulls, which are left out, so what shows only sometimes is written
@@ -187,7 +195,7 @@ is laid out, drawn and given input as any element is.
   `text_area`, which start from a size of their own, since an edit is as large
   as its owner makes it, as does `slider` - whose `on_change` hears each value,
   tracking while a drag goes on, not once it settles; `date_input`; `tabs`;
-  `dropdown`; and `progress`. Each is a control of `ui/controls.h`, which an
+  `dropdown`; and `progress`. Each is a control of `ui/controls.h` (or `ui/tab_view.h` for `tabs`), which an
   application that lays its controls out itself places as it likes. Their
   accessors share names: `text()` is what a button, an edit, a date field or a
   drop-down list shows, `checked()` whether a button is, `value()` where a
@@ -244,12 +252,19 @@ platform, and any of them makes frames of its own. One with its own window on
 the desktop is a `ui::window_frame` - the application's, which
 `create_app_frame` makes - with its title, placement, caption, the system's
 commands and closing; a dialog's is a `ui::dialog_frame`, which `create_dlg`
-makes, adding its modal wait, its answer and its place over its owner. On
-Windows a pane normally has a native child window; `frame_style::embedded`
-composes it into its parent's surface instead, sharing the renderer with no
-native window or device of its own. On Linux every pane is composed. Popups stay
-separate windows, and a dialog or popup of a window made `frame_style::offscreen`
-is offscreen too. `frame_style::presentation` makes a frame a presentation
+makes, adding its modal wait, its answer and its place over its owner. A pane
+(`ui::pane`, `ui/pane.h`) is a region of a window drawn by a host of its own - a
+view, a panel, a strip beside the content: an element of its parent's tree,
+which owns it, whose frame is composed into its window's surface, sharing the
+renderer with no native window or device of its own, on every platform. Every
+pane is a `ui::pane_of<Host>`, which owns its host: `Host`, a `frame_host` or an
+`element_host`, is made after the pane, from the pane and whatever else its
+constructor takes, and may keep the pane by reference, since the pane outlasts
+it. Whatever holds the pane reaches the host through `host()`. The pane goes as
+the element it is, with the tree that owns it: its host lets go of its gesture
+and hears nothing more, then goes, before the pane does. Popups stay separate
+windows, and a dialog or popup of a window
+made `frame_style::offscreen` is offscreen too. `frame_style::presentation` makes a frame a presentation
 window ([platform](platform.md#windows-and-input)) - what the application shows
 on another screen, placed with `window_bounds` at a monitor's bounds - drawn in
 its monitor's scale rather than its owner's, as a popup is, given no keyboard
@@ -257,19 +272,33 @@ however it is pressed, and offscreen where its owner is. `ui::no_frame()` stands
 in for a frame of any kind that does not exist, and `ui::null_frame`, which it
 is, is what a test's frame derives from.
 
+A frame belongs to whoever made it - a window's to the host it draws, as a
+member, and a pane's to the pane - and refers to that owner by reference: nothing
+shares a frame. An owner may destroy its window's frame and what the frame serves
+in either order: a control or a pane destroyed while it holds the keyboard or the
+pointer lets them go quietly - nothing it held is told, since it is going - and
+the frame left with the keyboard hears so once the event loop next runs, found
+again by id, so nothing of the owner's is called while its parts are destroyed. A
+window's frame must still go before the renderer shuts down - `ui::shell` lets it
+go in `final_exit`, and an application that is its own window's host does the
+same. What else must reach a frame later - a command that outlasts its window, a
+tooltip, a dialog's record, an agent's target - keeps its id (`frame::id()`) and
+finds it again with `ui::find_frame`, which answers null once the frame has gone;
+`frame::listener()` is the host it draws. A frame deleted while an event is
+dispatched lasts until the event returns
+([platform](platform.md#the-application)), but is found by id no more.
+
 Hover bubbles measure against the work area of the display holding their
 anchor, padding and shadow included. If neither side fits, they try the other
 axis. Long text can use extra width before the popup clips content too large for
 that display.
 
 - The application's window lays its host out as it is made, so the first paint
-  after `platform::run` shows a laid-out tree. A dialog, a pane and a popup are
-  laid out once placed (`window_bounds`, `position`) or asked (`layout()`),
-  never before the call that makes them returns, so a host may keep its frame in
-  a member and use it while it lays out. A pane is placed by its parent's next
-  layout, which making a composed pane - every pane on Linux, an embedded one on
-  Windows - asks for once the call has returned, so on every platform a host
-  makes its panes without being laid out meanwhile.
+  after `platform::run` shows a laid-out tree. A dialog and a popup are laid out
+  once placed (`window_bounds`, `position`) or asked (`layout()`), never before
+  the call that makes them returns, so a host may keep its frame in a member and
+  use it while it lays out. A pane is placed by its window's next layout, which
+  finds it in the tree as it finds controls, and is laid out once placed.
 - A window ticks `render::default_ticks_per_second` (five) times a second,
   whatever `frame_style::timer` says, which drives panes alone; faster frames
   come from `platform::set_frame_delay` and `frame_tick`, or one at a time from
@@ -298,27 +327,53 @@ that display.
 - `ui::native_window(frame)` is the platform window a frame draws in - its own,
   or a pane's parent's - to own what a platform call shows over it:
   `platform::show_choice` and `message_box` are modal to it and placed over it.
-- An embedded pane follows a native child window's rules for input. Hidden,
-  disabled or destroyed, it gives the keyboard to the nearest pane above it that
-  can take it, or to its window. Disabled, it passes the pointer to its parent
-  and ends any drag it holds. Once destroyed or disabled, it refuses `focus()`.
+- A pane follows a native child window's rules for input. Hidden, disabled or
+  destroyed, it gives the keyboard to the nearest pane above it that can take it,
+  or to its window. Disabled, it passes the pointer to its parent and ends any
+  drag it holds. Once destroyed or disabled, it refuses `focus()`.
 
 ## The element tree
 
 What a frame shows is built from `ui::element`s, each measured, laid out, drawn
-and hit tested. A container, `ui::elements`, lays its children out as a flexbox
-does - wrapping, growing, shrinking and aligning them within their minimums and
-maximums - in logical units its measure context scales once. Text, links,
-icons, dividers, padding and the drawn controls are the library's elements; an
-application adds its own.
+and hit tested. The tree is owned from the top down: an application owns its
+window's frame and host, a host its elements, and each element what it holds,
+by `std::unique_ptr` (`ui::element_ptr`, `ui::control_ptr`,
+`ui::controller_ptr`) or as members; nothing in it is shared. A child refers up
+to what owns it by reference. What refers sideways, or may outlast what it
+refers to, keeps an id - `element::id()`, never reused, `frame::id()`, an input
+manager's - and finds it again when it needs it; traversal and focus pass
+references and pointers that last the call (`ui::element&`, `ui::control*`).
+The title and status bars show controls their owner keeps, which owns the bar
+too; a bar borrows them (`platform::borrowed`), so one its owner lets go of
+first is left out rather than reached. A container, `ui::elements`, lays its children out as a flexbox does - wrapping,
+growing, shrinking and aligning them within their minimums and maximums - in
+logical units its measure context scales once. Text, links, icons, dividers,
+padding and the drawn controls are the library's elements; an application adds
+its own.
+
+Deleting an element, a controller, a frame or a host while an event is
+dispatched leaves it in place until the outermost event has returned
+([platform](platform.md#the-application)), so a handler may let go of the
+subtree it is running in - a button that closes its dialog, a callback that
+replaces its own content. A container walking its children - handing them an
+event, a hover, a tooltip, or a visit - walks those there as it began, passing
+over any taken away meanwhile, and none of them goes until the walk ends, so a
+child may clear or add to the list it is in. `~element()` stops any animation keyed on the element,
+and a host going stops the fades aimed at it. A control and its `input_manager`
+know each other by id, so focus, hover and capture never point at a control that
+has gone, whichever goes first. What an object queues for later, or hands out
+as a callback, goes through a guard, so it runs only while the object is there:
+an element's, controller's, frame's or host's own `guard(f)`, or a
+`platform::ui_scope` it owns ([platform](platform.md#tasks)).
 
 Layout is stored as compact values, not virtual policy objects: dimensions and
 limits as full-width integers, flags and enum values compactly. The flex solver
 keeps contiguous line ranges and only the item values it needs. Single-line
 leaves declare a fixed measurement height, so resolving their width needs no
 second virtual measurement; containers and wrapped text still reflow. Background
-targets live with active animations, not in every element; a fade holds its
-element and view weakly, so a dialog closed mid-fade goes at once.
+targets live with active animations, not in every element; a fade refers to its
+element and its host, and either going ends it, so a dialog closed mid-fade goes
+at once.
 
 `panel_element` gives a group the common background, clipping and inner inset,
 with no extra per-instance fields or outside margins; its parent owns the gap
@@ -358,15 +413,30 @@ the release performs nothing. An element asks its host for work rather than
 doing it - a redraw, a layout, a fresh hit test, a tooltip, an animation tick
 (`host_invalid`) - which the host may merge with its own.
 
+A controller refers to what it acts on by reference, and is let go of before any
+of it goes. One made for an element names it (`controller(host, target,
+bounds)`): deleting that element, or anything that holds it, lets the controller
+go first. Letting go is in two steps: `released()` runs as the host lets go,
+while the host, the target and what holds them are all still there, and is where
+a controller undoes what it did - an Escape taking a drag back, a highlight
+cleared; its destructor may run later, once the event that let it go has
+returned, and reaches none of them. A host lets its controller go before it
+tears down: a deleted one - a pane among them - as it is released, and one
+destroyed in place, on the stack or as a member, by calling `reset_controller()`
+first, as `ui::shell` does. A controller with no target refers only to what
+outlives its host. The host's and the input manager's handlers each open a
+dispatch scope of their own, so a test calling them directly sees what a handler
+deletes go as an event's does.
+
 One tree serves everything. A frame finds what it serves - the controls it gives
-the pointer and the keyboard, in Tab order, and the frame elements whose frames
-it places - by walking the elements its host offers (`visit_elements`) and what
-each names in `visit_children`. So an element names everything it holds there,
+the pointer and the keyboard, in Tab order, and the panes whose frames it places
+- by walking the elements its host offers (`visit_elements`) and what each names
+in `visit_children`. So an element names everything it holds there,
 and one that draws anything of its own draws what it holds too
 (`render_children`): a control left out is neither drawn nor reached. A hidden
-element hides what it holds, and a disabled one disables it. An element that
-owns a frame - a map, a pane - is a `ui::frame_element`, whose frame its own
-frame places after each layout.
+element hides what it holds, and a disabled one disables it. A pane, an element
+with a frame of its own, is placed by its window where it was laid out after each
+layout, and drawn over what holds it.
 
 ## The pointer
 
@@ -482,11 +552,13 @@ where no button shown can.
 
 ## Keys
 
-Key codes are libdesktop's - `platform::keys`, constants in `platform/input.h`
-with the values of Win32's virtual keys, to which each backend maps its system's
-keys - carried as `char32_t` through applications, frame hosts, controls, edit
-callbacks and menus. Typed text is separate UTF-8 input. A frame offers a key
-down to:
+Key codes are libdesktop's strong `enum class platform::key : uint16_t` in
+`platform/input.h`, to which each backend maps its system's keys, carried
+through applications, frame hosts, controls, controllers, edit callbacks and
+menus. Typed text is separate UTF-8 input (`ui::text_event`), and uncommitted
+IME / dead-key composition text arrives as `ui::text_editing_event` so edits
+and editable document views draw preedit inline before commit. A frame offers a
+key down to:
 
 1. a control in system mode - the menu bar - in the focused frame or a parent;
 2. for a system key (Alt, F10) when no typing control has the keyboard and no
@@ -566,8 +638,17 @@ open reaches no window, and the application hears it through `ui::app::key_up`,
 so a key it held is never left down.
 
 `ui::make_menu_bar(commands)` is a control: put it first in the window's tree,
-stretched across it. A tap of Alt or F10 enters menu mode, Alt and a marked
-letter opens a menu, and a title click leaves the keyboard where it was.
+stretched across it. A tap of Alt or F10 enters menu mode (where
+`platform::alt_activates_menu_bar` is true; off on macOS), Alt and a marked
+letter opens a menu, and a title click leaves the keyboard where it was. On
+platforms with a system global menu bar (`platform::has_global_menu_bar()`,
+true on macOS), `ui::shell` publishes its menus with `ui::publish_app_menu_bar`
+instead of inserting a drawn menu bar control, and custom-chrome applications
+publish their `...` menu with `ui::publish_app_menu_bar(menu)`. Setting
+`command::role` (`platform::app_menu_role::about`, `settings`, `quit`) hoists
+standard entries into the macOS Application menu regardless of localised text;
+when left `none`, `ui::build_app_menu_items` falls back to English id and title
+heuristics.
 
 A `ui::command_set` holds the commands an application's keys run. A command
 added to it (`add`) is found by its id and runs by its own keys while enabled,
@@ -598,7 +679,12 @@ them, `ui::pressed_key` a key as an accelerator names it, and
 ## The title and status bars
 
 `ui/app_bars.h` holds the toolbar areas Diffractor, ImageWalker and Potato draw
-round their content in place of the platform's. A `title_bar` holds the
+round their content in place of the platform's. `ui::make_title_bar(frame,
+parts, icon, name, address, global_menu)` builds a `title_bar` wired to
+`frame.native_titlebar_insets()` (reserving macOS full-size-content traffic
+lights when present and omitting duplicate caption buttons), its icon, name,
+application logo (`platform::load_app_icon()`), optional address control and
+global menu bar publication. A `title_bar` holds the
 application's name - its logo or an icon, and text - and the parts
 `arrange_title_bar` places round an address box centred in the window: the
 history before it, what follows it including the main menu's button
@@ -610,7 +696,10 @@ graphics on a lost device passes `free_graphics_resources` on to the bar, which
 holds the logo's texture. As the window narrows, the compact toolbars stand in -
 the history down to Back, what follows down to the main menu - and the address
 moves off centre into the room left. The address box holds whatever control the
-application gives it: an edit, breadcrumbs. With navigation hidden, the task's
+application gives it: an edit, breadcrumbs. The parts and the address box's
+control stay the application's, which the bar borrows: one the application lets
+go of first is left out of what the bar shows, draws and walks, even between its
+layout and its drawing. With navigation hidden, the task's
 own toolbar sits just before the caption buttons, with the main menu and
 compact toolbar to its left. A press on the bar's own ground drags the window:
 the host answers `frame_host::is_caption_area` with
@@ -892,17 +981,19 @@ row's text, keys, state and why it is dimmed, a row of buttons cell by cell, and
 where its popup shows it. `ui::send_pointer`, `send_wheel`, `send_context_menu`,
 `send_key` and `send_text` give a frame input that takes real input's path - hit
 testing, the controls' focus and capture, then the host - and a modal loop the
-input opens runs inside the call. An open menu's loop has the input first, as it
-has the platform's. A press gives its window the keyboard as activating it would,
-an offscreen window included, which the platform never gives one; a window a
-dialog holds takes nothing. `send_key_down` and `send_key_up` hold a key down and
-let it go, as a game reads a held key, without repeating: the release reaches the
-window holding the keyboard, or an open menu's loop, even while a dialog holds
-the window, so no key is left held. The input is the user's activity, as real
-input is, so what fades once the user goes idle stays while an agent works.
+input opens runs inside the call. Each call is an event of its own, as real
+input is: what it deletes lasts until it returns, whoever calls it. An open
+menu's loop has the input first, as it has the platform's. A press gives its
+window the keyboard as activating it would, an offscreen window included, which
+the platform never gives one; a window a dialog holds takes nothing.
+`send_key_down` and `send_key_up` hold a key down and let it go, as a game reads
+a held key, without repeating: the release reaches the window holding the
+keyboard, or an open menu's loop, even while a dialog holds the window, so no
+key is left held. The input is the user's activity, as real input is, so what
+fades once the user goes idle stays while an agent works.
 `ui::on_control_used` tells the application of each control used - a button
 pressed, a toolbar's command run, typing, a slider let go, a date chosen - so it
-can count what has been exercised. The agent host ([agent.md](agent.md)) works a
+can count what has been exercised. The agent host ([mcp.md](mcp.md)) works a
 window this way for an agent over MCP.
 
 Where a test or a capture must take the native path - the event loop, between
@@ -956,7 +1047,7 @@ has gone `drag_distance` pixels either way, the same everywhere, and
 nothing at the inner edge of a zone 48 pixels deep at 100% scale up to half the
 list's length a second at its very end, timed rather than counted.
 
-The views are controls: `view_base` → `text_view` → `doc_view`, then
+The views are controls: `view_base` → `doc_view`, then
 `edit_doc_view` and `read_only_doc_view`, with `csv_view`, `hex_view` and
 `markdown_view` over the read-only one; and `list_view`, a virtualised list with
 weighted, resizable columns, whose text too wide for its column ends in an
@@ -974,7 +1065,8 @@ first, its text keeping a quarter of it. `document_panel` gives any of these
 contents the same inset, clipped background and flex placement, exposing them to
 the normal element tree rather than making another window.
 
-Beside them, `split_element` holds two panes and a divider that captures the
+Beside them, `split_element` holds two panes, borrowed from what owns them so a
+pane let go of first is left out, and a divider that captures the
 pointer while dragged without taking keyboard focus. `scrollbar` is the scroll
 bar the views draw. A window that draws its own caption keeps the outer 9 pixels
 of each edge, at 100% scale, for resizing, and the pointer there never reaches a
@@ -986,7 +1078,11 @@ Diffractor's lists have it: one column of `view_base::scroll_column` width,
 whose upper half drags the divider and whose lower half is the pane's track -
 pressed, dragged and wheeled over as the pane's own - with a mark in
 `focus_handle` blue where each of `scroll_marks` is, a list view's selected
-rows; while nothing scrolls, the whole column drags the divider.
+rows; while nothing scrolls, the whole column drags the divider. A first pane
+that holds its list under a header of its own, as a sidebar holds one under its
+tabs, names the list with `scrolled_view`: the column still runs the split's
+whole height, the pane drawing its background beside the header, and drags the
+divider from the top down to where the list's track begins.
 
 `doc_view::show_minimap` reserves a wider scroll track for a text editor or
 Markdown preview, its width following the view's: the share that shows as many
@@ -999,7 +1095,19 @@ shorter than the document, and paints the focus row separately from its cached
 pixels. `doc_view::reveal` brings a place out of sight into the middle of the
 view, as a jump to a match or a definition wants, and leaves one in sight where
 it is; `scroll_to_pixel` puts the view back at a `scroll_offset` it had, as an
-editor does after reading a changed file again.
+editor does after reading a changed file again. The wheel scrolls a document
+`wheel_lines_per_detent`, three lines, a detent, a touchpad's smaller deltas
+adding up to as much rather than rounding away.
+
+`doc_view::set_annotations` shows rows that are no part of the text over lines
+of it - a `line_annotation` each, a message about its line in colours of its own
+with a bar of an accent down its left edge, drawn in the lists' face from the
+line's indentation across the whole view. They take rows of their own, which
+the scroll extent, hit testing, the caret's place and `reveal` count - `reveal`
+bringing a line's rows into sight with it - and the caret never enters; a press
+on one goes to `on_annotation_click` rather than placing the caret. They move
+with their lines as lines are inserted or removed above, go with a line removed,
+and are dropped when another buffer is shown.
 
 `scroll_map` also lets list owners plot thumbnail positions under section labels
 without drawing or uploading a texture for each item, or draw a list as a
@@ -1022,20 +1130,31 @@ where the pointer is with `scroller::pointer_state`, so its thumb or window
 lights as a controller's would.
 
 Each view draws over the source text, so selection works on what is on screen.
-`text_view` owns selection, scrolling and the clipboard *with its shortcuts*, so
+`doc_view` owns selection, scrolling and the clipboard *with its shortcuts*, so
 a view with no menu behind it can still be copied from. A view copies to and
 pastes from the `text_clipboard` it was given - a test's
-`ui::test::fake_clipboard` - or else the system's, which an application reaches
-itself through `platform::set_clipboard` and `platform::clipboard_text`.
+`ui::test::fake_clipboard` - or else the system's, `text_clipboard::system()`,
+which an application reaches itself through `platform::set_clipboard` and
+`platform::clipboard_text`. It asks the `view_context` it was given for its
+status text, Escape, zoom and a document's menu, or else `view_context::none()`,
+which leaves a document its own menu. The context, the clipboard and the
+`view_theme` outlive the view, which holds them by reference and refuses a
+temporary theme.
 `read_only_doc_view` answers `at_bottom` and `scroll_to_end`, so a growing
 transcript follows its end only when the reader was there. `view_theme` holds
 the fonts, spacing and palette a view draws with: metrics are data, and
 `style_color` is virtual so an application can recolour without touching a
-highlighter. Its palette is VS Code's Dark+: the highlighters name control flow
-(`code_control`) apart from other keywords, and types, functions, other names,
-constants and string escapes each by a style of their own, worked out from where
-a word is - after `class` or `struct`, before `(` or `::`, in a declaration, in
-`ALL_CAPS` or `CamelCase` - since no highlighter parses.
+highlighter. A list's rows - under the pointer, selected, and selected while the
+list has the keyboard - take `row_hover`, `row_selected` and
+`row_selected_focus`, and the band behind a focused document's caret line
+`current_line`, each falling back to the handle colours and the darkened tool
+background it shares with the scrollbars where zero, so an application can set
+the rows apart from the bars. Its palette is VS Code's Dark+: the highlighters
+name control flow (`code_control`) apart from other keywords, and types,
+functions, other names, constants and string escapes each by a style of their
+own, worked out from where a word is - after `class` or `struct`, before `(` or
+`::`, in a declaration, in `ALL_CAPS` or `CamelCase` - since no highlighter
+parses.
 
 ## Tests
 
@@ -1060,14 +1179,22 @@ testing need no window, since `measure_context` is an interface
   rows, stacks and scrolled regions laid out as their options say, tab views and
   strips worked by the pointer and the keys, the drop-down list, a radio group's
   arrows, the progress bar, and the chrome drawn as shapes without glyphs and as
-  glyphs with them.
+  glyphs with them;
+- panes in a headless window (`ui::test::make_headless_window`): the frame
+  layer's own application window over a stand-in for the platform's, which
+  measures with `fake_measure_context`, draws nothing, records what it is asked -
+  invalidations, focus, timers - for `ui::test::record`, and delivers queued
+  input at once. Panes are placed where their holder puts them, given the
+  pointer and the keys, ticked by their own timers (`ui::test::fire_timers`),
+  draw their own region again, and go with their tree, even inside their own
+  event. An application tests its own panes and hosts the same way, on both
+  systems.
 
 `tests/ui/win/` adds what needs a Windows frame: the caption button, layered
 bubbles, textures recycled and video frames presented. On Windows
 `libdesktop-ui-frame-creation`, under the same label, makes real frames over an
 offscreen application window, none visible on the desktop. It also checks that
-embedded panes create no native windows, paint through their owner, translate
-input, retain capture and focus, give the keyboard up when hidden, disabled or
+panes create no native windows, paint through their owner, translate input, retain capture and focus, give the keyboard up when hidden, disabled or
 destroyed, pass clicks through when disabled and receive their own timers; that
 the application hears a key let go, even in a menu's modal loop, and the
 shortcuts an edit that forwards keys passes on, but not the keys it uses or
@@ -1079,7 +1206,7 @@ keyboard would: its menu bar and content, its geometry and placement, its
 scripted and fixed steps, the keys they read and its menus' accelerators.
 `libdesktop-hello`, on both systems, runs examples/hello over an offscreen
 window: it composes its content, starts and ends. The agent mode's tests are
-[agent.md](agent.md#tests)'s.
+[mcp.md](mcp.md#tests)'s.
 
 ## Known gaps
 
@@ -1089,8 +1216,10 @@ window: it composes its content, starts and ends. The agent mode's tests are
   `view_theme::text_font` is a fixed-pitch face.
 - A CSV record is one line: `csv_view` splits each physical line, so a quoted
   field with a line break in it draws its second half as a new record.
-- The drawn controls, menus and views expose nothing to screen readers: there is
-  no UI Automation provider on Windows and no AT-SPI on Linux.
+- The drawn controls and text elements expose a semantic accessibility tree
+  (`ui::accessibility_tree`, `platform::accessibility_provider`) backed by
+  Windows UI Automation (`WM_GETOBJECT`) on Windows; AT-SPI on Linux and
+  `NSAccessibility` on macOS are not yet wired.
 - A mnemonic is pressed by its key code, so only a marked ASCII letter or digit
   answers; a Cyrillic one is shown but has no key.
 - The file picker chooses a run of rows, never separate ones: `list_view` has no
@@ -1098,9 +1227,5 @@ window: it composes its content, starts and ends. The agent mode's tests are
   Its filter box shows its cue only while it lacks the keyboard, as every edit
   does, so an open picker, which starts in the box, shows none.
 - In the form dialog the key a field's label marks does nothing, as only a
-  button's mnemonic is pressed; and where the screen is too short for the
-  dialog, only the message gives way, so fields past the bottom are cut off.
-- A scrolled region (`ui::scroll`) does not scroll to the control the keyboard
-  moves to, and its controls are found under the pointer by where they are,
-  shown or scrolled out of sight.
+  button's mnemonic is pressed.
 - Tabs too many for their strip share it ever narrower, rather than scroll.

@@ -175,21 +175,30 @@ namespace os
 		end
 	};
 
-	class file
+	class file final
 	{
 	public:
-		virtual ~file() = default;
+		struct impl;
+		explicit file(std::unique_ptr<impl> state) noexcept;
+		~file();
 
-		virtual uint64_t size() const = 0;
-		virtual uint64_t read(uint8_t* data, uint64_t size) const = 0;
-		virtual uint64_t write(const uint8_t* data, uint64_t size) = 0;
-		virtual uint64_t read_at(uint64_t offset, uint8_t* data, uint64_t size) const = 0;
-		virtual uint64_t write_at(uint64_t offset, const uint8_t* data, uint64_t size) = 0;
-		virtual bool flush() const = 0;
-		virtual uint64_t seek(uint64_t offset, file_whence whence) const = 0;
-		virtual uint64_t position() const = 0;
-		virtual bool truncate(uint64_t size) const = 0;
-		virtual std::string path() const = 0;
+		file(const file&) = delete;
+		file& operator=(const file&) = delete;
+
+		uint64_t size() const;
+		uint64_t read(uint8_t* data, uint64_t size) const;
+		uint64_t write(const uint8_t* data, uint64_t size);
+		uint64_t read_at(uint64_t offset, uint8_t* data, uint64_t size) const;
+		uint64_t write_at(uint64_t offset, const uint8_t* data, uint64_t size);
+		bool flush() const;
+		uint64_t seek(uint64_t offset, file_whence whence) const;
+		uint64_t position() const;
+		bool truncate(uint64_t size) const;
+		std::string path() const;
+
+	private:
+		std::unique_ptr<impl> _impl;
+		friend uintptr_t native_file_handle(const std::shared_ptr<file>&);
 	};
 
 	using file_ptr = std::shared_ptr<file>;
@@ -254,14 +263,23 @@ namespace os
 	// A profile-style INI store shared by both platform stacks. Locations and the policy that
 	// selects one stay in the wrappers. Values are raw UTF-8; callers that need the historical
 	// escaped-line format use escape_ini_value/unescape_ini_value below.
-	class settings_store
+	class settings_store final
 	{
 	public:
-		virtual ~settings_store() = default;
-		virtual bool root_created() const = 0;
-		virtual std::optional<std::string> read(std::string_view section, std::string_view key) const = 0;
-		virtual bool write(std::string_view section, std::string_view key, std::string_view value) = 0;
-		virtual bool flush() = 0;
+		struct impl;
+		explicit settings_store(std::unique_ptr<impl> state) noexcept;
+		~settings_store();
+
+		settings_store(const settings_store&) = delete;
+		settings_store& operator=(const settings_store&) = delete;
+
+		bool root_created() const;
+		std::optional<std::string> read(std::string_view section, std::string_view key) const;
+		bool write(std::string_view section, std::string_view key, std::string_view value);
+		bool flush();
+
+	private:
+		std::unique_ptr<impl> _impl;
 	};
 
 	using settings_store_ptr = std::shared_ptr<settings_store>;
@@ -374,36 +392,44 @@ namespace os
 
 	// An endpoint opened in its own mix format, shared with the rest of the system. It takes
 	// interleaved frames in that format and keeps the clock of what it has played.
-	class audio_output
+	class audio_output final
 	{
 	public:
-		virtual ~audio_output() = default;
+		struct impl;
+		explicit audio_output(std::unique_ptr<impl> state) noexcept;
+		~audio_output();
 
-		virtual std::string id() = 0;
-		virtual audio_format format() = 0;
+		audio_output(const audio_output&) = delete;
+		audio_output& operator=(const audio_output&) = delete;
+
+		std::string id();
+		audio_format format();
 		// Seconds played since the endpoint was last reset.
-		virtual double time() const = 0;
-		virtual bool is_stopped() const = 0;
+		double time() const;
+		bool is_stopped() const;
 		// Set once the device has gone - unplugged, disabled, or its audio service stopped. Open
 		// another to carry on.
-		virtual bool is_device_lost() const = 0;
+		bool is_device_lost() const;
 
-		virtual void reset() = 0;
-		virtual void start() = 0;
-		virtual void stop() = 0;
+		void reset();
+		void start();
+		void stop();
 		// Returns when the endpoint wants frames, when wake - a native event (a HANDLE on Windows) or
 		// null - is signalled, or after timeout_ms. An endpoint opened with a ring of its own length has
 		// no buffer event, so only wake or the timeout ends the wait.
-		virtual void wait_for_buffer(void* wake, uint32_t timeout_ms) = 0;
+		void wait_for_buffer(void* wake, uint32_t timeout_ms);
 		// Frames the ring has room for now.
-		virtual uint32_t writable_frames() = 0;
+		uint32_t writable_frames();
 		// Queues as many whole frames from the front of frames as the ring has room for, and answers how
 		// many bytes it took.
-		virtual size_t write(std::span<const uint8_t> frames) = 0;
+		size_t write(std::span<const uint8_t> frames);
 		// Fills the ring's free space with silence, so an underrun plays silence instead of replaying
 		// what the ring last held - the tail of a clip, end of stream.
-		virtual void write_silence() = 0;
-		virtual void set_volume(float gain) = 0;
+		void write_silence();
+		void set_volume(float gain);
+
+	private:
+		std::unique_ptr<impl> _impl;
 	};
 
 	using audio_output_ptr = std::shared_ptr<audio_output>;

@@ -38,7 +38,8 @@ namespace platform::detail
 #define GET_Y_LPARAM(lp) static_cast<int>(static_cast<short>(HIWORD(lp)))
 #endif
 
-std::weak_ptr<platform::app> g_platform_app;
+// The application run() is running, for as long as it runs.
+platform::app* g_platform_app = nullptr;
 
 namespace
 {
@@ -154,7 +155,7 @@ namespace
 
 	struct queued_ui_task
 	{
-		std::function<void()> action;
+		core::move_only_function<void()> action;
 		core::thread_event* completed = nullptr;
 	};
 
@@ -166,11 +167,11 @@ namespace
 	class app_state
 	{
 	public:
-		std::shared_ptr<platform::app> app;
+		platform::app& app;
 		std::vector<HANDLE> event_handles;
 		std::vector<std::function<void()>> event_actions;
 		std::vector<std::unique_ptr<folder_watch>> folders;
-		std::vector<std::function<void()>> shutdown_hooks;
+		std::vector<core::move_only_function<void()>> shutdown_hooks;
 		HANDLE timer = nullptr;
 		HWND activity_window = nullptr;
 		HWND task_window = nullptr;
@@ -181,7 +182,7 @@ namespace
 		int64_t frame_due_ms = 0;
 		// What the timer runs at: the application's delay, or the display's refresh while frames are asked for.
 		int timer_period = 0;
-		std::vector<std::function<void()>> frame_requests;
+		std::vector<core::move_only_function<void()>> frame_requests;
 		DWORD ui_thread = 0;
 		core::thread_event idle_event{false, false};
 		bool screen_saver_enabled = true;
@@ -192,8 +193,7 @@ namespace
 		int64_t taskbar_done = -1;
 		int64_t taskbar_total = -1;
 
-		explicit app_state(std::shared_ptr<platform::app> value) :
-			app(std::move(value)), ui_thread(GetCurrentThreadId())
+		explicit app_state(platform::app& value) : app(value), ui_thread(GetCurrentThreadId())
 		{
 			timer = CreateWaitableTimerExW(nullptr, nullptr, create_waitable_timer_high_resolution,
 			                               TIMER_MODIFY_STATE | SYNCHRONIZE);
@@ -284,31 +284,33 @@ namespace
 		void on_frame_timer()
 		{
 			if (closed) return;
+			const platform::dispatch_scope dispatching;
 			if (!frame_requests.empty())
 			{
-				const auto requests = std::exchange(frame_requests, {});
-				for (const auto& frame : requests)
+				auto requests = std::exchange(frame_requests, {});
+				for (auto& frame : requests)
 					if (frame) frame();
 			}
-			if (frame_delay > 0 && app && !closed)
+			if (frame_delay > 0 && !closed)
 			{
 				const auto now = core::now_ms();
 				if (timer_period == frame_delay || now >= frame_due_ms)
 				{
 					frame_due_ms = now + frame_delay;
-					app->frame_tick();
+					app.frame_tick();
 				}
 			}
 			arm_timer();
 		}
 
-		void dispatch_ui_task(const queued_ui_task& task)
+		void dispatch_ui_task(queued_ui_task& task)
 		{
 			if (closed)
 			{
 				if (task.completed) task.completed->set();
 				return;
 			}
+			const platform::dispatch_scope dispatching;
 			try
 			{
 				if (task.action) task.action();
@@ -347,10 +349,7 @@ namespace
 				event_actions.push_back([this] { on_frame_timer(); });
 			}
 			event_handles.push_back(static_cast<HANDLE>(idle_event._h));
-			event_actions.push_back([this]
-			{
-				if (app) app->idle();
-			});
+			event_actions.push_back([this] { app.idle(); });
 			for (const auto& folder : folders)
 			{
 				if (event_handles.size() >= max_wait_handles) break;
@@ -360,8 +359,7 @@ namespace
 				// application does may replace every watch, this one among them.
 				event_actions.push_back([this, watch = folder.get()]
 				{
-					for (const auto& changed : watch->take())
-						if (app) app->folder_changed(changed);
+					for (const auto& changed : watch->take()) app.folder_changed(changed);
 				});
 			}
 		}
@@ -479,7 +477,7 @@ namespace
 	}
 
 	app_state* current_state = nullptr;
-	std::vector<std::function<void()>> pending_shutdown_hooks;
+	std::vector<core::move_only_function<void()>> pending_shutdown_hooks;
 	// Every task run_ui queues, oldest first, on every thread. The UI thread runs one for each token
 	// posted to its task window, so the tasks keep the order, and the place among other messages,
 	// that posting each one gave them, and a modal loop runs them as it dispatches any message.
@@ -502,18 +500,17 @@ namespace
 		{
 			platform::note_user_action();
 		}
-		else if ((message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) && message.wParam != VK_LEFT &&
-		         message.wParam != VK_RIGHT)
+		else if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)
 		{
 			platform::note_user_action();
 		}
 		return false;
 	}
-	bool post_ui_task(std::function<void()> action, core::thread_event* completed = nullptr)
+	bool post_ui_task(core::move_only_function<void()> action, core::thread_event* completed = nullptr)
 	{
 		if (!action) return false;
 		{
-			std::lock_guard lock(ui_task_mutex);
+			std::scoped_lock lock(ui_task_mutex);
 			if (!ui_accepting || (current_state && (current_state->closed || !current_state->task_window)))
 				return false;
 			ui_tasks.push_back({std::move(action), completed});
@@ -532,7 +529,7 @@ namespace
 	{
 		queued_ui_task task;
 		{
-			std::lock_guard lock(ui_task_mutex);
+			std::scoped_lock lock(ui_task_mutex);
 			if (ui_tasks.empty()) return;
 			task = std::move(ui_tasks.front());
 			ui_tasks.pop_front();
@@ -582,7 +579,16 @@ namespace
 	{
 		if (!current_state || index >= current_state->event_actions.size()) return;
 		const auto action = current_state->event_actions[index];
+		const platform::dispatch_scope dispatching;
 		action();
+	}
+
+	// The application's idle work, which runs as an event does.
+	void run_idle()
+	{
+		if (platform::is_closing() || !current_state) return;
+		const platform::dispatch_scope dispatching;
+		current_state->app.idle();
 	}
 
 	uint32_t wait_for_events(const std::vector<std::reference_wrapper<const core::thread_event>>& caller,
@@ -635,7 +641,7 @@ namespace
 			if (!platform::is_closing()) pump_messages(filter, message_budget_us);
 			if (!platform::is_closing() &&
 			    WaitForSingleObject(static_cast<HANDLE>(current_state->idle_event._h), 0) == WAIT_OBJECT_0)
-				if (current_state->app) current_state->app->idle();
+				run_idle();
 
 			if (caller_count != 0 && !platform::is_closing())
 			{
@@ -689,6 +695,7 @@ namespace platform::detail
 		{
 			try
 			{
+				const platform::dispatch_scope dispatching;
 				if (task.action) task.action();
 			}
 			catch (const std::exception& error)
@@ -717,97 +724,97 @@ void reset_mouse_move_baseline()
 
 namespace
 {
-	// Windows reports its virtual-key codes, which are libdesktop's key codes as they are.
-	constexpr std::pair<char32_t, int> virtual_keys[] = {
-		{platform::keys::APPS, VK_APPS},
-		{platform::keys::BACK, VK_BACK},
-		{platform::keys::BROWSER_BACK, VK_BROWSER_BACK},
-		{platform::keys::BROWSER_FAVORITES, VK_BROWSER_FAVORITES},
-		{platform::keys::BROWSER_FORWARD, VK_BROWSER_FORWARD},
-		{platform::keys::BROWSER_HOME, VK_BROWSER_HOME},
-		{platform::keys::BROWSER_REFRESH, VK_BROWSER_REFRESH},
-		{platform::keys::BROWSER_SEARCH, VK_BROWSER_SEARCH},
-		{platform::keys::BROWSER_STOP, VK_BROWSER_STOP},
-		{platform::keys::DEL, VK_DELETE},
-		{platform::keys::DOWN, VK_DOWN},
-		{platform::keys::ESCAPE, VK_ESCAPE},
-		{platform::keys::F1, VK_F1},
-		{platform::keys::F2, VK_F2},
-		{platform::keys::F3, VK_F3},
-		{platform::keys::F4, VK_F4},
-		{platform::keys::F5, VK_F5},
-		{platform::keys::F6, VK_F6},
-		{platform::keys::F7, VK_F7},
-		{platform::keys::F8, VK_F8},
-		{platform::keys::F9, VK_F9},
-		{platform::keys::F10, VK_F10},
-		{platform::keys::F11, VK_F11},
-		{platform::keys::F12, VK_F12},
-		{platform::keys::INSERT, VK_INSERT},
-		{platform::keys::LEFT, VK_LEFT},
-		{platform::keys::MEDIA_NEXT_TRACK, VK_MEDIA_NEXT_TRACK},
-		{platform::keys::MEDIA_PLAY_PAUSE, VK_MEDIA_PLAY_PAUSE},
-		{platform::keys::MEDIA_PREV_TRACK, VK_MEDIA_PREV_TRACK},
-		{platform::keys::MEDIA_STOP, VK_MEDIA_STOP},
-		{platform::keys::NEXT, VK_NEXT},
-		{platform::keys::OEM_1, VK_OEM_1},
-		{platform::keys::OEM_2, VK_OEM_2},
-		{platform::keys::OEM_3, VK_OEM_3},
-		{platform::keys::OEM_4, VK_OEM_4},
-		{platform::keys::OEM_5, VK_OEM_5},
-		{platform::keys::OEM_6, VK_OEM_6},
-		{platform::keys::OEM_7, VK_OEM_7},
-		{platform::keys::OEM_102, VK_OEM_102},
-		{platform::keys::OEM_COMMA, VK_OEM_COMMA},
-		{platform::keys::OEM_PERIOD, VK_OEM_PERIOD},
-		{platform::keys::OEM_MINUS, VK_OEM_MINUS},
-		{platform::keys::OEM_PLUS, VK_OEM_PLUS},
-		{platform::keys::PRIOR, VK_PRIOR},
-		{platform::keys::RETURN, VK_RETURN},
-		{platform::keys::RIGHT, VK_RIGHT},
-		{platform::keys::SPACE, VK_SPACE},
-		{platform::keys::TAB, VK_TAB},
-		{platform::keys::UP, VK_UP},
-		{platform::keys::VOLUME_DOWN, VK_VOLUME_DOWN},
-		{platform::keys::VOLUME_MUTE, VK_VOLUME_MUTE},
-		{platform::keys::VOLUME_UP, VK_VOLUME_UP},
-		{platform::keys::HOME, VK_HOME},
-		{platform::keys::END, VK_END},
-		{platform::keys::SHIFT, VK_SHIFT},
-		{platform::keys::CONTROL, VK_CONTROL},
-		{platform::keys::ALT, VK_MENU},
-		{platform::keys::LSHIFT, VK_LSHIFT},
-		{platform::keys::RSHIFT, VK_RSHIFT},
-		{platform::keys::LCONTROL, VK_LCONTROL},
-		{platform::keys::RCONTROL, VK_RCONTROL},
-		{platform::keys::LALT, VK_LMENU},
-		{platform::keys::RALT, VK_RMENU},
-		{platform::keys::LWIN, VK_LWIN},
-		{platform::keys::RWIN, VK_RWIN},
-		{platform::keys::PAUSE, VK_PAUSE},
-		{platform::keys::CAPITAL, VK_CAPITAL},
-		{platform::keys::NUMLOCK, VK_NUMLOCK},
-		{platform::keys::SCROLL, VK_SCROLL},
-		{platform::keys::SNAPSHOT, VK_SNAPSHOT},
-		{platform::keys::NUMPAD0, VK_NUMPAD0},
-		{platform::keys::NUMPAD1, VK_NUMPAD1},
-		{platform::keys::NUMPAD2, VK_NUMPAD2},
-		{platform::keys::NUMPAD3, VK_NUMPAD3},
-		{platform::keys::NUMPAD4, VK_NUMPAD4},
-		{platform::keys::NUMPAD5, VK_NUMPAD5},
-		{platform::keys::NUMPAD6, VK_NUMPAD6},
-		{platform::keys::NUMPAD7, VK_NUMPAD7},
-		{platform::keys::NUMPAD8, VK_NUMPAD8},
-		{platform::keys::NUMPAD9, VK_NUMPAD9},
-		{platform::keys::MULTIPLY, VK_MULTIPLY},
-		{platform::keys::ADD, VK_ADD},
-		{platform::keys::SUBTRACT, VK_SUBTRACT},
-		{platform::keys::DECIMAL, VK_DECIMAL},
-		{platform::keys::DIVIDE, VK_DIVIDE},
-		{platform::keys::SEPARATOR, VK_SEPARATOR},
+	// Windows reports its virtual-key codes, which match platform::key's underlying values.
+	constexpr std::pair<platform::key, int> virtual_keys[] = {
+		{platform::key::menu, VK_APPS},
+		{platform::key::backspace, VK_BACK},
+		{platform::key::browser_back, VK_BROWSER_BACK},
+		{platform::key::browser_favorites, VK_BROWSER_FAVORITES},
+		{platform::key::browser_forward, VK_BROWSER_FORWARD},
+		{platform::key::browser_home, VK_BROWSER_HOME},
+		{platform::key::browser_refresh, VK_BROWSER_REFRESH},
+		{platform::key::browser_search, VK_BROWSER_SEARCH},
+		{platform::key::browser_stop, VK_BROWSER_STOP},
+		{platform::key::del, VK_DELETE},
+		{platform::key::down, VK_DOWN},
+		{platform::key::escape, VK_ESCAPE},
+		{platform::key::f1, VK_F1},
+		{platform::key::f2, VK_F2},
+		{platform::key::f3, VK_F3},
+		{platform::key::f4, VK_F4},
+		{platform::key::f5, VK_F5},
+		{platform::key::f6, VK_F6},
+		{platform::key::f7, VK_F7},
+		{platform::key::f8, VK_F8},
+		{platform::key::f9, VK_F9},
+		{platform::key::f10, VK_F10},
+		{platform::key::f11, VK_F11},
+		{platform::key::f12, VK_F12},
+		{platform::key::insert, VK_INSERT},
+		{platform::key::left, VK_LEFT},
+		{platform::key::media_next_track, VK_MEDIA_NEXT_TRACK},
+		{platform::key::media_play_pause, VK_MEDIA_PLAY_PAUSE},
+		{platform::key::media_prev_track, VK_MEDIA_PREV_TRACK},
+		{platform::key::media_stop, VK_MEDIA_STOP},
+		{platform::key::page_down, VK_NEXT},
+		{platform::key::semicolon, VK_OEM_1},
+		{platform::key::slash, VK_OEM_2},
+		{platform::key::grave, VK_OEM_3},
+		{platform::key::left_bracket, VK_OEM_4},
+		{platform::key::backslash, VK_OEM_5},
+		{platform::key::right_bracket, VK_OEM_6},
+		{platform::key::apostrophe, VK_OEM_7},
+		{platform::key::oem_102, VK_OEM_102},
+		{platform::key::comma, VK_OEM_COMMA},
+		{platform::key::period, VK_OEM_PERIOD},
+		{platform::key::minus, VK_OEM_MINUS},
+		{platform::key::equal, VK_OEM_PLUS},
+		{platform::key::page_up, VK_PRIOR},
+		{platform::key::enter, VK_RETURN},
+		{platform::key::right, VK_RIGHT},
+		{platform::key::space, VK_SPACE},
+		{platform::key::tab, VK_TAB},
+		{platform::key::up, VK_UP},
+		{platform::key::volume_down, VK_VOLUME_DOWN},
+		{platform::key::volume_mute, VK_VOLUME_MUTE},
+		{platform::key::volume_up, VK_VOLUME_UP},
+		{platform::key::home, VK_HOME},
+		{platform::key::end, VK_END},
+		{platform::key::shift, VK_SHIFT},
+		{platform::key::control, VK_CONTROL},
+		{platform::key::alt, VK_MENU},
+		{platform::key::left_shift, VK_LSHIFT},
+		{platform::key::right_shift, VK_RSHIFT},
+		{platform::key::left_control, VK_LCONTROL},
+		{platform::key::right_control, VK_RCONTROL},
+		{platform::key::left_alt, VK_LMENU},
+		{platform::key::right_alt, VK_RMENU},
+		{platform::key::left_meta, VK_LWIN},
+		{platform::key::right_meta, VK_RWIN},
+		{platform::key::pause, VK_PAUSE},
+		{platform::key::caps_lock, VK_CAPITAL},
+		{platform::key::num_lock, VK_NUMLOCK},
+		{platform::key::scroll_lock, VK_SCROLL},
+		{platform::key::print_screen, VK_SNAPSHOT},
+		{platform::key::numpad0, VK_NUMPAD0},
+		{platform::key::numpad1, VK_NUMPAD1},
+		{platform::key::numpad2, VK_NUMPAD2},
+		{platform::key::numpad3, VK_NUMPAD3},
+		{platform::key::numpad4, VK_NUMPAD4},
+		{platform::key::numpad5, VK_NUMPAD5},
+		{platform::key::numpad6, VK_NUMPAD6},
+		{platform::key::numpad7, VK_NUMPAD7},
+		{platform::key::numpad8, VK_NUMPAD8},
+		{platform::key::numpad9, VK_NUMPAD9},
+		{platform::key::numpad_multiply, VK_MULTIPLY},
+		{platform::key::numpad_add, VK_ADD},
+		{platform::key::numpad_subtract, VK_SUBTRACT},
+		{platform::key::numpad_decimal, VK_DECIMAL},
+		{platform::key::numpad_divide, VK_DIVIDE},
+		{platform::key::numpad_separator, VK_SEPARATOR},
 	};
-	static_assert(std::ranges::all_of(virtual_keys,
-	                                  [](const auto& key) { return key.first == static_cast<char32_t>(key.second); }));
+	static_assert(std::ranges::all_of(virtual_keys, [](const auto& kv)
+	{ return std::to_underlying(kv.first) == static_cast<uint16_t>(kv.second); }));
 }
 
 namespace platform
@@ -815,20 +822,21 @@ namespace platform
 	key_state current_key_state()
 	{
 		return {
-			GetAsyncKeyState(VK_CONTROL) < 0,
-			GetAsyncKeyState(VK_SHIFT) < 0,
-			GetAsyncKeyState(VK_MENU) < 0,
+			.control = GetAsyncKeyState(VK_CONTROL) < 0,
+			.shift = GetAsyncKeyState(VK_SHIFT) < 0,
+			.alt = GetAsyncKeyState(VK_MENU) < 0,
+			.meta = GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0,
 		};
 	}
 
-	bool is_key_down(const char32_t key)
+	bool is_key_down(const key k)
 	{
-		return (GetKeyState(static_cast<int>(key)) & 0x8000) != 0;
+		return (GetKeyState(static_cast<int>(std::to_underlying(k))) & 0x8000) != 0;
 	}
 
-	bool is_key_down_async(const char32_t key)
+	bool is_key_down_async(const key k)
 	{
-		return (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+		return (GetAsyncKeyState(static_cast<int>(std::to_underlying(k))) & 0x8000) != 0;
 	}
 
 	key_state wheel_key_state(const uint32_t message, const WPARAM parameter, const key_state keyboard)
@@ -915,7 +923,7 @@ namespace
 			// input that keeps arriving the idle work.
 			if (!platform::is_closing())
 				pump_messages([](MSG& message) { return pre_translate(message); }, message_budget_us);
-			if (!platform::is_closing() && current_state->app) current_state->app->idle();
+			run_idle();
 		}
 		return quit_code;
 	}
@@ -936,12 +944,14 @@ namespace
 		{
 		case WM_KEYDOWN:
 		case WM_SYSKEYDOWN:
-			return filter->key_down(static_cast<char32_t>(message.wParam), platform::current_key_state());
+			return filter->key_down &&
+			       filter->key_down(static_cast<platform::key>(message.wParam), platform::current_key_state());
 		case WM_KEYUP:
 		case WM_SYSKEYUP:
 			// A drawn menu owns the keyboard for the duration of its modal loop. Its key-down handler
 			// has already acted, so no release leaks to the host; the filter may pass it on.
-			filter->key_up(static_cast<char32_t>(message.wParam), platform::current_key_state());
+			if (filter->key_up)
+				filter->key_up(static_cast<platform::key>(message.wParam), platform::current_key_state());
 			return true;
 		case WM_CHAR:
 		case WM_SYSCHAR:
@@ -973,23 +983,23 @@ namespace
 			if (auto* target = platform_window_from_native(message.hwnd))
 			{
 				if (!nonclient) ClientToScreen(message.hwnd, &point);
-				return filter->pointer_down(*target, {point.x, point.y});
+				return filter->pointer_down && filter->pointer_down(*target, {point.x, point.y});
 			}
 			// A click on a foreign window is outside every popup owned by this process.
-			filter->activation_lost();
+			if (filter->activation_lost) filter->activation_lost();
 			return true;
 		}
 		case WM_ACTIVATEAPP:
-			if (!message.wParam) filter->activation_lost();
+			if (!message.wParam && filter->activation_lost) filter->activation_lost();
 			return false;
 		case WM_ACTIVATE:
-			if (LOWORD(message.wParam) == WA_INACTIVE) filter->activation_lost();
+			if (LOWORD(message.wParam) == WA_INACTIVE && filter->activation_lost) filter->activation_lost();
 			return false;
 		default: return false;
 		}
 	}
 
-	int run_modal(const std::function<bool()>& done, platform::modal_filter* filter, const uint32_t timeout_ms)
+	int run_modal(const core::function_ref<bool()> done, platform::modal_filter* filter, const uint32_t timeout_ms)
 	{
 		if (!current_state) return done();
 		const auto deadline = timeout_ms == UINT32_MAX ? UINT64_MAX : GetTickCount64() + timeout_ms;
@@ -1033,7 +1043,7 @@ namespace
 				if (pre_translate(message)) continue;
 				dispatch_message(message);
 			}
-			if (!platform::is_closing() && current_state->app) current_state->app->idle();
+			run_idle();
 		}
 		return !platform::is_closing() && done();
 	}
@@ -1074,11 +1084,10 @@ namespace platform
 		return result;
 	}
 
-	int run(const std::shared_ptr<app>& application, const int argc, char** argv)
+	int run(app& application, const int argc, char** argv)
 	{
 		(void)argc;
 		(void)argv;
-		if (!application) return -1;
 		platform::detail::set_task_shutdown_bounded(true);
 		get_resource_instance = GetModuleHandleW(nullptr);
 		set_ui_thread();
@@ -1088,16 +1097,16 @@ namespace platform
 		quit_code = 0;
 		last_mouse_move = 0;
 		note_user_action();
-		g_platform_app = application;
-		g_process_events = application;
+		g_platform_app = &application;
+		g_process_events = &application;
 		std::unique_ptr<app_state> state;
 		bool finalized = false;
-		std::vector<std::function<void()>> hooks;
+		std::vector<core::move_only_function<void()>> hooks;
 		const auto finalize = [&]
 		{
 			if (finalized) return;
 			{
-				std::lock_guard lock(ui_task_mutex);
+				std::scoped_lock lock(ui_task_mutex);
 				ui_accepting = false;
 				for (auto& task : ui_tasks)
 					if (task.completed) task.completed->set();
@@ -1113,9 +1122,9 @@ namespace platform
 			current_state = nullptr;
 			set_ui_thread_wait(nullptr);
 			set_app_window_enabled_sync(nullptr);
-			g_process_events.reset();
-			g_platform_app.reset();
-			application->final_exit();
+			g_process_events = nullptr;
+			g_platform_app = nullptr;
+			application.final_exit();
 			for (auto& hook : pending_shutdown_hooks) hooks.emplace_back(std::move(hook));
 			pending_shutdown_hooks.clear();
 			for (auto& hook : hooks)
@@ -1134,7 +1143,7 @@ namespace platform
 
 		try
 		{
-			if (!application->pre_init()) return 0;
+			if (!application.pre_init()) return 0;
 			set_dpi_awareness();
 			core::set_thread_description("main");
 
@@ -1162,12 +1171,16 @@ namespace platform
 			}
 			const core::scope_exit cleanup_ole([] { OleUninitialize(); });
 			// finalise is declared after the COM/OLE guards, so its guard runs first on every return.
-			const core::scope_exit finalize_before_ole([&] { finalize(); });
+			const core::scope_exit finalize_before_ole([&]
+			{
+				finalize();
+				state.reset();
+			});
 
 			state = std::make_unique<app_state>(application);
 			{
 				// Tasks queued before the task window existed get their tokens now, in their order.
-				std::lock_guard lock(ui_task_mutex);
+				std::scoped_lock lock(ui_task_mutex);
 				current_state = state.get();
 				if (current_state->task_window)
 					for (size_t i = 0; i < ui_tasks.size(); ++i)
@@ -1177,18 +1190,18 @@ namespace platform
 			set_ui_thread_wait(ui_thread_wait_callback);
 			set_app_window_enabled_sync(sync_app_window_enabled);
 
-			if (application->parse_command_line(command_line))
+			if (application.parse_command_line(command_line))
 			{
 				platform::detail::set_task_shutdown_bounded(false);
 				setup_headless_console();
-				return application->run_console_mode();
+				return application.run_console_mode();
 			}
 
 			// Claimed before anything can print: from here stdout carries the protocol and nothing else.
 			std::unique_ptr<platform::detail::agent_session> agent;
 			const core::scope_exit end_agent([] { platform::detail::end_agent_session(); });
 
-			if (const auto server = application->agent_server())
+			if (const auto server = application.agent_server())
 			{
 				agent = platform::detail::start_agent_session(server);
 
@@ -1213,24 +1226,24 @@ namespace platform
 			}
 
 			// A false result means settings were unavailable, not that the process must silently exit.
-			application->load_settings(settings());
+			application.load_settings(settings());
 			int exit_code = 0;
-			if (application->init(command_line))
+			if (application.init(command_line))
 			{
 				show_app_windows();
 
 				// An agent session is its client's to restart, with the pipes Windows would not give a restarted one.
 				if (agent) agent->start_reading();
-				else setup_restart(application->restart_command_line());
+				else setup_restart(application.restart_command_line());
 
-				exit_code = application->owns_loop() ? application->main_loop() : run_message_loop();
+				exit_code = application.owns_loop() ? application.main_loop() : run_message_loop();
 			}
 			else
 			{
 				exit_code = quit_code;
 			}
 			if (agent) agent->stop();
-			application->exit();
+			application.exit();
 			return exit_code;
 		}
 		catch (const std::exception& error)
@@ -1272,7 +1285,7 @@ namespace platform
 		current_state->set_delay(static_cast<int>(std::clamp<int64_t>(delay.count(), 0, INT32_MAX)));
 	}
 
-	bool request_frame(std::function<void()> frame)
+	bool request_frame(core::move_only_function<void()> frame)
 	{
 		if (!current_state || current_state->closed || !frame) return false;
 		current_state->frame_requests.push_back(std::move(frame));
@@ -1303,7 +1316,7 @@ namespace platform
 		if (current_state) current_state->end_progress();
 	}
 
-	bool run_ui(std::function<void()> task)
+	bool run_ui(core::move_only_function<void()> task)
 	{
 		return post_ui_task(std::move(task));
 	}
@@ -1313,25 +1326,26 @@ namespace platform
 		if (!current_state) return;
 		if (GetCurrentThreadId() == current_state->ui_thread)
 		{
-			if (current_state->app) current_state->app->system_event(event);
+			const dispatch_scope dispatching;
+			current_state->app.system_event(event);
 			return;
 		}
 		core::thread_event completed(false, false);
 		const auto queued = post_ui_task([event]
 		{
-			if (current_state && current_state->app) current_state->app->system_event(event);
+			if (current_state) current_state->app.system_event(event);
 		}, &completed);
 		if (queued) WaitForSingleObject(static_cast<HANDLE>(completed._h), INFINITE);
 	}
 
-	void add_shutdown_hook(std::function<void()> hook)
+	void add_shutdown_hook(core::move_only_function<void()> hook)
 	{
 		if (!hook) return;
 		if (current_state) current_state->shutdown_hooks.emplace_back(std::move(hook));
 		else pending_shutdown_hooks.emplace_back(std::move(hook));
 	}
 
-	bool run_modal_loop(const std::function<bool()>& done, modal_filter* filter,
+	bool run_modal_loop(const core::function_ref<bool()> done, modal_filter* filter,
 	                    const std::chrono::milliseconds timeout)
 	{
 		return run_modal(done, filter, detail::backend_ms(timeout)) != 0;

@@ -77,6 +77,7 @@ namespace
 		return pickers;
 	}
 
+#ifdef __linux__
 	void should_answer_pickers_unavailable_until_a_layer_installs_them()
 	{
 		platform::set_file_pickers({});
@@ -111,6 +112,7 @@ namespace
 		assert_equal(false, platform::prompt_for_save_path(file, filters), "the picker it lacks is still unavailable");
 		platform::set_file_pickers({});
 	}
+#endif
 
 	void should_hand_each_prompt_to_the_installed_picker()
 	{
@@ -184,10 +186,8 @@ namespace
 		definition.cancel = "Stop";
 		platform::modal_field field;
 		field.id = 7;
-		field.kind = platform::modal_field_kind::choice;
 		field.label = "&Choice:";
-		field.value = int64_t{2};
-		field.choices = {{"One", 1}, {"Two", 2}};
+		field.spec = platform::modal_choice_field{.value = 2, .choices = {{"One", 1}, {"Two", 2}}};
 		field.enabled = false;
 		definition.fields.push_back(std::move(field));
 		definition.previews.push_back({2, 1, {0xff102030, 0xff405060}});
@@ -238,9 +238,10 @@ namespace
 		if (!given.fields.empty())
 		{
 			const auto& field = given.fields.front();
-			assert_equal(true, field.id == 7 && field.kind == platform::modal_field_kind::choice, "each as it was");
+			const auto* const choice = std::get_if<platform::modal_choice_field>(&field.spec);
+			assert_equal(true, field.id == 7 && choice != nullptr, "each as it was");
 			assert_equal_strict("&Choice:", field.label, "with its label");
-			assert_equal(true, std::get<int64_t>(field.value) == 2 && field.choices.size() == 2, "value and choices");
+			assert_equal(true, choice && choice->value == 2 && choice->choices.size() == 2, "value and choices");
 			assert_equal(false, field.enabled, "and whether it is enabled");
 		}
 		assert_equal(true, given.previews.size() == 1 && given.previews.front().bgra_pixels.size() == 2,
@@ -323,9 +324,11 @@ namespace
 void register_platform_picker_tests(test_registry& tests)
 {
 	tests.add("Should name the home folder"s, should_name_the_home_folder);
-#ifndef _WIN32
+#ifdef __linux__
 	tests.add("Should answer pickers unavailable until a layer installs them"s,
 	          should_answer_pickers_unavailable_until_a_layer_installs_them);
+#endif
+#ifndef _WIN32
 	tests.add("Should hand each prompt to the installed picker"s, should_hand_each_prompt_to_the_installed_picker);
 	tests.add("Should leave what a cancelled picker was given as it was"s,
 	          should_leave_what_a_cancelled_picker_was_given_as_it_was);

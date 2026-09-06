@@ -82,7 +82,7 @@ namespace
 	class session_worker;
 
 	// One GET. Its callbacks are made, and let go, on the session's worker; other threads only cancel it.
-	class request final : public platform::async_http_request
+	class request final
 	{
 		std::weak_ptr<session_worker> _worker;
 		std::atomic<bool> _cancelled = false;
@@ -172,7 +172,7 @@ namespace
 		{
 		}
 
-		void cancel() override;
+		void cancel();
 
 		bool cancelled() const { return _cancelled.load(); }
 
@@ -317,7 +317,7 @@ namespace
 		const url_ptr parsed(curl_url());
 		char* scheme = nullptr;
 		char* host = nullptr;
-		const auto is_read = parsed && r.url.find('\0') == std::string::npos &&
+		const auto is_read = parsed && !r.url.contains('\0') &&
 		                     curl_url_set(parsed.get(), CURLUPART_URL, r.url.c_str(), 0) == CURLUE_OK &&
 		                     curl_url_get(parsed.get(), CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
 		                     curl_url_get(parsed.get(), CURLUPART_HOST, &host, 0) == CURLUE_OK;
@@ -535,6 +535,16 @@ namespace
 				curl_multi_perform(_multi.get(), &running);
 				finish_transfers();
 
+				// Release any transfer that cancelled itself inside a header/body callback immediately rather than
+				// waiting for curl_multi_poll() or the next wakeup.
+				std::erase_if(_running, [&](const std::shared_ptr<request>& r)
+				{
+					if (!r->cancelled()) return false;
+					curl_multi_remove_handle(_multi.get(), r->easy.get());
+					r->release();
+					return true;
+				});
+
 				// A wait that fails returns at once, and is not let spin the worker.
 				if (curl_multi_poll(_multi.get(), nullptr, 0, idle_wait_ms, nullptr) != CURLM_OK)
 				{
@@ -550,45 +560,78 @@ namespace
 		if (_cancelled.exchange(true)) return;
 		if (const auto worker = _worker.lock()) worker->wake();
 	}
+}
 
-	class session final : public platform::async_http_session
+struct platform::async_http_request::impl
+{
+	std::shared_ptr<request> inner;
+};
+
+struct platform::async_http_session::impl
+{
+	std::shared_ptr<session_worker> _worker;
+	std::thread _thread;
+
+	explicit impl(std::shared_ptr<session_worker> worker) :
+		_worker(std::move(worker)), _thread([shared = _worker] { shared->run(); })
 	{
-		std::shared_ptr<session_worker> _worker;
-		std::thread _thread;
+	}
 
-	public:
-		explicit session(std::shared_ptr<session_worker> worker) :
-			_worker(std::move(worker)), _thread([shared = _worker] { shared->run(); })
-		{
-		}
+	impl(const impl&) = delete;
+	impl& operator=(const impl&) = delete;
 
-		session(const session&) = delete;
-		session& operator=(const session&) = delete;
+	~impl()
+	{
+		_worker->stop();
+		_worker->quit();
 
-		~session() override
-		{
-			_worker->stop();
-			_worker->quit();
+		// Let go in one of its own callbacks, the worker cannot be waited for: it holds what it needs, and ends
+		// once that callback returns.
+		if (_thread.get_id() == std::this_thread::get_id()) _thread.detach();
+		else _thread.join();
+	}
 
-			// Let go in one of its own callbacks, the worker cannot be waited for: it holds what it needs, and ends
-			// once that callback returns.
-			if (_thread.get_id() == std::this_thread::get_id()) _thread.detach();
-			else _thread.join();
-		}
+	std::shared_ptr<platform::async_http_request::impl> get(const std::string_view url,
+	                                                        platform::async_http_callbacks callbacks)
+	{
+		auto r = std::make_shared<request>(_worker, std::move(callbacks));
+		r->url = std::string(url);
+		r->is_data = url.size() >= 5 && core::icmp(url.substr(0, 5), "data:") == 0;
+		if (!r->is_data) read_url(*r);
+		_worker->submit(r);
+		return std::make_shared<platform::async_http_request::impl>(platform::async_http_request::impl{std::move(r)});
+	}
 
-		platform::async_http_request_ptr get(const std::string_view url,
-		                                     platform::async_http_callbacks callbacks) override
-		{
-			auto r = std::make_shared<request>(_worker, std::move(callbacks));
-			r->url = std::string(url);
-			r->is_data = url.size() >= 5 && core::icmp(url.substr(0, 5), "data:") == 0;
-			if (!r->is_data) read_url(*r);
-			_worker->submit(r);
-			return r;
-		}
+	void stop() { _worker->stop(); }
+};
 
-		void stop() override { _worker->stop(); }
-	};
+platform::async_http_request::async_http_request(std::shared_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::async_http_request::~async_http_request() = default;
+
+void platform::async_http_request::cancel()
+{
+	if (_impl && _impl->inner) _impl->inner->cancel();
+}
+
+platform::async_http_session::async_http_session(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::async_http_session::~async_http_session() = default;
+
+platform::async_http_request_ptr platform::async_http_session::get(const std::string_view url,
+                                                                   async_http_callbacks callbacks)
+{
+	auto req = _impl ? _impl->get(url, std::move(callbacks)) : nullptr;
+	return req ? async_http_request_ptr(new async_http_request(std::move(req))) : nullptr;
+}
+
+void platform::async_http_session::stop()
+{
+	if (_impl) _impl->stop();
 }
 
 platform::async_http_session_ptr platform::create_async_http_session(const std::string_view user_agent)
@@ -613,7 +656,8 @@ platform::async_http_session_ptr platform::create_async_http_session(const std::
 
 	try
 	{
-		return std::make_shared<session>(std::make_shared<session_worker>(std::move(multi), std::string(agent)));
+		return async_http_session_ptr(new async_http_session(std::make_unique<async_http_session::impl>(
+			std::make_shared<session_worker>(std::move(multi), std::string(agent)))));
 	}
 	catch (const std::system_error& e)
 	{

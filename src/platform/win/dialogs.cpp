@@ -32,8 +32,7 @@ namespace
 	HWND native_owner(platform::window* owner)
 	{
 		if (!owner) return app_wnd();
-		const auto handle = owner->native_handle();
-		if (const auto value = std::any_cast<HWND>(&handle)) return *value;
+		if (const auto hwnd = owner->native_handle().as<HWND>(platform::native_window_kind::win32)) return hwnd;
 		return app_wnd();
 	}
 
@@ -79,7 +78,6 @@ namespace
 		for (const auto& filter : filters) result.push_back({filter.text, filter.extensions});
 		return result;
 	}
-
 
 	class modal_dialog_host
 	{
@@ -133,13 +131,16 @@ namespace
 				const auto found = self->_command_fields.find(id);
 				if (found != self->_command_fields.end())
 				{
-					auto& field = self->_definition.fields[found->second];
-					if (field.action) field.action();
-					if (field.fill)
+					if (const auto* const act = std::get_if<platform::modal_action_field>(
+							&self->_definition.fields[found->second].spec))
 					{
-						auto values = self->read_values();
-						field.fill(values);
-						self->show_values(values);
+						if (act->action) act->action();
+						if (act->fill)
+						{
+							auto values = self->read_values();
+							act->fill(values);
+							self->show_values(values);
+						}
 					}
 					return 0;
 				}
@@ -161,63 +162,69 @@ namespace
 		{
 			auto& field = _definition.fields[index];
 			const auto label = core::utf8_to_utf16(field.label);
-			if (field.kind != platform::modal_field_kind::check_box && field.kind != platform::modal_field_kind::action)
+			if (!std::holds_alternative<platform::modal_check_field>(field.spec) &&
+			    !std::holds_alternative<platform::modal_action_field>(field.spec))
 				CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE, 12, y + 4, 150, 22, _window,
 				                nullptr, GetModuleHandleW(nullptr), nullptr);
 
 			const auto id = static_cast<int>(1000 + index);
-			HWND control = nullptr;
-			switch (field.kind)
+			HWND control = std::visit(core::overloaded{
+										  [&](const platform::modal_text_field& spec) -> HWND
 			{
-			case platform::modal_field_kind::text:
+				const auto initial_text = core::utf8_to_utf16(spec.value);
+				auto* const hwnd = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initial_text.c_str(),
+				                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 170, y, 300, 24,
+				                                   _window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+				                                   GetModuleHandleW(nullptr), nullptr);
+				if (hwnd && spec.folder_completion) SHAutoComplete(hwnd, SHACF_FILESYS_DIRS);
+				return hwnd;
+			},
+										  [&](const platform::modal_check_field& spec) -> HWND
 			{
-				const auto* initial = std::get_if<std::string>(&field.value);
-				const auto initial_text = core::utf8_to_utf16(initial ? *initial : std::string{});
-				control = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initial_text.c_str(),
-				                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 170, y, 300, 24, _window,
-				                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
-				                          nullptr);
-				if (control && field.folder_completion) SHAutoComplete(control, SHACF_FILESYS_DIRS);
-				break;
-			}
-			case platform::modal_field_kind::check_box:
-				control = CreateWindowExW(0, L"BUTTON", label.c_str(),
-				                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 12, y, 458, 24, _window,
-				                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
-				                          nullptr);
-				if (control && std::get_if<bool>(&field.value) && std::get<bool>(field.value))
-					SendMessageW(control, BM_SETCHECK, BST_CHECKED, 0);
-				break;
-			case platform::modal_field_kind::choice:
-				control = CreateWindowExW(0, L"COMBOBOX", nullptr,
-				                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 170, y, 300, 180,
-				                          _window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-				                          GetModuleHandleW(nullptr), nullptr);
-				for (const auto& choice : field.choices)
+				auto* const hwnd = CreateWindowExW(0, L"BUTTON", label.c_str(),
+				                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 12, y, 458, 24,
+				                                   _window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+				                                   GetModuleHandleW(nullptr), nullptr);
+				if (hwnd && spec.value) SendMessageW(hwnd, BM_SETCHECK, BST_CHECKED, 0);
+				return hwnd;
+			},
+										  [&](const platform::modal_choice_field& spec) -> HWND
+			{
+				auto* const hwnd = CreateWindowExW(0, L"COMBOBOX", nullptr,
+				                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 170, y, 300,
+				                                   180, _window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+				                                   GetModuleHandleW(nullptr), nullptr);
+				for (const auto& choice : spec.choices)
 				{
 					const auto text = core::utf8_to_utf16(choice.first);
-					SendMessageW(control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+					SendMessageW(hwnd, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
 				}
-				break;
-			case platform::modal_field_kind::search_list:
-				control = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
-				                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY, 170, y, 300, 80, _window,
-				                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
-				                          nullptr);
-				for (const auto& choice : field.choices)
+				return hwnd;
+			},
+										  [&](const platform::modal_search_list_field& spec) -> HWND
+			{
+				auto* const hwnd = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
+				                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY, 170, y, 300, 80,
+				                                   _window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+				                                   GetModuleHandleW(nullptr), nullptr);
+				for (const auto& choice : spec.choices)
 				{
 					const auto text = core::utf8_to_utf16(choice.first);
-					SendMessageW(control, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+					SendMessageW(hwnd, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
 				}
-				break;
-			case platform::modal_field_kind::action:
-				control = CreateWindowExW(0, L"BUTTON", label.c_str(),
-				                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12, y, 458, 26, _window,
-				                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
-				                          nullptr);
+				return hwnd;
+			},
+										  [&](const platform::modal_action_field&) -> HWND
+			{
+				auto* const hwnd = CreateWindowExW(0, L"BUTTON", label.c_str(),
+				                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12, y, 458, 26,
+				                                   _window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+				                                   GetModuleHandleW(nullptr), nullptr);
 				_command_fields[id] = index;
-				break;
-			}
+				return hwnd;
+			},
+									  },
+			                          field.spec);
 			if (control)
 			{
 				EnableWindow(control, field.enabled ? TRUE : FALSE);
@@ -257,36 +264,39 @@ namespace
 		std::map<uint32_t, platform::modal_value> read_values() const
 		{
 			std::map<uint32_t, platform::modal_value> values;
-			for (size_t i = 0; i != _definition.fields.size(); ++i)
+			for (const auto& field : _definition.fields)
 			{
-				const auto& field = _definition.fields[i];
 				const auto found = _controls.find(field.id);
 				if (found == _controls.end()) continue;
 				const auto control = found->second;
-				if (field.kind == platform::modal_field_kind::text)
+				std::visit(core::overloaded{
+							   [&](const platform::modal_text_field&)
 				{
 					const auto length = GetWindowTextLengthW(control);
 					std::wstring value(static_cast<size_t>(length) + 1, L'\0');
 					GetWindowTextW(control, value.data(), length + 1);
 					value.resize(static_cast<size_t>(length));
 					values[field.id] = core::utf16_to_utf8(value);
-				}
-				else if (field.kind == platform::modal_field_kind::check_box)
-					values[field.id] = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
-				else if (field.kind == platform::modal_field_kind::choice)
+				},
+							   [&](const platform::modal_check_field&)
+				{ values[field.id] = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED; },
+							   [&](const platform::modal_choice_field& spec)
 				{
 					const auto selected = static_cast<int>(SendMessageW(control, CB_GETCURSEL, 0, 0));
-					values[field.id] = selected >= 0 && selected < static_cast<int>(field.choices.size())
-					                       ? field.choices[selected].second
+					values[field.id] = selected >= 0 && selected < static_cast<int>(spec.choices.size())
+					                       ? spec.choices[static_cast<size_t>(selected)].second
 					                       : int64_t{0};
-				}
-				else if (field.kind == platform::modal_field_kind::search_list)
+				},
+							   [&](const platform::modal_search_list_field& spec)
 				{
 					const auto selected = static_cast<int>(SendMessageW(control, LB_GETCURSEL, 0, 0));
-					values[field.id] = selected >= 0 && selected < static_cast<int>(field.choices.size())
-					                       ? field.choices[selected].second
+					values[field.id] = selected >= 0 && selected < static_cast<int>(spec.choices.size())
+					                       ? spec.choices[static_cast<size_t>(selected)].second
 					                       : int64_t{0};
-				}
+				},
+							   [](const platform::modal_action_field&) {},
+						   },
+				           field.spec);
 			}
 			return values;
 		}
@@ -300,23 +310,42 @@ namespace
 				const auto value = values.find(field.id);
 				const auto control = _controls.find(field.id);
 				if (value == values.end() || control == _controls.end()) continue;
-				if (const auto* const text = std::get_if<std::string>(&value->second);
-				    text && field.kind == platform::modal_field_kind::text)
-					SetWindowTextW(control->second, core::utf8_to_utf16(*text).c_str());
-				else if (const auto* const checked = std::get_if<bool>(&value->second);
-				         checked && field.kind == platform::modal_field_kind::check_box)
-					SendMessageW(control->second, BM_SETCHECK, *checked ? BST_CHECKED : BST_UNCHECKED, 0);
-				else if (const auto* const number = std::get_if<int64_t>(&value->second))
+				std::visit(core::overloaded{
+							   [&](const platform::modal_text_field&)
 				{
-					const auto at = std::ranges::find_if(field.choices,
-					                                     [number](const auto& c) { return c.second == *number; });
-					if (at == field.choices.end()) continue;
-					const auto index = static_cast<WPARAM>(at - field.choices.begin());
-					if (field.kind == platform::modal_field_kind::choice)
-						SendMessageW(control->second, CB_SETCURSEL, index, 0);
-					else if (field.kind == platform::modal_field_kind::search_list)
-						SendMessageW(control->second, LB_SETCURSEL, index, 0);
-				}
+					if (const auto* const text = std::get_if<std::string>(&value->second))
+						SetWindowTextW(control->second, core::utf8_to_utf16(*text).c_str());
+				},
+							   [&](const platform::modal_check_field&)
+				{
+					if (const auto* const checked = std::get_if<bool>(&value->second))
+						SendMessageW(control->second, BM_SETCHECK, *checked ? BST_CHECKED : BST_UNCHECKED, 0);
+				},
+							   [&](const platform::modal_choice_field& spec)
+				{
+					if (const auto* const number = std::get_if<int64_t>(&value->second))
+					{
+						const auto at = std::ranges::find_if(spec.choices,
+						                                     [number](const auto& c) { return c.second == *number; });
+						if (at != spec.choices.end())
+							SendMessageW(control->second, CB_SETCURSEL, static_cast<WPARAM>(at - spec.choices.begin()),
+							             0);
+					}
+				},
+							   [&](const platform::modal_search_list_field& spec)
+				{
+					if (const auto* const number = std::get_if<int64_t>(&value->second))
+					{
+						const auto at = std::ranges::find_if(spec.choices,
+						                                     [number](const auto& c) { return c.second == *number; });
+						if (at != spec.choices.end())
+							SendMessageW(control->second, LB_SETCURSEL, static_cast<WPARAM>(at - spec.choices.begin()),
+							             0);
+					}
+				},
+							   [](const platform::modal_action_field&) {},
+						   },
+				           field.spec);
 			}
 		}
 
@@ -397,17 +426,16 @@ namespace
 			// The keyboard starts in the first text, with what the form names of it selected.
 			for (const auto& field : _definition.fields)
 			{
+				const auto* const text = std::get_if<platform::modal_text_field>(&field.spec);
 				const auto control = _controls.find(field.id);
-				if (field.kind != platform::modal_field_kind::text || control == _controls.end()) continue;
+				if (!text || control == _controls.end()) continue;
 				SetFocus(control->second);
-				if (const auto& range = field.selection)
+				if (const auto& range = text->selection)
 				{
-					const auto* const text = std::get_if<std::string>(&field.value);
 					const auto utf16_offset = [text](const size_t bytes)
 					{
-						return text ? static_cast<LPARAM>(
-										  core::utf8_to_utf16(std::string_view(*text).substr(0, bytes)).size())
-						            : 0;
+						return static_cast<LPARAM>(
+							core::utf8_to_utf16(std::string_view(text->value).substr(0, bytes)).size());
 					};
 					SendMessageW(control->second, EM_SETSEL, static_cast<WPARAM>(utf16_offset(range->first)),
 					             utf16_offset(range->second));
@@ -490,8 +518,7 @@ int platform::show_choice(platform::window* owner, const choice_definition& defi
 		for (const auto& button : buttons) ids.push_back(button.nButtonID);
 		selected = test_choice_dialog(ids);
 	}
-	else if (!task_dialog_indirect || FAILED(task_dialog_indirect(&config, &selected, nullptr, nullptr)))
-		return 0;
+	else if (!task_dialog_indirect || FAILED(task_dialog_indirect(&config, &selected, nullptr, nullptr))) return 0;
 	return selected >= first_button && selected - first_button < static_cast<int>(definition.buttons.size())
 	           ? definition.buttons[static_cast<size_t>(selected - first_button)].first
 	           : 0;
@@ -533,7 +560,6 @@ bool platform::browse_for_folder(platform::window* owner, core::folder_path& pat
 	path = core::folder_path(result.paths.front());
 	return true;
 }
-
 
 bool platform::prompt_for_open_paths(platform::window* owner, std::vector<core::file_path>& paths,
                                      const std::vector<file_dialog_filter>& filters, const bool allow_multiple,

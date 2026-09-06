@@ -8,6 +8,8 @@
 // Purpose: The scoring matrix a fuzzy match fills, a character at a time over the text's decoded characters, and the
 // tiers an item's name and folder are ranked in above it.
 
+#include <algorithm>
+
 #include "libdesktop/core.h"
 #include "libdesktop/core/fuzzy.h"
 
@@ -376,7 +378,7 @@ namespace core::fuzzy
 			const auto normalize = [](std::vector<uint32_t>& found, std::vector<span>& out)
 			{
 				std::ranges::sort(found);
-				found.erase(std::unique(found.begin(), found.end()), found.end());
+				found.erase(std::ranges::unique(found).begin(), found.end());
 				to_spans(found, out);
 			};
 

@@ -19,10 +19,21 @@ namespace ui
 	// Creates a row of top-level commands. Each command supplies its title and menu through menu().
 	control_ptr make_menu_bar(std::vector<command_ptr> menus);
 
+	// Converts top-level command menus into platform::app_menu_item trees, honouring explicit command::role hints
+	// before falling back to English id/title heuristics.
+	std::vector<platform::app_menu_item> build_app_menu_items(std::span<const command_ptr> menus);
+
+	// Publishes top-level command menus to the OS global menu bar (macOS NSMenu) with live update/submenu refresh
+	// hooks. No-op on platforms where !platform::has_global_menu_bar(). Both ui::shell and custom-frame applications
+	// (diffractor, imagewalker, rethinkify) call this so macOS always gets a live native menu bar.
+	void publish_app_menu_bar(std::span<const command_ptr> menus);
+	void publish_app_menu_bar(const command_ptr& menu);
+	void publish_app_menu_bar(const class command_set& commands);
+
 	// A key as an accelerator names it: the key and the modifiers held with it.
-	platform::keyboard_accelerator_t pressed_key(char32_t key, platform::key_state keys);
+	platform::keyboard_accelerator_t pressed_key(platform::key key, platform::key_state keys);
 	// Whether an accelerator names a key pressed with these modifiers, the keypad's digits answering for the top row's.
-	bool accelerator_matches(const platform::keyboard_accelerator_t& accelerator, char32_t key,
+	bool accelerator_matches(const platform::keyboard_accelerator_t& accelerator, platform::key key,
 	                         platform::key_state keys);
 	// A chord's two keys as a menu shows them: "ctrl+K ctrl+O".
 	std::string format_chord(const platform::keyboard_accelerator_t& first,
@@ -56,7 +67,7 @@ namespace ui
 
 		// Takes the key where it begins a chord or ends the one begun: false for any other, which the application
 		// dispatches as it would.
-		bool key(char32_t key, platform::key_state keys, const bindings& bound);
+		bool key(platform::key key, platform::key_state keys, const bindings& bound);
 		// The keyboard went to another window: the chord begun is over.
 		void cancel();
 		// The first key of the chord begun, while the second is awaited.
@@ -90,7 +101,7 @@ namespace ui
 		// A key pressed: taken where it begins or completes a chord, or else runs the first command - added, then in the
 		// menus - whose accelerator it is, through run_command. Only commands may_run accepts are reached, where it is
 		// given. True where the key was taken.
-		bool key(char32_t key, platform::key_state keys, const std::function<bool(const command&)>& may_run = {});
+		bool key(platform::key key, platform::key_state keys, core::function_ref<bool(const command&)> may_run = {});
 		// The keyboard went to another window: a chord begun is over.
 		void cancel() { _chords.cancel(); }
 		// The chords' hooks, which say that a chord waits for its second key and that one completed no command.

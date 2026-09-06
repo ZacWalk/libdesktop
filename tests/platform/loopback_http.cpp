@@ -250,7 +250,7 @@ struct loopback::server::impl
 
 			response reply;
 			{
-				std::lock_guard lock(mutex);
+				std::scoped_lock lock(mutex);
 				recorded.push_back(request);
 				if (const auto found = responses.find(path); found != responses.end()) reply = found->second;
 				else reply.raw = http_response(404, "Not Found", "missing");
@@ -301,7 +301,7 @@ struct loopback::server::impl
 
 		// Out of the set before it is closed, or a teardown could shut down a number another socket has taken.
 		{
-			std::lock_guard lock(mutex);
+			std::scoped_lock lock(mutex);
 			clients.erase(client);
 		}
 		close_socket(client);
@@ -347,7 +347,7 @@ loopback::server::server() : _impl(std::make_unique<impl>())
 				break;
 			}
 
-			std::lock_guard lock(impl->mutex);
+			std::scoped_lock lock(impl->mutex);
 
 			if (impl->stopping)
 			{
@@ -365,7 +365,7 @@ loopback::server::server() : _impl(std::make_unique<impl>())
 loopback::server::~server()
 {
 	{
-		std::lock_guard lock(_impl->mutex);
+		std::scoped_lock lock(_impl->mutex);
 		_impl->stopping = true;
 		for (const auto client : _impl->clients) end_both(client);
 	}
@@ -379,6 +379,21 @@ loopback::server::~server()
 		closesocket(_impl->listener);
 #else
 		::shutdown(_impl->listener, SHUT_RDWR);
+		// On macOS/BSD shutdown() on an unconnected listening socket returns ENOTCONN and does not wake accept();
+		// a short loopback connection wakes the acceptor thread reliably on every POSIX kernel.
+		if (_impl->port > 0)
+		{
+			const auto waker = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			if (waker >= 0)
+			{
+				sockaddr_in addr{};
+				addr.sin_family = AF_INET;
+				addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				addr.sin_port = htons(static_cast<uint16_t>(_impl->port));
+				(void)::connect(waker, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+				::close(waker);
+			}
+		}
 #endif
 	}
 	if (_impl->acceptor.joinable()) _impl->acceptor.join();
@@ -388,7 +403,7 @@ loopback::server::~server()
 
 	std::vector<std::thread> connections;
 	{
-		std::lock_guard lock(_impl->mutex);
+		std::scoped_lock lock(_impl->mutex);
 		connections.swap(_impl->connections);
 	}
 	for (auto& c : connections) c.join();
@@ -410,18 +425,18 @@ int loopback::server::port() const
 
 void loopback::server::respond(std::string path, response r)
 {
-	std::lock_guard lock(_impl->mutex);
+	std::scoped_lock lock(_impl->mutex);
 	_impl->responses[std::move(path)] = std::move(r);
 }
 
 std::vector<loopback::recorded_request> loopback::server::requests() const
 {
-	std::lock_guard lock(_impl->mutex);
+	std::scoped_lock lock(_impl->mutex);
 	return _impl->recorded;
 }
 
 loopback::recorded_request loopback::server::last() const
 {
-	std::lock_guard lock(_impl->mutex);
+	std::scoped_lock lock(_impl->mutex);
 	return _impl->recorded.empty() ? recorded_request{} : _impl->recorded.back();
 }

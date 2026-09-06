@@ -25,16 +25,16 @@ namespace ui
 	{
 	public:
 		// A key going down; a repeat while held changes nothing.
-		void down(char32_t key);
-		void up(char32_t key);
+		void down(platform::key key);
+		void up(platform::key key);
 		// The keyboard went elsewhere: everything held is let go.
 		void release_all();
 		// The step that read them is done: pressed and released start again.
 		void next_step();
 
-		bool held(char32_t key) const;
-		bool pressed(char32_t key) const;
-		bool released(char32_t key) const;
+		bool held(platform::key key) const;
+		bool pressed(platform::key key) const;
+		bool released(platform::key key) const;
 
 	private:
 		static constexpr size_t key_count = 256;
@@ -110,10 +110,12 @@ namespace ui
 	// with keys offered to its commands' chords and accelerators before the application. Everything a ui::app and an
 	// element_host must answer is answered here, and what an agent session asks of it (agent_app); an application
 	// overrides what it uses.
-	class shell : public app, public element_host, public agent_app, public std::enable_shared_from_this<shell>
+	class shell : public element_host, public app, public agent_app
 	{
 	public:
 		explicit shell(shell_options options);
+		// Lets its gesture go before what the gesture can refer to goes.
+		~shell() override;
 
 		// What the window shows below the menu bar, made once just after the window is - before anyone sees it -
 		// so it can read frame()'s scale.
@@ -132,7 +134,7 @@ namespace ui
 		// A realtime application's held key repeats here, never a menu command it invoked. The shell's own
 		// key_down offers each key to its commands' chords and accelerators first, and cannot be overridden: this is
 		// where an application's keys go.
-		virtual bool key(char32_t /*key*/, platform::key_state /*keys*/) { return false; }
+		virtual bool key(platform::key /*key*/, platform::key_state /*keys*/) { return false; }
 		// A realtime application's window was minimized and its steps stand still: what would carry on without
 		// them - a looping sound - stops here.
 		virtual void minimized() {}
@@ -161,15 +163,20 @@ namespace ui
 		// one, is called before each step with its number - to hold keys, queue input or check what the last step
 		// did - and false from it ends the run there. The steps run: fewer than count where the window closed, quit
 		// was called or script ended it.
-		int run_steps(int count, const std::function<bool(int step)>& script = {});
+		int run_steps(int count, core::function_ref<bool(int step)> script = {});
 		// Ends the application once the current event or step is handled; the process exits with code.
 		void quit(int code = 0);
-		const element_ptr& content() const { return _content; }
+		// What make_content made, for the call: null before init has made it and once final_exit has let it go.
+		element* content() const { return _root ? find_element(*_root, _content) : nullptr; }
 		const std::vector<command_ptr>& menus() const { return _commands.menus(); }
 		// Where the content sits in the window's client area.
-		core::recti content_bounds() const { return _content ? _content->bounds : core::recti{}; }
+		core::recti content_bounds() const
+		{
+			const auto* const shown = content();
+			return shown ? shown->bounds : core::recti{};
+		}
 
-		// The agent mode (ui/agent.h, docs/agent.md), where the command line asks for it: -mcp serves a session on
+		// The agent mode (ui/agent.h, docs/mcp.md), where the command line asks for it: -mcp serves a session on
 		// stdin and stdout, its window out of sight and drawn by the software renderer unless -mcp-ui:visible, and
 		// -tool: calls one tool, which run_console_mode answers. An application answers parse_command_line with it, and
 		// adds tools of its own to agent(), null where neither switch was given.
@@ -193,42 +200,33 @@ namespace ui
 		void system_event(platform::os_event_type event) override;
 		bool wants_gpu() const override { return _options.gpu; }
 		// Its commands' chords and accelerators, then key: final, so no application's own takes the keys from them.
-		bool key_down(char32_t c, platform::key_state keys) override final;
-		bool key_up(char32_t c, platform::key_state keys) override;
+		bool key_down(platform::key k, platform::key_state keys) override final;
+		bool key_up(platform::key k, platform::key_state keys) override;
 		bool text_input(std::string_view /*text*/) override { return false; }
 		ui::focus_mode focus_mode() const override { return ui::focus_mode::none; }
-		void track_menu(const frame_ptr& parent, core::recti bounds, const std::vector<command_ptr>& commands) override;
+		void track_menu(ui::frame& parent, core::recti bounds, const std::vector<command_ptr>& commands) override;
+		const frame_host* as_frame_host() const noexcept override { return this; }
 
 		// element_host
 		void track_menu(core::recti bounds, const std::vector<command_ptr>& commands) override;
 		void controller_changed() override;
-		const frame_ptr frame() const override { return window(); }
+		ui::frame& frame() const override { return window(); }
 		// The application's window: its title, placement, caption and the system's commands. No window, before it is
 		// made or after it has gone, answers ui::no_frame().
-		window_frame_ptr window() const { return _frame ? _frame : no_frame(); }
-		const frame_ptr owner() override { return frame(); }
+		window_frame& window() const { return _frame ? *_frame : no_frame(); }
+		ui::frame& owner() override { return frame(); }
 		controller_ptr controller_from_location(core::pointi loc, hit_test_context& ctx) override;
-		void invalidate_element(const element_ptr& e) override;
+		void invalidate_element(const element& e) override;
 		void invalidate(host_invalid what) override;
 
 		// frame_host
 		void on_window_layout(render::measure_context& mc, core::sizei extent, bool is_minimized) override;
 		void on_window_paint(render::draw_context& dc) override;
-		// The pointer moving over content with nothing to answer it, or leaving it, paints nothing again.
-		void on_pointer_move(const platform::pointer_event& /*e*/) override;
-		void on_pointer_leave(const platform::pointer_event& /*e*/) override;
-		// The wheel goes to the element under the pointer that scrolls.
-		bool on_wheel(const platform::wheel_event& /*e*/) override;
-		void visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit) override;
-		void activate(bool is_active) override;
-		void focus_changed(bool has_focus, const control_ptr& child) override;
-		// A toolbar's button shows its command's tooltip once the pointer rests on it (command_tooltips). An
-		// application that answers these itself shows its own.
-		void command_hover(const command_ptr& c, core::recti window_bounds) override;
-		void tick() override;
+		bool on_event(const frame_event& e) override;
+		void visit_elements(core::function_ref<void(element&, core::pointi)> visit) override;
 
 		// agent_app
-		window_frame_ptr agent_window() override { return window(); }
+		window_frame& agent_window() override { return window(); }
 		frame_host* agent_window_host() override { return this; }
 		// Its commands, each named by its id, and its menus' rows that have none by their path, in lower case with _
 		// between words: "file_open".
@@ -254,7 +252,7 @@ namespace ui
 		step_pacer _pacer;
 		window_frame_ptr _frame;
 		elements_ptr _root;
-		element_ptr _content;
+		element_id _content = 0;
 		agent_host_ptr _agent;
 		command_tooltips _tooltips;
 		// Keys whose press a menu command took, so their repeats do not invoke it again.
@@ -270,13 +268,13 @@ namespace ui
 	class canvas_element final : public element
 	{
 	public:
-		using draw_function = std::function<void(render::draw_context& dc, core::recti bounds)>;
+		using draw_function = core::move_only_function<void(render::draw_context& dc, core::recti bounds)>;
 
 		explicit canvas_element(draw_function draw);
 		void render(render::draw_context& dc, core::pointi element_offset) const override;
 
 	private:
-		draw_function _draw;
+		mutable draw_function _draw;
 	};
 
 	// Shows a picture the application makes - an emulator's screen, a software renderer's frame - scaled to fit
@@ -299,10 +297,10 @@ namespace ui
 		explicit surface_element() : surface_element(style{}) {}
 
 		// The next picture, in frame's window.
-		void present(const core::const_surface_ptr& picture, const frame_ptr& frame);
+		void present(const core::const_surface_ptr& picture, ui::frame& frame);
 		// The next picture from pixels another holds - an emulator's frame - copied into a surface the element keeps
 		// and reuses: false, presenting nothing new, for a view surface::assign refuses.
-		bool present(const core::surface_view& picture, const frame_ptr& frame);
+		bool present(const core::surface_view& picture, ui::frame& frame);
 		const core::const_surface_ptr& picture() const { return _picture; }
 		// Where the picture is drawn, in the element's coordinates, in place of fitting it to the bounds: a zoom of it,
 		// larger than the bounds or smaller, clipped to them. None fits it again.
@@ -336,15 +334,16 @@ namespace ui
 	// Lays root out at extent and draws it with the software renderer into a new surface, with no window: a
 	// headless capture. On the UI thread, as any drawing is: inside platform::run, or after
 	// platform::set_ui_thread() in a test's own main.
-	core::surface_ptr render_to_surface(const element_ptr& root, core::sizei extent, core::color background,
-	                                    double scale = 1.0);
+	core::surface_ptr render_to_surface(element& root, core::sizei extent, core::color background, double scale = 1.0);
 
 	// What an application's main returns: names the application - its log, its settings and its folders are named
-	// from it, so before it is made - then makes it with args and runs it until it ends.
+	// from it, so before it is made - then makes it with args and runs it until it ends. The application lives in
+	// this frame of the stack, so everything it makes goes before it does.
 	template <class App, class... Args>
 	int run(const std::string_view name, const int argc, char** argv, Args&&... args)
 	{
 		core::set_app_name(name);
-		return platform::run(std::make_shared<App>(std::forward<Args>(args)...), argc, argv);
+		App app(std::forward<Args>(args)...);
+		return platform::run(app, argc, argv);
 	}
 }

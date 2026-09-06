@@ -131,10 +131,10 @@ bool x11_server_reachable()
 #endif
 }
 
-std::shared_ptr<platform::app> make_x11_guard_check()
+std::unique_ptr<platform::app> make_x11_guard_check()
 {
 #ifdef LIBDESKTOP_SMOKE_XLIB
-	return std::make_shared<x11_guard_app>();
+	return std::make_unique<x11_guard_app>();
 #else
 	return {};
 #endif

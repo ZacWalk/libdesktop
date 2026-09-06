@@ -28,19 +28,41 @@ namespace platform
 		std::function<void(std::string error)> on_error;
 	};
 
-	struct async_http_request
+	class async_http_request final
 	{
-		virtual ~async_http_request() = default;
-		virtual void cancel() = 0;
+	public:
+		~async_http_request();
+		async_http_request(const async_http_request&) = delete;
+		async_http_request& operator=(const async_http_request&) = delete;
+
+		void cancel();
+
+	private:
+		struct impl;
+		explicit async_http_request(std::shared_ptr<impl> state) noexcept;
+		std::shared_ptr<impl> _impl;
+
+		friend class async_http_session;
 	};
 
 	using async_http_request_ptr = std::shared_ptr<async_http_request>;
 
-	struct async_http_session
+	class async_http_session final
 	{
-		virtual ~async_http_session() = default;
-		virtual async_http_request_ptr get(std::string_view url, async_http_callbacks callbacks) = 0;
-		virtual void stop() = 0;
+	public:
+		~async_http_session();
+		async_http_session(const async_http_session&) = delete;
+		async_http_session& operator=(const async_http_session&) = delete;
+
+		async_http_request_ptr get(std::string_view url, async_http_callbacks callbacks);
+		void stop();
+
+	private:
+		struct impl;
+		explicit async_http_session(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend std::shared_ptr<async_http_session> create_async_http_session(std::string_view);
 	};
 
 	using async_http_session_ptr = std::shared_ptr<async_http_session>;
@@ -130,14 +152,14 @@ namespace platform
 	std::optional<data_url> parse_data_url(std::string_view url);
 
 #ifndef WINSTORE
-	// Downloads https://<host>/<file_name> into the downloads folder, then calls complete with its
-	// path if it is correctly signed, or with an empty path. complete is called once, on the calling
-	// thread, which blocks for the transfer.
-	// Windows checks the installer's Authenticode signature against the author's. Linux has no signature to
-	// check, so it holds the file to the SHA-256 its publisher serves beside it as <file_name>.sha256, in
-	// sha256sum's format - that it is the file published, whole, from the host over TLS - and renames it into
-	// place only then, so a download that fails leaves nothing behind and replaces nothing.
-	void download_and_verify(std::string_view host, std::string_view file_name,
-	                         const std::function<void(core::file_path)>& complete);
+	// Downloads https://<host>/<file_name> into a private updates cache folder, then calls complete with its
+	// path if it verifies, or with an empty path (removing any failed download). complete is called once, on the
+	// calling thread, which blocks for the transfer.
+	// Windows checks the installer's Authenticode signature against expected_signer (non-empty); an empty
+	// expected_signer fails verification. Linux has no Authenticode signature to check, so it holds the file to
+	// the SHA-256 its publisher serves beside it as <file_name>.sha256, in sha256sum's format - that it is the
+	// file published, whole, from the host over TLS - and renames it into place only then.
+	void download_and_verify(std::string_view host, std::string_view file_name, std::string_view expected_signer,
+	                         core::function_ref<void(core::file_path)> complete);
 #endif
 }

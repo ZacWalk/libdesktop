@@ -1,9 +1,13 @@
 // libdesktop-platform's suite: the application-facing services.
 
 #include "libdesktop/platform.h"
+#include <fstream>
 #include "libdesktop/platform/storage.h"
+#include <fstream>
 #include "test.h"
+#include <fstream>
 #include "platform/test_support.h"
+#include <fstream>
 
 #include <clocale>
 
@@ -286,8 +290,9 @@ static void should_keep_each_type_of_setting()
 	             "the enumeration");
 	assert_equal(true, reopened->get("typed", "scale", 0.0) == 0.1, "the fraction, exactly");
 	assert_equal(true, reopened->get<std::vector<std::string>>("typed", "folders") == list, "the list");
-	assert_equal(true, reopened->get<std::vector<std::string>>("typed", "legacy") ==
-	                       std::vector<std::string>{"C:\\My Photos", "plain"},
+	assert_equal(true,
+	             reopened->get<std::vector<std::string>>("typed", "legacy") ==
+	                 std::vector<std::string>{"C:\\My Photos", "plain"},
 	             "existing settings still read");
 	assert_equal(false, reopened->get<uint8_t>("typed", "too-wide").has_value(), "a narrow unsigned read refuses");
 	assert_equal(false, reopened->get<int8_t>("typed", "too-wide").has_value(), "a narrow signed read refuses");
@@ -315,8 +320,9 @@ static void should_keep_an_overlay_from_the_store_beneath()
 	assert_equal(true, overlay->write("view", "zoom", 5), "and keeps a change");
 	assert_equal(5, overlay->get("view", "zoom", 0), "which it reads back");
 	const std::vector<std::string> list{"", "a \"b' c"};
-	assert_equal(true, overlay->write("view", "folders", list) &&
-	                       overlay->get<std::vector<std::string>>("view", "folders") == list,
+	assert_equal(true,
+	             overlay->write("view", "folders", list) &&
+	                 overlay->get<std::vector<std::string>>("view", "folders") == list,
 	             "an overlay preserves every list element");
 	assert_equal(true, overlay->write("view", "zoom", std::string("seven")), "a change of kind");
 	assert_equal(false, overlay->get<int>("view", "zoom").has_value(), "hides what is beneath too");

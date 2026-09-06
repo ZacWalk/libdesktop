@@ -13,6 +13,8 @@
 
 #include "libdesktop/core.h"
 
+#include <filesystem>
+
 namespace platform
 {
 	// The folders a media library starts from: the user's own and those of the sync clients installed.
@@ -93,10 +95,25 @@ namespace platform
 		folder_contents& operator=(folder_contents&&) noexcept = default;
 	};
 
+	// Identifies the concrete file backend so identity-pinned operations downcast via a 1-byte tag instead of RTTI.
+	enum class file_backend : uint8_t
+	{
+		custom,
+		win32,
+		posix,
+	};
+
 	class file
 	{
+	protected:
+		file_backend _backend = file_backend::custom;
+
+		explicit file(const file_backend backend = file_backend::custom) noexcept : _backend(backend) {}
+
 	public:
 		virtual ~file() = default;
+
+		[[nodiscard]] file_backend backend() const noexcept { return _backend; }
 
 		enum class whence
 		{
@@ -182,15 +199,15 @@ namespace platform
 	//
 	// Only touched pages become resident, so mapping a whole file and reading a few records out of
 	// it costs a few pages rather than the file size.
-	class mapped_file : public core::no_copy
+	class mapped_file final : public core::no_copy
 	{
 	public:
-		virtual ~mapped_file() = default;
+		~mapped_file();
 
-		virtual uint64_t file_size() const = 0;
+		uint64_t file_size() const;
 
 		// The current view. Empty for a windowed mapping until set_window succeeds.
-		virtual core::cspan data() const = 0;
+		core::cspan data() const;
 
 		// Re-points the view at [offset, offset + len), clamped to the file. The returned span
 		// starts exactly at offset even though the underlying view is granularity-aligned. The
@@ -199,11 +216,18 @@ namespace platform
 		// Concurrency: data() and file_size() are safe to call from any number of threads, so a
 		// whole-file mapping can be shared by readers. set_window mutates the view and is not, so a
 		// shared mapping must not be re-windowed while readers hold it.
-		virtual core::cspan set_window(uint64_t offset, uint64_t len) = 0;
+		core::cspan set_window(uint64_t offset, uint64_t len);
 
 		// Drops the mapped pages from the working set without unmapping. The data stays valid and
 		// faults back in on next touch, trading a soft fault for a smaller reported figure.
-		virtual void release_working_set() = 0;
+		void release_working_set();
+
+	private:
+		struct impl;
+		explicit mapped_file(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend std::shared_ptr<mapped_file> map_file(core::file_path, map_mode);
 	};
 
 	using mapped_file_ptr = std::shared_ptr<mapped_file>;
@@ -467,6 +491,22 @@ namespace platform
 	bool is_directory(const core::file_path& path);
 	bool is_directory(const core::folder_path& path);
 
+	struct async_file_read_result
+	{
+		core::file_path path;
+		core::blob data;
+		file_op_result status;
+	};
+
+	// Reads multiple files asynchronously into memory, invoking on_complete(index, result) as each finishes (not
+	// necessarily in index order). Stops launching new reads and cancels in-flight ones when token cancels. On Windows
+	// uses FILE_FLAG_OVERLAPPED + an I/O completion port on a single loop (zero extra threads); on POSIX overlaps reads
+	// on the shared worker pool up to max_in_flight.
+	void read_files_async(std::span<const core::file_path> paths,
+	                      core::function_ref<void(size_t index, async_file_read_result result)> on_complete,
+	                      const core::cancel_token& token = {}, size_t max_in_flight = 8,
+	                      uint64_t max_file_size = core::max_file_load_size);
+
 	// Directory paths use the type-safe folder_path form; canonical_path also has a file_path
 	// overload for callers that carry a file-shaped path to a directory.
 	core::folder_path current_directory();
@@ -479,21 +519,32 @@ namespace platform
 	// Atomic replacement stages writes beside the destination and commits them as one operation. The stage is a new
 	// file of a hidden name in the destination's folder, held open - on Windows shared with readers alone - and removed
 	// unless a commit publishes it. Once a call fails, the writer answers every call after with that failure.
-	class atomic_file_writer
+	class atomic_file_writer final
 	{
 	public:
-		virtual ~atomic_file_writer() = default;
+		~atomic_file_writer();
+		atomic_file_writer(const atomic_file_writer&) = delete;
+		atomic_file_writer& operator=(const atomic_file_writer&) = delete;
+
 		// Appends to what the stage holds.
-		virtual file_op_result write(std::span<const uint8_t> bytes) = 0;
+		file_op_result write(std::span<const uint8_t> bytes);
 		// Random access for a writer that goes back - a muxer filling in an index - and reads back what it wrote.
 		// Neither moves where write appends; a read answers every byte asked for or fails.
-		virtual file_op_result write_at(uint64_t offset, std::span<const uint8_t> bytes) = 0;
-		virtual file_op_result read_at(uint64_t offset, std::span<uint8_t> bytes) const = 0;
-		virtual uint64_t size() const = 0;
-		virtual file_op_result flush() = 0;
+		file_op_result write_at(uint64_t offset, std::span<const uint8_t> bytes);
+		file_op_result read_at(uint64_t offset, std::span<uint8_t> bytes) const;
+		uint64_t size() const;
+		file_op_result flush();
 		// Flushes, then publishes the stage at the destination as the writer's options ask.
-		virtual file_op_result commit() = 0;
-		virtual core::file_path staged_path() const = 0;
+		file_op_result commit();
+		core::file_path staged_path() const;
+
+	private:
+		struct impl;
+		explicit atomic_file_writer(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend struct atomic_file_writer_open_result create_atomic_file_writer_result(
+			const core::file_path&, const struct atomic_file_writer_options&);
 	};
 
 	using atomic_file_writer_ptr = std::shared_ptr<atomic_file_writer>;
@@ -583,7 +634,7 @@ namespace platform
 
 		buffered_file(platform::file_ptr h) : _h(std::move(h)) { _h->seek(0, platform::file::whence::begin); }
 
-		~buffered_file() override
+		~buffered_file()
 		{
 			_h.reset();
 			_buffer.reset();
@@ -732,6 +783,13 @@ namespace platform
 		uint64_t file_size() const { return _h->size(); }
 	};
 	// Whole-file and staged blob operations are platform file services.
+	// Explicit value-or-error whole-file readers (prefer over silent-empty blob_from_file / json_from_file for new code).
+	core::expected<core::blob, file_op_result> read_file(core::file_path path, size_t max_bytes = core::max_blob_size);
+	core::expected<std::string, file_op_result> read_text_file(core::file_path path,
+	                                                           size_t max_bytes = core::max_blob_size);
+	core::expected<core::json::json_doc, std::string> read_json_file(core::file_path path,
+	                                                                 size_t max_bytes = core::max_blob_size);
+
 	core::blob blob_from_file(core::file_path path);
 	core::blob blob_head_from_file(core::file_path path, size_t max_load);
 	bool blob_save_to_file(core::cspan data, core::file_path path);

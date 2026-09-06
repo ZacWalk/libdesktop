@@ -350,7 +350,7 @@ namespace
 		return widen(extension);
 	}
 
-	class win_file final : public os::file
+	class win_file final
 	{
 		HANDLE _handle = INVALID_HANDLE_VALUE;
 		std::string _path;
@@ -393,7 +393,7 @@ namespace
 	public:
 		win_file(const HANDLE handle, std::string path) : _handle(handle), _path(std::move(path)) {}
 
-		~win_file() override
+		~win_file()
 		{
 			if (_handle != INVALID_HANDLE_VALUE) CloseHandle(_handle);
 		}
@@ -401,25 +401,25 @@ namespace
 		win_file(const win_file&) = delete;
 		win_file& operator=(const win_file&) = delete;
 
-		uint64_t size() const override
+		uint64_t size() const
 		{
 			LARGE_INTEGER value = {};
 			return GetFileSizeEx(_handle, &value) ? static_cast<uint64_t>(value.QuadPart) : 0;
 		}
 
-		uint64_t read(uint8_t* data, const uint64_t size) const override
+		uint64_t read(uint8_t* data, const uint64_t size) const
 		{
 			std::scoped_lock lock(_mutex);
 			return read_locked(data, size);
 		}
 
-		uint64_t write(const uint8_t* data, const uint64_t size) override
+		uint64_t write(const uint8_t* data, const uint64_t size)
 		{
 			std::scoped_lock lock(_mutex);
 			return write_locked(data, size);
 		}
 
-		uint64_t read_at(const uint64_t offset, uint8_t* data, const uint64_t size) const override
+		uint64_t read_at(const uint64_t offset, uint8_t* data, const uint64_t size) const
 		{
 			std::scoped_lock lock(_mutex);
 			const auto old = position_locked();
@@ -434,7 +434,7 @@ namespace
 			return result;
 		}
 
-		uint64_t write_at(const uint64_t offset, const uint8_t* data, const uint64_t size) override
+		uint64_t write_at(const uint64_t offset, const uint8_t* data, const uint64_t size)
 		{
 			std::scoped_lock lock(_mutex);
 			const auto old = position_locked();
@@ -449,13 +449,13 @@ namespace
 			return result;
 		}
 
-		bool flush() const override
+		bool flush() const
 		{
 			std::scoped_lock lock(_mutex);
 			return FlushFileBuffers(_handle) != 0;
 		}
 
-		uint64_t seek(const uint64_t offset, const os::file_whence whence) const override
+		uint64_t seek(const uint64_t offset, const os::file_whence whence) const
 		{
 			std::scoped_lock lock(_mutex);
 			LARGE_INTEGER where = {};
@@ -469,13 +469,13 @@ namespace
 			                                                         : UINT64_MAX;
 		}
 
-		uint64_t position() const override
+		uint64_t position() const
 		{
 			std::scoped_lock lock(_mutex);
 			return position_locked();
 		}
 
-		bool truncate(const uint64_t size) const override
+		bool truncate(const uint64_t size) const
 		{
 			std::scoped_lock lock(_mutex);
 			LARGE_INTEGER where = {};
@@ -484,12 +484,12 @@ namespace
 			return SetEndOfFile(_handle) != 0;
 		}
 
-		std::string path() const override { return _path; }
+		std::string path() const { return _path; }
 
 		HANDLE native_handle() const { return _handle; }
 	};
 
-	class ini_store_impl final : public os::ini_store
+	class ini_store_impl final
 	{
 		std::wstring _path;
 		bool _root_created = false;
@@ -519,9 +519,9 @@ namespace
 			}
 		}
 
-		bool root_created() const override { return _root_created; }
+		bool root_created() const { return _root_created; }
 
-		std::optional<std::string> read(const std::string_view section, const std::string_view key) const override
+		std::optional<std::string> read(const std::string_view section, const std::string_view key) const
 		{
 			std::scoped_lock lock(_mutex);
 			if (_failed) return {};
@@ -544,7 +544,7 @@ namespace
 			}
 		}
 
-		bool write(const std::string_view section, const std::string_view key, const std::string_view value) override
+		bool write(const std::string_view section, const std::string_view key, const std::string_view value)
 		{
 			std::scoped_lock lock(_mutex);
 			if (_failed) return false;
@@ -552,7 +552,7 @@ namespace
 			                                  _path.c_str()) != 0;
 		}
 
-		bool flush() override
+		bool flush()
 		{
 			// WritePrivateProfileStringW is write-through for the profile API. An empty write flushes
 			// the system's profile cache without changing a key.
@@ -561,7 +561,7 @@ namespace
 		}
 	};
 
-	class registry_store_impl final : public os::settings_store
+	class registry_store_impl final
 	{
 		std::wstring _root;
 		bool _root_created = false;
@@ -600,9 +600,9 @@ namespace
 			RegCloseKey(key);
 		}
 
-		bool root_created() const override { return _root_created; }
+		bool root_created() const { return _root_created; }
 
-		std::optional<std::string> read(const std::string_view section, const std::string_view name) const override
+		std::optional<std::string> read(const std::string_view section, const std::string_view name) const
 		{
 			if (_failed) return {};
 			HKEY key = nullptr;
@@ -628,7 +628,7 @@ namespace
 			return narrow(std::wstring_view(value.data(), length));
 		}
 
-		bool write(const std::string_view section, const std::string_view name, const std::string_view value) override
+		bool write(const std::string_view section, const std::string_view name, const std::string_view value)
 		{
 			if (_failed) return false;
 			HKEY key = nullptr;
@@ -645,8 +645,90 @@ namespace
 			return status == ERROR_SUCCESS;
 		}
 
-		bool flush() override { return !_failed; }
+		bool flush() { return !_failed; }
 	};
+}
+
+struct os::file::impl
+{
+	win_file inner;
+	impl(const HANDLE handle, std::string path) : inner(handle, std::move(path)) {}
+};
+
+os::file::file(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+os::file::~file() = default;
+uint64_t os::file::size() const
+{
+	return _impl->inner.size();
+}
+uint64_t os::file::read(uint8_t* data, const uint64_t size) const
+{
+	return _impl->inner.read(data, size);
+}
+uint64_t os::file::write(const uint8_t* data, const uint64_t size)
+{
+	return _impl->inner.write(data, size);
+}
+uint64_t os::file::read_at(const uint64_t offset, uint8_t* data, const uint64_t size) const
+{
+	return _impl->inner.read_at(offset, data, size);
+}
+uint64_t os::file::write_at(const uint64_t offset, const uint8_t* data, const uint64_t size)
+{
+	return _impl->inner.write_at(offset, data, size);
+}
+bool os::file::flush() const
+{
+	return _impl->inner.flush();
+}
+uint64_t os::file::seek(const uint64_t offset, const file_whence whence) const
+{
+	return _impl->inner.seek(offset, whence);
+}
+uint64_t os::file::position() const
+{
+	return _impl->inner.position();
+}
+bool os::file::truncate(const uint64_t size) const
+{
+	return _impl->inner.truncate(size);
+}
+std::string os::file::path() const
+{
+	return _impl->inner.path();
+}
+
+struct os::settings_store::impl
+{
+	std::variant<ini_store_impl, registry_store_impl> store;
+	impl(std::wstring path, const bool write_unicode_bom) :
+		store(std::in_place_type<ini_store_impl>, std::move(path), write_unicode_bom)
+	{
+	}
+	explicit impl(const std::string_view root) : store(std::in_place_type<registry_store_impl>, root) {}
+};
+
+os::settings_store::settings_store(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+os::settings_store::~settings_store() = default;
+bool os::settings_store::root_created() const
+{
+	return std::visit([](const auto& s) { return s.root_created(); }, _impl->store);
+}
+std::optional<std::string> os::settings_store::read(const std::string_view section, const std::string_view key) const
+{
+	return std::visit([&](const auto& s) { return s.read(section, key); }, _impl->store);
+}
+bool os::settings_store::write(const std::string_view section, const std::string_view key, const std::string_view value)
+{
+	return std::visit([&](auto& s) { return s.write(section, key, value); }, _impl->store);
+}
+bool os::settings_store::flush()
+{
+	return std::visit([](auto& s) { return s.flush(); }, _impl->store);
 }
 
 // ── Clipboard text ───────────────────────────────────────────────────────────────────────────
@@ -886,15 +968,14 @@ os::file_ptr os::open_file(const std::string_view path, const file_open_mode mod
 	const auto handle = CreateFileW(w.c_str(), desired_access, share_mode, nullptr, disposition, flags, nullptr);
 	if (handle == INVALID_HANDLE_VALUE) return {};
 	file_handle owner(handle);
-	auto result = std::make_shared<win_file>(owner.get(), std::string(path));
+	auto result = std::make_shared<file>(std::make_unique<file::impl>(owner.get(), std::string(path)));
 	owner.release();
 	return result;
 }
 
 uintptr_t os::native_file_handle(const file_ptr& file)
 {
-	const auto* const native = dynamic_cast<const win_file*>(file.get());
-	return native ? reinterpret_cast<uintptr_t>(native->native_handle()) : 0;
+	return file && file->_impl ? reinterpret_cast<uintptr_t>(file->_impl->inner.native_handle()) : 0;
 }
 
 os::file_attributes os::query_open_file(const uintptr_t handle)
@@ -1061,7 +1142,7 @@ os::file_dialog_result os::save_file_dialog(const uintptr_t owner, const std::st
 	const auto filter = dialog_filter(filters);
 	std::vector<wchar_t> buffer(64 * 1024, L'\0');
 	const auto initial = widen(default_path);
-	if (initial.size() < buffer.size()) std::copy(initial.begin(), initial.end(), buffer.begin());
+	if (initial.size() < buffer.size()) std::ranges::copy(initial, buffer.begin());
 
 	const auto title_w = widen(title);
 	const auto extension = dialog_default_extension(default_path);
@@ -1141,12 +1222,12 @@ os::file_dialog_result os::folder_dialog(const uintptr_t owner, const std::strin
 
 os::ini_store_ptr os::open_ini_store(const std::string_view path, const bool write_unicode_bom)
 {
-	return std::make_shared<ini_store_impl>(widen(path), write_unicode_bom);
+	return std::make_shared<settings_store>(std::make_unique<settings_store::impl>(widen(path), write_unicode_bom));
 }
 
 os::settings_store_ptr os::open_registry_store(const std::string_view root_key)
 {
-	return std::make_shared<registry_store_impl>(root_key);
+	return std::make_shared<settings_store>(std::make_unique<settings_store::impl>(root_key));
 }
 
 std::string os::escape_ini_value(const std::string_view value)
@@ -1229,7 +1310,7 @@ static bool web_header_token(const std::string_view text)
 	for (const unsigned char c : text)
 	{
 		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-		      std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos))
+		      std::string_view("!#$%&'*+-.^_`|~").contains(c)))
 			return false;
 	}
 	return true;
@@ -1281,7 +1362,7 @@ static std::string format_path(const os::web_request& req)
 	if (!req.query.empty())
 	{
 		bool is_first = true;
-		result += result.find('?') == std::string::npos ? "?" : "&";
+		result += !result.contains('?') ? "?" : "&";
 
 		for (const auto& qp : req.query)
 		{
@@ -1509,7 +1590,7 @@ os::web_host_ptr os::connect_to_host(const std::string_view host, const bool sec
 		return nullptr;
 	for (const unsigned char c : host)
 	{
-		if (c <= 32 || c == 127 || std::string_view("/\\?#@").find(c) != std::string_view::npos) return nullptr;
+		if (c <= 32 || c == 127 || std::string_view("/\\?#@").contains(c)) return nullptr;
 	}
 
 	inet_handle session_handle(

@@ -56,7 +56,8 @@ namespace platform
 	};
 
 	child_process_ptr spawn_child_process(const core::file_path& exe, std::span<const std::string> args,
-	                                      const core::file_path& working_dir, child_process_callbacks callbacks);
+	                                      const core::file_path& working_dir, child_process_callbacks callbacks,
+	                                      std::span<const std::string> env = {});
 
 	// Searches PATH without falling back to the current directory.
 	core::file_path find_executable(std::string_view name);
@@ -85,7 +86,7 @@ namespace platform
 			return !line.empty() && line.back() == '\r' ? line.substr(0, line.size() - 1) : line;
 		}
 
-		void feed(std::string_view chunk, const std::function<void(std::string_view)>& emit)
+		void feed(std::string_view chunk, const core::function_ref<void(std::string_view)> emit)
 		{
 			size_t pos = 0;
 			while (pos < chunk.size())
@@ -135,7 +136,7 @@ namespace platform
 			}
 		}
 
-		void flush(const std::function<void(std::string_view)>& emit)
+		void flush(const core::function_ref<void(std::string_view)> emit)
 		{
 			if (!discarding && !buffer.empty()) emit(without_trailing_cr(buffer));
 			buffer.clear();

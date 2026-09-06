@@ -19,7 +19,7 @@ namespace platform
 	struct messages
 	{
 		core::text_t error_ole_failed = "OleInitialize Failed";
-		core::text_t error_atl_direct3d = "Failed to Initialize Direct3d";
+		core::text_t error_graphics_init = "Failed to initialize graphics.";
 		core::text_t error_winsock_failed = "Failed to initialize Winsock";
 		core::text_t error_sse2_needed = "This program requires a processor with SSE2.";
 		core::text_t error_unsupported_os = "This program requires Windows 7 or newer.";
@@ -29,6 +29,7 @@ namespace platform
 		// Accelerator labels are installed with the application text because the portable formatter
 		// lives in this library and must use the consumer's translations.
 		core::text_t keyboard_alt = "alt";
+		core::text_t keyboard_meta = "cmd";
 		core::text_t keyboard_back = "back";
 		core::text_t keyboard_backspace = "backspace";
 		core::text_t keyboard_browser_back = "browser-back";
@@ -102,21 +103,14 @@ namespace platform
 		core::text_t error_fld_dest_is_file = "The destination path is an existing file.";
 		core::text_t error_file_dest_is_fld = "The destination path is an existing folder.";
 		core::text_t error_filename_too_long = "The name of the file exceeds MAX_PATH.";
-		core::text_t error_dest_is_cd_rom = "The destination is a read-only CD-ROM, possibly unformatted.";
-		core::text_t error_dest_is_dvd = "The destination is a read-only DVD, possibly unformatted.";
-		core::text_t error_dest_is_cd_record = "The destination is a writable CD-ROM, possibly unformatted.";
+		core::text_t error_read_only_media = "The destination or source is on read-only media.";
 		core::text_t error_file_too_large =
 			"The file involved in the operation is too large for the destination media or file system.";
-		core::text_t error_src_is_cdrom = "The source is a read-only CD-ROM, possibly unformatted.";
-		core::text_t error_src_is_dvd = "The source is a read-only DVD, possibly unformatted.";
-		core::text_t error_src_is_cd_record = "The source is a writable CD-ROM, possibly unformatted.";
 		core::text_t error_max = "MAX_PATH was exceeded during the operation.";
 		core::text_t error_unknown = "An unknown error occurred.";
 		core::text_t error_on_dest = "An unspecified error occurred on the destination.";
 		core::text_t error_dst_root_dir = "Destination is a root directory and cannot be renamed.";
 		core::text_t select_folder = "Select Folder...";
-		core::text_t error_connect_scanner = "Could not connect to scanner";
-		core::text_t error_scanner = "Scanner reported an error";
 		core::text_t error_save_image = "Failed to save image.";
 
 		// What the drawn file picker shows. A button's & marks its mnemonic, as every label of a dialog's does; a

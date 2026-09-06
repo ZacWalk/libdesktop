@@ -17,9 +17,10 @@
 
 namespace ui
 {
+	// The bar, a control the split owns and lays out, so the split is there for as long as it is.
 	class split_element::split_grip final : public control
 	{
-		split_element* _split;
+		split_element& _split;
 		core::pointi _grab_offset;
 		core::pointi _last;
 		// A press on the track of the column the bar is, which the pane scrolls by
@@ -28,7 +29,7 @@ namespace ui
 		bool drag_to(const core::pointi loc)
 		{
 			if (loc == std::exchange(_last, loc)) return false;
-			return _split->track_to(_split->bounds, loc - _grab_offset);
+			return _split.track_to(_split.bounds, loc - _grab_offset);
 		}
 
 		// The pane lays itself out from its own corner
@@ -39,155 +40,143 @@ namespace ui
 
 		[[nodiscard]] view_base* scrolled_pane(const core::pointi loc) const
 		{
-			auto* const pane = _split ? _split->carried() : nullptr;
-			return pane && !_split->resize_rect(_split->bounds).contains(loc) ? pane : nullptr;
+			auto* const pane = _split.carried();
+			return pane && !_split.resize_rect(_split.bounds).contains(loc) ? pane : nullptr;
 		}
 
 	public:
-		explicit split_grip(split_element& split) : _split(&split)
-		{
-			traits.focus_on_click = false;
-		}
+		explicit split_grip(split_element& split) : _split(split) { traits.focus_on_click = false; }
 
-		void detach() { _split = nullptr; }
 		bool can_focus() const override { return false; }
 		platform::cursor cursor_at(const core::pointi loc) const override
 		{
-			if (!_split) return platform::cursor::normal;
-			return scrolled_pane(loc) ? platform::cursor::up_down : _split->cursor();
+			return scrolled_pane(loc) ? platform::cursor::up_down : _split.cursor();
 		}
 		core::sizei measure_content(render::measure_context&, int) const override { return {}; }
 		void paint(render::draw_context& dc, bool) const override
 		{
-			if (!_split) return;
-			if (_split->carried())
+			if (_split.carried())
 			{
 				// The pane draws the column under it; this is the handle that resizes
-				const auto handle = _split->resize_rect(_split->bounds);
-				draw_splitter_handle(dc, handle, handle.width(), _split->_hover || _split->_tracking,
-				                     _split->_tracking);
+				const auto handle = _split.resize_rect(_split.bounds);
+				draw_splitter_handle(dc, handle, handle.width(), _split._hover || _split._tracking, _split._tracking);
 				return;
 			}
-			dc.draw_rect(bounds, core::color(_split->color(), dc.colors.alpha));
+			dc.draw_rect(bounds, core::color(_split.color(), dc.colors.alpha));
 		}
 
-		void on_pointer_down(const platform::pointer_event& e) override
+		bool on_event(const control_event& event) override
 		{
-			if (!_split) return;
-			_last = e.loc;
-			if (auto* const pane = scrolled_pane(e.loc))
-			{
-				_scrolling = pane->scroll_column_press(in_pane(*pane, e.loc));
-				return;
-			}
-			if (!_split->begin_tracking(_split->bounds, e.loc)) return;
-			_grab_offset = e.loc - bounds.center();
-			invalidate();
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			if (!_split) return;
-			auto* const pane = _split->carried();
-			if (_scrolling)
+			return ui::dispatch(event,
+			                    [this](const pointer_down_event& e)
 			{
 				_last = e.loc;
-				if (pane) pane->scroll_column_drag(in_pane(*pane, e.loc));
-				return;
-			}
-			if (e.captured)
-			{
-				if (drag_to(e.loc)) invalidate_layout();
-				return;
-			}
-			if (pane) pane->scroll_column_hover(pane->scroll_column_track().contains(in_pane(*pane, e.loc)));
-			if (_split->update_hover(_split->bounds, e.loc)) invalidate();
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (!_split) return;
-			if (std::exchange(_scrolling, false))
-			{
-				if (auto* const pane = _split->carried()) pane->scroll_column_release(in_pane(*pane, e.loc));
-				return;
-			}
-			if (!_split->_tracking) return;
-			const auto changed = drag_to(e.loc);
-			_split->end_tracking();
-			_split->clear_hover();
-			if (changed) invalidate_layout();
-			else invalidate();
-		}
-
-		void on_pointer_leave(const platform::pointer_event&) override
-		{
-			if (!_split) return;
-			if (auto* const pane = _split->carried(); pane && !_scrolling) pane->scroll_column_hover(false);
-			if (!_split->_tracking)
-			{
-				_split->clear_hover();
+				if (auto* const pane = scrolled_pane(e.loc))
+				{
+					_scrolling = pane->scroll_column_press(in_pane(*pane, e.loc));
+					return;
+				}
+				if (!_split.begin_tracking(_split.bounds, e.loc)) return;
+				_grab_offset = e.loc - bounds.center();
 				invalidate();
-			}
-		}
-
-		void on_capture_lost() override
-		{
-			if (!_split) return;
-			if (std::exchange(_scrolling, false))
-				if (auto* const pane = _split->carried()) pane->scroll_column_release(in_pane(*pane, _last));
-			_split->end_tracking();
-			_split->clear_hover();
-			invalidate();
-		}
-
-		// The wheel over the column scrolls the pane it is the scrollbar of
-		bool on_wheel(const platform::wheel_event& e) override
-		{
-			auto* const pane = _split ? _split->carried() : nullptr;
-			return pane && pane->on_wheel(e);
+			},
+			                    [this](const pointer_move_event& e)
+			{
+				auto* const pane = _split.carried();
+				if (_scrolling)
+				{
+					_last = e.loc;
+					if (pane) pane->scroll_column_drag(in_pane(*pane, e.loc));
+					return;
+				}
+				if (e.captured)
+				{
+					if (drag_to(e.loc)) invalidate_layout();
+					return;
+				}
+				if (pane) pane->scroll_column_hover(pane->scroll_column_track().contains(in_pane(*pane, e.loc)));
+				if (_split.update_hover(_split.bounds, e.loc)) invalidate();
+			},
+			                    [this](const pointer_up_event& e)
+			{
+				if (std::exchange(_scrolling, false))
+				{
+					if (auto* const pane = _split.carried()) pane->scroll_column_release(in_pane(*pane, e.loc));
+					return;
+				}
+				if (!_split._tracking) return;
+				const auto changed = drag_to(e.loc);
+				_split.end_tracking();
+				_split.clear_hover();
+				if (changed) invalidate_layout();
+				else invalidate();
+			},
+			                    [this](const pointer_leave_event&)
+			{
+				if (auto* const pane = _split.carried(); pane && !_scrolling) pane->scroll_column_hover(false);
+				if (!_split._tracking)
+				{
+					_split.clear_hover();
+					invalidate();
+				}
+			},
+			                    [this](const capture_lost_event&)
+			{
+				if (std::exchange(_scrolling, false))
+					if (auto* const pane = _split.carried()) pane->scroll_column_release(in_pane(*pane, _last));
+				_split.end_tracking();
+				_split.clear_hover();
+				invalidate();
+			},
+			                    // The wheel over the column scrolls the pane it is the scrollbar of
+			                    [this](const wheel_event& e) -> bool
+			{
+				auto* const pane = _split.carried();
+				return pane && pane->send_event(e);
+			});
 		}
 	};
+
+	namespace
+	{
+		const view_theme& standard_theme()
+		{
+			static const view_theme theme;
+			return theme;
+		}
+	}
 }
 
-ui::split_element::split_element(element_ptr first, element_ptr second, const orientation orient,
-                                 const double initial_ratio, const view_theme* const theme) :
-	_orient(orient), _ratio(initial_ratio), _grip(std::make_shared<split_grip>(*this)),
-	_theme(theme)
+ui::split_element::split_element(element* const first, element* const second, const orientation orient,
+                                 const double initial_ratio, const view_theme& theme) :
+	_orient(orient), _ratio(initial_ratio), _grip(std::make_unique<split_grip>(*this)), _theme(theme)
 {
 	kind = element_kind::content;
-	_children.reserve(3);
-	children(std::move(first), std::move(second));
+	children(first, second);
 	ratio(initial_ratio);
 }
 
-ui::split_element::split_element(const orientation orient, const double initial_ratio, element_ptr first,
-                                 element_ptr second, const view_theme* const theme) :
-	split_element(std::move(first), std::move(second), orient, initial_ratio, theme)
+ui::split_element::split_element(element* const first, element* const second, const orientation orient,
+                                 const double initial_ratio) :
+	split_element(first, second, orient, initial_ratio, standard_theme())
 {
 }
 
-ui::split_element::split_element(element_ptr first, element_ptr second, const orientation orient,
-                                 const double initial_ratio, const view_theme& theme) :
-	split_element(std::move(first), std::move(second), orient, initial_ratio, &theme)
-{
-}
-
-ui::split_element::split_element(const orientation orient, const double initial_ratio, element_ptr first,
-                                 element_ptr second, const view_theme& theme) :
-	split_element(std::move(first), std::move(second), orient, initial_ratio, &theme)
-{
-}
-
-ui::split_element::split_element(const orientation orient, const double initial_ratio, const view_theme& theme)
-	: split_element(orient, initial_ratio, {}, {}, &theme)
+ui::split_element::split_element(const orientation orient, const double initial_ratio) :
+	split_element(nullptr, nullptr, orient, initial_ratio, standard_theme())
 {
 }
 
 ui::split_element::~split_element()
 {
-	_grip->detach();
-	if (_columned) _columned->scroll_column(0);
+	release_columned();
+}
+
+void ui::split_element::release_columned() noexcept
+{
+	auto* const old = _columned.get();
+	_columned = nullptr;
+	if (old) old->scroll_column(0);
 }
 
 int ui::split_element::bar_width() const noexcept
@@ -204,12 +193,24 @@ void ui::split_element::bar_scrolls_first(const bool scrolls)
 {
 	if (_scroll_bar == scrolls) return;
 	_scroll_bar = scrolls;
-	if (!scrolls && _columned) std::exchange(_columned, nullptr)->scroll_column(0);
+	if (!scrolls) release_columned();
+}
+
+void ui::split_element::scrolled_view(view_base* const view)
+{
+	_scrolled = view;
+	// A view no longer carried draws its own scrollbar again
+	if (_columned && _columned.get() != carried()) release_columned();
 }
 
 ui::view_base* ui::split_element::carried() const noexcept
 {
-	return _scroll_bar && _orient == orientation::vertical ? dynamic_cast<view_base*>(_first.get()) : nullptr;
+	auto* const first = _first.get();
+	if (!_scroll_bar || _orient != orientation::vertical || !first) return nullptr;
+	if (auto* const view = _scrolled.get()) return view;
+	return first->kind == element_kind::control && static_cast<control*>(first)->traits.kind == control_kind::view
+	           ? static_cast<view_base*>(first)
+	           : nullptr;
 }
 
 int ui::split_element::column_width() const noexcept
@@ -241,7 +242,13 @@ core::recti ui::split_element::resize_rect(const core::recti bounds_in) const no
 {
 	auto bar = bar_rect(bounds_in);
 	if (const auto* const pane = carried(); pane && pane->vert_scrollbar().can_scroll())
-		bar.bottom = bar.top + bar.height() / 2;
+	{
+		// Down to the track in the lower half of the pane's column, which starts lower where the pane is under a
+		// header
+		const auto track = pane->scroll_column_track();
+		bar.bottom = track.is_empty() ? bar.top + bar.height() / 2
+		                              : std::clamp(pane->bounds.top + track.top, bar.top, bar.bottom);
+	}
 	return bar;
 }
 
@@ -303,16 +310,9 @@ void ui::split_element::clear_hover() noexcept
 
 core::color32 ui::split_element::color() const noexcept
 {
-	if (_theme)
-	{
-		if (_tracking) return _theme->handle_tracking;
-		if (_hover) return _theme->handle_hover;
-		return _theme->handle;
-	}
-
-	if (_tracking) return core::rgba(0x11, 0x66, 0xCC);
-	if (_hover) return core::rgba(0x66, 0x66, 0x66);
-	return core::rgba(0x44, 0x44, 0x44);
+	if (_tracking) return _theme.handle_tracking;
+	if (_hover) return _theme.handle_hover;
+	return _theme.handle;
 }
 
 platform::cursor ui::split_element::cursor() const noexcept
@@ -325,23 +325,20 @@ void ui::split_element::draw(render::draw_context& dc, const core::recti bounds_
 	dc.draw_rect(bar_rect(bounds_in), core::color(color(), dc.colors.alpha));
 }
 
-void ui::split_element::children(element_ptr first, element_ptr second) noexcept
+void ui::split_element::children(element* const first, element* const second)
 {
-	// A pane that is no longer first draws its own scrollbar again
-	if (_columned && first.get() != static_cast<element*>(_columned))
-		std::exchange(_columned, nullptr)->scroll_column(0);
-	_first = std::move(first);
-	_second = std::move(second);
-	_children.clear();
-	if (_first) _children.push_back(_first);
-	if (_second) _children.push_back(_second);
-	_children.push_back(_grip);
+	_first = first;
+	_second = second;
+	// A pane that is no longer carried draws its own scrollbar again
+	if (_columned && _columned.get() != carried()) release_columned();
 }
 
 core::sizei ui::split_element::measure(render::measure_context& mc, const int width_limit) const
 {
-	const auto first = _first ? _first->measure(mc, width_limit) : core::sizei{};
-	const auto second = _second ? _second->measure(mc, width_limit) : core::sizei{};
+	const auto* const first_pane = _first.get();
+	const auto* const second_pane = _second.get();
+	const auto first = first_pane ? first_pane->measure(mc, width_limit) : core::sizei{};
+	const auto second = second_pane ? second_pane->measure(mc, width_limit) : core::sizei{};
 	const auto gap = carried() ? mc.scroll_width : bar_width() * 2;
 
 	if (_orient == orientation::vertical) return {first.cx + second.cx + gap, std::max(first.cy, second.cy)};
@@ -355,18 +352,20 @@ void ui::split_element::layout(render::measure_context& mc, const core::recti bo
 	_scroll_width = mc.scroll_width;
 
 	auto* const pane = carried();
-	if (_columned && _columned != pane) std::exchange(_columned, nullptr)->scroll_column(0);
+	if (_columned && _columned.get() != pane) release_columned();
+	auto* const first_pane = _first.get();
+	auto* const second_pane = _second.get();
 
 	// What the bar takes from between the panes, half of it on each side of the split
 	const auto half_gap = pane ? column_width() / 2 : bar_width();
 	const auto total = _orient == orientation::vertical ? bounds.width() : bounds.height();
 	const auto available = std::max(0, total - 2 * half_gap);
-	const auto first_requested = _first ? (_orient == orientation::vertical ? _first->flex.min_size.cx
-	                                                                        : _first->flex.min_size.cy)
-	                                    : 0;
-	const auto second_requested = _second ? (_orient == orientation::vertical ? _second->flex.min_size.cx
-	                                                                          : _second->flex.min_size.cy)
-	                                      : 0;
+	const auto first_requested = first_pane ? (_orient == orientation::vertical ? first_pane->flex.min_size.cx
+	                                                                            : first_pane->flex.min_size.cy)
+	                                        : 0;
+	const auto second_requested = second_pane ? (_orient == orientation::vertical ? second_pane->flex.min_size.cx
+	                                                                              : second_pane->flex.min_size.cy)
+	                                          : 0;
 	const auto first_min = std::max(core::round(min_pane_size * mc.scale_factor),
 	                                core::round(first_requested * mc.scale_factor));
 	const auto second_min = std::max(core::round(min_pane_size * mc.scale_factor),
@@ -400,8 +399,8 @@ void ui::split_element::layout(render::measure_context& mc, const core::recti bo
 		_columned = pane;
 	}
 
-	if (_first) _first->layout(mc, first_bounds);
-	if (_second) _second->layout(mc, second_bounds);
+	if (first_pane) first_pane->layout(mc, first_bounds);
+	if (second_pane) second_pane->layout(mc, second_bounds);
 	const auto grip = bar.intersection(bounds);
 	_grip->is_visible(!grip.is_empty());
 	_grip->layout(mc, grip);
@@ -409,5 +408,206 @@ void ui::split_element::layout(render::measure_context& mc, const core::recti bo
 
 void ui::split_element::render(render::draw_context& dc, const core::pointi element_offset) const
 {
-	render_children(dc, element_offset);
+	if (const auto* const first = _first.get()) first->render(dc, element_offset);
+	if (const auto* const second = _second.get()) second->render(dc, element_offset);
+	if (_grip) _grip->render(dc, element_offset);
+}
+
+void ui::split_element::visit_children(core::function_ref<void(element&)> visit) const
+{
+	if (auto* const first = _first.get()) visit(*first);
+	if (auto* const second = _second.get()) visit(*second);
+	if (_grip) visit(*_grip);
+}
+
+ui::split_scroll_control::split_scroll_control(events e) : _events(std::move(e))
+{
+	traits.focus_on_click = false;
+	_scroller.moves_pixels = false;
+}
+
+void ui::split_scroll_control::sync_scroll(const core::sizei content_extent, const core::recti client_bounds,
+                                           const int offset_y, std::vector<int> mark_centres,
+                                           const core::color32 mark_color)
+{
+	const auto can_scroll = content_extent.cy > client_bounds.height() && client_bounds.height() > 0;
+	const auto parts = split_scroll_column(bounds, can_scroll);
+	_handle_bounds = parts.handle;
+	_scroller.layout(content_extent, client_bounds, parts.scroll);
+	const auto max_y = std::max(0, content_extent.cy - client_bounds.height());
+	_scroller.scroll_offset({0, std::clamp(offset_y, 0, max_y)});
+	_scroller.marks(std::move(mark_centres), mark_color);
+}
+
+platform::cursor ui::split_scroll_control::cursor_at(const core::pointi loc) const
+{
+	if (_tracking_split) return platform::cursor::left_right;
+	if (_tracking_scroll) return platform::cursor::up_down;
+	if (_scroller.can_scroll() && _scroller.scroll_bounds().contains(loc)) return platform::cursor::up_down;
+	return platform::cursor::left_right;
+}
+
+core::sizei ui::split_scroll_control::measure_content(render::measure_context& mc, int) const
+{
+	return {mc.scroll_width, 0};
+}
+
+void ui::split_scroll_control::paint(render::draw_context& dc, bool) const
+{
+	if (bounds.is_empty()) return;
+	if (!_handle_bounds.is_empty())
+		draw_splitter_handle(dc, _handle_bounds, bounds.width(), _hover_handle || _tracking_split, _tracking_split,
+		                     false);
+	_scroller.draw_scroll(dc);
+}
+
+void ui::split_scroll_control::update_scroll_drag(const int y)
+{
+	const auto max_y = std::max(0, _scroller.scroll_extent().cy - _scroller.client_bounds().height());
+	const auto next = std::clamp(_scroller.scrollbar_pos_to_logical(y - _scroll_grab), 0, max_y);
+	if (next == _scroller.scroll_offset().y) return;
+	_scroller.scroll_offset({0, next});
+	if (_events.apply_scroll) _events.apply_scroll(next);
+	invalidate();
+}
+
+bool ui::split_scroll_control::cancel_drag()
+{
+	if (_tracking_split)
+	{
+		_tracking_split = false;
+		if (_events.apply_position) _events.apply_position(_start_split, false);
+		invalidate();
+		return true;
+	}
+	if (_tracking_scroll)
+	{
+		_tracking_scroll = false;
+		_scroller.scroll_offset({0, _start_scroll});
+		_scroller.pointer_state(false, false);
+		if (_events.apply_scroll) _events.apply_scroll(_start_scroll);
+		invalidate();
+		return true;
+	}
+	return false;
+}
+
+bool ui::split_scroll_control::on_event(const control_event& event)
+{
+	return ui::dispatch(event,
+	                    [this](const pointer_down_event& e)
+	{
+		if (e.button != platform::pointer_button::left) return;
+		if (_scroller.can_scroll() && _scroller.scroll_bounds().contains(e.loc))
+		{
+			_tracking_scroll = true;
+			_start_scroll = _scroller.scroll_offset().y;
+			const auto thumb = _scroller.thumb_bounds();
+			if (thumb.is_empty() || e.loc.y < thumb.top || e.loc.y >= thumb.bottom)
+			{
+				const auto track = _scroller.track_bounds();
+				const auto extent = _scroller.scroll_extent();
+				const auto half = extent.cy > 0
+				                      ? core::mul_div(_scroller.client_bounds().height(), track.height(), extent.cy) / 2
+				                      : 0;
+				const auto max_y = std::max(0, extent.cy - _scroller.client_bounds().height());
+				const auto jumped = std::clamp(_scroller.scrollbar_pos_to_logical(e.loc.y - half), 0, max_y);
+				_scroller.scroll_offset({0, jumped});
+				if (_events.apply_scroll) _events.apply_scroll(jumped);
+			}
+			_scroll_grab = e.loc.y - _scroller.thumb_origin();
+			_scroller.pointer_state(true, true);
+			invalidate();
+			return;
+		}
+		if (_handle_bounds.contains(e.loc))
+		{
+			_tracking_split = true;
+			_hover_handle = true;
+			_start_split = _events.read_position ? _events.read_position() : bounds.center().x;
+			_split_grab = e.loc.x - bounds.center().x;
+			invalidate();
+		}
+	},
+	                    [this](const pointer_move_event& e)
+	{
+		if (_tracking_scroll)
+		{
+			update_scroll_drag(e.loc.y);
+			return;
+		}
+		if (_tracking_split)
+		{
+			if (_events.apply_position) _events.apply_position(e.loc.x - _split_grab, true);
+			return;
+		}
+		const auto over_handle = _handle_bounds.contains(e.loc);
+		const auto over_scroll = _scroller.can_scroll() && _scroller.scroll_bounds().contains(e.loc);
+		const auto changed = over_handle != _hover_handle || over_scroll != _scroller.is_active();
+		_hover_handle = over_handle;
+		_scroller.pointer_state(over_scroll, false);
+		if (changed) invalidate();
+	},
+	                    [this](const pointer_up_event& e)
+	{
+		if (e.button != platform::pointer_button::left) return;
+		if (_tracking_scroll)
+		{
+			update_scroll_drag(e.loc.y);
+			_tracking_scroll = false;
+			_scroller.pointer_state(_scroller.can_scroll() && _scroller.scroll_bounds().contains(e.loc), false);
+			invalidate();
+			return;
+		}
+		if (_tracking_split)
+		{
+			_tracking_split = false;
+			if (_events.apply_position) _events.apply_position(e.loc.x - _split_grab, false);
+			if (_events.on_commit) _events.on_commit();
+			_hover_handle = _handle_bounds.contains(e.loc);
+			invalidate();
+		}
+	},
+	                    [this](const pointer_leave_event&)
+	{
+		if (_tracking_split || _tracking_scroll) return;
+		const auto changed = _hover_handle || _scroller.is_active();
+		_hover_handle = false;
+		_scroller.pointer_state(false, false);
+		if (changed) invalidate();
+	},
+	                    [this](const capture_lost_event&)
+	{
+		const auto was_split = std::exchange(_tracking_split, false);
+		const auto was_scroll = std::exchange(_tracking_scroll, false);
+		_hover_handle = false;
+		_scroller.pointer_state(false, false);
+		if (was_split && _events.apply_position) _events.apply_position(_start_split, false);
+		if (was_scroll)
+		{
+			_scroller.scroll_offset({0, _start_scroll});
+			if (_events.apply_scroll) _events.apply_scroll(_start_scroll);
+		}
+		if (was_split || was_scroll) invalidate();
+	}, [this](const key_event& e) -> bool
+	{
+		if (e.key != platform::key::escape || e.keys.has_command_modifier()) return false;
+		if (_tracking_split)
+		{
+			_tracking_split = false;
+			if (_events.apply_position) _events.apply_position(_start_split, false);
+			invalidate();
+			return true;
+		}
+		if (_tracking_scroll)
+		{
+			_tracking_scroll = false;
+			_scroller.scroll_offset({0, _start_scroll});
+			_scroller.pointer_state(false, false);
+			if (_events.apply_scroll) _events.apply_scroll(_start_scroll);
+			invalidate();
+			return true;
+		}
+		return false;
+	}, [this](const wheel_event& e) -> bool { return _events.on_wheel && _events.on_wheel(e); });
 }

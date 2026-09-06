@@ -140,8 +140,6 @@ namespace ui
 		icon_index _help_icon{};
 	};
 
-	using completion_router_ptr = std::shared_ptr<completion_router>;
-
 	// Ranks scored items: score, then a shorter text, then a shorter description, then text and description in order.
 	void sort_completions(completion_items& items);
 }

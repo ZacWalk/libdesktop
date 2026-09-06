@@ -11,7 +11,7 @@
 
 #include "libdesktop/render.h"
 #include "libdesktop/platform/win32.h"
-#include "libdesktop/render/win32.h"
+#include "internal.h"
 
 #include "libdesktop/render/software.h"
 
@@ -258,7 +258,6 @@ class software_text_renderer final : public core::no_copy, public IDWriteTextRen
 {
 	// What the current draw goes to: bound by the engine before each call, so a renderer kept across
 	// frames never holds on to a context or a canvas.
-	render::draw_context* _dc = nullptr;
 	render::software_canvas* _canvas = nullptr;
 	font_renderer_ptr _font;
 	int _spacing = 2;
@@ -283,21 +282,19 @@ public:
 		_base_line_height = _font->calc_base_line_height();
 	}
 
-	~software_text_renderer() override = default;
+	~software_text_renderer() = default;
 
 	font_renderer_ptr font() const { return _font; }
 
-	void bind(render::draw_context& dc, render::software_canvas& canvas)
+	void bind(render::software_canvas& canvas)
 	{
-		_dc = &dc;
 		_canvas = &canvas;
 		_placed = nullptr;
 	}
 
 	// The draws that follow lay their glyphs out into placed rather than blending them.
-	void bind(render::draw_context& dc, render::placed_glyphs& placed)
+	void bind(render::placed_glyphs& placed)
 	{
-		_dc = &dc;
 		_canvas = nullptr;
 		_placed = &placed;
 	}
@@ -307,31 +304,31 @@ public:
 		if (_glyph_hits) core::bump(render::software_perf.glyph_hits, std::exchange(_glyph_hits, 0));
 	}
 
-	void draw_text(const std::string_view text, const core::recti bounds, const render::text_style style,
-	               const core::color c, const core::color bg)
+	void draw_text(const render::text_bg_fn draw_bg, const std::string_view text, const core::recti bounds,
+	               const render::text_style style, const core::color c, const core::color bg)
 	{
 		_clr = c;
 		render::clear_text_highlights(_highlights);
-		_font->draw(_dc, this, text, bounds, style, c, bg);
+		_font->draw(draw_bg, this, text, bounds, style, c, bg);
 	}
 
-	void draw_text(const std::string_view text, const std::vector<render::text_highlight_t>& highlights,
-	               const core::recti bounds, const render::text_style style, const core::color clr,
-	               const core::color bg)
+	void draw_text(const render::text_bg_fn draw_bg, const std::string_view text,
+	               const std::span<const render::text_highlight_t> highlights, const core::recti bounds,
+	               const render::text_style style, const core::color clr, const core::color bg)
 	{
 		_clr = clr;
 		const auto converted = render::utf8_to_utf16(text, highlights);
 		_highlights = converted.highlights;
 
-		_font->draw(_dc, this, converted.text, bounds, style, clr, bg, _highlights);
+		_font->draw(draw_bg, this, converted.text, bounds, style, clr, bg, _highlights);
 	}
 
-	void draw_layout(const std::shared_ptr<text_layout_impl>& text, const core::recti bounds, const core::color clr,
-	                 const core::color bg)
+	void draw_layout(const render::text_bg_fn draw_bg, const std::shared_ptr<text_layout_impl>& text,
+	                 const core::recti bounds, const core::color clr, const core::color bg)
 	{
 		_clr = clr;
 		render::clear_text_highlights(_highlights);
-		font_renderer::draw(_dc, this, text->_layout.Get(), bounds, clr, bg);
+		font_renderer::draw(draw_bg, this, text->_layout.Get(), bounds, clr, bg);
 	}
 
 	render::glyph_bitmap_ptr glyph(const uint16_t index, const DWRITE_GLYPH_RUN* glyph_run)
@@ -484,7 +481,7 @@ public:
 // dwrite_text_engine - the software context's text, through the factories' DirectWrite fonts.
 //////////////////////////////////////////////////////////////////////////////////////////////
 
-class dwrite_text_engine final : public render::software_text_engine
+class dwrite_text_engine final
 {
 	factories_ptr _f;
 	int _base_font_size = render::default_font_size;
@@ -495,8 +492,7 @@ class dwrite_text_engine final : public render::software_text_engine
 		return _f ? _f->font_face(face, _base_font_size) : nullptr;
 	}
 
-	software_text_renderer* renderer_for(render::draw_context& dc, render::software_canvas& canvas,
-	                                     const render::font_face face)
+	software_text_renderer* renderer_for(render::software_canvas& canvas, const render::font_face face)
 	{
 		auto found = _renderers.find(face);
 
@@ -507,12 +503,11 @@ class dwrite_text_engine final : public render::software_text_engine
 			found = _renderers.emplace(face, std::make_shared<software_text_renderer>(fr)).first;
 		}
 
-		found->second->bind(dc, canvas);
+		found->second->bind(canvas);
 		return found->second.get();
 	}
 
-	software_text_renderer* placing_renderer(render::draw_context& dc, render::placed_glyphs& placed,
-	                                         const render::font_face face)
+	software_text_renderer* placing_renderer(render::placed_glyphs& placed, const render::font_face face)
 	{
 		auto found = _renderers.find(face);
 
@@ -523,14 +518,14 @@ class dwrite_text_engine final : public render::software_text_engine
 			found = _renderers.emplace(face, std::make_shared<software_text_renderer>(fr)).first;
 		}
 
-		found->second->bind(dc, placed);
+		found->second->bind(placed);
 		return found->second.get();
 	}
 
 public:
 	dwrite_text_engine(factories_ptr f, const int base_font_size) : _f(std::move(f)), _base_font_size(base_font_size) {}
 
-	void base_font_size(const int size) override
+	void base_font_size(const int size)
 	{
 		if (_base_font_size == size) return;
 		_base_font_size = size;
@@ -538,90 +533,92 @@ public:
 	}
 
 	core::sizei measure_text(const std::string_view text, const render::font_face face, const render::text_style style,
-	                         const int cx, const int cy) override
+	                         const int cx, const int cy)
 	{
 		const auto fr = font(face);
 		return fr ? fr->measure(text, style, cx, cy) : core::sizei{};
 	}
 
-	int text_line_height(const render::font_face face) override
+	int text_line_height(const render::font_face face)
 	{
 		const auto fr = font(face);
 		return fr ? static_cast<int>(fr->calc_line_height()) : 0;
 	}
 
-	int text_baseline(const render::font_face face) override
+	int text_baseline(const render::font_face face)
 	{
 		const auto fr = font(face);
 		return fr ? static_cast<int>(fr->calc_base_line_height()) : 0;
 	}
 
-	render::text_layout_ptr create_text_layout(const render::font_face face) override
+	render::text_layout_ptr create_text_layout(const render::font_face face)
 	{
 		const auto fr = font(face);
 		return fr ? std::make_shared<text_layout_impl>(fr, face) : nullptr;
 	}
 
-	void draw_text(render::draw_context& dc, render::software_canvas& canvas, const std::string_view text,
+	void draw_text(const render::text_bg_fn draw_bg, render::software_canvas& canvas, const std::string_view text,
 	               const core::recti bounds, const render::font_face face, const render::text_style style,
-	               const core::color c, const core::color bg) override
+	               const core::color c, const core::color bg)
 	{
-		auto* const tr = renderer_for(dc, canvas, face);
-		if (tr) tr->draw_text(text, bounds, style, c, bg);
+		auto* const tr = renderer_for(canvas, face);
+		if (tr) tr->draw_text(draw_bg, text, bounds, style, c, bg);
 	}
 
-	void draw_text(render::draw_context& dc, render::software_canvas& canvas, const std::string_view text,
-	               const std::vector<render::text_highlight_t>& highlights, const core::recti bounds,
+	void draw_text(const render::text_bg_fn draw_bg, render::software_canvas& canvas, const std::string_view text,
+	               const std::span<const render::text_highlight_t> highlights, const core::recti bounds,
 	               const render::font_face face, const render::text_style style, const core::color c,
-	               const core::color bg) override
+	               const core::color bg)
 	{
-		auto* const tr = renderer_for(dc, canvas, face);
-		if (tr) tr->draw_text(text, highlights, bounds, style, c, bg);
+		auto* const tr = renderer_for(canvas, face);
+		if (tr) tr->draw_text(draw_bg, text, highlights, bounds, style, c, bg);
 	}
 
-	void draw_text(render::draw_context& dc, render::software_canvas& canvas, const render::text_layout_ptr& layout,
-	               const core::recti bounds, const core::color c, const core::color bg) override
+	void draw_text(const render::text_bg_fn draw_bg, render::software_canvas& canvas,
+	               const render::text_layout_ptr& layout, const core::recti bounds, const core::color c,
+	               const core::color bg)
 	{
-		const auto t = std::dynamic_pointer_cast<text_layout_impl>(layout);
+		const auto t = render::resource_cast<text_layout_impl, render::resource_backend::dwrite>(layout);
 		if (!t) return;
-		auto* const tr = renderer_for(dc, canvas, t->_font);
-		if (tr) tr->draw_layout(t, bounds, c, bg);
+		auto* const tr = renderer_for(canvas, t->_font);
+		if (tr) tr->draw_layout(draw_bg, t, bounds, c, bg);
 	}
 
-	// Laid out where the draw is recorded, on the thread whose fonts these are, so the glyphs blend on any.
-	bool place_text(render::draw_context& dc, const std::string_view text,
-	                const std::vector<render::text_highlight_t>& highlights, const core::recti bounds,
+	// Laid out where the draw is submitted, on the thread whose fonts these are, so the glyphs blend on any.
+	bool place_text(const render::text_bg_fn draw_bg, const std::string_view text,
+	                const std::span<const render::text_highlight_t> highlights, const core::recti bounds,
 	                const render::font_face face, const render::text_style style, const core::color c,
-	                const core::color bg, render::placed_glyphs& glyphs) override
+	                const core::color bg, render::placed_glyphs& glyphs)
 	{
-		auto* const tr = placing_renderer(dc, glyphs, face);
+		auto* const tr = placing_renderer(glyphs, face);
 		if (!tr) return false;
-		if (highlights.empty()) tr->draw_text(text, bounds, style, c, bg);
-		else tr->draw_text(text, highlights, bounds, style, c, bg);
+		if (highlights.empty()) tr->draw_text(draw_bg, text, bounds, style, c, bg);
+		else tr->draw_text(draw_bg, text, highlights, bounds, style, c, bg);
 		tr->publish_glyph_hits();
 		return true;
 	}
 
-	bool place_text(render::draw_context& dc, const render::text_layout_ptr& layout, const core::recti bounds,
-	                const core::color c, const core::color bg, render::placed_glyphs& glyphs) override
+	bool place_text(const render::text_bg_fn draw_bg, const render::text_layout_ptr& layout, const core::recti bounds,
+	                const core::color c, const core::color bg, render::placed_glyphs& glyphs)
 	{
-		const auto t = std::dynamic_pointer_cast<text_layout_impl>(layout);
+		const auto t = render::resource_cast<text_layout_impl, render::resource_backend::dwrite>(layout);
 		if (!t) return false;
-		auto* const tr = placing_renderer(dc, glyphs, t->_font);
+		auto* const tr = placing_renderer(glyphs, t->_font);
 		if (!tr) return false;
-		tr->draw_layout(t, bounds, c, bg);
+		tr->draw_layout(draw_bg, t, bounds, c, bg);
 		tr->publish_glyph_hits();
 		return true;
 	}
 
 	// The application's fonts are the UI thread's; a standalone engine's are its own.
-	bool any_thread() const override { return _f && _f->standalone; }
+	bool any_thread() const { return _f && _f->standalone; }
 };
 
 render::draw_context_device_ptr create_software_draw_context(const factories_ptr& f, const HWND hwnd,
                                                              const bool layered, const int base_font_size)
 {
-	return render::create_software_draw_context(std::make_shared<dwrite_text_engine>(f, base_font_size),
+	return render::create_software_draw_context(render::make_software_text_engine<dwrite_text_engine>(f,
+	                                                                                                  base_font_size),
 	                                            std::make_shared<gdi_present_target>(hwnd, layered), base_font_size);
 }
 
@@ -629,7 +626,8 @@ render::draw_context_device_ptr create_software_draw_context(const factories_ptr
                                                              std::shared_ptr<render::software_present_target> target,
                                                              const int base_font_size)
 {
-	return render::create_software_draw_context(std::make_shared<dwrite_text_engine>(f, base_font_size),
+	return render::create_software_draw_context(render::make_software_text_engine<dwrite_text_engine>(f,
+	                                                                                                  base_font_size),
 	                                            std::move(target), base_font_size);
 }
 
@@ -647,5 +645,5 @@ render::software_text_engine_ptr render::create_text_engine(const int base_font_
 		return nullptr;
 	}
 
-	return std::make_shared<dwrite_text_engine>(std::move(f), base_font_size);
+	return render::make_software_text_engine<dwrite_text_engine>(std::move(f), base_font_size);
 }

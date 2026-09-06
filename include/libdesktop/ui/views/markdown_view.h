@@ -28,9 +28,13 @@ namespace ui
 		// Resolving a target is application policy, so the control reports the hit and does not open it.
 		using link_fn = std::function<void(std::string_view target)>;
 
-		markdown_view(view_host& host, const view_theme& th, view_context* context = nullptr,
-		              text_clipboard* clipboard = nullptr);
-		markdown_view(const view_theme& th, view_context* context = nullptr, text_clipboard* clipboard = nullptr);
+		markdown_view(view_host& host, const view_theme& th, view_context& context = view_context::none(),
+		              text_clipboard& clipboard = text_clipboard::system());
+		markdown_view(const view_theme& th, view_context& context = view_context::none(),
+		              text_clipboard& clipboard = text_clipboard::system());
+		// The theme outlives the view, so a temporary one is refused.
+		template <class... Rest> markdown_view(view_host&, const view_theme&&, Rest&&...) = delete;
+		template <class... Rest> markdown_view(const view_theme&&, Rest&&...) = delete;
 		~markdown_view() override;
 
 		void set_link_handler(link_fn handler);
@@ -46,28 +50,22 @@ namespace ui
 		[[nodiscard]] link_hit link_hit_at(const core::pointi& point) const;
 		[[nodiscard]] std::string link_at(const core::pointi& point) const;
 
-		[[nodiscard]] bool allows_drag_selection() const;
+		[[nodiscard]] bool allows_drag_selection() const override;
 
-		void set_buffer(const text_buffer_ptr& document, highlight_fn highlight);
-		void on_placed(render::measure_context& measure);
-		void layout();
-		void recalc_vert_scrollbar();
+		void set_buffer(const text_buffer_ptr& document, highlight_fn highlight) override;
+		void layout() override;
+		using doc_view::layout;
+		void recalc_vert_scrollbar() override;
 
-		[[nodiscard]] int line_offset(int line_index) const;
-		[[nodiscard]] int line_height(int line_index) const;
-		[[nodiscard]] int client_to_line(const core::pointi& point) const;
-		[[nodiscard]] text_location client_to_text(const core::pointi& point) const;
-		[[nodiscard]] core::pointi text_to_client(const text_location& point) const;
-		void ensure_visible(const text_location& point);
+		[[nodiscard]] int line_offset(int line_index) const override;
+		[[nodiscard]] int line_height(int line_index) const override;
+		[[nodiscard]] int client_to_line(const core::pointi& point) const override;
+		[[nodiscard]] text_location client_to_text(const core::pointi& point) const override;
+		[[nodiscard]] core::pointi text_to_client(const text_location& point) const override;
+		void ensure_visible(const text_location& point) override;
 
-		void on_pointer_down(const platform::pointer_event& /*e*/);
-		void on_pointer_up(const platform::pointer_event& /*e*/);
-		void on_pointer_move(const platform::pointer_event& /*e*/);
-		void on_double_click(const platform::pointer_event& /*e*/) override;
-		bool on_key(char32_t key, platform::key_state keys) override;
-		void on_focus(bool focused, bool select_all) override;
-		void on_capture_lost() override;
-		[[nodiscard]] platform::cursor cursor_at(core::pointi point) const;
+		bool on_event(const control_event& e) override;
+		[[nodiscard]] platform::cursor cursor_at(core::pointi point) const override;
 		void paint(render::draw_context& draw, bool focused) const override;
 
 	protected:

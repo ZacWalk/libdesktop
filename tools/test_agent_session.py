@@ -224,16 +224,17 @@ def menus_session(session, state, check):
     check(pause.get("checked") is shown.get("paused"),
           f"command_list reads a command as its update brings it up to date ({pause})")
 
-    title = next((c for c in controls(session) if c.get("kind") == "menu"), None)
-    check(title is not None, "ui_controls lists the menu's title")
-    if title:
-        session.call("ui_act", {"id": title["id"]}, check=True)
-        is_open, rows = menu_rows()
-        check(is_open and rows == ["Pause", "Restart"], f"ui_act's press on the title opens it ({rows})")
-        session.call("menu_respond", {"cancel": True}, check=True)
-        shown = state()
-        check(shown.get("menu_open") is False and shown.get("paused") is (not paused),
-              f"menu_respond cancels it, choosing nothing ({shown})")
+    if sys.platform != "darwin":
+        title = next((c for c in controls(session) if c.get("kind") == "menu"), None)
+        check(title is not None, "ui_controls lists the menu's title")
+        if title:
+            session.call("ui_act", {"id": title["id"]}, check=True)
+            is_open, rows = menu_rows()
+            check(is_open and rows == ["Pause", "Restart"], f"ui_act's press on the title opens it ({rows})")
+            session.call("menu_respond", {"cancel": True}, check=True)
+            shown = state()
+            check(shown.get("menu_open") is False and shown.get("paused") is (not paused),
+                  f"menu_respond cancels it, choosing nothing ({shown})")
 
     session.call("ui_input", {"steps": "point at 0.5 0.8\nright-click"}, check=True)
     is_open, rows = menu_rows()

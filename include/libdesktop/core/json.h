@@ -44,4 +44,7 @@ namespace core::json
 	}
 
 	using json_doc = rapidjson::GenericDocument<rapidjson::UTF8<char>>;
+
+	// Parses UTF-8 JSON text, returning the document or a diagnostic naming the error and byte offset.
+	core::expected<json_doc, std::string> parse(std::string_view text);
 }

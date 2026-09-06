@@ -3,7 +3,7 @@
 libdesktop is the platform layer the workspace's applications share: four
 static libraries and no application of its own. The [README](README.md) maps the
 libraries and has the build and test commands; `docs/` has a document for each
-library and [one for the agent mode](docs/agent.md) every application shares;
+library and [one for the MCP server](docs/mcp.md) every application shares;
 the workspace's root AGENTS.md says who consumes what, at which pin. Read them;
 nothing here copies them.
 
@@ -13,25 +13,25 @@ nothing here copies them.
    includes and calls only those beneath it. What a lower layer needs from
    above is a hook the application sets, never an include.
 2. **OS code lives only in the backend folders, `src/<library>/<backend>`.**
-   Windows builds `win`. Linux builds `sdl` (any SDL desktop) and `posix` (any
-   POSIX system) over `linux` (Linux alone), and render's `sdl` and `pango`;
-   core's `posix` sits over `linux` the same way. Where each Unix answers its
-   own way, the shared folders call a small seam declared in
-   `src/core/posix/system.h` or `src/platform/posix/system.h` and implemented in
-   the system's folder, its comment naming what a macOS implementation would
-   use. `sdl` and `posix` make no call only Linux has, so another system is a
-   folder beside `linux`. CMake picks the folders by system and stops where
-   there are none. No public header includes an OS header but the semi-public
-   `platform/win32.h` and `render/win32.h`, for an application's own Windows
-   code; `platform/linux.h`, their Linux counterpart, includes none and holds
-   the test seams of the backends Linux builds. `src/ui` has no OS folder: ui
-   is written over `platform::window` and render's devices.
+   Windows builds `win`. Unix desktops share `sdl` (any SDL desktop) and `posix`
+   (any POSIX system) over a per-OS folder: `linux` and render's `pango` on
+   Linux, `macos` and render's `coretext` on macOS; core's `posix` sits over
+   `linux` and `macos` the same way. Where each Unix answers its own way, the
+   shared folders call a small seam declared in `src/core/posix/system.h` or
+   `src/platform/posix/system.h` and implemented in `linux` and `macos`. `sdl`
+   and `posix` make no call only Linux has. CMake picks the folders by system
+   and stops where there are none. No public header includes an OS header but
+   the semi-public `platform/win32.h` and `render/win32.h`, for an
+   application's own Windows code; `platform/posix.h`, their shared SDL/POSIX
+   counterpart, includes none and holds the test seams of the SDL and POSIX
+   backends. `src/ui` has no OS folder: ui is written over `platform::window`
+   and render's devices.
 3. **The API is expressible on another OS.** Nothing Win32-shaped leaks into a
    portable signature: no `HWND`, no `HRESULT`, no resource ID, no hundredths
    of a decibel. Prefer neutral units - linear gain, normalised pan, Hz,
    physical pixels, UTF-8 `string_view` - and carry a native handle as
-   `std::any`. A concept that makes sense on one platform alone belongs in the
-   application.
+   `platform::native_window_handle`. A concept that makes sense on one platform
+   alone belongs in the application.
 4. **It names no application.** The name comes from `core::set_app_name`, and
    every file, folder, key and lock is named from it; the platform's messages
    are English and name nothing. Where libdesktop carries an application's
@@ -42,7 +42,7 @@ nothing here copies them.
    available", and a capability query false, never a success it did not have.
    Build Debug as well as Release - assertions compile only in Debug, which
    also checks the standard library's preconditions (MSVC's library,
-   libstdc++'s assertions) - and Linux as well as Windows.
+   libstdc++'s assertions) - across Windows, Linux and macOS.
 6. **No compatibility aliases or forwarding headers.** A rename moves every
    consumer in the same step: no `using old = new`, no header that only
    includes another, no wrapper kept for an old spelling.
@@ -64,10 +64,11 @@ nothing here copies them.
   the event loop, audio, the clipboard, message boxes, image decoding - in
   `sdl`; over POSIX - files, settings, processes, instances, launching, the web
   client, crash reports - in `posix`; Linux's alone - the mount table, the
-  Trash, the freedesktop clipboard formats, X11, MTP - and Linux's half of each
-  seam in `linux`.
+  Trash, the freedesktop clipboard formats, X11 - in `linux`, and macOS's alone
+  - AppKit/CoreServices desktop integration, Finder Trash, `NSMenu`, `ImageIO`,
+  `FSEvents` - in `macos`, each implementing its half of the shared seams.
 - **At the level that needs a capability, not the level that found it,** which
-  is usually too specific. The clipboard shortcuts belong to `text_view`, since
+  is usually too specific. The clipboard shortcuts belong to `doc_view`, since
   a read-only transcript has no menu behind it either; a blockquote has a style
   of its own, `text_style::md_quote`, so a chat panel can mark whose turn it is
   without the Markdown model knowing what a turn is.
@@ -75,13 +76,42 @@ nothing here copies them.
   design. When a second application needs what the first had, ask whether the
   first put it in the right place before copying its shape, and read the
   adopter's tests before replacing its code.
-- **When consumers' needs trade off, Diffractor's experience wins.**
-- **One tree.** An element names everything it holds in `visit_children`, and
+- **Keep libdesktop general-purpose.** Application-specific domain services
+  (portable device/MTP/WIA import, disc burning, desktop wallpaper, or
+  photo-manager shell verbs) belong in the application, not in libdesktop.
+- **One tree, owned from the top down.** An application owns its window's frame
+  and host, a host its elements, an element what it holds - by
+  `std::unique_ptr` (`ui::element_ptr`, `ui::control_ptr`, `ui::controller_ptr`,
+  `ui::frame_ptr`) or as members; nothing in the UI is shared, and no UI class
+  uses `enable_shared_from_this`. A child refers up to its owner by reference;
+  what refers sideways or may outlast its target keeps an id
+  (`element::id()`, `frame::id()` with `ui::find_frame`) and finds it again at
+  use, or borrows it (`platform::borrowed`), which answers null once it has
+  gone; what is queued for later goes through a guard - an element's,
+  controller's, frame's or host's own `guard()`, or a `platform::ui_scope` its
+  object owns. A region of a window with a host of its own is a `ui::pane_of<Host>`, an
+  element of its parent's tree that owns its host. Deleting an element,
+  controller, frame or host during an event is safe:
+  `platform::deferred_deletion` holds it until the event returns.
+  `shared_ptr` is for immutable shared data, cross-thread blocks and
+  `ui::command`. An element names everything it holds in `visit_children`, and
   one that draws anything of its own draws what it holds with
   `render_children`: a control left out is neither drawn nor reached. Controls
   belong to no frame (`ui::make_*`) and measure with the context their layout
   is given, never through a frame, because they are laid out before one finds
   them ([docs/ui.md](docs/ui.md#the-element-tree)).
+- **Threads and async I/O.** Serve `platform::work_queue`s on the shared
+  priority-aware, idle-shrinking thread pool via `platform::start_strand`
+  (`max_concurrency = 1` preserves serialisation for spinning-disk scans or
+  single-owner state without reserving an OS thread per queue); use
+  `platform::start_thread` only for real-time loops or OS thread affinity.
+  Batch concurrent file reads with `platform::read_files_async`, and keep
+  `platform::spawn_child_process` pipe reading multiplexed asynchronously
+  rather than one thread per pipe ([docs/platform.md](docs/platform.md#tasks)).
+- **Accessibility.** Drawn controls and text elements expose semantic roles,
+  names, states and bounds through `ui::accessibility_tree` and
+  `platform::accessibility_provider` (UI Automation on Windows). Keep new
+  controls represented there ([docs/ui.md](docs/ui.md#known-gaps)).
 - **The Windows service layer asks nothing of an application.**
   `src/platform/win/os.h` names no application, writes no log and needs nothing
   of startup: a service takes what it needs - an owner window, a user agent, a
@@ -108,7 +138,7 @@ interface breaks everything that implements it:
 |---|---|
 | `platform::window` | `win_window` (`src/platform/win/window.cpp`), `sdl_window` (`src/platform/sdl/window_internal.h`) |
 | `platform::clipboard_bitmap` | `clipboard_bitmap_medium` and `clipboard_png` (`src/platform/win/files.cpp`), `pasted_picture` (`src/platform/sdl/clipboard.cpp`) |
-| `render::draw_context`, `render::measure_context` | The Direct3D and software contexts, `ui::offset_draw_context`, the fakes in `ui/test_support.h`, the suites' own measure contexts, and consumers' |
+| `render::draw_context`, `render::measure_context`, `render::draw_context_device` | Non-virtual concrete handles backed by a flat `render::draw_list` and compile-time `ops` tables (Direct3D, software, future Metal/SDL_GPU, and headless test fakes in `ui/test_support.h`); `ui::offset_draw_context` is a zero-vtable RAII origin shift |
 | `ui::frame`, `ui::window_frame`, `ui::dialog_frame` | `frame_impl` (`src/ui/frame.cpp`), `ui::null_frame` - which every fake frame, the consumers' included, derives from |
 | `platform::app`, `ui::app` | Every application |
 
@@ -132,26 +162,26 @@ Linux too, with the packages the CI workflow installs.
 - Every suite uses one harness, `tests/test.h`: Diffractor's assertions, so a
   test moves between its suites and these unchanged. A test that asserts
   nothing fails. The headless fakes ui tests use are public, in
-  `ui/test_support.h`.
+  `ui/test_support.h`, the headless window among them, so an application tests
+  its panes through the frame layer as these suites do.
+- A test makes files only through `platform::test::temp_files`
+  (`platform/test_support.h`), whose folder the run removes, never with
+  `temp_file` alone: a file a test leaves in the shared temp folder stays there.
+  Applications' suites use the same owner.
 - The platform and ui suites share the CTest resource lock
   `libdesktop-clipboard`, because both change the real clipboard; keep it on
   any suite that does. Their fixtures bound retries for a briefly busy
   clipboard, but never skip a failed round trip or change what the API does on
   failure, so where a session cannot open the clipboard those tests fail with
   access denied.
-- dd is vendored unchanged as `dd.ps1` and `.dd/`, its file hashes in
-  [docs/dd-upstream.json](docs/dd-upstream.json): never edit either. Each
-  repository carries its own copy by design, since dd runs before CMake and
-  cannot come from this package. Project settings live in `dd.psd1`, the
-  dependency pins (RapidJSON and SDL3) in `cmake/dd-dependencies.json`. dd's
-  [two modes](https://github.com/ZacWalk/dd/blob/main/docs/mcp.md#two-modes) -
-  CLI, and MCP for an MCP client - and its
-  [commands](https://github.com/ZacWalk/dd/blob/main/docs/cli.md#commands) are
-  documented in its own repository.
+- `dd` (POSIX `/bin/sh` on Linux/macOS) and `dd.ps1` (Windows PowerShell 5.1 /
+  PowerShell 7+) are small repository-owned wrappers over `CMakePresets.json`,
+  `cmake` and `ctest`; pinned dependency fetching (RapidJSON and SDL3) lives in
+  pure CMake in `cmake/dependencies.cmake` and `cmake/dd-dependencies.json`.
 
 ## Conventions
 
-- C++20 in `snake_case`, indented with tabs; each library's names in its own
+- C++23 in `snake_case`, indented with tabs; each library's names in its own
   namespace: `core`, `platform`, `render` or `ui`. A test seam is named
   `test_*`.
 - `.clang-format` is the layout (tabs, Allman braces, 120 columns):

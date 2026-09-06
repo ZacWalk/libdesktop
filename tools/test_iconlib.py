@@ -13,7 +13,7 @@ import unittest
 import zlib
 
 sys.dont_write_bytecode = True
-from iconlib import Canvas, ICON_SIZES, bgra, bmp, ico, png
+from iconlib import Canvas, ICNS_SIZES, ICNS_TYPES, ICON_SIZES, bgra, bmp, icns, ico, png
 
 
 class IconTests(unittest.TestCase):
@@ -147,6 +147,29 @@ class IconTests(unittest.TestCase):
     def test_ico_rejects_oversized_frame(self) -> None:
         with self.assertRaises(ValueError):
             ico({257: bytes(257 * 257 * 4)})
+
+    def test_icns_header_and_png_chunks(self) -> None:
+        images = {size: bytes((12, 34, 56, 255)) * size * size for size in (16, 32, 128, 256)}
+        encoded = icns(images)
+        self.assertEqual(b"icns", encoded[:4])
+        self.assertEqual(len(encoded), struct.unpack_from(">I", encoded, 4)[0])
+        type_for = dict(ICNS_TYPES)
+        offset = 8
+        seen = []
+        while offset < len(encoded):
+            kind = encoded[offset:offset + 4]
+            length = struct.unpack_from(">I", encoded, offset + 4)[0]
+            payload = encoded[offset + 8:offset + length]
+            seen.append((kind, payload))
+            offset += length
+        self.assertEqual(len(encoded), offset)
+        self.assertEqual([(type_for[s], png(s, images[s])) for s in (16, 32, 128, 256)], seen)
+        self.assertEqual(encoded, icns(images))
+
+    def test_icns_rejects_unsupported_size(self) -> None:
+        with self.assertRaises(ValueError):
+            icns({20: bytes(20 * 20 * 4)})
+        self.assertEqual((16, 32, 64, 128, 256, 512, 1024), ICNS_SIZES)
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@ namespace
 	{
 		if (!path.starts_with(folder) || path.size() <= folder.size() + 1 || path[folder.size()] != '/') return {};
 		const auto name = path.substr(folder.size() + 1);
-		return name.find('/') == std::string_view::npos ? name : std::string_view{};
+		return !name.contains('/') ? name : std::string_view{};
 	}
 
 	// Where a mount is one a user thinks of as a drive: the root, a separate home, what the desktop mounts for the user

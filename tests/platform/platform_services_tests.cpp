@@ -147,7 +147,7 @@ namespace
 
 #ifdef __linux__
 		// A first run, where neither XDG folder has been made: the log opens in app data before anything writes there.
-		const auto fresh = platform::temp_file(".xdg").folder().combine(std::format("first-run-{}", ::getpid()));
+		const auto fresh = temps.next_folder("first-run");
 		core::folder_path made_data;
 		core::folder_path made_cache;
 		{
@@ -161,7 +161,6 @@ namespace
 		                    std::string(made_data.text()), "app data is the application's folder in $XDG_DATA_HOME");
 		assert_equal(true, platform::is_directory(made_data), "made, with its parents, on a first run");
 		assert_equal(true, platform::is_directory(made_cache), "as is the cache folder");
-		(void)platform::delete_items({}, {fresh}, platform::delete_mode::permanent);
 #endif
 	}
 
@@ -184,7 +183,7 @@ namespace
 	// cut short by a resize; and with no file, it is an empty one.
 	void should_serve_a_file_as_a_library_s_stream()
 	{
-		const auto path = platform::temp_file(".stream");
+		const auto path = temps.next_path(".stream");
 		const auto file = platform::open_file(path, platform::file_open_mode::create);
 		assert_equal(true, file != nullptr, "a file is made");
 		if (!file) return;
@@ -206,16 +205,11 @@ namespace
 
 		platform::file_stream<byte_source> none(nullptr);
 		assert_equal(true, none.size() == 0 && none.read(0, read.data(), 4) == 0, "no file is an empty stream");
-
-		(void)platform::delete_file(path);
 	}
 
 	void should_write_and_read_atomically()
 	{
-		// temp_file makes its folder where it is missing; on Linux, temp_folder names one that a clean machine
-		// may not have.
-		const auto destination = platform::temp_file(".atomic");
-		platform::delete_file(destination);
+		const auto destination = temps.next_path(".atomic");
 
 		auto opened = platform::create_atomic_file_writer_result(destination);
 		assert_equal(true, opened.success(), "atomic writer opens");
@@ -246,7 +240,6 @@ namespace
 		const auto missing = platform::file_attributes(core::file_path(destination.str() + ".missing"));
 		assert_equal(true, missing.confirmed_missing(), "missing file query");
 		assert_equal(true, platform::file_attributes(destination).modified != 0, "modified timestamp");
-		platform::delete_file(destination);
 	}
 
 	std::span<const uint8_t> bytes_of(const std::string_view text)
@@ -297,9 +290,12 @@ namespace
 		const auto root = temps.next_folder("atomic-buffer");
 		const auto destination = root.combine_file("output.dat");
 		using platform::atomic_commit;
-		assert_equal(true, platform::write_file_atomically(destination, bytes_of("first"), atomic_commit::no_replace)
-		                       .success(), "publishes the whole buffer");
-		const auto collision = platform::write_file_atomically(destination, bytes_of("second"), atomic_commit::no_replace);
+		assert_equal(true,
+		             platform::write_file_atomically(destination, bytes_of("first"), atomic_commit::no_replace)
+		                 .success(),
+		             "publishes the whole buffer");
+		const auto collision = platform::write_file_atomically(destination, bytes_of("second"),
+		                                                       atomic_commit::no_replace);
 		assert_equal(true, refused_as(collision, platform::file_op_result_code::already_exists),
 		             "no-replace returns the real collision");
 		assert_equal_strict("first", read_test_file(destination), "collision leaves the destination alone");
@@ -307,10 +303,11 @@ namespace
 		platform::test_set_atomic_file_failure(platform::atomic_file_test_failure::flush);
 		const auto failed = platform::write_file_atomically(destination, bytes_of("second"));
 		platform::test_set_atomic_file_failure(platform::atomic_file_test_failure::none);
-		assert_equal(true, !failed && failed.error_message.find("flush") != std::string::npos, "commit reports its failure");
+		assert_equal(true, !failed && failed.error_message.contains("flush"), "commit reports its failure");
 		assert_equal_strict("first", read_test_file(destination), "a failed flush publishes nothing");
 		assert_equal(true, names_in(root) == std::vector<std::string>{"output.dat"}, "no stage survives");
-		assert_equal(true, platform::write_file_atomically(destination, bytes_of("second")).success(), "replace commits");
+		assert_equal(true, platform::write_file_atomically(destination, bytes_of("second")).success(),
+		             "replace commits");
 		assert_equal_strict("second", read_test_file(destination), "all replacement bytes are present");
 	}
 
@@ -682,7 +679,7 @@ namespace
 		assert_equal(false, refused.success(), "a file that is not there is not pinned");
 		assert_equal(true, refused.result.error == std::errc::no_such_file_or_directory, "and says so",
 		             refused.result.error.message());
-		assert_equal(true, refused.result.error_message.find("missing.jpg") != std::string::npos, "naming it",
+		assert_equal(true, refused.result.error_message.contains("missing.jpg"), "naming it",
 		             refused.result.error_message);
 
 		const auto present = root.combine_file("present.jpg");
@@ -692,33 +689,10 @@ namespace
 		             held.result.error_message);
 	}
 
-	// A device is reached by its id: one that names none lists nothing and copies nothing, leaving no file behind,
-	// whether the platform has portable devices or not.
-	void should_answer_for_a_portable_device_that_is_not_there()
-	{
-		for (const auto& device : platform::portable_devices())
-		{
-			assert_equal(false, device.id.empty(), "a connected device has an id");
-			assert_equal(true, device.unavailable.empty() || device.unavailable.ends_with('.'),
-			             "one that will not open says why in a sentence", device.unavailable);
-		}
-
-		constexpr auto nowhere = "not-a-device"sv;
-		const core::cancel_token token;
-		assert_equal(true, platform::portable_device_files(nowhere, {"DCIM"sv}, token).empty(), "nothing is listed");
-
-		const auto destination = platform::temp_file(".jpg");
-		platform::delete_file(destination);
-		const auto copied = platform::copy_from_portable_device(nowhere, {{"object", destination, 0, 0}}, token);
-		assert_equal(true, copied.stopped.failed(), "nothing is copied");
-		assert_equal(true, copied.copied.empty() && copied.unreadable.empty(), "or said to be");
-		assert_equal(false, platform::exists(destination), "and no file is left");
-	}
-
 	// A log opened create_exclusive refuses a second live writer and can be replaced once closed, on both backends.
 	void should_open_exclusive_create_for_live_logs()
 	{
-		const auto path = platform::temp_file(".exclusive-log");
+		const auto path = temps.next_path(".exclusive-log");
 		auto first = platform::open_file(path, platform::file_open_mode::create_exclusive);
 		assert_equal(true, first != nullptr, "an exclusive log opens");
 
@@ -728,14 +702,147 @@ namespace
 		first.reset();
 		second = platform::open_file(path, platform::file_open_mode::create_exclusive);
 		assert_equal(true, second != nullptr, "a closed log can be truncated and reopened");
-		second.reset();
-		platform::delete_file(path);
+	}
+
+	// What a run made goes with it, and a file still held is reported and kept for a later attempt; over a folder that
+	// was there already, only the paths it handed out go.
+	void should_clean_temporary_fixtures()
+	{
+		platform::test::temp_files owned;
+		const auto scratch = owned.next_folder("cleanup");
+		const auto fixed = scratch.combine_file("fixed.txt");
+		write_test_file(fixed, "fixed");
+
+		const auto nested = scratch.combine("nested");
+		platform::create_folder(nested);
+		write_test_file(nested.combine_file("derived.xmp"), "derived");
+
+		// A tree deeper than Windows' MAX_PATH, as a test of long paths leaves.
+		auto deep = scratch;
+		for (auto level = 0; level < 6; ++level)
+		{
+			deep = deep.combine(std::string(45, 'd'));
+			platform::create_folder(deep);
+		}
+		write_test_file(deep.combine_file("deep.txt"), "deep");
+		assert_equal(true, platform::exists(deep.combine_file("deep.txt")), "a file deeper than MAX_PATH is made");
+
+		const auto tracked = owned.next_path(".jpg");
+		write_test_file(tracked, "tracked");
+		write_test_file(tracked.extension(".xmp"), "sidecar");
+
+		const auto locked = owned.next_path(".bin");
+		write_test_file(locked, "locked");
+		auto locked_handle = platform::open_file(locked, platform::file_open_mode::read);
+		assert_equal(true, locked_handle != nullptr, "locked temp file opened");
+
+#ifdef _WIN32
+		const auto blocked = owned.delete_temps();
+		assert_equal(true, !blocked.empty(), "cleanup reports denied deletion");
+		assert_equal(true, platform::exists(locked), "denied file remains owned for retry");
+
+		locked_handle.reset();
+		const auto cleaned = owned.delete_temps();
+		assert_equal(0, static_cast<int>(cleaned.size()), "cleanup retry succeeds");
+#else
+		const auto cleaned = owned.delete_temps();
+		assert_equal(0, static_cast<int>(cleaned.size()), "POSIX cleanup can unlink an open file");
+		locked_handle.reset();
+#endif
+		assert_equal(false, platform::exists(scratch), "owned subfolder is removed, however deep");
+		assert_equal(false, platform::exists(tracked), "tracked file is removed");
+		assert_equal(false, platform::exists(tracked.extension(".xmp")), "derived sidecar is removed");
+
+		const auto preexisting = temps.next_folder("cleanup-preexisting");
+		const auto unrelated = preexisting.combine_file("unrelated.txt");
+		write_test_file(unrelated, "unrelated");
+		const auto unrelated_child = preexisting.combine("unrelated-child");
+		platform::create_folder(unrelated_child);
+		write_test_file(unrelated_child.combine_file("unrelated.txt"), "unrelated child");
+
+		platform::test::temp_files unowned(preexisting);
+		const auto registered = unowned.next_path(".tmp");
+		write_test_file(registered, "registered");
+
+		const auto unowned_cleanup = unowned.delete_temps();
+		assert_equal(0, static_cast<int>(unowned_cleanup.size()), "unowned cleanup reports registered-file success");
+		assert_equal(false, platform::exists(registered), "registered file in pre-existing folder is removed");
+		assert_equal(true, platform::exists(unrelated), "pre-existing folder file is preserved");
+		assert_equal(true, platform::exists(unrelated_child), "pre-existing child folder is preserved");
+	}
+
+	// A killed run cannot remove its folder, so the next run's removes those left a day ago - and only a folder whose
+	// whole name is a run's, however another's begins.
+	void should_remove_the_folders_killed_runs_left()
+	{
+		namespace fs = std::filesystem;
+
+		const auto base = temps.next_folder("runs");
+		const auto stem = std::string(core::app_file_stem());
+		const auto abandoned = base.combine(std::format("{}-test-1-0", stem));
+		const auto recent = base.combine(std::format("{}-test-2-0", stem));
+		const auto lookalike = base.combine(std::format("{}-test-media", stem));
+		const auto unrelated = base.combine("unrelated-test-1-0");
+		for (const auto& folder : {abandoned, recent, lookalike, unrelated}) platform::create_folder(folder);
+		write_test_file(abandoned.combine_file("left.txt"), "left");
+
+		const auto two_days_ago = fs::file_time_type::clock::now() - std::chrono::hours(48);
+		std::error_code error;
+		for (const auto& folder : {abandoned, lookalike, unrelated})
+		{
+			fs::last_write_time(platform::to_stream_path(folder), two_days_ago, error);
+			if (error) break;
+		}
+		assert_equal(false, static_cast<bool>(error), "the folders are aged", error.message());
+
+		platform::test::temp_files::use_base(base);
+		const core::scope_exit restore([] { platform::test::temp_files::use_base({}); });
+
+		core::folder_path own;
+		{
+			platform::test::temp_files run;
+			own = run.folder();
+			assert_equal(true, fs::equivalent(platform::to_stream_path(own.parent()), platform::to_stream_path(base)),
+			             "a run's folder is made in the base it is given");
+			assert_equal(false, platform::exists(abandoned), "the folder a killed run left a day ago is removed");
+			assert_equal(true, platform::exists(recent), "one a run may still be using is kept");
+			assert_equal(true, platform::exists(lookalike), "as is one whose name only begins as a run's does");
+			assert_equal(true, platform::exists(unrelated), "and a folder no run made is not touched");
+		}
+		assert_equal(false, platform::exists(own), "a run's folder goes with it");
+	}
+
+	void should_read_files_and_json_with_expected()
+	{
+		const auto root = temps.next_folder("expected-read");
+		const auto missing = root.combine_file("missing.json");
+		assert_equal(false, platform::read_file(missing).has_value(), "missing file returns error");
+		assert_equal(false, platform::read_json_file(missing).has_value(), "missing JSON returns error");
+
+		const auto valid = root.combine_file("valid.json");
+		write_test_file(valid, R"({"title":"hello","count":3})");
+		const auto text = platform::read_text_file(valid);
+		assert_equal(true, text.has_value(), "read_text_file succeeds");
+		if (text) assert_equal_strict(std::string(R"({"title":"hello","count":3})"), *text, "returns full text");
+
+		const auto too_big = platform::read_file(valid, 4);
+		assert_equal(false, too_big.has_value(), "read_file rejects files above max_bytes");
+
+		const auto doc = platform::read_json_file(valid);
+		assert_equal(true, doc.has_value(), "read_json_file parses valid JSON");
+		if (doc) assert_equal_strict("hello"s, core::json::safe_string(*doc, "title"), "parsed field matches");
+
+		const auto broken = root.combine_file("broken.json");
+		write_test_file(broken, "{not json");
+		const auto bad = platform::read_json_file(broken);
+		assert_equal(false, bad.has_value() || bad.error().empty(), "invalid JSON returns diagnostic error");
 	}
 }
 
 void register_platform_services_tests(test_registry& tests)
 {
 	tests.add("Should preserve core text contract"s, should_preserve_core_text_contract);
+	tests.add("Should read files and JSON with expected"s, should_read_files_and_json_with_expected);
 	tests.add("Should preserve core geometry and paths"s, should_preserve_core_geometry_and_paths);
 	tests.add("Should encode platform text"s, should_encode_platform_text);
 	tests.add("Should canonicalize contained paths"s, should_canonicalize_and_contain_paths);
@@ -754,7 +861,7 @@ void register_platform_services_tests(test_registry& tests)
 	tests.add("Should write a stage anywhere"s, should_write_a_stage_anywhere);
 	tests.add("Should move a file as a commit publishes"s, should_move_a_file_as_a_commit_publishes);
 	tests.add("Should say why a file cannot be pinned"s, should_say_why_a_file_cannot_be_pinned);
-	tests.add("Should answer for a portable device that is not there"s,
-	          should_answer_for_a_portable_device_that_is_not_there);
 	tests.add("Should open exclusive create for live logs"s, should_open_exclusive_create_for_live_logs);
+	tests.add("Should clean temporary fixtures"s, should_clean_temporary_fixtures);
+	tests.add("Should remove the folders killed runs left"s, should_remove_the_folders_killed_runs_left);
 }

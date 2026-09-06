@@ -18,19 +18,24 @@ namespace ui
 	class read_only_doc_view : public doc_view
 	{
 	public:
-		read_only_doc_view(view_host& host, const view_theme& theme, view_context* context = nullptr,
-		                   text_clipboard* clipboard = nullptr) : doc_view(host, theme, context, clipboard)
+		read_only_doc_view(view_host& host, const view_theme& theme, view_context& context = view_context::none(),
+		                   text_clipboard& clipboard = text_clipboard::system()) :
+			doc_view(host, theme, context, clipboard)
 		{
 			traits.typing = false;
 			traits.focus_on_click = true;
 		}
 
-		read_only_doc_view(const view_theme& theme, view_context* context = nullptr,
-		                   text_clipboard* clipboard = nullptr) : doc_view(theme, context, clipboard)
+		read_only_doc_view(const view_theme& theme, view_context& context = view_context::none(),
+		                   text_clipboard& clipboard = text_clipboard::system()) : doc_view(theme, context, clipboard)
 		{
 			traits.typing = false;
 			traits.focus_on_click = true;
 		}
+
+		// The theme outlives the view, so a temporary one is refused.
+		template <class... Rest> read_only_doc_view(view_host&, const view_theme&&, Rest&&...) = delete;
+		template <class... Rest> read_only_doc_view(const view_theme&&, Rest&&...) = delete;
 
 		~read_only_doc_view() override = default;
 
@@ -53,56 +58,57 @@ namespace ui
 			_hscroll.update(0, 0, 0);
 		}
 
-		bool on_wheel(const platform::wheel_event& e) override
+		bool on_event(const control_event& event) override
 		{
-			if (e.keys.control)
+			return ui::dispatch_or(event, [this](const control_event& e) { return doc_view::on_event(e); },
+			                       [this](const wheel_event& e) -> bool
 			{
-				if (_context) _context->on_zoom(e.delta > 0 ? 2 : -2);
+				if (e.keys.primary())
+				{
+					_context.on_zoom(e.delta > 0 ? 2 : -2);
+					return true;
+				}
+				if (e.delta == 0 || max_scroll_pixel() <= 0) return false;
+				set_scroll_pixel(_scroll_offset.y - wheel_scroll_pixels(e.delta));
 				return true;
-			}
-			if (e.delta == 0 || max_scroll_pixel() <= 0) return false;
-			set_scroll_pixel(_scroll_offset.y - e.delta * std::max(1, _font_extent.cy));
-			return true;
-		}
-
-		bool on_key(const char32_t key, const platform::key_state keys) override
-		{
-			(void)keys; // Shift does not turn a read-only viewport into a caret editor.
-			if (key == platform::keys::UP)
+			}, [this](const key_event& e) -> bool
 			{
-				scroll_by(-1);
-				return true;
-			}
-			if (key == platform::keys::DOWN)
-			{
-				scroll_by(1);
-				return true;
-			}
-			if (key == platform::keys::PRIOR)
-			{
-				scroll_by(-_screen_lines);
-				return true;
-			}
-			if (key == platform::keys::NEXT)
-			{
-				scroll_by(_screen_lines);
-				return true;
-			}
-			if (key == platform::keys::HOME)
-			{
-				scroll_content_to_top();
-				recalc_vert_scrollbar();
-				_host.invalidate_status();
-				invalidate();
-				return true;
-			}
-			if (key == platform::keys::END)
-			{
-				scroll_content_to_end();
-				return true;
-			}
-			// NOLINTNEXTLINE(bugprone-parent-virtual-call): read-only, it skips doc_view's caret keys
-			return text_view::on_key(key, keys);
+				// Shift does not turn a read-only viewport into a caret editor.
+				if (e.key == platform::key::up)
+				{
+					scroll_by(-1);
+					return true;
+				}
+				if (e.key == platform::key::down)
+				{
+					scroll_by(1);
+					return true;
+				}
+				if (e.key == platform::key::page_up)
+				{
+					scroll_by(-_screen_lines);
+					return true;
+				}
+				if (e.key == platform::key::page_down)
+				{
+					scroll_by(_screen_lines);
+					return true;
+				}
+				if (e.key == platform::key::home)
+				{
+					scroll_content_to_top();
+					recalc_vert_scrollbar();
+					_host.invalidate_status();
+					invalidate();
+					return true;
+				}
+				if (e.key == platform::key::end)
+				{
+					scroll_content_to_end();
+					return true;
+				}
+				return doc_view::on_event(e);
+			});
 		}
 
 	protected:

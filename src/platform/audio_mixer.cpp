@@ -84,24 +84,29 @@ namespace
 		}
 	};
 
-	class voice
+	struct voice_entry
 	{
-	public:
-		virtual ~voice() = default;
-		virtual void mix(float* bus, uint32_t frames, uint32_t bus_channels, uint32_t output_rate) = 0;
+		void* state = nullptr;
+		void (*mix)(void*, float* bus, uint32_t frames, uint32_t bus_channels, uint32_t output_rate) = nullptr;
 	};
 
 	class mixer
 	{
 		std::mutex _mutex;
-		std::vector<voice*> _voices;
+		std::vector<voice_entry> _voices;
 		std::vector<float> _bus;
 
 	public:
 		void render(std::span<uint8_t> out, const output_format& format);
 		std::mutex& mutex() { return _mutex; }
-		void add(voice* v);
-		void remove(voice* v);
+		template <class Voice> void add(Voice* const v)
+		{
+			std::scoped_lock lock(_mutex);
+			_voices.push_back({v, [](void* const p, float* const bus, const uint32_t frames,
+			                         const uint32_t bus_channels, const uint32_t output_rate)
+			{ static_cast<Voice*>(p)->mix(bus, frames, bus_channels, output_rate); }});
+		}
+		void remove(void* v);
 	};
 
 	using mixer_ptr = std::shared_ptr<mixer>;
@@ -122,7 +127,7 @@ namespace
 		}
 	}
 
-	class buffer_voice final : public platform::sound_buffer, public voice
+	class buffer_voice final
 	{
 		// Declared first, so released last: what plays the mixer outlives the voice's hold on it.
 		const std::shared_ptr<void> _owner;
@@ -148,14 +153,14 @@ namespace
 			_mixer->add(this);
 		}
 
-		~buffer_voice() override { _mixer->remove(this); }
+		~buffer_voice() { _mixer->remove(this); }
 
 		buffer_voice(const buffer_voice&) = delete;
 		buffer_voice& operator=(const buffer_voice&) = delete;
 
-		void play(const bool loop) override
+		void play(const bool loop)
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			if (_playing) return; // re-triggering a running sound must not restart it
 
 			_looping = loop;
@@ -163,28 +168,28 @@ namespace
 			_playing = true;
 		}
 
-		void stop() override
+		void stop()
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			_playing = false;
 		}
 
-		void set_frequency(const uint32_t hz) override
+		void set_frequency(const uint32_t hz)
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			_ratio = std::clamp(static_cast<double>(hz) / _sound.sample_rate, min_ratio, max_ratio);
 		}
 
-		void set_volume(const float gain) override
+		void set_volume(const float gain)
 		{
 			if (!std::isfinite(gain)) return;
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			_gain = std::clamp(gain, 0.0f, 1.0f);
 		}
 
-		void set_pan(const float pan) override
+		void set_pan(const float pan)
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 
 			// A stereo sound keeps its own sides: XAudio2 refused a one-channel pan matrix for it.
 			if (_sound.channels != 1) return;
@@ -195,26 +200,25 @@ namespace
 			_right = std::min(1.0f, 1.0f + clamped);
 		}
 
-		[[nodiscard]] std::optional<uint32_t> play_position() const override
+		[[nodiscard]] std::optional<uint32_t> play_position() const
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			if (_frames == 0) return 0u;
 
 			const auto frame = _playing ? static_cast<uint32_t>(_position) : _start_frame;
 			return frame % _frames * _sound.block_align;
 		}
 
-		void set_play_position(const uint32_t pos) override
+		void set_play_position(const uint32_t pos)
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			_start_frame = _frames == 0 ? 0 : pos / _sound.block_align % _frames;
 
 			// A running sound carries on from there.
 			if (_playing) _position = _start_frame;
 		}
 
-		void mix(float* const bus, const uint32_t frames, const uint32_t bus_channels,
-		         const uint32_t output_rate) override
+		void mix(float* const bus, const uint32_t frames, const uint32_t bus_channels, const uint32_t output_rate)
 		{
 			if (!_playing || _frames == 0 || output_rate == 0) return;
 
@@ -285,7 +289,7 @@ namespace
 		}
 	};
 
-	class stream_voice final : public platform::audio_stream, public voice
+	class stream_voice final : public platform::audio_stream
 	{
 		// Declared first, so released last: what plays the mixer outlives the voice's hold on it.
 		const std::shared_ptr<void> _owner;
@@ -358,13 +362,13 @@ namespace
 
 		[[nodiscard]] int queued_blocks() const override
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			return static_cast<int>(_blocks.size());
 		}
 
 		[[nodiscard]] bool can_write() const override
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			return _blocks.size() < _max_blocks;
 		}
 
@@ -393,7 +397,7 @@ namespace
 			// A block that ends part-way through a frame is refused whole, as XAudio2 refused it.
 			if (samples.empty() || samples.size() % _channels != 0) return false;
 
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			if (_blocks.size() >= _max_blocks) return false;
 
 			std::vector<int16_t> block;
@@ -412,13 +416,13 @@ namespace
 		void set_volume(const float gain) override
 		{
 			if (!std::isfinite(gain)) return;
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 			_gain = std::clamp(gain, 0.0f, 1.0f);
 		}
 
 		void stop() override
 		{
-			std::lock_guard lock(_mixer->mutex());
+			std::scoped_lock lock(_mixer->mutex());
 
 			while (!_blocks.empty())
 			{
@@ -433,8 +437,7 @@ namespace
 			_room.set();
 		}
 
-		void mix(float* const bus, const uint32_t frames, const uint32_t bus_channels,
-		         const uint32_t output_rate) override
+		void mix(float* const bus, const uint32_t frames, const uint32_t bus_channels, const uint32_t output_rate)
 		{
 			// Nothing queued and nothing still sounding: nothing to add, and no time to keep.
 			if (output_rate == 0 || is_silent()) return;
@@ -686,16 +689,10 @@ namespace
 		return result;
 	}
 
-	void mixer::add(voice* const v)
+	void mixer::remove(void* const v)
 	{
-		std::lock_guard lock(_mutex);
-		_voices.push_back(v);
-	}
-
-	void mixer::remove(voice* const v)
-	{
-		std::lock_guard lock(_mutex);
-		std::erase(_voices, v);
+		std::scoped_lock lock(_mutex);
+		std::erase_if(_voices, [v](const voice_entry& entry) { return entry.state == v; });
 	}
 
 	void mixer::render(const std::span<uint8_t> out, const output_format& format)
@@ -706,12 +703,12 @@ namespace
 		const auto frames = static_cast<uint32_t>(out.size() / frame_bytes);
 		const auto bus_channels = std::min<uint32_t>(format.channels, 2);
 
-		std::lock_guard lock(_mutex);
+		std::scoped_lock lock(_mutex);
 		_bus.assign(static_cast<size_t>(frames) * bus_channels, 0.0f);
 
-		for (auto* const v : _voices)
+		for (const auto& v : _voices)
 		{
-			v->mix(_bus.data(), frames, bus_channels, format.sample_rate);
+			v.mix(v.state, _bus.data(), frames, bus_channels, format.sample_rate);
 		}
 
 		auto* p = out.data();
@@ -752,14 +749,6 @@ namespace
 		}
 	}
 
-	platform::sound_buffer_ptr create_buffer_voice(const mixer_ptr& mixer, const std::span<const uint8_t> wav,
-	                                               std::shared_ptr<void> owner)
-	{
-		auto sound = read_wav(wav);
-		if (!mixer || !sound) return nullptr;
-		return std::make_shared<buffer_voice>(std::move(owner), mixer, std::move(*sound));
-	}
-
 	platform::audio_stream_ptr create_stream_voice(const mixer_ptr& mixer, const uint32_t sample_rate,
 	                                               const int channels, const int max_blocks,
 	                                               std::shared_ptr<void> owner)
@@ -768,7 +757,57 @@ namespace
 		return std::make_shared<stream_voice>(std::move(owner), mixer, sample_rate, static_cast<uint32_t>(channels),
 		                                      static_cast<size_t>(max_blocks));
 	}
+}
 
+struct platform::sound_buffer::impl
+{
+	buffer_voice voice;
+
+	impl(std::shared_ptr<void> owner, mixer_ptr m, wav_sound sound) :
+		voice(std::move(owner), std::move(m), std::move(sound))
+	{
+	}
+};
+
+platform::sound_buffer::sound_buffer(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::sound_buffer::~sound_buffer() = default;
+
+void platform::sound_buffer::play(const bool loop)
+{
+	_impl->voice.play(loop);
+}
+
+void platform::sound_buffer::stop()
+{
+	_impl->voice.stop();
+}
+
+void platform::sound_buffer::set_frequency(const uint32_t hz)
+{
+	_impl->voice.set_frequency(hz);
+}
+
+void platform::sound_buffer::set_volume(const float gain)
+{
+	_impl->voice.set_volume(gain);
+}
+
+void platform::sound_buffer::set_pan(const float pan)
+{
+	_impl->voice.set_pan(pan);
+}
+
+std::optional<uint32_t> platform::sound_buffer::play_position() const
+{
+	return _impl->voice.play_position();
+}
+
+void platform::sound_buffer::set_play_position(const uint32_t pos)
+{
+	_impl->voice.set_play_position(pos);
 }
 
 bool platform::sound_init()
@@ -791,7 +830,10 @@ void platform::sound_shutdown()
 platform::sound_buffer_ptr platform::create_sound_buffer(const std::span<const uint8_t> wav)
 {
 	if (!s_engine) return nullptr;
-	return create_buffer_voice(s_engine->mixer(), wav, s_engine);
+	auto sound = read_wav(wav);
+	if (!sound) return nullptr;
+	return sound_buffer_ptr(
+		new sound_buffer(std::make_unique<sound_buffer::impl>(s_engine, s_engine->mixer(), std::move(*sound))));
 }
 
 platform::audio_stream_ptr platform::create_audio_stream(const uint32_t sample_rate, const int channels,

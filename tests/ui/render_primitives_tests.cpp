@@ -3,6 +3,7 @@
 #include "libdesktop/render.h"
 #include "libdesktop/render/software.h"
 #include "libdesktop/ui.h"
+#include "libdesktop/ui/bubble.h"
 #include "libdesktop/ui/elements.h"
 #include "libdesktop/ui/test_support.h"
 #include "test.h"
@@ -13,43 +14,65 @@ using namespace std::literals;
 
 namespace
 {
-	class bubble_capture_frame final : public ui::null_frame
+	// Where the bubble placed its popup, kept by the test, which outlives the popup the bubble owns.
+	struct popup_record
 	{
-	public:
-		std::weak_ptr<ui::frame_host> content;
+		ui::frame_id id = 0;
 		core::recti bounds;
 		bool visible = false;
 
-		core::recti window_bounds() const override { return bounds; }
-		void window_bounds(const core::recti value, const bool show) override
-		{
-			bounds = value;
-			visible = show;
-		}
-		bool is_visible() const override { return visible; }
-		void show(const bool value) override { visible = value; }
-
+		// Paints what draws in the popup, as its window would, while the popup is there.
 		void paint(render::draw_context& dc) const
 		{
-			if (const auto host = content.lock()) host->on_window_paint(dc);
+			auto* const frame = ui::find_frame(id);
+			if (auto* const content = frame ? frame->listener() : nullptr) content->on_window_paint(dc);
 		}
 	};
 
-	class bubble_capture_host final : public ui::bubble_host
+	// The popup a bubble owns, writing where it is placed into the test's record.
+	class bubble_capture_frame final : public ui::null_frame
 	{
 	public:
+		bubble_capture_frame(popup_record& record, ui::frame_host& content) : _record(record), _content(content)
+		{
+			_record.id = id();
+		}
+
+		ui::frame_host* listener() const override { return &_content; }
+		core::recti window_bounds() const override { return _record.bounds; }
+		void window_bounds(const core::recti value, const bool show) override
+		{
+			_record.bounds = value;
+			_record.visible = show;
+		}
+		bool is_visible() const override { return _record.visible; }
+		void show(const bool value) override { _record.visible = value; }
+
+	private:
+		popup_record& _record;
+		ui::frame_host& _content;
+	};
+
+	// Captures the popup a drawn bubble creates without needing a real window frame.
+	struct bubble_capture_host
+	{
 		ui::test::fake_measure_context measure;
 		core::recti work{0, 0, 1000, 800};
-		std::shared_ptr<bubble_capture_frame> popup;
+		// Kept with the host, which outlives the bubble and so the popups it owns.
+		std::vector<std::unique_ptr<popup_record>> popups;
 
-		ui::frame_ptr create_bubble_popup(const ui::frame_host_weak_ptr& content) override
+		ui::bubble_ops ops()
 		{
-			popup = std::make_shared<bubble_capture_frame>();
-			popup->content = content;
-			return popup;
+			return {
+				.create_popup = [this](ui::frame_host& content) -> ui::frame_ptr
+			{
+				popups.push_back(std::make_unique<popup_record>());
+				return std::make_unique<bubble_capture_frame>(*popups.back(), content);
+			},
+				.measure = [this](ui::frame&) -> render::measure_context* { return &measure; },
+				.work_area = [this](core::recti) -> core::recti { return work; },
+			};
 		}
-		render::measure_context* bubble_measure(const ui::frame_ptr&) override { return &measure; }
-		core::recti bubble_work_area(core::recti) override { return work; }
 	};
 
 	// A bubble draws its own picture, the same on every backend: its body in the bubble's colour, an arrow out of the
@@ -83,12 +106,13 @@ namespace
 		for (const auto& s : sides)
 		{
 			const auto placement = ui::place_bubble({}, s.anchor, -1, s.horizontal, {0, 0, 1000, 800});
-			const auto host = std::make_shared<bubble_capture_host>();
-			const auto bubble = ui::create_drawn_bubble(host);
-			bubble->show(std::make_shared<ui::element>(), s.anchor, -1, 300, s.horizontal);
-			assert_equal(true, host->popup != nullptr, std::format("{} bubble popup", s.name));
-			if (!host->popup) continue;
-			assert_equal(true, host->popup->bounds == placement.bounds, std::format("{} bubble placement", s.name));
+			bubble_capture_host host;
+			const auto bubble = ui::create_drawn_bubble(host.ops());
+			bubble->show(std::make_unique<ui::element>(), s.anchor, -1, 300, s.horizontal);
+			assert_equal(true, host.popups.size() == 1, std::format("{} bubble popup", s.name));
+			if (host.popups.empty()) continue;
+			const auto& popup = *host.popups.back();
+			assert_equal(true, popup.bounds == placement.bounds, std::format("{} bubble placement", s.name));
 
 			const auto surface = std::make_shared<core::surface>();
 			const auto context = render::create_surface_context(surface);
@@ -98,7 +122,7 @@ namespace
 			const auto extent = placement.bounds.extent();
 			context->begin_draw(extent, render::default_font_size, {});
 			context->colors.background = ui::style::colors.bubble_background;
-			host->popup->paint(*context);
+			popup.paint(*context);
 			assert_equal(false, context->render().failed, std::format("{} bubble render", s.name));
 			if (surface->dimensions() != extent) continue;
 
@@ -161,6 +185,19 @@ namespace
 		                                    ui::style::tone_text(ui::style::tone::failed)};
 		assert_equal(5u, static_cast<unsigned>(tones.size()), "and every other tone reads apart from the rest");
 
+		// On a light palette, muted text lightens toward the background and semantic tones darken for contrast.
+		auto light = ui::style::colors;
+		light.view_background = 0x00f5f5f5;
+		light.view_text = 0x00222222;
+		ui::style::set_palette(light);
+		const auto light_muted = ui::style::tone_text(ui::style::tone::muted);
+		const auto light_failed = ui::style::tone_text(ui::style::tone::failed);
+		assert_equal(true, core::get_r(light_muted) > core::get_r(light.view_text),
+		             "muted text on a light palette lightens rather than darkens");
+		assert_equal(true, core::get_r(light_failed) < core::get_r(light.warning_background),
+		             "semantic tones darken on a light palette");
+		ui::style::install({});
+
 		const auto surface = std::make_shared<core::surface>();
 		const auto context = render::create_surface_context(surface);
 		assert_equal(true, context != nullptr, "a context to draw the ring in");
@@ -179,8 +216,7 @@ namespace
 
 		ui::test::fake_draw_context empty({0, 0, 200, 100});
 		ui::draw_empty_message(empty, {0, 0, 200, 100}, "Nothing here");
-		assert_equal(true, empty.drawn_text().find("Nothing here") != std::string::npos,
-		             "an area with nothing to show says so");
+		assert_equal(true, empty.drawn_text().contains("Nothing here"), "an area with nothing to show says so");
 	}
 
 	// An icon marked mirrored is its glyph turned round left to right, at the size and colour the glyph draws at.

@@ -18,7 +18,6 @@
 #include <format>
 #include <functional>
 #include <iterator>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -521,24 +520,18 @@ namespace core
 		return {val.begin(), val.end()};
 	}
 
-	inline _locale_t utf8_locale()
-	{
-		static const _locale_t loc = _create_locale(LC_CTYPE, ".UTF-8");
-		return loc;
-	}
-
 	inline int to_lower(const int c)
 	{
 		if (c < 128) return c >= L'A' && c <= L'Z' ? c - L'A' + L'a' : c;
 		if (c > USHRT_MAX) return c;
-		return _towlower_l(static_cast<wint_t>(c), utf8_locale());
+		return core::to_lower_wide(c);
 	}
 
 	inline int to_upper(const int c)
 	{
 		if (c < 128) return c >= L'a' && c <= L'z' ? c - L'a' + L'A' : c;
 		if (c > USHRT_MAX) return c;
-		return _towupper_l(static_cast<wint_t>(c), utf8_locale());
+		return core::to_upper_wide(c);
 	}
 
 	inline std::string to_lower(const std::string_view s)
@@ -726,16 +719,20 @@ namespace core
 
 	struct iless
 	{
-		bool operator()(const std::string_view l, const std::string_view r) const { return icmp(l, r) < 0; }
+		using is_transparent = void;
 
-		bool operator()(const std::wstring_view l, const std::wstring_view r) const { return icmp(l, r) < 0; }
+		static bool operator()(const std::string_view l, const std::string_view r) { return icmp(l, r) < 0; }
+
+		static bool operator()(const std::wstring_view l, const std::wstring_view r) { return icmp(l, r) < 0; }
 	};
 
 	struct less
 	{
-		bool operator()(const std::string_view l, const std::string_view r) const { return l.compare(r) < 0; }
+		using is_transparent = void;
 
-		bool operator()(const std::wstring_view l, const std::wstring_view r) const { return l.compare(r) < 0; }
+		static bool operator()(const std::string_view l, const std::string_view r) { return l.compare(r) < 0; }
+
+		static bool operator()(const std::wstring_view l, const std::wstring_view r) { return l.compare(r) < 0; }
 	};
 
 	// The words the foundation writes month names and booleans with, in English as declared. The
@@ -939,8 +936,8 @@ namespace core
 
 			if (quote && need_quotes(s))
 			{
-				const bool no_dquote = s.find(L'\"') == std::string::npos;
-				const bool no_squote = s.find(L'\'') == std::string::npos;
+				const bool no_dquote = !s.contains(L'\"');
+				const bool no_squote = !s.contains(L'\'');
 
 				if (no_dquote)
 				{
@@ -983,11 +980,11 @@ namespace core
 		return result;
 	}
 
-	void split2(std::string_view text, bool detect_quotes, const std::function<void(std::string_view)>& inserter,
-	            const std::function<bool(char)>& pred = is_separator);
+	void split2(std::string_view text, bool detect_quotes, core::function_ref<void(std::string_view)> inserter,
+	            core::function_ref<bool(char)> pred = is_separator);
 
 	inline std::vector<std::string_view> split(const std::string_view text, const bool detect_quotes,
-	                                           const std::function<bool(char)>& pred = is_separator)
+	                                           const core::function_ref<bool(char)> pred = is_separator)
 	{
 		std::vector<std::string_view> results;
 		split2(text, detect_quotes, [&results](const std::string_view part) { results.emplace_back(part); }, pred);
@@ -1004,15 +1001,16 @@ namespace core
 	std::string to_string(bool v);
 	std::string to_string(int v);
 	std::string to_string(uint32_t v);
-#if !DF_LONG_IS_INT64
+#if !CORE_LONG_IS_INT64
 	std::string to_string(long v);
+	std::string to_string(unsigned long v);
 #endif
 	std::string to_string(int64_t v);
 	std::string to_string(uint64_t v);
 	// The mirror of the `long` case above. Under LP64 uint64_t is `unsigned long`, so `unsigned long
 	// long` is a distinct type with no overload; under LLP64 the two are the same and this would
 	// redeclare one.
-#if DF_LONG_IS_INT64
+#if CORE_LONG_IS_INT64
 	std::string to_string(unsigned long long v);
 #endif
 	std::string to_string(double v, int num_digits);
@@ -1092,9 +1090,10 @@ namespace core
 	}
 
 	inline std::string replace_tokens(const std::string_view text,
-	                                  const std::function<void(std::ostringstream&, std::string_view)>& substitute)
+	                                  const core::function_ref<void(std::string&, std::string_view)> substitute)
 	{
-		std::ostringstream result;
+		std::string result;
+		result.reserve(text.size());
 		std::string_view::size_type offset = 0;
 
 		while (offset != std::string_view::npos)
@@ -1103,7 +1102,7 @@ namespace core
 
 			if (start_token != std::string_view::npos)
 			{
-				result << text.substr(offset, start_token - offset);
+				result.append(text.substr(offset, start_token - offset));
 
 				const auto end_token = text.find_first_of('}', start_token + 1);
 
@@ -1115,18 +1114,18 @@ namespace core
 				else
 				{
 					// unterminated token - emit the rest verbatim
-					result << text.substr(start_token);
+					result.append(text.substr(start_token));
 					offset = std::string_view::npos;
 				}
 			}
 			else
 			{
-				result << text.substr(offset);
+				result.append(text.substr(offset));
 				offset = std::string_view::npos;
 			}
 		}
 
-		return result.str();
+		return result;
 	}
 
 	inline bool is_wildcard(const std::string_view text)
@@ -1146,7 +1145,7 @@ namespace core
 	}
 }
 
-inline core::cached operator"" _c(const char* str, const std::size_t len)
+inline core::cached operator""_c(const char* str, const std::size_t len)
 {
 	return core::cache({str, len});
 }

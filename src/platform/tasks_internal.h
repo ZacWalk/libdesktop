@@ -10,9 +10,17 @@
 
 #pragma once
 
+#include "libdesktop/core/util.h"
+
+#include <chrono>
+
 namespace platform::detail
 {
 	// The process is closing: every worker, serial executor and worker thread stops taking work. Called where
 	// is_closing() is set.
 	void process_closing();
+
+	// Schedules a lightweight wakeup on the shared idle-shrinking timer thread (used by pooled strands for
+	// replace_after delays without holding a dedicated thread per queue).
+	void schedule_delayed(std::chrono::steady_clock::time_point due, core::move_only_function<void()> callback);
 }

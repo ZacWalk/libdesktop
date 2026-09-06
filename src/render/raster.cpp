@@ -28,15 +28,18 @@ namespace render::raster
 {
 	solid make_solid(const float r, const float g, const float b, const float a)
 	{
-		const auto byte = [](const float f)
+		const auto clamp01 = [](const float f)
 		{
-			const auto i = static_cast<int>(f * 255.0f + 0.5f);
-			return static_cast<uint32_t>(i < 0 ? 0 : (i > 255 ? 255 : i));
+			if (!(f > 0.0f)) return 0.0f;
+			return f >= 1.0f ? 1.0f : f;
 		};
-		const auto q6 = [](const float f)
+		const auto byte = [&](const float f)
 		{
-			const auto i = static_cast<int>(f * 255.0f * 64.0f + 0.5f);
-			return static_cast<int16_t>(i < 0 ? 0 : (i > 16320 ? 16320 : i));
+			return static_cast<uint32_t>(clamp01(f) * 255.0f + 0.5f);
+		};
+		const auto q6 = [&](const float f)
+		{
+			return static_cast<int16_t>(clamp01(f) * 255.0f * 64.0f + 0.5f);
 		};
 
 		solid s;

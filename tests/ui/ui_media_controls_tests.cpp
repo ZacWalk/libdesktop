@@ -88,21 +88,21 @@ static void should_map_a_point_on_the_track_to_a_time_and_back()
 static void should_step_through_the_timeline_with_the_scrubber_s_keys()
 {
 	using ui::scrubber_key_seek;
-	namespace k = platform::keys;
-	assert_equal(35.0, scrubber_key_seek(k::RIGHT, {}, 30, 0, 600).value_or(-1), "Right steps five seconds");
-	assert_equal(29.0, scrubber_key_seek(k::LEFT, {.control = true}, 30, 0, 600).value_or(-1), "one with Ctrl");
-	assert_equal(90.0, scrubber_key_seek(k::NEXT, {}, 30, 0, 600).value_or(-1), "Page Down a tenth");
-	assert_equal(0.0, scrubber_key_seek(k::PRIOR, {}, 5, 0, 60).value_or(-1), "at least ten, and no further back");
-	assert_equal(60.0, scrubber_key_seek(k::END, {}, 5, 0, 60).value_or(-1), "End to the end");
-	assert_equal(0.0, scrubber_key_seek(k::HOME, {}, 5, 0, 60).value_or(-1), "Home to the start");
-	assert_equal(false, scrubber_key_seek(k::UP, {}, 5, 0, 60).has_value(), "another key moves nothing");
-	assert_equal(false, scrubber_key_seek(k::RIGHT, {}, 0, 0, 0).has_value(), "nor does one on no timeline");
-	assert_equal(25.0, scrubber_key_seek(k::OEM_COMMA, {}, 30, 0, 600).value_or(-1), ", steps back as Left does");
-	assert_equal(35.0, scrubber_key_seek(k::OEM_PERIOD, {}, 30, 0, 600).value_or(-1), "and . on as Right does");
-	assert_equal(false, scrubber_key_seek(k::OEM_PERIOD, {.shift = true}, 30, 0, 600).has_value(),
+	using k = platform::key;
+	assert_equal(35.0, scrubber_key_seek(k::right, {}, 30, 0, 600).value_or(-1), "Right steps five seconds");
+	assert_equal(29.0, scrubber_key_seek(k::left, {.control = true}, 30, 0, 600).value_or(-1), "one with Ctrl");
+	assert_equal(90.0, scrubber_key_seek(k::page_down, {}, 30, 0, 600).value_or(-1), "Page Down a tenth");
+	assert_equal(0.0, scrubber_key_seek(k::page_up, {}, 5, 0, 60).value_or(-1), "at least ten, and no further back");
+	assert_equal(60.0, scrubber_key_seek(k::end, {}, 5, 0, 60).value_or(-1), "End to the end");
+	assert_equal(0.0, scrubber_key_seek(k::home, {}, 5, 0, 60).value_or(-1), "Home to the start");
+	assert_equal(false, scrubber_key_seek(k::up, {}, 5, 0, 60).has_value(), "another key moves nothing");
+	assert_equal(false, scrubber_key_seek(k::right, {}, 0, 0, 0).has_value(), "nor does one on no timeline");
+	assert_equal(25.0, scrubber_key_seek(k::comma, {}, 30, 0, 600).value_or(-1), ", steps back as Left does");
+	assert_equal(35.0, scrubber_key_seek(k::period, {}, 30, 0, 600).value_or(-1), "and . on as Right does");
+	assert_equal(false, scrubber_key_seek(k::period, {.shift = true}, 30, 0, 600).has_value(),
 	             "but not as the > they type with Shift");
-	assert_equal(40.0, scrubber_key_seek(k::OEM_PERIOD, {}, 30, 0, 600, 10).value_or(-1), "by the owner's step");
-	assert_equal(20.0, scrubber_key_seek(k::LEFT, {}, 30, 0, 600, 10).value_or(-1), "as the arrows step");
+	assert_equal(40.0, scrubber_key_seek(k::period, {}, 30, 0, 600, 10).value_or(-1), "by the owner's step");
+	assert_equal(20.0, scrubber_key_seek(k::left, {}, 30, 0, 600, 10).value_or(-1), "as the arrows step");
 }
 
 // The wheel turned over the scrubber steps the playhead by the owner's step - on away from the user, back towards -
@@ -126,8 +126,10 @@ static void should_step_through_the_timeline_with_the_wheel()
 	transport->layout(measure, {0, 0, 600, 32});
 	const auto& scrubber = transport->scrubber();
 
-	assert_equal(true, scrubber->on_wheel({.delta = 120}), "the wheel over the scrubber is its own");
-	assert_equal(true, scrubber->on_wheel({.delta = -60}) && scrubber->on_wheel({.delta = -60}),
+	assert_equal(true, scrubber->send_event(ui::wheel_event{{.delta = 120}}), "the wheel over the scrubber is its own");
+	assert_equal(true,
+	             scrubber->send_event(ui::wheel_event{{.delta = -60}}) &&
+	                 scrubber->send_event(ui::wheel_event{{.delta = -60}}),
 	             "and so are a touchpad's halves of a notch");
 	assert_equal(2_z, seeks.size(), "each whole notch seeks once");
 	assert_equal(true, seeks.size() == 2 && seeks[0] == std::pair(50.0, false) && seeks[1] == std::pair(40.0, false),
@@ -136,7 +138,8 @@ static void should_step_through_the_timeline_with_the_wheel()
 	auto still = playing_state();
 	still.can_seek = false;
 	transport->update(still);
-	assert_equal(false, scrubber->on_wheel({.delta = 120}), "a scrubber that cannot seek leaves the wheel");
+	assert_equal(false, scrubber->send_event(ui::wheel_event{{.delta = 120}}),
+	             "a scrubber that cannot seek leaves the wheel");
 	assert_equal(2_z, seeks.size(), "and seeks nothing");
 }
 
@@ -161,13 +164,13 @@ static void should_seek_play_and_scrub_from_the_scrubber()
 	transport->layout(measure, {0, 0, 600, 32});
 	const auto& scrubber = transport->scrubber();
 	const auto bar = scrubber->parts().track;
-	namespace k = platform::keys;
+	using k = platform::key;
 
-	scrubber->on_key(k::RIGHT, {});
-	scrubber->on_key(k::SPACE, {});
-	scrubber->on_pointer_down({.loc = {bar.left + bar.width() / 4, 10}});
-	scrubber->on_pointer_move({.loc = {bar.left + bar.width() / 2, 10}, .captured = true});
-	scrubber->on_pointer_up({.loc = {bar.left + bar.width() / 2, 10}});
+	scrubber->send_event(ui::key_event{k::right, {}});
+	scrubber->send_event(ui::key_event{k::space, {}});
+	scrubber->send_event(ui::pointer_down_event{{.loc = {bar.left + bar.width() / 4, 10}}});
+	scrubber->send_event(ui::pointer_move_event{{.loc = {bar.left + bar.width() / 2, 10}, .captured = true}});
+	scrubber->send_event(ui::pointer_up_event{{.loc = {bar.left + bar.width() / 2, 10}}});
 
 	assert_equal(4_z, seeks.size(), "a key, a press, a drag and its release each seek");
 	assert_equal(true, seeks[0] == std::pair(45.0, false), "Right steps five seconds on");
@@ -227,8 +230,8 @@ static void should_centre_the_buttons_on_the_row()
 	ui::test::fake_measure_context measure;
 	transport->layout(measure, {0, 10, 600, 60});
 
-	std::vector<ui::element_ptr> parts;
-	transport->visit_children([&parts](const ui::element_ptr& part) { parts.push_back(part); });
+	std::vector<ui::element*> parts;
+	transport->visit_children([&parts](ui::element& part) { parts.push_back(&part); });
 	const auto play = parts.front()->bounds;
 	assert_equal(true, play.height() > 0 && play.height() < 50, "the play button's bar as tall as its button");
 	assert_equal(35, (play.top + play.bottom) / 2, "on the row's middle");
@@ -240,31 +243,39 @@ static void should_centre_the_buttons_on_the_row()
 // bubble takes it, so the bubble stands over the pointer wherever in its window the scrubber is.
 static void should_point_the_bubble_at_the_time_under_the_pointer()
 {
-	struct recording_bubble final : ui::bubble_frame
+	// Where the bubble was shown, kept by the frame, which outlives the scrubber that owns the bubble.
+	struct bubble_record
 	{
 		core::recti anchor;
 		int x_focus = -2;
 		bool shown = false;
+	};
 
-		void show(const ui::element_ptr& /*content*/, const core::recti bounds, const int x, int /*size*/,
+	struct recording_bubble final : ui::bubble_frame
+	{
+		bubble_record& record;
+
+		explicit recording_bubble(bubble_record& r) : record(r) {}
+
+		void show(ui::element_ptr /*content*/, const core::recti bounds, const int x, int /*size*/,
 		          bool /*horizontal*/) override
 		{
-			anchor = bounds;
-			x_focus = x;
-			shown = true;
+			record.anchor = bounds;
+			record.x_focus = x;
+			record.shown = true;
 		}
 
-		void hide() override { shown = false; }
-		bool is_visible() const override { return shown; }
+		void hide() override { record.shown = false; }
+		bool is_visible() const override { return record.shown; }
 	};
 
 	struct frame_with_bubble final : ui::null_frame
 	{
-		std::shared_ptr<recording_bubble> bubble = std::make_shared<recording_bubble>();
-		ui::bubble_window_ptr create_bubble() override { return bubble; }
+		bubble_record bubble;
+		ui::bubble_window_ptr create_bubble() override { return std::make_unique<recording_bubble>(bubble); }
 	};
 
-	const auto frame = std::make_shared<frame_with_bubble>();
+	frame_with_bubble frame;
 	const auto transport = ui::make_media_transport(icons(), {});
 	transport->update(playing_state());
 	transport->tooltip_frame(frame);
@@ -273,24 +284,26 @@ static void should_point_the_bubble_at_the_time_under_the_pointer()
 	const auto& scrubber = transport->scrubber();
 	const auto track = scrubber->parts().track;
 
-	scrubber->on_pointer_move({.loc = {track.left + track.width() / 4, 10}});
-	assert_equal(true, frame->bubble->shown, "resting on the track shows the time in a bubble");
-	assert_equal(track.width() / 4, frame->bubble->x_focus, "its arrow at the pointer, from the track's left edge");
-	assert_equal(track.width(), frame->bubble->anchor.width(), "beside the track");
+	scrubber->send_event(ui::pointer_move_event{{.loc = {track.left + track.width() / 4, 10}}});
+	assert_equal(true, frame.bubble.shown, "resting on the track shows the time in a bubble");
+	assert_equal(track.width() / 4, frame.bubble.x_focus, "its arrow at the pointer, from the track's left edge");
+	assert_equal(track.width(), frame.bubble.anchor.width(), "beside the track");
 }
 
 // An owner that steps the playhead with keys of its own, wherever the keyboard is, has the scrubber's bubble name them
 // under the time; one that does not has the time alone.
 static void should_name_the_owner_s_keys_in_the_scrubber_s_bubble()
 {
+	// Keeps what it is given to show in the frame, which outlives the scrubber that owns the bubble.
 	struct content_bubble final : ui::bubble_frame
 	{
-		ui::element_ptr content;
+		ui::element_ptr& content;
 
-		void show(const ui::element_ptr& shown, core::recti /*bounds*/, int /*x*/, int /*size*/,
-		          bool /*horizontal*/) override
+		explicit content_bubble(ui::element_ptr& shown_content) : content(shown_content) {}
+
+		void show(ui::element_ptr shown, core::recti /*bounds*/, int /*x*/, int /*size*/, bool /*horizontal*/) override
 		{
-			content = shown;
+			content = std::move(shown);
 		}
 
 		void hide() override {}
@@ -299,13 +312,13 @@ static void should_name_the_owner_s_keys_in_the_scrubber_s_bubble()
 
 	struct frame_with_bubble final : ui::null_frame
 	{
-		std::shared_ptr<content_bubble> bubble = std::make_shared<content_bubble>();
-		ui::bubble_window_ptr create_bubble() override { return bubble; }
+		ui::element_ptr content;
+		ui::bubble_window_ptr create_bubble() override { return std::make_unique<content_bubble>(content); }
 	};
 
 	const auto bubble_lines = [](const std::string_view keys)
 	{
-		const auto frame = std::make_shared<frame_with_bubble>();
+		frame_with_bubble frame;
 		ui::media_text text;
 		text.seek_keys = keys;
 		const auto transport = ui::make_media_transport(icons(), {}, text);
@@ -314,13 +327,13 @@ static void should_name_the_owner_s_keys_in_the_scrubber_s_bubble()
 		ui::test::fake_measure_context measure;
 		transport->layout(measure, {0, 0, 600, 32});
 		const auto track = transport->scrubber()->parts().track;
-		transport->scrubber()->on_pointer_move({.loc = {track.left + track.width() / 2, 10}});
+		transport->scrubber()->send_event(ui::pointer_move_event{{.loc = {track.left + track.width() / 2, 10}}});
 
 		std::vector<std::string> lines;
-		if (frame->bubble->content)
-			frame->bubble->content->visit_children([&lines](const ui::element_ptr& e)
+		if (frame.content)
+			frame.content->visit_children([&lines](ui::element& e)
 			{
-				if (const auto line = std::dynamic_pointer_cast<ui::text_element>(e)) lines.push_back(line->text());
+				if (const auto* const line = dynamic_cast<const ui::text_element*>(&e)) lines.push_back(line->text());
 			});
 		return lines;
 	};

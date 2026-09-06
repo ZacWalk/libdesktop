@@ -5,9 +5,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Shell locks, tray publication, whether a drive can be ejected, and unavailable-platform shell contracts.
+// Purpose: The console each system opens in a folder, shell locks, tray publication, whether a drive can be ejected, and
+// unavailable-platform shell contracts.
 
 #include "libdesktop/platform.h"
+#include "libdesktop/core/base64.h"
 #include "test.h"
 
 #include <array>
@@ -19,6 +21,258 @@ using namespace std::literals;
 
 namespace
 {
+	using words = std::vector<std::string>;
+	using finder = std::function<core::file_path(std::string_view)>;
+
+	// A system with these programs installed, found by their names.
+	finder installed(std::map<std::string, core::file_path, std::less<>> programs)
+	{
+		return [programs = std::move(programs)](const std::string_view name)
+		{
+			const auto found = programs.find(name);
+			return found != programs.end() ? found->second : core::file_path();
+		};
+	}
+
+	// Each word on a line of its own, so that a failure shows what a console would have been given.
+	std::string lines_of(const std::span<const std::string> given)
+	{
+		std::string result;
+		for (const auto& word : given) result += word + '\n';
+		return result;
+	}
+
+	// What PowerShell runs for -EncodedCommand: the script's UTF-16LE in base64.
+	std::string decoded_command(const std::string_view encoded)
+	{
+		const auto bytes = base64_decode(encoded);
+		std::u16string units;
+		for (size_t i = 0; i + 1 < bytes.size(); i += 2) units += static_cast<char16_t>(bytes[i] | (bytes[i + 1] << 8));
+		return core::utf16_to_utf8(units);
+	}
+
+	// Each system's consoles are planned on every system, so the folders they open in are named without a separator,
+	// which every system spells alike.
+	core::file_path windows_terminal()
+	{
+		return core::file_path("C:\\Users\\zac\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe");
+	}
+
+	core::file_path pwsh()
+	{
+		return core::file_path("C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+	}
+
+	core::file_path windows_powershell()
+	{
+		return core::file_path("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+	}
+
+	// Windows Terminal opens the user's default profile in the folder, or PowerShell running the command, given it
+	// encoded so that nothing in it is misquoted; a ';' in anything else it is given is escaped, since it would start
+	// another of Windows Terminal's own commands.
+	void should_plan_a_console_in_windows_terminal()
+	{
+		const core::folder_path folder("one;two");
+		const auto find = installed(
+			{{"wt.exe", windows_terminal()}, {"pwsh.exe", pwsh()}, {"powershell.exe", windows_powershell()}});
+
+		const auto plain = platform::plan_terminal(platform::terminal_host::windows, folder, {}, {}, find);
+		assert_equal(true, plain.has_value() && plain->exe == windows_terminal(), "Windows Terminal is the console");
+		assert_equal_strict(lines_of(words{"-d", "one\\;two"}), lines_of(plain->arguments), "its arguments",
+		                    "name the folder, its ';' escaped, and no shell");
+		assert_equal(true, plain->working_dir == folder, "and it starts in the folder");
+
+		const auto command = "cd src; Write-Host \"caf\xc3\xa9 \xf0\x9f\x8d\xb0\" 'done'"s;
+		const auto run = platform::plan_terminal(platform::terminal_host::windows, folder, command, "Build; test",
+		                                         find);
+		assert_equal(true, run.has_value() && run->exe == windows_terminal(), "a command runs in Windows Terminal");
+		const auto& given = run->arguments;
+		assert_equal(9, static_cast<int>(given.size()), "its arguments", "end in the encoded command");
+		assert_equal_strict(lines_of(words{"-d", "one\\;two", "--title", "Build\\; test", "--suppressApplicationTitle",
+		                                   pwsh().str(), "-NoExit", "-EncodedCommand"}),
+		                    lines_of(std::span(given).first(8)), "its arguments",
+		                    "name the folder and the tab, and PowerShell 7 to run the command and stay");
+		assert_equal_strict(command, decoded_command(given.back()), "the encoded command", "is the command, whole");
+
+		const auto windows_only = installed({{"wt.exe", windows_terminal()}, {"powershell.exe", windows_powershell()}});
+		const auto fallback = platform::plan_terminal(platform::terminal_host::windows, folder, "make", {},
+		                                              windows_only);
+		assert_equal(true, fallback.has_value() && fallback->arguments.size() == 6, "without PowerShell 7");
+		assert_equal_strict(windows_powershell().str(), fallback->arguments[2], "the shell", "is Windows PowerShell");
+		assert_equal_strict("make", decoded_command(fallback->arguments.back()), "the encoded command", "");
+
+		const auto no_shell = installed({{"wt.exe", windows_terminal()}});
+		assert_equal(true,
+		             platform::plan_terminal(platform::terminal_host::windows, folder, {}, {}, no_shell).has_value(),
+		             "without PowerShell the default profile still opens");
+		assert_equal(false,
+		             platform::plan_terminal(platform::terminal_host::windows, folder, "make", {}, no_shell)
+		                 .has_value(),
+		             "but there is no shell to run a command in");
+	}
+
+	// Without Windows Terminal, PowerShell is the console, in a window of its own: given a title or a command, it runs
+	// them encoded, the title quoted as PowerShell quotes a string, and stays.
+	void should_plan_a_console_in_powershell()
+	{
+		const core::folder_path folder("my project");
+		const auto find = installed({{"pwsh.exe", pwsh()}, {"powershell.exe", windows_powershell()}});
+
+		const auto plain = platform::plan_terminal(platform::terminal_host::windows, folder, {}, {}, find);
+		assert_equal(true, plain.has_value() && plain->exe == pwsh(), "PowerShell 7 is the console");
+		assert_equal_strict(lines_of(words{"-NoExit"}), lines_of(plain->arguments), "its arguments", "keep it open");
+		assert_equal(true, plain->working_dir == folder, "and it starts in the folder");
+
+		const auto titled = platform::plan_terminal(platform::terminal_host::windows, folder, {},
+		                                            "Zac's \u2019build\u2019", find);
+		assert_equal(true, titled.has_value() && titled->arguments.size() == 3, "a title alone is run encoded");
+		assert_equal_strict(lines_of(words{"-NoExit", "-EncodedCommand"}),
+		                    lines_of(std::span(titled->arguments).first(2)), "its arguments", "");
+		assert_equal_strict("$Host.UI.RawUI.WindowTitle = 'Zac''s \u2019\u2019build\u2019\u2019'; ",
+		                    decoded_command(titled->arguments.back()), "the script",
+		                    "doubles every quote PowerShell ends a string at");
+
+		const auto windows_only = installed({{"powershell.exe", windows_powershell()}});
+		const auto run = platform::plan_terminal(platform::terminal_host::windows, folder, "dir; make", "Build",
+		                                         windows_only);
+		assert_equal(true, run.has_value() && run->exe == windows_powershell(), "Windows PowerShell stands in for 7");
+		assert_equal(3, static_cast<int>(run->arguments.size()), "its arguments", "end in the encoded command");
+		assert_equal_strict("$Host.UI.RawUI.WindowTitle = 'Build'; dir; make", decoded_command(run->arguments.back()),
+		                    "the script", "names the window, then runs the command");
+
+		assert_equal(false,
+		             platform::plan_terminal(platform::terminal_host::windows, folder, "make", {}, installed({}))
+		                 .has_value(),
+		             "nothing is planned where no console is installed");
+	}
+
+	// A command runs in sh, which hands over to the user's own shell once it ends, so the console stays open: after a
+	// line break, not a ';', so a command ending in '&' or a comment does the same.
+	constexpr auto linux_command = "make # all";
+	constexpr auto linux_script = "make # all\nexec \"${SHELL:-sh}\"";
+
+	// Each console Linux's desktops install, by the options it reads, when it is the only one installed.
+	void should_plan_each_linux_console()
+	{
+		const core::folder_path folder("it's here");
+		const struct
+		{
+			std::string_view console;
+			words arguments;
+		} cases[] = {
+			{"x-terminal-emulator", {"-T", "Build", "-e", "sh", "-c", linux_script}},
+			{"gnome-terminal", {"--working-directory=it's here", "--", "sh", "-c", linux_script}},
+			{"konsole", {"--workdir", "it's here", "-e", "sh", "-c", linux_script}},
+			{"xfce4-terminal", {"--working-directory=it's here", "--title=Build", "-x", "sh", "-c", linux_script}},
+			{"kitty", {"--directory", "it's here", "--title", "Build", "sh", "-c", linux_script}},
+			{"alacritty", {"--working-directory", "it's here", "--title", "Build", "-e", "sh", "-c", linux_script}},
+			{"wezterm", {"start", "--cwd", "it's here", "--", "sh", "-c", linux_script}},
+			{"foot", {"--working-directory=it's here", "--title=Build", "sh", "-c", linux_script}},
+			{"xterm", {"-T", "Build", "-e", "sh", "-c", linux_script}},
+		};
+		for (const auto& [console, arguments] : cases)
+		{
+			const core::file_path exe(std::format("/usr/bin/{}", console));
+			const auto plan = platform::plan_terminal(platform::terminal_host::linux_, folder, linux_command, "Build",
+			                                          installed({{std::string(console), exe}}));
+			assert_equal(true, plan.has_value() && plan->exe == exe, console, "is the console");
+			assert_equal_strict(lines_of(arguments), lines_of(plan->arguments), console, "is told what to run");
+			assert_equal(true, plan->working_dir == folder, console, "and starts in the folder");
+		}
+	}
+
+	// $TERMINAL comes first where it is installed, by name or path, read as the console its name says - one no list
+	// holds as xterm - then the Debian alternative, then the desktops' own; without a command the shell's words are
+	// left off.
+	void should_plan_the_linux_console_the_user_chose()
+	{
+		const core::folder_path folder("my project");
+		const core::file_path gnome("/usr/bin/gnome-terminal");
+		const core::file_path alternative("/usr/bin/x-terminal-emulator");
+		const core::file_path kitty("/usr/bin/kitty");
+		const core::file_path own_kitty("/opt/consoles/kitty");
+		const core::file_path chosen("/opt/consoles/my-console");
+		const auto find = installed({{"gnome-terminal", gnome},
+		                             {"x-terminal-emulator", alternative},
+		                             {"kitty", kitty},
+		                             {"/opt/consoles/kitty", own_kitty},
+		                             {"/opt/consoles/my-console", chosen}});
+		const auto plan =
+			[&](const std::string_view command, const std::string_view title, const std::string_view preferred)
+		{
+			return platform::plan_terminal(platform::terminal_host::linux_, folder, command, title, find, preferred);
+		};
+
+		const auto first = plan({}, {}, {});
+		assert_equal(true, first.has_value() && first->exe == alternative, "the Debian alternative comes first");
+		assert_equal_strict("", lines_of(first->arguments), "its arguments", "are none without a title or command");
+
+		const auto named = plan(linux_command, {}, "kitty");
+		assert_equal(true, named.has_value() && named->exe == kitty, "$TERMINAL by name comes before it");
+		assert_equal_strict(lines_of(words{"--directory", "my project", "sh", "-c", linux_script}),
+		                    lines_of(named->arguments), "its arguments", "are kitty's own");
+
+		const auto by_path = plan(linux_command, {}, "/opt/consoles/kitty");
+		assert_equal(true, by_path.has_value() && by_path->exe == own_kitty, "and by path");
+		assert_equal_strict(lines_of(named->arguments), lines_of(by_path->arguments), "its arguments",
+		                    "are those of the console its file is named for");
+
+		const auto unknown = plan(linux_command, "Build", "/opt/consoles/my-console");
+		assert_equal(true, unknown.has_value() && unknown->exe == chosen, "a console no list holds is started too");
+		assert_equal_strict(lines_of(words{"-T", "Build", "-e", "sh", "-c", linux_script}),
+		                    lines_of(unknown->arguments), "its arguments", "are xterm's");
+
+		const auto missing = plan({}, {}, "no-such-console");
+		assert_equal(true, missing.has_value() && missing->exe == alternative,
+		             "$TERMINAL not installed is passed over");
+
+		const auto without = platform::plan_terminal(platform::terminal_host::linux_, folder, {}, "Build",
+		                                             installed({{"gnome-terminal", gnome}}));
+		assert_equal(true, without.has_value(), "gnome-terminal opens without a command");
+		assert_equal_strict(lines_of(words{"--working-directory=my project"}), lines_of(without->arguments),
+		                    "its arguments", "name the folder alone, gnome-terminal taking no title");
+
+		assert_equal(false,
+		             platform::plan_terminal(platform::terminal_host::linux_, folder, linux_command, {}, installed({}),
+		                                     "kitty")
+		                 .has_value(),
+		             "nothing is planned where no console is installed");
+	}
+
+	// Terminal opens the folder through open; a command goes through AppleScript, which types it into a new window's
+	// shell after changing to the folder, both quoted for the shell and then for the script's string.
+	void should_plan_a_console_in_macos_terminal()
+	{
+		const core::folder_path folder("it's here");
+		const core::file_path open("/usr/bin/open");
+		const core::file_path osascript("/usr/bin/osascript");
+		const auto find = installed({{"open", open}, {"osascript", osascript}});
+
+		const auto plain = platform::plan_terminal(platform::terminal_host::macos, folder, {}, "Build", find);
+		assert_equal(true, plain.has_value() && plain->exe == open, "open starts Terminal");
+		assert_equal_strict(lines_of(words{"-a", "Terminal", "it's here"}), lines_of(plain->arguments), "its arguments",
+		                    "name Terminal and the folder");
+		assert_equal(true, plain->working_dir == folder, "and it starts in the folder");
+
+		const auto run = platform::plan_terminal(platform::terminal_host::macos, folder, R"(echo "done" \ ok)", {},
+		                                         find);
+		assert_equal(true, run.has_value() && run->exe == osascript, "a command runs through AppleScript");
+		assert_equal_strict(lines_of(words{"-e", R"(tell application "Terminal")", "-e", "activate", "-e",
+		                                   R"(do script "cd 'it'\\''s here' && echo \"done\" \\ ok")", "-e",
+		                                   "end tell"}),
+		                    lines_of(run->arguments), "its script", "types the command into Terminal's shell");
+
+		assert_equal(false,
+		             platform::plan_terminal(platform::terminal_host::macos, folder, "make", {},
+		                                     installed({{"open", open}}))
+		                 .has_value(),
+		             "nothing is planned for a command without osascript");
+		assert_equal(false,
+		             platform::plan_terminal(platform::terminal_host::macos, folder, {}, {}, installed({})).has_value(),
+		             "nor for a folder without open");
+	}
+
 	void should_report_tray_publication_failure()
 	{
 		const std::array<uint32_t, 1> pixel = {0xff336699};
@@ -96,8 +350,8 @@ namespace
 	void should_report_unavailable_shell_services_honestly()
 	{
 		const auto checker = platform::create_spell_checker();
-#ifdef _WIN32
-		assert_equal(true, !checker || checker->available(), "Windows checker is available when returned");
+#if defined(_WIN32) || defined(__APPLE__)
+		assert_equal(true, !checker || checker->available(), "checker is available when returned");
 #else
 		assert_equal(true, checker == nullptr, "Linux checker is unavailable");
 #endif
@@ -109,8 +363,8 @@ namespace
 	// to eject one where eject cannot. Windows is never asked to eject a drive here: what is no drive is refused first.
 	void should_answer_whether_a_drive_can_be_ejected()
 	{
-#ifdef _WIN32
-		assert_equal(true, platform::can_eject(), "Windows ejects a removable drive");
+#if defined(_WIN32) || defined(__APPLE__)
+		assert_equal(true, platform::can_eject(), "platform ejects a removable drive");
 		assert_equal(false, platform::eject(core::folder_path("not a drive")), "what is no drive is never ejected");
 #else
 		assert_equal(false, platform::can_eject(), "Linux has no eject to offer");
@@ -127,12 +381,9 @@ namespace
 		constexpr auto expected = false;
 #endif
 		assert_equal(expected, platform::can_print(), "printing");
-		assert_equal(expected, platform::can_set_desktop_wallpaper(), "the desktop background");
 		assert_equal(expected, platform::can_show_file_properties(), "the properties sheet");
-		assert_equal(expected, platform::can_scan(), "scanning");
 		assert_equal(expected, platform::can_send_mail(), "a mail draft");
 #ifndef _WIN32
-		assert_equal(false, platform::scan(core::folder_path("/tmp")).success, "the scan stand-in fails");
 		assert_equal(true, platform::send_mail({}, {}, {}, {}) == platform::mail_result::failed,
 		             "the mail stand-in fails");
 #endif
@@ -194,6 +445,11 @@ namespace
 
 void register_platform_shell_tests(test_registry& tests)
 {
+	tests.add("Should plan a console in Windows Terminal"s, should_plan_a_console_in_windows_terminal);
+	tests.add("Should plan a console in PowerShell"s, should_plan_a_console_in_powershell);
+	tests.add("Should plan each Linux console"s, should_plan_each_linux_console);
+	tests.add("Should plan the Linux console the user chose"s, should_plan_the_linux_console_the_user_chose);
+	tests.add("Should plan a console in macOS Terminal"s, should_plan_a_console_in_macos_terminal);
 	tests.add("Should report tray publication failure"s, should_report_tray_publication_failure);
 	tests.add("Should hold instance lock until release"s, should_hold_instance_lock_until_release);
 	tests.add("Should distinguish system events"s, should_distinguish_system_events);

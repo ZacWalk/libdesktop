@@ -28,16 +28,12 @@ namespace core
 	public:
 		item_selector() = default;
 
-		item_selector(const std::string_view sv)
-		{
-			parse(sv);
-			assert_true(is_valid());
-		}
+		// Text from outside the program may select nothing: is_valid() says so.
+		item_selector(const std::string_view sv) { parse(sv); }
 
 		item_selector(const folder_path f, const bool recursive = false, const std::string_view wildcard = "*.*") :
 			_root(f), _wildcard(wildcard), _recursive(recursive)
 		{
-			assert_true(is_valid());
 		}
 
 		bool match(const file_path path) const

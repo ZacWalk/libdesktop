@@ -46,6 +46,8 @@ namespace
 
 	// Resolving a path to a StorageFile is asynchronous, so the sheet is asked to wait for it. A
 	// fire_and_forget coroutine terminates the process on an escaping exception, so none escapes.
+	// Coroutine parameters are taken by value so they stay alive across suspension points.
+	// NOLINTNEXTLINE(performance-unnecessary-value-param)
 	winrt::fire_and_forget fill_request(const data_transfer::DataRequest request, const std::vector<std::wstring> paths,
 	                                    const winrt::hstring title)
 	{
