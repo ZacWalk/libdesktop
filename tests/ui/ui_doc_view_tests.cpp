@@ -122,6 +122,37 @@ namespace
 		assert_equal_strict("edit me", buffer->str(), "redo", "editable document view");
 	}
 
+	// Return reaches the view only as a key - no platform sends it as text - and breaks the line there.
+	void should_break_the_line_at_return()
+	{
+		ui::test::recording_view_host host;
+		const ui::view_theme theme;
+		edit_probe view(host, theme);
+		auto buffer = std::make_shared<ui::text_buffer>(host);
+		buffer->set_text("one two");
+		view.set_buffer(buffer, {});
+		buffer->select(ui::text_selection(3, 0, 4, 0));
+
+		assert_equal(true, view.send_event(ui::key_event{platform::key::enter, {}}), "taken", "Return");
+		assert_equal_strict("one\ntwo", buffer->str(), "the selection replaced by a line break", "Return");
+		assert_equal(1, buffer->cursor_pos().y, "caret line", "Return");
+		assert_equal(0, buffer->cursor_pos().x, "caret column", "Return");
+
+		view.send_event(ui::key_event{platform::key::enter, {.shift = true}});
+		assert_equal_strict("one\n\ntwo", buffer->str(), "Shift+Return breaks the line too", "Return");
+
+		const auto control = platform::key_state::primary_only();
+		assert_equal(false, view.send_event(ui::key_event{platform::key::enter, control}), "Ctrl+Return passed on",
+		             "Return");
+		view.send_event(ui::key_event{platform::key::z, control});
+		view.send_event(ui::key_event{platform::key::z, control});
+		assert_equal_strict("one two", buffer->str(), "each break one undo", "Return");
+
+		buffer->read_only(true);
+		view.send_event(ui::key_event{platform::key::enter, {}});
+		assert_equal_strict("one two", buffer->str(), "read-only text unchanged", "Return");
+	}
+
 	void should_paint_document_text()
 	{
 		ui::test::recording_view_host host;
@@ -311,6 +342,7 @@ namespace
 		assert_equal_strict("Cu&t", commands[0]->text, "cut command");
 		assert_equal_strict("&Copy", commands[1]->text, "copy command");
 		assert_equal_strict("&Paste", commands[2]->text, "paste command");
+		assert_equal(true, commands[3] == nullptr, "a separator, which a menu draws only for no command");
 		assert_equal(true, commands[0]->enable, "cut enabled with selection");
 		assert_equal(true, commands[1]->enable, "copy enabled with selection");
 		assert_equal(true, commands[4]->enable, "select-all enabled");
@@ -434,6 +466,7 @@ void register_ui_doc_view_tests(test_registry& tests)
 	tests.add("Should wrap without changing document text"s, should_wrap_without_changing_the_buffer);
 	tests.add("Should select and copy document text"s, should_select_and_copy_document_text);
 	tests.add("Should edit through the document control"s, should_edit_through_the_document_control);
+	tests.add("Should break the line at Return"s, should_break_the_line_at_return);
 	tests.add("Should keep document caret geometry"s, should_keep_caret_in_the_document);
 	tests.add("Should preserve text when cut is refused"s, should_not_cut_when_the_clipboard_refuses);
 	tests.add("Should paint document text"s, should_paint_document_text);

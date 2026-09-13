@@ -12,14 +12,60 @@
 #include "libdesktop/ui/audio_spectrum.h"
 #include "libdesktop/ui/charts.h"
 #include "libdesktop/ui/property_tree.h"
+#include "libdesktop/ui/selectable_text.h"
 #include "libdesktop/ui/slider_row.h"
 #include "libdesktop/ui/test_support.h"
 #include "test.h"
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 
 using namespace std::literals;
+
+namespace
+{
+	// No window: counts what a gesture asks to be drawn again.
+	class text_test_host final : public ui::element_host
+	{
+	public:
+		int redraws = 0;
+
+		ui::frame& frame() const override { return ui::no_frame(); }
+		ui::frame& owner() override { return ui::no_frame(); }
+		void on_window_layout(render::measure_context& /*mc*/, const core::sizei /*extent*/,
+		                      bool /*is_minimized*/) override
+		{
+		}
+		void on_window_paint(render::draw_context& /*dc*/) override {}
+		void track_menu(const core::recti /*bounds*/, const std::vector<ui::command_ptr>& /*commands*/) override {}
+		void controller_changed() override {}
+		void invalidate_element(const ui::element& /*e*/) override { ++redraws; }
+		void invalidate(const ui::host_invalid /*what*/) override {}
+
+		ui::controller_ptr controller_from_location(const core::pointi /*loc*/, ui::hit_test_context& /*ctx*/) override
+		{
+			return nullptr;
+		}
+	};
+
+	// What the pointer gets over root at loc, root's content at the origin, once it has moved there.
+	ui::controller_ptr pointer_at(text_test_host& host, ui::element& root, const core::pointi loc)
+	{
+		ui::hit_test_context ctx(loc, {0, 0, 1000, 1000});
+		auto c = root.controller_from_location(host, loc, {}, ctx);
+		if (c) c->send_event(ui::pointer_move_event{{.loc = loc}});
+		return c;
+	}
+
+	void click(text_test_host& host, ui::element& root, const core::pointi loc, const platform::key_state keys = {})
+	{
+		const auto c = pointer_at(host, root, loc);
+		if (!c) return;
+		c->send_event(ui::pointer_down_event{{.loc = loc, .keys = keys}});
+		c->send_event(ui::pointer_up_event{{.loc = loc, .keys = keys}});
+	}
+}
 
 static void should_adapt_panel_shading_to_light_and_dark_themes()
 {
@@ -118,6 +164,160 @@ static void should_toggle_and_copy_property_tree()
 	             "copy_text expands prose detail");
 }
 
+static void should_select_text_and_open_its_links()
+{
+	auto texts = std::make_shared<ui::selectable_texts>();
+	std::vector<std::string> opened;
+	text_test_host host;
+	ui::test::fake_measure_context mc;
+
+	ui::selectable_text text("Visit https://example.com/x now\r\nmail mailto:me@example.com.", texts, "description");
+	text.open_links_with([&opened](const std::string_view url) { opened.emplace_back(url); });
+	const auto extent = text.measure(mc, 400);
+	text.layout(mc, {10, 20, 10 + extent.cx, 20 + extent.cy});
+
+	assert_equal(32, extent.cy, "each paragraph is a line of its own");
+	assert_equal(2_z, text.links().size(), "a web address and a mail address are links");
+	assert_equal_strict("https://example.com/x", text.links()[0].url, "a web address is a link");
+	assert_equal_strict("mailto:me@example.com", text.links()[1].url, "the full stop after an address ends it");
+
+	const auto links = text.link_bounds();
+	assert_equal(true, links.size() == 2 && links[0] == core::recti(58, 20, 226, 36), "a link is where it is drawn");
+	assert_equal(true, links.size() == 2 && links[1] == core::recti(50, 36, 218, 52), "a link starts its own line");
+
+	{
+		const auto c = pointer_at(host, text, {100, 28});
+		assert_equal(true, c && c->cursor() == platform::cursor::link, "the pointer over a link shows that it opens");
+		assert_equal(0, text.hot_link(), "the link under the pointer is underlined");
+	}
+	assert_equal(-1, text.hot_link(), "the underline goes with the pointer");
+
+	click(host, text, {100, 28});
+	assert_equal(1_z, opened.size(), "a click on a link opens it");
+	assert_equal_strict("https://example.com/x", opened.back(), "the link clicked is the one opened");
+	assert_equal(true, texts->focused, "a press gives the text the keyboard");
+	assert_equal(false, texts->has_selection(), "a click selects nothing");
+
+	{
+		const auto c = pointer_at(host, text, {100, 28});
+		c->send_event(ui::pointer_down_event{{.loc = {100, 28}}});
+		c->send_event(ui::pointer_move_event{{.loc = {200, 28}, .captured = true}});
+		assert_equal(true, c->cursor() == platform::cursor::text_select, "a drag from a link selects");
+		c->send_event(ui::pointer_up_event{{.loc = {200, 28}}});
+	}
+	assert_equal(1_z, opened.size(), "a drag from a link opens nothing");
+	assert_equal_strict("://example.co", text.selected_text(), "a drag selects from where it was pressed");
+
+	{
+		const auto c = pointer_at(host, text, {14, 28});
+		c->send_event(ui::double_click_event{{.loc = {14, 28}}});
+	}
+	assert_equal_strict("Visit", text.selected_text(), "a double click selects the word under it");
+	click(host, text, {246, 28}, {.shift = true});
+	assert_equal_strict("Visit https://example.com/x n", text.selected_text(),
+	                    "Shift extends a selection from where it was anchored");
+
+	ui::test::fake_draw_context dc;
+	text.render(dc, {});
+	assert_equal(true, dc.drawn_text().find("mail mailto:me@example.com.") != std::string::npos, "each line is drawn");
+	assert_equal(true,
+	             std::ranges::any_of(dc.fills, [](const auto& f) { return f.rect.left == 10 && f.rect.top == 20; }),
+	             "the selection is drawn under the text");
+}
+
+static void should_share_one_selection_among_a_panels_texts()
+{
+	auto texts = std::make_shared<ui::selectable_texts>();
+	text_test_host host;
+	ui::test::fake_measure_context mc;
+
+	const auto made = [&](const std::string_view shown, std::string name, const int top)
+	{
+		auto text = std::make_unique<ui::selectable_text>(shown, texts, std::move(name));
+		const auto extent = text->measure(mc, 400);
+		text->layout(mc, {0, top, extent.cx, top + extent.cy});
+		return text;
+	};
+
+	const auto drag = [&host](ui::selectable_text& text, const core::pointi from, const core::pointi to)
+	{
+		const auto c = pointer_at(host, text, from);
+		c->send_event(ui::pointer_down_event{{.loc = from}});
+		c->send_event(ui::pointer_move_event{{.loc = to, .captured = true}});
+		c->send_event(ui::pointer_up_event{{.loc = to}});
+	};
+
+	auto title = made("A title", "title", 0);
+	auto comment = made("A comment", "comment", 20);
+
+	drag(*title, {0, 8}, {56, 8});
+	assert_equal_strict("A title", title->selected_text(), "a drag over a text selects it");
+	drag(*comment, {16, 28}, {72, 28});
+	assert_equal_strict("comment", texts->selected_text(), "a drag over another text takes the selection there");
+	assert_equal(false, title->has_selection(), "and the text it left shows none");
+
+	comment = made("A comment", "comment", 20);
+	assert_equal_strict("comment", comment->selected_text(), "a text made again keeps what was selected in it");
+
+	assert_equal(true, texts->release(), "a press elsewhere takes the keyboard back");
+	assert_equal(true, comment->has_selection(), "and leaves the selection shown");
+	assert_equal(true, texts->clear(), "Escape drops the selection");
+	assert_equal(false, comment->has_selection(), "and none is shown");
+
+	comment->select_all();
+	assert_equal_strict("A comment", texts->selected_text(), "Select all chooses the whole text");
+	comment = made("Another comment", "comment", 20);
+	assert_equal(false, comment->has_selection(), "made again with other text, it holds none of what was selected");
+	assert_equal(true, texts->selected_text().empty(), "and nothing is left to copy");
+}
+
+static void should_select_and_open_links_in_property_tree_prose()
+{
+	auto state = std::make_shared<ui::property_tree_state>();
+	std::vector<ui::property_tree_row> rows;
+	{
+		ui::property_tree_row prose;
+		prose.key = "Description";
+		prose.value = "See https://example.com";
+		prose.detail = "See https://example.com";
+		prose.id = "description/main";
+		prose.prose = true;
+		prose.open_by_default = true;
+		rows.push_back(std::move(prose));
+	}
+
+	ui::property_tree_element tree(std::move(rows), state);
+	ui::test::fake_measure_context mc;
+	const auto extent = tree.measure(mc, 400);
+	tree.layout(mc, {0, 0, 400, extent.cy});
+
+	const auto links = tree.link_bounds();
+	assert_equal(1_z, links.size(), "a link in open prose is somewhere to press");
+	const auto at = links.empty() ? core::pointi{} : links.front().center();
+	const auto hit = ui::selectable_text_at(tree, at, {});
+	assert_equal(true, hit && hit.text->name() == "description/main", "prose is text to select, named by its row");
+
+	text_test_host host;
+	{
+		// A host keeps the answer found on a row's line while the pointer stays where that answer holds: the prose
+		// below must not be in it, or the pointer moving down onto the text keeps the tree's answer.
+		const core::pointi on_row{10, 5};
+		ui::hit_test_context ctx(on_row, {0, 0, 1000, 1000});
+		const auto row = tree.controller_from_location(host, on_row, {}, ctx);
+		const auto holds = row ? row->bounds().intersection(ctx.stability()) : core::recti{};
+		assert_equal(true, row && holds.contains(on_row) && !holds.contains(at),
+		             "the tree's answer on a row holds only until the pointer reaches its prose");
+	}
+
+	std::vector<std::string> opened;
+	if (hit) hit.text->open_links_with([&opened](const std::string_view url) { opened.emplace_back(url); });
+	click(host, tree, at);
+	assert_equal(1_z, opened.size(), "a click on a link in prose opens it");
+	assert_equal(true, state->texts && state->texts->focused, "and gives the tree's text the keyboard");
+	assert_equal(true, tree.copy_text("Metadata").find("See https://example.com") != std::string::npos,
+	             "copy_text still holds the prose");
+}
+
 static void should_measure_and_step_audio_spectrum()
 {
 	ui::audio_spectrum spectrum;
@@ -191,6 +391,10 @@ void register_ui_widgets_tests(test_registry& tests)
 	tests.add("Should adapt panel shading to light and dark themes"s, should_adapt_panel_shading_to_light_and_dark_themes);
 	tests.add("Should clamp and stack slider_row"s, should_clamp_and_stack_slider_row);
 	tests.add("Should toggle and copy property_tree"s, should_toggle_and_copy_property_tree);
+	tests.add("Should select text and open the links in it"s, should_select_text_and_open_its_links);
+	tests.add("Should share one selection among a panel's texts"s, should_share_one_selection_among_a_panels_texts);
+	tests.add("Should select and open links in property_tree prose"s,
+	          should_select_and_open_links_in_property_tree_prose);
 	tests.add("Should measure and step audio_spectrum"s, should_measure_and_step_audio_spectrum);
 	tests.add("Should rasterise pie and calendar charts with exact hit ids"s,
 	          should_rasterise_pie_and_calendar_charts_with_exact_hit_ids);

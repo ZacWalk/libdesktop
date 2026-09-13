@@ -11,6 +11,7 @@
 #pragma once
 
 #include "libdesktop/ui/elements.h"
+#include "libdesktop/ui/selectable_text.h"
 
 #include <cstdint>
 #include <functional>
@@ -31,6 +32,9 @@ namespace ui
 	{
 		std::unordered_map<std::string, bool> expanded;
 		std::function<void()> invalidate;
+		// The selection the prose of the tree shares with the other texts of the panel it is in, which the panel's
+		// owner answers Copy from: one of the tree's own where it is not given one.
+		selectable_texts_ptr texts;
 	};
 
 	using property_tree_state_ptr = std::shared_ptr<property_tree_state>;
@@ -46,7 +50,9 @@ namespace ui
 		bool container = false;
 		bool open_by_default = false;
 		bool is_raw = false; // detail holds original packet text rather than a formatted dump
-		bool prose = false;  // value is a one-line preview; detail holds the full prose text
+		// value is a one-line preview; detail holds the full prose text, which opens as a selectable_text named by id
+		// where there is no detail_element.
+		bool prose = false;
 		element_ptr detail_element;
 	};
 
@@ -144,5 +150,8 @@ namespace ui
 		[[nodiscard]] bool is_visible_row_open(size_t visible_index) const;
 		// The line of each expandable visible row, in the element's coordinate space.
 		[[nodiscard]] std::vector<core::recti> expandable_part_bounds() const;
+		// Where each link in the prose of the open rows starts, as selectable_text::link_bounds, in the element's
+		// coordinate space.
+		[[nodiscard]] std::vector<core::recti> link_bounds() const;
 	};
 }

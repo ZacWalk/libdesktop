@@ -26,6 +26,7 @@ set(libdesktop_ui_headers
     include/libdesktop/ui/input_manager.h
     include/libdesktop/ui/list_selection.h
     include/libdesktop/ui/scroller.h
+    include/libdesktop/ui/selectable_text.h
     include/libdesktop/ui/style.h
     include/libdesktop/ui/syntax.h
     include/libdesktop/ui/tab_view.h
@@ -70,6 +71,7 @@ set(libdesktop_ui_headers
     src/ui/modal_dialog.h
     src/ui/question.h
     src/ui/search_dialog.h
+    src/ui/text_lines.h
 )
 
 add_library(libdesktop-ui STATIC
@@ -89,6 +91,8 @@ add_library(libdesktop-ui STATIC
     src/ui/tabs.cpp
     src/ui/compose.cpp
     src/ui/edit.cpp
+    src/ui/text_lines.cpp
+    src/ui/selectable_text.cpp
     src/ui/menu.cpp
     src/ui/bubble.cpp
     src/ui/frame.cpp

@@ -1092,6 +1092,9 @@ namespace platform
 		get_resource_instance = GetModuleHandleW(nullptr);
 		set_ui_thread();
 		start_log();
+		// For the whole of the run, teardown too. Held by a Store package as well, which writes no report but tells the
+		// application, for what it keeps of a crash.
+		const crash_reporter crash_reports;
 		detail::set_closing(false);
 		ui_accepting = true;
 		quit_code = 0;
@@ -1136,10 +1139,6 @@ namespace platform
 			finalize();
 			close_log();
 		});
-
-#ifndef WINSTORE
-		unhandled_exception_filter exception_filter;
-#endif
 
 		try
 		{

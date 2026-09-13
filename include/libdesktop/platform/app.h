@@ -34,15 +34,25 @@ namespace platform
 	// show the app's own dialog. Blocks until the user dismisses it.
 	void show_startup_failure(std::string_view message);
 
-	// What the process tells the application from outside its message loop, on whichever thread
-	// failed: a crash, once its minidump is written (an empty path when none could be), and a
-	// termination by Windows' recovery, before which the application may save its state. The dump is
-	// deleted when crash returns, so an application that keeps it moves it.
+	// What process_events::crash is told of a crash: the thread that took it, and the minidump written beside its report
+	// in the application's data folder, empty where none was.
+	struct crash_info
+	{
+		uint32_t thread = 0;
+		core::file_path dump;
+	};
+
+	// What the process tells the application from outside its message loop, on Windows. A crash, once the crash
+	// reporter has written its report and minidump, which stay for the application's next start (crash.h): it is told
+	// on the reporter's own thread while the thread that crashed waits, a bounded time, so it must not wait on that
+	// thread, nor send to a window of its; it is not told at all where the reporter itself crashed. And a termination by
+	// Windows' recovery, before which the application may save its state. Linux tells it nothing, for a signal handler
+	// may call nothing of the application's.
 	class process_events
 	{
 	public:
 		virtual ~process_events() = default;
-		virtual void crash(core::file_path dump_file_path) = 0;
+		virtual void crash(const crash_info& info) = 0;
 		virtual void save_recovery_state() = 0;
 	};
 
@@ -214,7 +224,7 @@ namespace platform
 		virtual void final_exit() {}
 		virtual void fail(std::string_view /*message*/, std::string_view /*more_text*/) {}
 		virtual std::string restart_command_line() { return {}; }
-		void crash(core::file_path /*dump_file_path*/) override {}
+		void crash(const crash_info& /*info*/) override {}
 		void save_recovery_state() override {}
 	};
 
@@ -314,9 +324,9 @@ namespace platform
 				if constexpr (requires { target.restart_command_line(); }) return target.restart_command_line();
 				else return {};
 			}
-			void crash(const core::file_path dump_file_path) override
+			void crash(const crash_info& info) override
 			{
-				if constexpr (requires { target.crash(dump_file_path); }) target.crash(dump_file_path);
+				if constexpr (requires { target.crash(info); }) target.crash(info);
 			}
 			void save_recovery_state() override
 			{

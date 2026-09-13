@@ -429,6 +429,26 @@ static void should_extract_url()
 	assert_equal("https://example.com/a", all[0], "first url in source order");
 	assert_equal("https://example.com/b", all[1], "second url in source order");
 	assert_equal(size_t{0}, core::url_extract_all(input3).size(), "no urls found");
+
+	// Where each link is: a sentence's punctuation and a bracket round it are not the link's, though a bracket it opens
+	// is, and a scheme inside a word or with nothing after it is no link.
+	const std::string_view text =
+		"Trailer (https://youtu.be/x?t=1), cast at https://en.wikipedia.org/wiki/Heat_(1995_film). Mail mailto:a@b.org!";
+	const auto ranges = core::url_ranges(text);
+	const auto at = [&](const size_t i)
+	{
+		return text.substr(ranges[i].start, ranges[i].end - ranges[i].start);
+	};
+	assert_equal(size_t{3}, ranges.size(), "three links");
+	assert_equal("https://youtu.be/x?t=1", at(0), "the bracket and comma round a link are not its own");
+	assert_equal("https://en.wikipedia.org/wiki/Heat_(1995_film)", at(1), "a bracket the link opens is");
+	assert_equal("mailto:a@b.org", at(2), "a mail address, less the sentence's mark");
+	assert_equal(size_t{0}, core::url_ranges("xhttps://example.com and https:// alone").size(),
+	             "a scheme inside a word, or with nothing after it, is no link");
+	const auto brackets = "see http://a" + std::string(200000, ')');
+	const auto trimmed = core::url_ranges(brackets);
+	assert_equal(true, trimmed.size() == 1 && trimmed.front().end == 12,
+	             "a link ending in a run of brackets it never opened is trimmed to its address");
 }
 
 static void should_parse_dates()

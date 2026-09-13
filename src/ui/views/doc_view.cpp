@@ -179,7 +179,7 @@ namespace ui
 		items.push_back(view_command("Cu&t", [this] { (void)cut_text_to_clipboard(); }, can_cut_text()));
 		items.push_back(view_command("&Copy", [this] { (void)copy_text_to_clipboard(); }, can_copy_text()));
 		items.push_back(view_command("&Paste", [this] { (void)paste_text_from_clipboard(); }, can_paste_text()));
-		items.push_back(std::make_shared<command>());
+		items.push_back(nullptr);
 		items.push_back(view_command("Select &All", [this] { select_all_text(); }, _doc && _doc->size() > 0));
 		return items;
 	}
@@ -282,11 +282,12 @@ namespace ui
 		if (!_doc || line_index < 0 || line_index >= static_cast<int>(_doc->size())) return 0;
 		if (_parse_cookies.size() != _doc->size()) reset_parse_cookies();
 
+		// A line's state follows from every line above it - a block comment opened far up still colours it - so the
+		// lines from the nearest whose state is known, or from the first, are read again. Starting nearer, from a
+		// state never read, a jump far down a file coloured the rest of it as a comment.
 		auto i = line_index;
-		const auto scan_limit = std::max(0, i - 1000);
-		while (i >= scan_limit && !cookie_valid(i)) --i;
-		if (i < scan_limit) i = scan_limit;
-		else ++i;
+		while (i >= 0 && !cookie_valid(i)) --i;
+		++i;
 
 		if (i > line_index) return _parse_cookies[line_index];
 		discard_cookies_below(i);

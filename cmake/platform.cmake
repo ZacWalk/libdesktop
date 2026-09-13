@@ -19,6 +19,7 @@ set(libdesktop_platform_headers
     include/libdesktop/platform/clipboard.h
     include/libdesktop/platform/storage.h
     include/libdesktop/platform/crash.h
+    include/libdesktop/platform/crash_send.h
     include/libdesktop/platform/tasks.h
     include/libdesktop/platform/process.h
     include/libdesktop/platform/image.h
@@ -35,6 +36,8 @@ add_library(libdesktop-platform STATIC
     src/platform/agent.cpp
     src/platform/child_process.cpp
     src/platform/crash_internal.h
+    src/platform/crash_reports.cpp
+    src/platform/crash_send.cpp
     src/platform/dispatch.cpp
     src/platform/fetch.cpp
     src/platform/files.cpp
@@ -75,6 +78,7 @@ if(LIBDESKTOP_BACKEND STREQUAL "win")
         src/platform/win/os_text.h
         src/platform/win/platform.cpp
         src/platform/win/files.cpp
+        src/platform/win/crash.cpp
         src/platform/win/process.cpp
         src/platform/win/settings.cpp
         src/platform/win/share.cpp

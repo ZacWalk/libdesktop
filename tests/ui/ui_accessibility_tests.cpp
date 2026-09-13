@@ -10,6 +10,7 @@
 
 #include "libdesktop/ui/accessibility.h"
 #include "libdesktop/ui/compose.h"
+#include "libdesktop/ui/selectable_text.h"
 #include "libdesktop/ui/test_support.h"
 #include "test.h"
 
@@ -129,10 +130,43 @@ namespace
 		             "set slider range value");
 		assert_equal(72, volume->value(), "slider value updated");
 	}
+
+	// Text to read is read by a screen reader as text, and each address in it is a link it can open.
+	void should_expose_selectable_text_and_its_links()
+	{
+		ui::selectable_text text("Trailer at https://example.com/heat now");
+		std::vector<std::string> opened;
+		text.open_links_with([&opened](const std::string_view url) { opened.emplace_back(url); });
+		ui::test::fake_measure_context mc;
+		text.layout(mc, {0, 0, 400, text.measure(mc, 400).cy});
+
+		a11y_host host;
+		host.root = &text;
+		offset_frame frame;
+		const auto nodes = ui::accessibility_tree::collect(frame, host);
+
+		const auto* text_node = static_cast<const platform::a11y_node*>(nullptr);
+		const auto* link_node = static_cast<const platform::a11y_node*>(nullptr);
+		for (const auto& n : nodes)
+		{
+			if (n.role == platform::a11y_role::text) text_node = &n;
+			if (n.role == platform::a11y_role::link) link_node = &n;
+		}
+
+		assert_equal(true, text_node && text_node->name == "Trailer at https://example.com/heat now",
+		             "the text is read whole");
+		assert_equal(true, link_node && link_node->name == "https://example.com/heat", "its address is a link");
+		if (!link_node) return;
+		assert_equal(link_node->id, ui::accessibility_tree::hit_test(frame, host, link_node->screen_bounds.center()),
+		             "the link is found where it is drawn, over the text");
+		assert_equal(true, ui::accessibility_tree::invoke(frame, host, link_node->id), "invoking the link");
+		assert_equal(true, opened == std::vector<std::string>{"https://example.com/heat"}, "opens its address");
+	}
 }
 
 void register_ui_accessibility_tests(test_registry& tests)
 {
 	tests.add("Should collect semantic accessibility tree and dispatch actions"s,
 	          should_collect_semantic_accessibility_tree_and_dispatch_actions);
+	tests.add("Should expose selectable text and its links"s, should_expose_selectable_text_and_its_links);
 }

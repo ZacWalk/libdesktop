@@ -214,7 +214,10 @@ the content itself, the dialog in front and the open menu's rows by place, kind
 and text - `window/button/OK`, `panel/edit/Folder`, `menu/item/Sort by > Name` -
 numbered where several say the same; an edit with no label before it is named
 by its cue. Each says whether it can be used now and why not, its value or
-whether it is checked, the command it runs and what that needs, and its bounds:
+whether it is checked, the command it runs and what that needs - or what it
+needs itself, as a link in text (`ui::selectable_text`) needs `launch`, which
+`ui_act` refuses a press on without, though not a drag over it or a right-click
+- and its bounds:
 in the window's client pixels, as its screenshot shows them, for everything in
 the window - a pane's own offset by where the pane is - and in their own popup's
 client pixels for a menu's rows and a dialog's controls.
@@ -236,7 +239,9 @@ pressed, dragged, wheeled over and given the keyboard.
   on another screen; `control <id>`, as `ui_controls` names it; or
   `button <command>`. `click [ctrl] [shift]`, `double-click` and `right-click`
   act where the pointer is; `wheel up|down [<notches>]` turns there.
-- `type '<text>'` and `text '<text>'` type into what has the keyboard.
+- `type '<text>'` replaces what has the keyboard - it presses `Ctrl+A` first, as
+  a user retyping a box does - and `text '<text>'` types at the caret. In both,
+  a `\n` in the text presses `Enter`.
 - `key <key>` presses a chord (`ui::parse_key_chord`): `ctrl+`, `shift+` and
   `alt+` before a letter, a digit, a key's name - `enter`, `escape`, `space`,
   `tab`, `backspace`, `delete`, `insert`, the arrows, `home`, `end`, `page-up`,

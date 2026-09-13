@@ -77,6 +77,8 @@ namespace render
 		core::sizei _buffer_extent;
 		bool _use_d3d = false;
 		bool _device_loss_handled = false;
+		// Once per window: a failure that is not device loss does not stop the next frame, and repeats.
+		bool _failure_logged = false;
 		bool _present_occluded = false;
 		bool _hidden_standby = false;
 		int _full_frames_needed = swap_buffer_count;
@@ -220,7 +222,19 @@ namespace render
 
 		void handle_device_loss(const HRESULT hr, const std::string_view operation)
 		{
-			if (!::is_device_loss_error(hr) || _device_loss_handled) return;
+			if (!::is_device_loss_error(hr))
+			{
+				if (FAILED(hr) && !_failure_logged)
+				{
+					_failure_logged = true;
+					core::log(__FUNCTION__, std::format("{} failed with HRESULT 0x{:08x}, not a device loss.",
+					                                    operation, static_cast<uint32_t>(hr)));
+				}
+
+				return;
+			}
+
+			if (_device_loss_handled) return;
 			_device_loss_handled = true;
 
 			ComPtr<ID3D11Device> device;

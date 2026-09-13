@@ -357,6 +357,34 @@ public:
 // cannot be destroyed before the DWrite objects that depend on it during process teardown.
 static resource_font_collection_loader& font_collection_loader = *new resource_font_collection_loader();
 
+// The size near em at which a monospaced face's characters each advance a whole pixel - a hair under one, as a
+// measured width is rounded up. A text view lays its text out a measured character's width at a time and draws it a
+// run at a time, so at a size whose advance is a fraction of a pixel a run drifted from that grid along its length
+// and jumped back to it where the next run began: where a selection ended, so dragging one shuffled the text after
+// it. The nearest whole advance changes the size least. A proportional face, or one without these letters, keeps em.
+static float whole_pixel_advance_size(IDWriteFontFace* const face, const float em)
+{
+	DWRITE_FONT_METRICS metrics{};
+	face->GetMetrics(&metrics);
+	constexpr std::array<UINT32, 4> letters{U'i', U'M', U'W', U'0'};
+	std::array<UINT16, letters.size()> glyphs{};
+	std::array<DWRITE_GLYPH_METRICS, letters.size()> advances{};
+	if (metrics.designUnitsPerEm == 0 ||
+	    FAILED(face->GetGlyphIndices(letters.data(), static_cast<UINT32>(letters.size()), glyphs.data())) ||
+	    std::ranges::find(glyphs, UINT16{0}) != glyphs.end() ||
+	    FAILED(face->GetDesignGlyphMetrics(glyphs.data(), static_cast<UINT32>(glyphs.size()), advances.data())))
+		return em;
+	const auto advance = advances[0].advanceWidth;
+	if (advance == 0 ||
+	    std::ranges::any_of(advances, [advance](const DWRITE_GLYPH_METRICS& m) { return m.advanceWidth != advance; }))
+		return em;
+
+	const auto units = static_cast<float>(metrics.designUnitsPerEm);
+	const auto whole = std::max(1.0f, std::round(em * static_cast<float>(advance) / units));
+	constexpr auto hair = 1.0f / 4096.0f;
+	return (whole - hair) * units / static_cast<float>(advance);
+}
+
 static font_renderer_ptr create_font_renderer(IDWriteFactory* dwrite, IDWriteFontCollection* font_collection,
                                               const wchar_t* font_name, int font_height, int weight = 400,
                                               bool italic = false, bool underline = false, bool strikeout = false,
@@ -423,8 +451,9 @@ static font_renderer_ptr create_font_renderer(IDWriteFactory* dwrite, IDWriteFon
 		}
 	}
 
+	const auto size = whole_pixel_advance_size(font_face.Get(), static_cast<float>(actual_font_height));
 	hr = dwrite->CreateTextFormat(font_name, font_collection, dwrite_weight, dwrite_style, DWRITE_FONT_STRETCH_NORMAL,
-	                              static_cast<float>(actual_font_height),
+	                              size,
 	                              L"", // locale
 	                              &text_format);
 
@@ -436,7 +465,9 @@ static font_renderer_ptr create_font_renderer(IDWriteFactory* dwrite, IDWriteFon
 	}
 
 	core::log(__FUNCTION__, std::format("Created font {}", core::utf16_to_utf8(font_name)));
-	return std::make_shared<font_renderer>(dwrite, font_face, text_format, actual_font_height, underline, strikeout);
+	// Its line and glyph boxes are measured at a whole size no smaller than the face's, so none clips a glyph
+	return std::make_shared<font_renderer>(dwrite, font_face, text_format, static_cast<int>(std::ceil(size)), underline,
+	                                       strikeout);
 }
 
 font_renderer_ptr factories::create_icon_font_face(const int font_height)

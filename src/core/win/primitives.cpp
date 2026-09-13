@@ -146,8 +146,26 @@ _Releases_shared_lock_(this) void core::mutex::sh_unlock() const
 	ReleaseSRWLockShared(std::bit_cast<PSRWLOCK>(&_cs));
 }
 
+namespace
+{
+	// What copy_thread_name reads: the thread's own copy of its name, since GetThreadDescription allocates.
+	thread_local char g_thread_name[32] = {};
+}
+
+void core::sys::copy_thread_name(char (&name)[32]) noexcept
+{
+	std::memcpy(name, g_thread_name, sizeof(name));
+	name[sizeof(name) - 1] = 0;
+}
+
 void core::set_thread_description(const std::string_view name)
 {
+	// Cut where a character starts, so a long name keeps the whole of the characters it keeps.
+	auto kept = name.size() < sizeof(g_thread_name) ? name.size() : sizeof(g_thread_name) - 1;
+	while (kept != 0 && kept < name.size() && (static_cast<unsigned char>(name[kept]) & 0xC0) == 0x80) --kept;
+	name.copy(g_thread_name, kept);
+	g_thread_name[kept] = 0;
+
 	if (IsWindows10OrGreater())
 	{
 		using pfnSetThreadDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);

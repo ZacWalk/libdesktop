@@ -108,6 +108,10 @@ namespace
 			json.text("command", c->name);
 			if (const auto need = ui::agent_tier_name(c->need); !need.empty()) json.text("needs", need);
 		}
+		else if (const auto need = ui::agent_tier_name(t.need); !need.empty())
+		{
+			json.text("needs", need);
+		}
 
 		if (t.submenu) json.boolean("submenu", true);
 
@@ -1138,8 +1142,8 @@ namespace ui
 				"the open menu's rows. Each says its scope, its kind - button, check, radio, edit, slider, date, choice, tab, "
 				"menu, progress, link, part, area (only pointed into), content, control or item (a menu's) - what it says, "
 				"whether it can be used now and why not, its value or whether it is checked, the command it runs and what "
-				"that needs, where its window draws it, and for a menu's row its path, which menu_respond takes. scope, "
-				"kind and contains narrow the list.";
+				"that needs - or what it needs itself, as a link in text needs launch - where its window draws it, and for "
+				"a menu's row its path, which menu_respond takes. scope, kind and contains narrow the list.";
 			t.input_schema =
 				R"({"type":"object","properties":{"scope":{"type":"string","description":"Where it is: dialog, menu, or one of the window's own scopes"},"kind":{"type":"string"},"contains":{"type":"string","description":"Only those whose id or command has these letters"},"enabled_only":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":5000,"description":"How many to name; 500 by default"}},"additionalProperties":false})";
 			t.annotations.read_only = true;
@@ -1224,8 +1228,9 @@ namespace ui
 				"by notches (positive away from the user, up), type text into a box - pressed into, its text selected and "
 				"replaced, Enter for each new line - or key, a key pressed with the keyboard taken there first: ctrl+a, "
 				"escape, f2, comma or ,. One scrolled out of sight is scrolled into view first. What it runs needs what its "
-				"command needs. Answers once the window has caught up, or as soon as a dialog or menu opens: dialog_respond "
-				"and menu_respond answer those, and ui_act works them too.";
+				"command needs, and pressing a link in text, which opens it in another program, needs launch - a drag over "
+				"it or its menu does not. Answers once the window has caught up, or as soon as a dialog or menu opens: "
+				"dialog_respond and menu_respond answer those, and ui_act works them too.";
 			t.input_schema = std::format(
 				R"({{"type":"object","properties":{{"id":{{"type":"string"}},"action":{{"type":"string","enum":["press","double_click","right_click","hover","drag","wheel","type","key"]}},"text":{{"type":"string"}},"key":{{"type":"string","description":"ctrl+, shift+ and alt+ before a letter, a digit, a key by its name - enter, escape, space, tab, backspace, delete, insert, left, right, up, down, home, end, page-up, page-down, apps, f1 to f12, comma, period, slash, semicolon, quote, left-bracket, right-bracket, backslash, grave, minus, equals, ctrl, shift, alt, numpad0 to numpad9 - or the character it types: , . / ; [ ] = - and the rest"}},"dx":{{"type":"integer"}},"dy":{{"type":"integer"}},"notches":{{"type":"integer","minimum":-50,"maximum":50}},"ctrl":{{"type":"boolean"}},"shift":{{"type":"boolean"}},{}}},"required":["id"],"additionalProperties":false}})",
 				wait_property);
@@ -1277,10 +1282,13 @@ namespace ui
 				if (request.action == "type" && target->kind != "edit")
 					return refuse(std::format("{} is a {}, not a box to type into", target->id, target->kind));
 
-				// What a press runs needs what its command needs.
+				// What a press runs needs what its command needs, or what it needs itself: a link in text opens as it is
+				// pressed, but a drag over it selects, and a right-click on it opens its menu.
 				if (!pointing)
 				{
-					if (auto why = h.command_refusal(target->command); !why.empty()) return refuse(std::move(why));
+					const auto opens = request.action != "drag" && request.action != "right_click";
+					if (auto why = opens ? h.target_refusal(*target) : h.command_refusal(target->command); !why.empty())
+						return refuse(std::move(why));
 				}
 
 				if (dialog_awaits_answer(h) && target->scope != "dialog" && target->scope != "menu")

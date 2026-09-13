@@ -13,6 +13,7 @@
 #include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/menu.h"
 #include "libdesktop/ui/menu_bar.h"
+#include "libdesktop/ui/selectable_text.h"
 #include "libdesktop/ui/tab_view.h"
 #include "agent_internal.h"
 #include "search_dialog.h"
@@ -29,6 +30,37 @@ using ui::agent_detail::short_label;
 
 namespace
 {
+	// The text an element shows where text is all it shows: a text, a link, or text to read and select.
+	const std::string* shown_text(const ui::element& e)
+	{
+		switch (e.element_content())
+		{
+		case ui::content_kind::text:
+		case ui::content_kind::link: return &static_cast<const ui::text_element_base&>(e).text();
+		case ui::content_kind::selectable_text: return &static_cast<const ui::selectable_text&>(e).text();
+		case ui::content_kind::generic: break;
+		}
+
+		return nullptr;
+	}
+
+	// A link in text as a target: called by where it goes, its & kept rather than read as marking a key, and needing
+	// launch, since it opens in another program.
+	void as_link(ui::agent_target& t, const ui::text_link& link)
+	{
+		std::string escaped;
+
+		for (const auto c : link.url)
+		{
+			if (c == '&') escaped += '&';
+			escaped += c;
+		}
+
+		t.kind = "link";
+		t.label = short_label(escaped);
+		t.need = ui::agent_tier::launch;
+		t.why_needs = "opens a link in another program on the user's desktop";
+	}
 
 	std::string date_text(const core::date_t date)
 	{
@@ -86,13 +118,12 @@ namespace
 			if (!described.label.empty()) here_label = plain_label(described.label);
 			for (auto& row : described.rows) form.rows.push_back(std::move(row));
 		}
-		else if (e.element_content() == ui::content_kind::text || e.element_content() == ui::content_kind::link)
+		else if (const auto* const text = shown_text(e))
 		{
-			const auto& text = static_cast<const ui::text_element_base&>(e);
-			if (!text.text().empty())
+			if (!text->empty())
 			{
-				form.texts.push_back(text.text());
-				read_before = text.text();
+				form.texts.push_back(*text);
+				read_before = *text;
 			}
 		}
 		else if (e.kind == ui::element_kind::control)
@@ -263,11 +294,7 @@ namespace
 	// The first thing what an element shows says.
 	std::string first_text(const ui::agent_host& host, const ui::element& e)
 	{
-		if (e.element_content() == ui::content_kind::text || e.element_content() == ui::content_kind::link)
-		{
-			const auto& text = static_cast<const ui::text_element_base&>(e);
-			if (!text.text().empty()) return text.text();
-		}
+		if (const auto* const text = shown_text(e); text && !text->empty()) return *text;
 
 		if (ui::agent_element described; host.app().agent_describe(e, described))
 		{
@@ -749,10 +776,9 @@ std::string ui::agent_walk::part_label(const element& e, const core::recti bound
 		return short_label(!command->toolbar_text.empty() ? command->toolbar_text : command->text);
 	}
 
-	if (e.element_content() == ui::content_kind::text || e.element_content() == ui::content_kind::link)
+	if (const auto* const text = shown_text(e))
 	{
-		const auto& text = static_cast<const text_element_base&>(e);
-		if (auto label = short_label(text.text()); !label.empty()) return label;
+		if (auto label = short_label(*text); !label.empty()) return label;
 	}
 
 	hover_bubble hover;
@@ -950,12 +976,39 @@ void ui::agent_walk::walk_element(const agent_region& region, element& e, const 
 			agent_target t;
 			t.kind = "part";
 			t.bounds = parts[i].offset(offset);
-			t.label = part_label(e, t.bounds, offset, t.command);
+
+			// A part that is a link in the text the element holds is that link.
+			if (const auto hit = selectable_text_at(e, t.bounds.center(), offset))
+			{
+				if (const auto link = hit.text->link_at(t.bounds.center(), hit.offset); link >= 0)
+					as_link(t, hit.text->links()[static_cast<size_t>(link)]);
+			}
+
+			if (t.label.empty()) t.label = part_label(e, t.bounds, offset, t.command);
 			if (t.label.empty()) t.label = std::format("{} {}", agent_detail::type_label(e), i + 1);
 			t.enabled = here_enabled;
 			add(region, std::move(t), &e, static_cast<int>(i));
 		}
 
+		return;
+	}
+
+	// Text to read and select is read, and each link in it is a target.
+	if (e.element_content() == content_kind::selectable_text)
+	{
+		const auto& text = static_cast<const selectable_text&>(e);
+		const auto links = text.link_bounds();
+
+		for (size_t i = 0; i < links.size(); ++i)
+		{
+			agent_target t;
+			as_link(t, text.links()[i]);
+			t.bounds = links[i].offset(offset);
+			t.enabled = here_enabled;
+			add(region, std::move(t), &e, static_cast<int>(i));
+		}
+
+		if (!text.text().empty()) _read_before = text.text();
 		return;
 	}
 
@@ -1183,6 +1236,13 @@ std::string ui::agent_host::command_refusal(const command_ptr& command) const
 {
 	const auto c = find_command(command);
 	return c ? command_refusal(*c) : std::string{};
+}
+
+std::string ui::agent_host::target_refusal(const agent_target& t) const
+{
+	if (auto why = command_refusal(t.command); !why.empty()) return why;
+	if (_options.allow.allows(t.need)) return {};
+	return std::format("{} {}, which needs -mcp-allow:{}", t.id, t.why_needs, agent_tier_name(t.need));
 }
 
 bool ui::agent_host::refused_while_modal(const core::mcp::call_ptr& call) const

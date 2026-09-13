@@ -26,9 +26,9 @@ On Linux:
   (`libjpeg-turbo8-dev`); the Flatpak runtime ships both.
 
 On Windows `LIBDESKTOP_STORE_PACKAGE` defines `WINSTORE` for a Store package,
-which updates itself: `download_and_verify`, `install` and crash dumps are left
-out, settings stay in the INI file and the cache moves to the package's
-LocalCache.
+which updates itself: `download_and_verify` and `install` are left out, crash
+reports are not written, settings stay in the INI file and the cache moves to
+the package's LocalCache.
 
 ## Headers
 
@@ -51,7 +51,8 @@ Each header's comments are its reference.
 | `platform/system.h` | The system and the process: name and identity, memory, display refresh, the user, the environment, the session's lock, the command line, the caret's blink |
 | `platform/locale.h` | Local time, and numbers, sizes and dates as the user reads them |
 | `platform/messages.h` | The words the platform shows or reports, which the application translates and installs |
-| `platform/crash.h` | The crash reporter a Linux run holds, so a fatal signal leaves a report; the reports a later start finds, reads and removes; the text and the work an application keeps for one |
+| `platform/crash.h` | The crash reporter a run holds, so a crash leaves a report - on Windows with a minidump beside it; the reports a later start finds, reads and removes; the text and the work an application keeps for one |
+| `platform/crash_send.h` | What a start does with the reports earlier runs left: what a run tells its report, whether each is sent, dropped or kept, and the sending - zipped, to a host that takes crash reports as diffractor.com does |
 | `platform/dialogs.h` | Message boxes, choices, modal field dialogs and the file pickers |
 | `platform/shell.h` | The tray, single-instance locks, signals and requests, the spell checker, file drags; opening and running programs; shell metadata, properties and thumbnails; printing, scanning, mail, sharing and installers |
 | `platform/media.h` | Movie writing, the audio endpoint, sounds and streams, playback devices |
@@ -71,8 +72,8 @@ local of `main` - so everything it makes goes before it does:
 
 1. Start the log, then `pre_init()`. Windows turns on per-monitor DPI awareness,
    Winsock, COM and OLE; Linux sets the C.UTF-8 character locale. Crash handling
-   is in place by then: Windows' exception filter, Linux's `crash_reporter`,
-   which stays until the log closes.
+   is in place by then: `run` holds a `crash_reporter`
+   ([crash reports](#crash-reports)), which stays until the log closes.
 2. `parse_command_line()` answering true selects a headless mode: `run` returns
    `run_console_mode()`'s result once the worker pool has drained. Answering
    false, an application whose `agent_server()` returns a `core::mcp::server`
@@ -99,12 +100,11 @@ local of `main` - so everything it makes goes before it does:
    the windows have closed and SDL has quit before `final_exit`.
 
 The frame delay is 200 ms until `set_frame_delay` changes it ([Time](#time)).
-On Windows a crash writes a minidump and calls `crash()` on the first thread to
-fault, then deletes the dump, which an application that keeps it moves first; a
-thread that faults while that report is written waits, a minute at most, rather
-than end the process under it. `save_recovery_state()` and
-`restart_command_line()` serve Windows' recovery. On Linux a fatal signal writes
-a report, which the next start finds ([crash reports](#crash-reports)).
+A crash leaves a report, which the next start finds
+([crash reports](#crash-reports)). On Windows the application then hears
+`crash()`, from the reporter's thread while the thread that crashed waits, so
+what it does there must not wait on another thread or send to a window;
+`save_recovery_state()` and `restart_command_line()` serve Windows' recovery.
 
 Every event the platform hands the application - a window's message, a task
 `run_ui` queued, a tick, a system event - runs inside a `dispatch_scope`, and so
@@ -136,8 +136,8 @@ purpose: `thread_purpose::shell`, the single-threaded apartment the shell's
 functions ask; `worker`, the shared multithreaded one, for a thread without
 windows; `windows`, plus OLE, for a thread with windows that uses the clipboard
 or drag and drop. `ready()` says COM took the thread (it refuses one already in
-the other apartment); Linux needs no apartment and readies the thread's crash
-stack. Image decoding balances its own.
+the other apartment); Linux needs no apartment. On both it readies the thread's
+stack for a crash report. Image decoding balances its own.
 
 `command_line_arguments()` is the process's arguments as the system gave them,
 in UTF-8, program first - Windows' UTF-16 command line split as
@@ -197,7 +197,7 @@ reads it, and every duration handed to the library is a `std::chrono` duration:
 | The window's application ID | `core::app_id()`: `<stem>` unless the application sets another with `core::set_app_id`; Linux's Wayland `app_id` and X11 `WM_CLASS` |
 | The startup scope | Windows: the mutex `Local\<name>StartupScope`; Linux: the lock `<name>StartupScope` |
 | An instance lock | Windows: the mutex `Global\pf.instance.<user SID>.<lock name>`, whose prefix lets a release find an older one running; Linux: `libdesktop-instance-<hash>.lock` in the runtime folder |
-| A crash report (Linux) | `<stem>-crash-<yyyymmdd>-<hhmmss>-<pid>.txt` (UTC) in app data, `.part` until it is whole |
+| A crash report | `<stem>-crash-<yyyymmdd>-<hhmmss>-<pid>.txt` (UTC) in app data, `.part` until it is whole; on Windows its minidump beside it, `.dmp` |
 
 `<stem>` is `core::app_file_stem()`, the name in lower case.
 
@@ -907,9 +907,7 @@ Done with what Linux has:
   do, so the effect answered goes unreported; it has no switch for one window,
   so drops are reported while any window accepts them.
 - **Crash reports** are the signal handler [below](#crash-reports)
-  (`posix/crash.cpp`, with what it reads of Linux in `linux/crash.cpp`);
-  Windows' stand-ins in `win/process.cpp` find no pending report, keep no text
-  or work and set aside no stack.
+  (`posix/crash.cpp`, with what it reads of Linux in `linux/crash.cpp`).
 - **X11's wake-ups.** A thread that posts UI work makes SDL wake the event loop
   with a message to its newest window - a menu's, a tooltip's or a dialog's -
   and the X server answers BadWindow if the loop has closed it first; Xlib's
@@ -991,20 +989,20 @@ in `linux/trash.cpp`: a folder whole, by one rename, never by copying.
 
 ## Crash reports
 
-On Windows a crash is reported in process: the exception filter `run` installs
-writes a minidump to a temporary file, calls `process_events::crash` with it and
-deletes it when that returns, so an application that keeps the dump moves it
-(`report_crash` in `platform/win32.h`). A Linux process that dies
-of SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS or SIGTRAP (how AArch64
-delivers a `__builtin_trap`) has no such place to stand, so `platform::run`
-holds a `crash_reporter` (`platform/crash.h`; a host that does not call `run`
-holds its own), whose handler writes a report into the application's data
-folder and then lets the signal end the process. A fault returns and runs the
-instruction again under the default disposition, so the exit status and any
-core dump are the system's; a signal that was sent, or a trap, is sent again; a
-handler that was there before is put back first and so still gets it. A
-reporter that cannot write the folder installs nothing, and
-`crash_reporting()` says so.
+`platform::run` holds a `crash_reporter` (`platform/crash.h`; a host that does
+not call `run` holds its own), which writes a report into the application's
+data folder when the process crashes and then lets the crash end the process as
+it would have. The next start finds it, reads it, and sends or drops it. Each
+backend writes it its own way; `crash_reports.cpp` keeps what the application
+adds for the handler, and finds, reads, tidies and removes what a run left.
+
+A Linux process that dies of SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS or
+SIGTRAP (how AArch64 delivers a `__builtin_trap`) is reported by a signal
+handler (`posix/crash.cpp`). A fault returns and runs the instruction again
+under the default disposition, so the exit status and any core dump are the
+system's; a signal that was sent, or a trap, is sent again; a handler that was
+there before is put back first and so still gets it. A reporter that cannot
+write the folder installs nothing, and `crash_reporting()` says so.
 
 - **The handler** writes every strictly async-signal-safe section first -
   reading static storage and using `open`, `read`, `write`, `close`, `rename`
@@ -1022,31 +1020,98 @@ reporter that cannot write the folder installs nothing, and
   watcher, instance listeners, child-process readers and the agent's reader -
   has one. An overflow on an application thread with no `thread_init`, or on a
   thread SDL started, ends the process unreported.
+
+A Windows process (`win/crash.cpp`) is reported for an unhandled exception and
+for what the C runtime ends it for - `abort`, and so `std::terminate`; an
+invalid parameter; a pure virtual call - unless the application set its own
+handler for those last two. Each is handed to a thread the reporter started for
+it, with the exception and the context of the thread that crashed, so a
+minidump is never written from a stack that has overflowed. The thread that
+crashed waits for it, twenty seconds at most, and then the process ends as it
+would have: the exception goes on to Windows Error Reporting, abort ends as the
+C runtime's `_set_abort_behavior` says, and an invalid parameter fast-fails as
+the C runtime's own handler does.
+
+- **The reporter** writes the report and then the minidump, with no lock and no
+  allocation until both are written: each file is created by its name alone,
+  relative to the data folder opened at install, since turning a path into the
+  kernel's form takes the heap's lock, which the thread that crashed may hold.
+  The minidump (`dbghelp`'s, loaded from System32 at install) has every
+  module's data, the handles, what the stacks point at, and the threads and
+  modules, and is `.dmp.part` until it is whole. Only then is the application
+  told, through `process_events::crash` with the thread that crashed and the
+  minidump, and that may wait on what the thread that crashed holds. One crash
+  is reported: a thread that crashes meanwhile waits for it, and one that
+  crashes again in its own handler, or the reporter's own, goes on at once.
+- **Stack overflows** are reported because a thread keeps 32 KiB of its stack
+  for handing the crash on (`SetThreadStackGuarantee`): the main thread's from
+  install, a thread's from its `thread_init`, and every thread libdesktop
+  starts.
+- **A Store package** writes no report: its crashes reach its publisher through
+  Windows Error Reporting. It still tells the application, which keeps what it
+  will of a crash; a reporter that cannot write the folder does the same, and
+  `crash_reporting()` is false for both.
+
+What both write:
+
 - **The report** is text, `libdesktop crash report 1`: header lines
-  (`application`, `executable`, `kernel`, `build-id`, `load-base`, `started`,
-  `process`, `time`, `uptime`, `signal`, `code`, `address`, `thread`,
-  `thread-name`, `pc`, `sp`), then sections, each a line `-- name` - `text`,
-  `work`, `log`, `status`, `maps`, `backtrace` - and last `-- end`. The
-  `build-id` is the executable's GNU build id, naming the binary whose symbols
-  resolve the addresses; `load-base` and `pc` give the offset. `text` and each
-  `work` are as long as their heading says (`-- work <thread> <length>`),
-  whatever they hold. `log` is the last 16 KiB the log was given, kept by its
-  sink, so the lines the file's buffer lost with the process are there.
+  (`application`, `executable`, `kernel` or `system`, `build-id`, on Windows
+  `image-key`, then `load-base`, `started`, `process`, `time`, `uptime`,
+  `signal`, `code`, `address`, `thread`, `thread-name`, `pc`, `sp`), then
+  sections, each a line `-- name` - `text`, `work`, `log`, and on Linux
+  `status`, `maps` and `backtrace` - and last `-- end`. The `build-id` names
+  the binary whose symbols resolve the addresses - the executable's GNU build
+  id on Linux, its PDB's GUID and age on Windows, with `image-key` the time
+  stamp and size a symbol server keeps the executable under - and `load-base`
+  and `pc` give the offset. On Windows `signal` is the exception's code in hex,
+  with its name (`SIGABRT` for abort, `PURE_VIRTUAL_CALL` for a pure call), and
+  for an access violation `code` is what the access was - 1 a read, 2 a write,
+  3 an execute - at `address`. `text` and each `work` are as long as their
+  heading says (`-- work <thread> <length>`), whatever they hold. `log` is the
+  last 16 KiB the log was given, kept by its sink, so the lines the file's
+  buffer lost with the process are there.
 - **What the application adds:** `set_crash_report_text` - a version and build,
   at most 4 KiB, set early and again when something changes - and the work a
   thread has in flight, with `add_crash_work` and `remove_crash_work`: at most
   64 pieces of 1 KiB, each the calling thread's. Both are kept where the
   handler reads them without a lock, behind a sequence lock, so neither is torn
-  into a report. A Windows process keeps neither.
+  into a report.
 - **The next start.** A reporter, as it starts, makes a report of each `.part`
-  file whose writer died more than a minute ago (it reads as not complete) and
-  removes the oldest beyond the sixteen newest. The application finds them with
-  `pending_crash_reports`, reads one with `read_crash_report` and removes it
-  with `remove_crash_report`. `crash_report::shareable` is what may be sent on:
-  without the work, whose paths are the user's, with only programs and
-  libraries named in the memory map, and with `core::scrub_user_identity`
-  leaving the account name out of `\users\`, `/users/` and `/home/` paths, the
-  log's among them.
+  file whose writer died more than a minute ago (it reads as not complete),
+  removes the oldest beyond the sixteen newest, and keeps the minidumps of the
+  four newest alone - one can be tens of megabytes, and an application that
+  never deals with its reports would otherwise keep sixteen - removing too a
+  minidump that has no report and one whose writer died. The
+  application finds them with `pending_crash_reports`, reads one with
+  `read_crash_report` - `crash_report::dump` is the minidump beside it - and
+  removes it, with its minidump, with `remove_crash_report`.
+  `crash_report::shareable` is what may be sent on: without the work, whose
+  paths are the user's, with only programs and libraries named in the memory
+  map, and with `core::scrub_user_identity` leaving the account name out of
+  `\users\`, `/users/` and `/home/` paths, the log's among them. The minidump
+  holds what the process had in memory, and is the application's to send or
+  not.
+- **Sending** (`platform/crash_send.h`, `crash_send.cpp`). An application
+  starts its text with `crash_run_text` - its release and build, and whether
+  the run sends reports at all - which `read_crashed_run` reads back.
+  `read_pending_crash_reports` reads what earlier runs left, and
+  `send_crash_reports` decides each (`decide_crash_report_fate`): a report of
+  a run that sends none, or one the user does not want sent, is removed; a run
+  that may not report, or is offline, keeps it; the rest are posted to the
+  destination's `/crash` as a form - the run's text, then what the report
+  knows of the crash and its work by type and stage alone - with a zip of the
+  shareable report, the minidump and the crashed run's log, where that is
+  still the previous log. Each file of the zip is stored, or deflated by the
+  application's compressor (`crash_report_destination::deflate`), libdesktop
+  linking none; a minidump that would take the zip past what the host takes
+  is left out. The newest goes first. A report the host took or refused is
+  removed; one it did not take - the transfer failed, or the host could not,
+  timed the request out or asked for fewer (408, 429) - is kept for the next
+  start, and so is every report still to go after it, which the host would
+  answer no differently. One instance deals with the reports at a time
+  (`try_lock_instance`): another started meanwhile leaves them to it, and does
+  not send one that it has dealt with. `test_crash_post` stands in for the
+  network.
 
 ## Tests
 
@@ -1062,7 +1127,12 @@ thread; image decoding's limits and probe; a surface encoded as a PNG and
 decoded again; web requests against a scripted server on 127.0.0.1
 (`loopback_http`, over Winsock or POSIX sockets) - the synchronous client,
 `fetch`, and where a response came from, redirected or not, by both clients,
-with `data:` URLs read and answered by both; and, off Windows, the pickers and
+with `data:` URLs read and answered by both; crash reports' run text read
+back, and reports sent to a stand-in host - a zip read back for its files,
+stored or deflated, a log outside the crash's minutes and a minidump over the
+limit left out, each report kept, dropped or removed as the host and the policy
+answer, the newest first and the rest left for the next start once the host has
+not taken one, and left to the instance dealing with them; and, off Windows, the pickers and
 the form dialog answering unavailable with no hook and handing the hook what
 they were given, as the message boxes and choices do.
 
@@ -1114,8 +1184,14 @@ The backends' own tests are in folders named as theirs are:
 - `tests/platform/win/` holds the Windows backend's, under a manifest like an
   application's (`tests/tests.manifest`) - among them a prompt of the system's
   class, put up cloaked and off the screen, read and answered as an agent
-  session answers one, and a commit's destination held against writers and
-  renames as it validates.
+  session answers one, a commit's destination held against writers and
+  renames as it validates, and crash reports: child processes of the test
+  program that crash for real (an access violation on the main thread and on a
+  worker, an abort, an invalid parameter, a pure virtual call, stack overflows
+  on the main thread and a `thread_init` thread, and several threads at once),
+  read for the exception, the exit code, the text, the work, the thread's name,
+  the PDB and image the report names, the minidump beside it and what the
+  application was told, on which thread; with the minidumps' tidying.
 
 Under the same label:
 
@@ -1155,6 +1231,11 @@ Under the same label:
   `time()`, and SDL reports nothing when the last device goes with no
   replacement.
 - A Linux crash report has the faulting thread's backtrace alone.
+- On Windows, what fast-fails - a `/GS` stack-cookie failure, a Control Flow
+  Guard violation, heap corruption the heap itself detects - ends the process
+  before any handler runs, so only Windows Error Reporting records it. A crash
+  that holds a lock the minidump needs - the loader's, or the heap's - leaves
+  its report without one once the twenty seconds pass.
 - The system's libjpeg, which Linux JPEG decoding loads privately, still calls
   its own functions through the program's dynamic symbols: a program that
   exports a libjpeg of its own there - linked with `-rdynamic`, or with a shared

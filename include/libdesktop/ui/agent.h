@@ -284,6 +284,10 @@ namespace ui
 		// itself, or where its frame does.
 		std::function<void()> focus{};
 		command_ptr command{};
+		// What working it needs of the session beyond reading where no command says - a link in text, which opens in
+		// another program, needs launch - and why.
+		agent_tier need = agent_tier::read;
+		std::string why_needs{};
 		agent_control control{};
 		// A menu's row: whether it opens a submenu, and the rows it is in from the first level down, itself last.
 		bool submenu = false;
@@ -595,6 +599,8 @@ namespace ui
 		// Why the session does not run a command; empty where it does. One the application does not name runs.
 		std::string command_refusal(const agent_command& c) const;
 		std::string command_refusal(const command_ptr& command) const;
+		// Why the session does not work a target: what its command needs, or it needs itself, beyond what it may do.
+		std::string target_refusal(const agent_target& t) const;
 		// Refuses the call, saying why, where a dialog or a menu holds the window and input waits behind it.
 		bool refused_while_modal(const core::mcp::call_ptr& call) const;
 		// Opens a command's menu as a press on its button does, beside the button where the window shows one; the

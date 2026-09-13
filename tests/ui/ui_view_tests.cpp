@@ -438,6 +438,38 @@ namespace
 		             "the close delimiter restores the original syntax");
 	}
 
+	// A line's colours follow from every line above it. Asked for a line far down a document none of whose lines had
+	// been coloured - as a jump to a definition near the end of a long file asks - the view began 1000 lines up from a
+	// state never read, which reads as inside a block comment, and coloured the rest of the file as one
+	void should_colour_a_line_far_down_as_the_lines_above_leave_it()
+	{
+		ui::test::recording_view_host host;
+		const ui::view_theme theme;
+		const auto view = std::make_unique<edit_probe>(host, theme);
+		auto buffer = std::make_shared<ui::text_buffer>(host);
+		std::string text = "int first = 1;\n/* a comment\nthat closes */\n";
+		for (auto i = 0; i < 2500; ++i) text += "int value = 2;\n";
+		text += "/* a comment left open\n";
+		for (auto i = 0; i < 1500; ++i) text += "still inside;\n";
+		buffer->set_text(text);
+		view->set_buffer(buffer, ui::syntax::for_language(ui::syntax::language::cpp));
+		const auto opened = 3 + 2500;
+		const auto comment_at = [&](const int line)
+		{
+			const auto line_text = std::string((*buffer)[line].view());
+			std::vector<ui::text_block> blocks(ui::syntax::blocks_for_line(line_text.size()));
+			auto count = 0;
+			view->highlight_line(view->highlight_cookie(line - 1), line_text, blocks, count);
+			return count > 0 && blocks.front().style == ui::text_style::code_comment;
+		};
+
+		assert_equal(false, comment_at(2400), "code far down a document coloured nowhere yet is code");
+		(*buffer)[0].update("int first = 3;");
+		view->lines_changed(0, 0);
+		assert_equal(false, comment_at(2450), "and still code once an edit at the top makes every line read again");
+		assert_equal(true, comment_at(opened + 1400), "while a comment opened 1400 lines up still colours a line");
+	}
+
 	void should_copy_from_a_read_only_document()
 	{
 		ui::test::recording_view_host host;
@@ -599,6 +631,8 @@ void register_ui_view_tests(test_registry& tests)
 	tests.add("Should bound the minimap to the available pixels"s, should_bound_the_minimap_to_the_available_pixels);
 	tests.add("Should fit the minimap to the text beside it"s, should_fit_the_minimap_to_the_text_beside_it);
 	tests.add("Should colour the minimap with document syntax"s, should_colour_the_minimap_with_document_syntax);
+	tests.add("Should colour a line far down as the lines above leave it"s,
+	          should_colour_a_line_far_down_as_the_lines_above_leave_it);
 	tests.add("Should copy from a read-only document"s, should_copy_from_a_read_only_document);
 	tests.add("Should preserve text when cut is refused"s, should_not_cut_when_the_clipboard_refuses);
 	tests.add("Should scroll horizontally on trackpad wheel"s, should_scroll_horizontally_on_trackpad_wheel);
