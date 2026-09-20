@@ -29,6 +29,42 @@ static draw_font ask_font(const ui_ctx* c, ui_face face, float scale, uint32_t z
 	return f;
 }
 
+static void ensure_font_scale(ui_window* w)
+{
+	if (w->font_scale != w->scale)
+	{
+		memset(w->fonts, 0, sizeof w->fonts);
+		memset(w->line_heights, 0, sizeof w->line_heights);
+		w->font_scale = w->scale;
+	}
+}
+
+static ui_font_cache_entry* font_cache_find(ui_window* w, ui_face face, float scale, uint32_t zoom)
+{
+	uint32_t i;
+	for (i = 0; i < UI_FONT_CACHE; ++i)
+	{
+		ui_font_cache_entry* e = &w->font_cache[i];
+		if (e->font != 0 && e->face == (uint32_t)face && e->scale == scale && e->zoom == zoom)
+		{
+			return e;
+		}
+	}
+	return NULL;
+}
+
+static ui_font_cache_entry* font_cache_put(ui_window* w, ui_face face, float scale, uint32_t zoom, draw_font font)
+{
+	ui_font_cache_entry* e = &w->font_cache[w->font_cache_next % UI_FONT_CACHE];
+	w->font_cache_next = (w->font_cache_next + 1u) % UI_FONT_CACHE;
+	memset(e, 0, sizeof *e);
+	e->font = font;
+	e->face = (uint32_t)face;
+	e->scale = scale;
+	e->zoom = zoom;
+	return e;
+}
+
 draw_font ui_font(ui_ctx* c, ui_face face)
 {
 	ui_window* w = c->window;
@@ -36,15 +72,26 @@ draw_font ui_font(ui_ctx* c, ui_face face)
 	{
 		return 0;
 	}
-	if (w == NULL || c->scale != w->scale)
+	if (w == NULL)
 	{
 		return ask_font(c, face, c->scale, 100);
 	}
-	if (w->font_scale != w->scale)
+	if (c->scale != w->scale)
 	{
-		memset(w->fonts, 0, sizeof w->fonts);
-		w->font_scale = w->scale;
+		ui_font_cache_entry* e = font_cache_find(w, face, c->scale, 100u);
+		draw_font f;
+		if (e != NULL)
+		{
+			return e->font;
+		}
+		f = ask_font(c, face, c->scale, 100u);
+		if (f != 0)
+		{
+			(void)font_cache_put(w, face, c->scale, 100u, f);
+		}
+		return f;
 	}
+	ensure_font_scale(w);
 	if (w->fonts[face] == 0)
 	{
 		w->fonts[face] = ask_font(c, face, c->scale, 100);
@@ -54,11 +101,31 @@ draw_font ui_font(ui_ctx* c, ui_face face)
 
 draw_font ui_font_zoomed(ui_ctx* c, ui_face face, uint32_t zoom)
 {
-	if (zoom == 0 || zoom == 100)
+	ui_window* w = c->window;
+	uint32_t z = zoom == 0 ? 100u : zoom;
+	draw_font f;
+	if ((uint32_t)face >= (uint32_t)UI_FACE_COUNT)
+	{
+		return 0;
+	}
+	if (z == 100u)
 	{
 		return ui_font(c, face);
 	}
-	return ask_font(c, face, c->scale, zoom);
+	if (w != NULL)
+	{
+		ui_font_cache_entry* e = font_cache_find(w, face, c->scale, z);
+		if (e != NULL)
+		{
+			return e->font;
+		}
+	}
+	f = ask_font(c, face, c->scale, z);
+	if (f != 0 && w != NULL)
+	{
+		(void)font_cache_put(w, face, c->scale, z, f);
+	}
+	return f;
 }
 
 static float scale_of(const ui_ctx* c)
@@ -82,8 +149,23 @@ static int32_t pixels_of(const ui_ctx* c, float dips)
 
 float ui_text_line_height(ui_ctx* c, ui_face face)
 {
+	ui_window* w = c->window;
 	draw_font_info info;
-	draw_font font = ui_font(c, face);
+	draw_font font;
+	float h;
+	if ((uint32_t)face >= (uint32_t)UI_FACE_COUNT)
+	{
+		return 0.0f;
+	}
+	if (w != NULL && c->scale == w->scale)
+	{
+		ensure_font_scale(w);
+		if (w->line_heights[face] > 0.0f)
+		{
+			return w->line_heights[face];
+		}
+	}
+	font = ui_font(c, face);
 	if (font == 0 || c->host == NULL || c->host->text == NULL)
 	{
 		return 0.0f;
@@ -92,17 +174,38 @@ float ui_text_line_height(ui_ctx* c, ui_face face)
 	{
 		return 0.0f;
 	}
-	return (float)info.height / scale_of(c);
+	h = (float)info.height / scale_of(c);
+	if (w != NULL && c->scale == w->scale && h > 0.0f)
+	{
+		w->line_heights[face] = h;
+	}
+	return h;
 }
 
 bool ui_text_cell_metrics(ui_ctx* c, ui_face face, uint32_t zoom, ui_cell_metrics* out)
 {
 	static const uint8_t sample[] = {'0', '0'};
+	ui_window* w = c->window;
+	uint32_t z = zoom == 0 ? 100u : zoom;
 	draw_font_info info;
 	const draw_text_layout* layout = NULL;
-	draw_font font = ui_font_zoomed(c, face, zoom);
+	draw_font font;
 	float s = scale_of(c);
 	memset(out, 0, sizeof *out);
+	if ((uint32_t)face >= (uint32_t)UI_FACE_COUNT)
+	{
+		return false;
+	}
+	if (w != NULL)
+	{
+		ui_font_cache_entry* e = font_cache_find(w, face, c->scale, z);
+		if (e != NULL && e->has_cell)
+		{
+			*out = e->cell;
+			return true;
+		}
+	}
+	font = ui_font_zoomed(c, face, z);
 	if (font == 0 || c->host == NULL || c->host->text == NULL || draw_font_metrics(c->host->text, font, &info) != DD_OK)
 	{
 		return false;
@@ -126,6 +229,16 @@ bool ui_text_cell_metrics(ui_ctx* c, ui_face face, uint32_t zoom, ui_cell_metric
 	}
 	out->height = (float)info.height / s;
 	out->baseline = (float)info.ascent / s;
+	if (w != NULL)
+	{
+		ui_font_cache_entry* e = font_cache_find(w, face, c->scale, z);
+		if (e == NULL)
+		{
+			e = font_cache_put(w, face, c->scale, z, font);
+		}
+		e->cell = *out;
+		e->has_cell = true;
+	}
 	return true;
 }
 
@@ -254,6 +367,17 @@ bool ui_text_caret(const draw_text_layout* layout, uint32_t offset, float* x, fl
 
 /* ---- Values as a person reads them ---------------------------------------------------------------------------- */
 
+static void add_formatted(ld_string_buf* out, const char* text, size_t cap, int n)
+{
+	size_t len;
+	if (n <= 0 || cap == 0)
+	{
+		return;
+	}
+	len = (size_t)n < cap ? (size_t)n : cap - 1;
+	ld_string_buf_add(out, dd_string_make((const uint8_t*)text, len));
+}
+
 void ui_format_bytes(uint64_t bytes, ld_string_buf* out)
 {
 	static const char* const units[] = {"KB", "MB", "GB", "TB", "PB"};
@@ -264,7 +388,7 @@ void ui_format_bytes(uint64_t bytes, ld_string_buf* out)
 	if (bytes < 1024)
 	{
 		n = snprintf(text, sizeof text, "%" PRIu64 " %s", bytes, bytes == 1 ? "byte" : "bytes");
-		ld_string_buf_add(out, dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+		add_formatted(out, text, sizeof text, n);
 		return;
 	}
 	v = (double)bytes / 1024.0;
@@ -275,7 +399,7 @@ void ui_format_bytes(uint64_t bytes, ld_string_buf* out)
 	}
 	n = v < 10.0 ? snprintf(text, sizeof text, "%.1f %s", v, units[unit])
 	             : snprintf(text, sizeof text, "%.0f %s", v, units[unit]);
-	ld_string_buf_add(out, dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+	add_formatted(out, text, sizeof text, n);
 }
 
 void ui_format_duration(int64_t ms, ld_string_buf* out)
@@ -300,14 +424,14 @@ void ui_format_duration(int64_t ms, ld_string_buf* out)
 	{
 		n = snprintf(text, sizeof text, "%s%" PRIu64 ":%02" PRIu64, negative ? "-" : "", m, s);
 	}
-	ld_string_buf_add(out, dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+	add_formatted(out, text, sizeof text, n);
 }
 
 void ui_format_number(double value, uint32_t digits, ld_string_buf* out)
 {
 	char text[64];
 	int n = snprintf(text, sizeof text, "%.*f", (int)(digits > 12 ? 12 : digits), value);
-	ld_string_buf_add(out, dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+	add_formatted(out, text, sizeof text, n);
 }
 
 void ui_format_time(ui_ctx* c, int64_t seconds, uint32_t style, ld_string_buf* out)
@@ -319,7 +443,7 @@ void ui_format_time(ui_ctx* c, int64_t seconds, uint32_t style, ld_string_buf* o
 	{
 		char plain[32];
 		int n = snprintf(plain, sizeof plain, "%" PRId64, seconds);
-		ld_string_buf_add(out, dd_string_make((const uint8_t*)plain, n > 0 ? (size_t)n : 0));
+		add_formatted(out, plain, sizeof plain, n);
 		return;
 	}
 	ld_string_buf_add(out, dd_string_make(text, len));

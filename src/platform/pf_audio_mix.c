@@ -622,20 +622,41 @@ bool pf_mix_stream_can_write(const pf_mix_stream* stream)
 	return stream->blocks < stream->max_blocks;
 }
 
-/* Grows the ring to hold at least need samples, copying the queue into it in order from its start. */
-static bool stream_reserve(pf_mix_stream* s, size_t need)
+size_t pf_mix_stream_need(const pf_mix_stream* s, dd_view_u8 block)
 {
+	const size_t frame_bytes = 2u * s->channels;
+	if (block.len == 0 || block.len % frame_bytes != 0 || block.p == NULL || s->blocks >= s->max_blocks)
+	{
+		return 0;
+	}
+	const size_t n = block.len / 2;
+	size_t need = 0;
+	if (!dd_add_size(s->used, n, &need))
+	{
+		return 0;
+	}
 	if (need <= s->cap)
 	{
-		return true;
+		return 0;
 	}
-	size_t want = s->cap * 2;
-	if (want < need)
+	size_t want = 0;
+	if (!dd_mul_size(s->cap, 2, &want) || want < need)
 	{
 		want = need;
 	}
+	return want;
+}
+
+bool pf_mix_stream_alloc_buf(const pf_mix_stream* s, size_t need, pf_mix_ring_buf* out)
+{
+	out->samples = NULL;
+	out->cap = 0;
+	if (need == 0)
+	{
+		return false;
+	}
 	size_t bytes = 0;
-	if (!dd_mul_size(want, sizeof(int16_t), &bytes))
+	if (!dd_mul_size(need, sizeof(int16_t), &bytes))
 	{
 		return false;
 	}
@@ -644,18 +665,22 @@ static bool stream_reserve(pf_mix_stream* s, size_t need)
 	{
 		return false;
 	}
-	for (size_t i = 0; i < s->used; ++i)
-	{
-		grown[i] = s->ring[(s->head + i) % s->cap];
-	}
-	dd_free(s->alloc, s->ring, s->cap * sizeof(int16_t));
-	s->ring = grown;
-	s->cap = want;
-	s->head = 0;
+	out->samples = grown;
+	out->cap = need;
 	return true;
 }
 
-bool pf_mix_stream_write(pf_mix_stream* s, dd_view_u8 block)
+void pf_mix_stream_free_buf(const pf_mix_stream* s, pf_mix_ring_buf* buf)
+{
+	if (buf->samples != NULL)
+	{
+		dd_free(s->alloc, buf->samples, buf->cap * sizeof(int16_t));
+		buf->samples = NULL;
+		buf->cap = 0;
+	}
+}
+
+bool pf_mix_stream_write_locked(pf_mix_stream* s, dd_view_u8 block, pf_mix_ring_buf* buf)
 {
 	/* A block that ends part-way through a frame is refused whole, as XAudio2 refused it. */
 	const size_t frame_bytes = 2u * s->channels;
@@ -669,9 +694,28 @@ bool pf_mix_stream_write(pf_mix_stream* s, dd_view_u8 block)
 	}
 
 	const size_t n = block.len / 2;
-	if (!stream_reserve(s, s->used + n))
+	size_t need = 0;
+	if (!dd_add_size(s->used, n, &need))
 	{
 		return false;
+	}
+	if (need > s->cap)
+	{
+		if (buf == NULL || buf->samples == NULL || buf->cap < need)
+		{
+			return false;
+		}
+		for (size_t i = 0; i < s->used; ++i)
+		{
+			buf->samples[i] = s->ring[(s->head + i) % s->cap];
+		}
+		int16_t* old_ring = s->ring;
+		const size_t old_cap = s->cap;
+		s->ring = buf->samples;
+		s->cap = buf->cap;
+		s->head = 0;
+		buf->samples = old_ring;
+		buf->cap = old_cap;
 	}
 	for (size_t i = 0; i < n; ++i)
 	{
@@ -682,6 +726,19 @@ bool pf_mix_stream_write(pf_mix_stream* s, dd_view_u8 block)
 	++s->blocks;
 	s->used += n;
 	return true;
+}
+
+bool pf_mix_stream_write(pf_mix_stream* s, dd_view_u8 block)
+{
+	pf_mix_ring_buf buf = {NULL, 0};
+	const size_t need = pf_mix_stream_need(s, block);
+	if (need != 0 && !pf_mix_stream_alloc_buf(s, need, &buf))
+	{
+		return false;
+	}
+	const bool ok = pf_mix_stream_write_locked(s, block, &buf);
+	pf_mix_stream_free_buf(s, &buf);
+	return ok;
 }
 
 void pf_mix_stream_set_volume(pf_mix_stream* stream, float gain)

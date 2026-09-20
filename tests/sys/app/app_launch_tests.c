@@ -115,8 +115,9 @@ static void launch_windows_terminal_first(dd_test* t)
 	launch_plan(t, SYS_HOST_WINDOWS, launch_folder, "make all", &f, "", &plan);
 	DD_EXPECT(t, plan.found);
 	DD_EXPECT(t, st_eq(dd_view_u8_make(plan.program, plan.program_len), "bin/wt.exe"));
-	// A command runs with its console kept open after it ends, in the folder given.
-	DD_EXPECT(t, st_eq(dd_view_u8_make(plan.arguments, plan.arguments_len), "-NoExit|-Command|make all"));
+	// Windows Terminal runs the shell after "--", with the console kept open after the command ends.
+	DD_EXPECT(t,
+	          st_eq(dd_view_u8_make(plan.arguments, plan.arguments_len), "--|bin/pwsh.exe|-NoExit|-Command|make all"));
 	DD_EXPECT(t, st_eq(dd_view_u8_make(plan.folder, plan.folder_len), launch_folder));
 }
 
@@ -139,6 +140,7 @@ static void launch_windows_falls_back(dd_test* t)
 	launch_finder_init(&f, found, 1);
 	launch_plan(t, SYS_HOST_WINDOWS, launch_folder, "build", &f, "", &plan);
 	DD_EXPECT(t, st_eq(dd_view_u8_make(plan.program, plan.program_len), "bin/powershell.exe"));
+	DD_EXPECT(t, st_eq(dd_view_u8_make(plan.arguments, plan.arguments_len), "-NoExit|-Command|build"));
 	// Each program is asked for in the order planned.
 	DD_EXPECT(t, st_eq(dd_view_u8_make(f.asked, f.asked_len), "wt.exe|pwsh.exe|powershell.exe"));
 }
@@ -183,7 +185,7 @@ static void launch_linux_preferred(dd_test* t)
 	launch_plan(t, SYS_HOST_LINUX, "/home/someone/project", "make", &f, "kitty", &plan);
 	DD_EXPECT(t, st_eq(dd_view_u8_make(plan.program, plan.program_len), "bin/kitty"));
 	// A command runs in the shell, which then stays open; the list is not asked.
-	DD_EXPECT(t, st_eq(dd_view_u8_make(plan.arguments, plan.arguments_len), "-c|make|exec \"${SHELL:-sh}\""));
+	DD_EXPECT(t, st_eq(dd_view_u8_make(plan.arguments, plan.arguments_len), "--|sh|-c|make; exec \"${SHELL:-sh}\""));
 	DD_EXPECT(t, st_eq(dd_view_u8_make(f.asked, f.asked_len), "kitty"));
 }
 

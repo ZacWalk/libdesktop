@@ -534,9 +534,8 @@ static void viewer_click_and_inspect(dd_test* t)
 	DD_EXPECT(t, ui_test_key(&fx->window, UI_KEY_SPACE, 0));
 	(void)ui_test_up(&fx->window, 500.0f, 250.0f, UI_POINTER_LEFT);
 	DD_EXPECT_EQ_U64(t, UI_VIEWER_ACTUAL, v.viewer.fit);
-	/* The pointer crossed the picture as fast as at Fit: 260 dips are 520 of its pixels, so 480 + 520 lies under it at
-	   500, 180 right of the middle. */
-	DD_EXPECT_NEAR(t, 820.0, (double)v.viewer.centre.x, 1e-3);
+	/* 320 dips cover the remaining 800 pixels across. The letterboxed axis keeps its Fit speed. */
+	DD_EXPECT_NEAR(t, 950.0, (double)v.viewer.centre.x, 1e-3);
 	DD_EXPECT_NEAR(t, 330.0, (double)v.viewer.centre.y, 1e-3);
 
 	(void)ui_test_click(&fx->window, 240.0f, 240.0f);
@@ -553,7 +552,7 @@ static void viewer_click_and_inspect(dd_test* t)
 	ui_test_end(fx);
 }
 
-/* An inspect's picture follows the pointer as fast as the pointer would cross it at Fit. The view hears the inspect
+/* An inspect's picture follows the pointer from the point pressed. The view hears the inspect
    begin and end, however it ends: a click keeps what it showed; a drag, Escape or a lost capture let it go. */
 static void viewer_inspect_follows_pointer(dd_test* t)
 {
@@ -577,15 +576,15 @@ static void viewer_inspect_follows_pointer(dd_test* t)
 	DD_EXPECT_NEAR(t, 0.5, (double)v.viewer.inspect_point.y, 1e-6);
 	DD_EXPECT_NEAR(t, 560.0 / 1280.0, (double)v.viewer.inspect_centre.x, 1e-6);
 	DD_EXPECT_NEAR(t, 0.5, (double)v.viewer.inspect_centre.y, 1e-6);
-	/* Two dips at Fit are four of its pixels: 484 lies under the pointer, 78 left of the middle. */
+	/* Two dips cross five pixels: 485 lies under the pointer, 78 left of the middle. */
 	(void)ui_test_move(&fx->window, 242.0f, 240.0f);
 	DD_EXPECT(t, ui_viewer_inspecting(&v.view, ID_VIEWER));
-	DD_EXPECT_NEAR(t, 562.0 / 1280.0, (double)v.viewer.inspect_centre.x, 1e-6);
+	DD_EXPECT_NEAR(t, 563.0 / 1280.0, (double)v.viewer.inspect_centre.x, 1e-6);
 	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_VIEW));
 	(void)ui_test_up(&fx->window, 242.0f, 240.0f, UI_POINTER_LEFT);
 	DD_EXPECT(t, !ui_viewer_inspecting(&v.view, ID_VIEWER));
 	DD_EXPECT_EQ_U64(t, UI_VIEWER_ACTUAL, v.viewer.fit);
-	DD_EXPECT_NEAR(t, 562.0, (double)v.viewer.centre.x, 1e-3);
+	DD_EXPECT_NEAR(t, 563.0, (double)v.viewer.centre.x, 1e-3);
 	DD_EXPECT_NEAR(t, 320.0, (double)v.viewer.centre.y, 1e-3);
 	DD_EXPECT_EQ_U64(t, 2, ui_test_count(&fx->heard, UI_EV_VIEW));
 
@@ -814,6 +813,22 @@ static void viewer_hands_over_inspect(dd_test* t)
 	(void)ui_test_frame(&fx->window);
 	/* Alone, B fits a pixel to a pixel: its inspect shows twice that. */
 	DD_EXPECT_NEAR(t, 2.0, (double)v.b.part_scale, 1e-6);
+	const ld_rectf rb = ui_test_rect(&v.view, ID_PAIR_B);
+	const float half_x = rb.width / (4.0f * 400.0f);
+	const float half_y = rb.height / (4.0f * 300.0f);
+	(void)ui_test_move(&fx->window, rb.x + 0.1f * rb.width, rb.y + 0.1f * rb.height);
+	DD_EXPECT_NEAR(t, (double)half_x, (double)v.b.inspect_centre.x, 1e-5);
+	DD_EXPECT_NEAR(t, (double)half_y, (double)v.b.inspect_centre.y, 1e-5);
+	(void)ui_test_move(&fx->window, rb.x + 0.9f * rb.width, rb.y + 0.9f * rb.height);
+	DD_EXPECT_NEAR(t, 1.0 - (double)half_x, (double)v.b.inspect_centre.x, 1e-5);
+	DD_EXPECT_NEAR(t, 1.0 - (double)half_y, (double)v.b.inspect_centre.y, 1e-5);
+	(void)ui_test_up(&fx->window, rb.x + 0.9f * rb.width, rb.y + 0.9f * rb.height, UI_POINTER_LEFT);
+	DD_EXPECT_EQ_U64(t, UI_VIEWER_FIT, v.b.fit);
+	ui_show(&v.view, ID_PAIR_B, false);
+	ui_show(&v.view, ID_PAIR_A, true);
+	(void)ui_test_frame(&fx->window);
+	(void)ui_test_down(&fx->window, at.x, at.y, UI_POINTER_LEFT, 1);
+	(void)ui_test_frame(&fx->window);
 	(void)ui_test_move(&fx->window, at.x + 2.0f, at.y);
 	DD_EXPECT_NEAR(t, (double)at.x + 2.0, (double)v.b.inspect_pointer.x, 1e-4);
 	(void)ui_test_move(&fx->window, at.x, at.y);
@@ -823,7 +838,6 @@ static void viewer_hands_over_inspect(dd_test* t)
 	DD_EXPECT_NEAR(t, 2.0, (double)v.b.zoom, 1e-6);
 	DD_EXPECT_EQ_U64(t, UI_VIEWER_FIT, v.a.fit);
 	/* The picture's middle, pressed, lies under the pointer. */
-	const ld_rectf rb = ui_test_rect(&v.view, ID_PAIR_B);
 	const ld_pointf mid = {rb.x + rb.width * 0.5f, rb.y + rb.height * 0.5f};
 	DD_EXPECT_NEAR(t, 200.0, (double)(v.b.centre.x + (at.x - mid.x) * 0.5f), 1e-3);
 	DD_EXPECT_NEAR(t, 150.0, (double)(v.b.centre.y + (at.y - mid.y) * 0.5f), 1e-3);
@@ -1413,6 +1427,37 @@ static void video_frames(dd_test* t)
 	pic_pixels_free(t, &next);
 }
 
+/* A frame of another shape lays the surface out again: a clip wider than tall, then one taller than wide. */
+static void video_reshapes(dd_test* t)
+{
+	static const ui_def def[] = {
+		{.kind = UI_COLUMN, .children = 1},
+		{.kind = UI_VIDEO, .id = ID_VIDEO, .state = offsetof(media_view, video)},
+	};
+	media_view v;
+	ui_test_fixture* fx;
+	media_view_init(&v, def);
+	v.view.count = 2;
+	fx = pic_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	v.video.frame = ui_test_texture(&fx->host, 200, 100, pic_red);
+	v.video.size.width = 200;
+	v.video.size.height = 100;
+	ui_update(&v.view, ID_VIDEO);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_NEAR(t, 100.0, (double)v.video.control.bounds.height, 0.5);
+
+	v.video.size.width = 100;
+	v.video.size.height = 200;
+	ui_update(&v.view, ID_VIDEO);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_NEAR(t, 200.0, (double)v.video.control.bounds.height, 0.5);
+	ui_test_end(fx);
+}
+
 /* Bound pixels uploaded once a generation, at whole multiples of the screen's pixels where asked, again when bound
    with a new generation or changed in place, and let go with the view. */
 static void framebuffer_uploads(dd_test* t)
@@ -1481,6 +1526,7 @@ static void framebuffer_uploads(dd_test* t)
 
 static const dd_test_case media_cases[] = {
 	{"video_frames", video_frames},
+	{"video_reshapes", video_reshapes},
 	{"framebuffer_uploads", framebuffer_uploads},
 };
 

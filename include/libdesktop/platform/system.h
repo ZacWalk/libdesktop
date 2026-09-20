@@ -124,8 +124,10 @@ typedef struct pf_monitor_slice
    and DD_TOO_SMALL says so after filling what fits. */
 dd_status pf_monitors(pf_monitor_slice out, size_t* count);
 
-/* The primary screen's refresh rate: how often a frame wanted comes. */
-uint32_t pf_display_hz(void);
+/* The refresh rate of the screen window is most on - how often a frame it wants comes - or the primary screen's for
+   PF_NO_WINDOW, or a window that is not open. A window is named from the loop's thread; PF_NO_WINDOW from any, where
+   another thread may be given the primary's rate as the loop's thread last read it. */
+uint32_t pf_display_hz(uint64_t window);
 
 /* ---- What the platform can do ------------------------------------------------------------------------------------ */
 

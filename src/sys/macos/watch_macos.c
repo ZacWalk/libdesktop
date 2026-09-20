@@ -306,17 +306,19 @@ static dd_string sys_watch_resolve(dd_arena* arena, dd_string path, sys_watch_ro
 	return dd_arena_string(arena, real != NULL ? dd_string_cstr(real) : path);
 }
 
-// The deadline a timeout_ms wait ends at, on the clock pthread_cond_timedwait takes.
-static void sys_watch_deadline(uint32_t timeout_ms, struct timespec* deadline)
+// Waits on watch->changed until monotonic deadline_ns using relative timedwait so wall-clock jumps never stall it.
+static int sys_watch_wait_until(sys_watch* watch, uint64_t deadline_ns)
 {
-	clock_gettime(CLOCK_REALTIME, deadline);
-	deadline->tv_sec += (time_t)(timeout_ms / 1000);
-	deadline->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-	if (deadline->tv_nsec >= 1000000000L)
+	const uint64_t now = sys_monotonic_ns();
+	if (now >= deadline_ns)
 	{
-		deadline->tv_sec += 1;
-		deadline->tv_nsec -= 1000000000L;
+		return ETIMEDOUT;
 	}
+	const uint64_t remaining = deadline_ns - now;
+	struct timespec rel;
+	rel.tv_sec = (time_t)(remaining / UINT64_C(1000000000));
+	rel.tv_nsec = (long)(remaining % UINT64_C(1000000000));
+	return pthread_cond_timedwait_relative_np(&watch->changed, &watch->lock, &rel);
 }
 
 // Does nothing. Submitted to the watch's serial queue with dispatch_sync_f, it returns once every callback queued before
@@ -527,18 +529,17 @@ dd_status sys_watch_take(sys_watch* watch, uint32_t timeout_ms, dd_arena* scratc
 	if (timeout_ms != 0)
 	{
 		const bool bounded = timeout_ms != SYS_WAIT_INFINITE;
-		struct timespec deadline = {0, 0};
-		if (bounded)
-		{
-			sys_watch_deadline(timeout_ms, &deadline);
-		}
+		const uint64_t deadline_ns = bounded ? sys_monotonic_ns() + (uint64_t)timeout_ms * UINT64_C(1000000) : 0;
 		while (watch->pending_count == 0 && !watch->lost)
 		{
 			if (!bounded)
 			{
-				pthread_cond_wait(&watch->changed, &watch->lock);
+				if (pthread_cond_wait(&watch->changed, &watch->lock) != 0)
+				{
+					break;
+				}
 			}
-			else if (pthread_cond_timedwait(&watch->changed, &watch->lock, &deadline) != 0)
+			else if (sys_watch_wait_until(watch, deadline_ns) != 0)
 			{
 				break;
 			}

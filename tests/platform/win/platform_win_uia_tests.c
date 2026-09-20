@@ -14,6 +14,7 @@
 
 #include "platform_win.h"
 
+#include "access_win.h"
 #include "pf_internal.h"
 
 #include <objbase.h>
@@ -273,6 +274,59 @@ static void test_the_tree_names_its_controls(dd_test* t)
 	end_with_window(&f, &c);
 }
 
+/* A frame that changes nothing a client sees makes no generation; one that does makes one. A point finds the deepest
+   node under it, and none outside every node. */
+static void test_a_frame_that_changes_nothing_keeps_the_tree(dd_test* t)
+{
+	pt_fixture f;
+	if (!begin_with_window(t, &f))
+	{
+		return;
+	}
+	client c;
+	if (!client_open(t, &f, &c))
+	{
+		end_with_window(&f, &c);
+		return;
+	}
+	pt_settle(&f);
+	pt_view* v = pt_view_of(&f, PT_MAIN);
+	const uint32_t made = win_access_generations();
+	const uint64_t frames = pt_frames(PT_MAIN);
+	/* The canvas paints again, as a video's frames do, and nothing else changes. */
+	for (uint32_t i = 0; i < 3; ++i)
+	{
+		ui_update(&v->view, PT_ID_CANVAS);
+		DD_EXPECT(t, pt_wait_frames(&f, PT_MAIN, frames + i + 1));
+	}
+	pt_settle(&f);
+	DD_EXPECT_EQ_U64(t, made, win_access_generations());
+
+	ld_point centre;
+	if (DD_EXPECT(t, pt_centre(&f, PT_MAIN, PT_ID_BUTTON, &centre)))
+	{
+		uia_tree* tree = (uia_tree*)pf_window_find(PT_MAIN)->native->uia;
+		if (DD_EXPECT(t, tree != NULL))
+		{
+			uia_lock(tree);
+			const uia_node* hit = uia_find(tree, uia_hit(tree, centre));
+			DD_EXPECT(t, hit != NULL && hit->control == PT_ID_BUTTON && hit->first_child == 0);
+			ld_point outside;
+			outside.x = -10;
+			outside.y = -10;
+			DD_EXPECT_EQ_U64(t, 0, uia_hit(tree, outside));
+			uia_unlock(tree);
+		}
+	}
+
+	pt_os_focus(PT_MAIN, true);
+	DD_EXPECT(t, ui_focus(&v->view, PT_ID_EDIT));
+	(void)pt_text(PT_MAIN, "changed");
+	pt_settle(&f);
+	DD_EXPECT(t, win_access_generations() > made);
+	end_with_window(&f, &c);
+}
+
 /* ---- What a client does ----------------------------------------------------------------------------------------- */
 
 typedef struct heard_wait
@@ -500,6 +554,7 @@ static void test_an_element_whose_control_went_is_not_available(dd_test* t)
 
 static const dd_test_case cases[] = {
 	{"tree", test_the_tree_names_its_controls},
+	{"unchanged_frame", test_a_frame_that_changes_nothing_keeps_the_tree},
 	{"invoke_and_toggle", test_an_invoke_and_a_toggle_arrive_as_the_uis_actions},
 	{"set_value", test_a_value_set_is_the_edits_text},
 	{"set_focus", test_a_focus_set_moves_the_keyboard},

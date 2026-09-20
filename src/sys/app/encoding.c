@@ -244,9 +244,6 @@ uint32_t sys_charset_to_codepage(dd_string charset)
 	return 0;
 }
 
-// The system's converter for a code page other than the ones converted here: encoding_win.c, or the POSIX stand-in below.
-dd_status sys_transcode_code_page(dd_view_u8 bytes, uint32_t codepage, dd_arena* arena, dd_string* text);
-
 dd_status sys_transcode_to_utf8(dd_view_u8 bytes, uint32_t codepage, dd_arena* arena, dd_string* text)
 {
 	if (codepage == 0 || codepage == SYS_CODEPAGE_UTF8 || bytes.len == 0)
@@ -374,7 +371,12 @@ dd_status sys_compose_hangul(dd_string text, dd_arena* arena, dd_string* compose
 		N_COUNT = V_COUNT * T_COUNT
 	};
 	// A malformed byte becomes U+FFFD, three bytes for one: room for that, and the terminator.
-	uint8_t* out = dd_arena_alloc_uninit(arena, text.len * 3 + 1, 1);
+	size_t alloc_size = 0;
+	if (!dd_mul_size(text.len, 3, &alloc_size) || !dd_add_size(alloc_size, 1, &alloc_size))
+	{
+		return DD_TOO_LARGE;
+	}
+	uint8_t* out = dd_arena_alloc_uninit(arena, alloc_size, 1);
 	if (out == NULL)
 	{
 		return DD_NO_MEMORY;

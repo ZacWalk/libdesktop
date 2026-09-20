@@ -194,8 +194,16 @@ static void test_slots_and_splitter(dd_test* t)
 	const int32_t line = 200 + (int32_t)(bar * 0.5f + 0.5f);
 	DD_EXPECT(t, ui_test_pixel(&fx->window, 0, line, 150) != ui_test_pixel(&fx->window, 0, line - 1, 150));
 	DD_EXPECT_EQ_U64(t, ui_test_pixel(&fx->window, 0, line - 1, 150), ui_test_pixel(&fx->window, 0, line + 1, 150));
-	DD_EXPECT_EQ_U64(t, ui_test_pixel(&fx->window, 0, line - 1, 60), ui_test_pixel(&fx->window, 0, line, 60));
-	DD_EXPECT_EQ_U64(t, ui_test_pixel(&fx->window, 0, line - 1, 580), ui_test_pixel(&fx->window, 0, line, 580));
+	const uint32_t background = ui_test_pixel(&fx->window, 0, line - 1, 150);
+	DD_EXPECT_EQ_U64(t, background, ui_test_pixel(&fx->window, 0, line, 55));
+	DD_EXPECT(t, background != ui_test_pixel(&fx->window, 0, line, 60));
+	DD_EXPECT(t, background != ui_test_pixel(&fx->window, 0, line, 580));
+	DD_EXPECT_EQ_U64(t, background, ui_test_pixel(&fx->window, 0, line, 585));
+	for (int32_t y = 314; y <= 326; y += 6)
+	{
+		DD_EXPECT(t, background != ui_test_pixel(&fx->window, 0, line - 1, y));
+		DD_EXPECT_EQ_U64(t, background, ui_test_pixel(&fx->window, 0, line - 1, y + 3));
+	}
 	/* The bar between them drags the slot's size. */
 	DD_EXPECT(t, ui_test_drag(&fx->window, ui_pointf(200.0f + bar * 0.5f, 300.0f),
 	                          ui_pointf(250.0f + bar * 0.5f, 300.0f), 4));
@@ -274,9 +282,9 @@ static void test_posts_and_closing(dd_test* t)
 	{
 		return;
 	}
-	ui_window_post(fx->window.w, &v.view, 5, dd_view_u8_make(payload, 3), v.view.generation);
+	DD_EXPECT(t, ui_window_post(fx->window.w, &v.view, 5, dd_view_u8_make(payload, 3), v.view.generation));
 	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_POSTED));
-	ui_window_post(fx->window.w, &other.view, 5, dd_view_u8_make(payload, 3), 0);
+	DD_EXPECT(t, !ui_window_post(fx->window.w, &other.view, 5, dd_view_u8_make(payload, 3), 0));
 	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_POSTED));
 	DD_EXPECT(t, ui_window_may_close(fx->window.w));
 	fx->heard.refuse_close = true;

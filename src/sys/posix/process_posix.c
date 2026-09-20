@@ -212,6 +212,13 @@ dd_status sys_process_spawn(const sys_process_options options, dd_arena* scratch
 			// The child reads standard input and writes the other two, so the pipe's ends are opposite.
 			child[i] = i == 0 ? fds[0] : fds[1];
 			parent[i] = i == 0 ? fds[1] : fds[0];
+#if defined(__APPLE__)
+			// Darwin sends SIGPIPE to the process, not necessarily the thread blocking it.
+			if (i == 0 && fcntl(parent[i], F_SETNOSIGPIPE, 1) == -1)
+			{
+				status = sys_posix_fail(error, errno);
+			}
+#endif
 			break;
 		}
 		case SYS_STDIO_NULL:
@@ -461,15 +468,41 @@ dd_status sys_pipe_read(const sys_file* pipe, dd_slice_u8 out, size_t* done, dd_
 	return DD_OK;
 }
 
-// Writes all of data, with SIGPIPE held back on this thread: a pipe nobody reads fails the write with EPIPE, which the
-// caller hears as an error, instead of ending the process.
-static dd_status sys_posix_write_all(const int fd, const uint8_t* data, const size_t len, size_t* done, dd_error* error)
+// Holds SIGPIPE back on this thread, so a write to a pipe nobody reads fails with EPIPE instead of ending the process;
+// whether it was held.
+static bool sys_posix_hold_sigpipe(sigset_t* previous)
 {
 	sigset_t pipe_only;
-	sigset_t previous;
 	sigemptyset(&pipe_only);
 	sigaddset(&pipe_only, SIGPIPE);
-	const bool held = pthread_sigmask(SIG_BLOCK, &pipe_only, &previous) == 0;
+	return pthread_sigmask(SIG_BLOCK, &pipe_only, previous) == 0;
+}
+
+// Undoes sys_posix_hold_sigpipe. A write that met a closed reader left SIGPIPE pending for this thread; it is taken here,
+// not delivered.
+static void sys_posix_release_sigpipe(const bool held, const sigset_t* previous)
+{
+	if (held)
+	{
+		sigset_t pipe_only;
+		sigset_t pending;
+		int taken = 0;
+		sigemptyset(&pipe_only);
+		sigaddset(&pipe_only, SIGPIPE);
+		if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1)
+		{
+			(void)sigwait(&pipe_only, &taken);
+		}
+		(void)pthread_sigmask(SIG_SETMASK, previous, NULL);
+	}
+}
+
+// Writes all of data, with SIGPIPE held back on this thread: a pipe nobody reads fails the write with EPIPE, which the
+// caller hears as an error.
+static dd_status sys_posix_write_all(const int fd, const uint8_t* data, const size_t len, size_t* done, dd_error* error)
+{
+	sigset_t previous;
+	const bool held = sys_posix_hold_sigpipe(&previous);
 
 	dd_status status = DD_OK;
 	size_t total = 0;
@@ -494,18 +527,7 @@ static dd_status sys_posix_write_all(const int fd, const uint8_t* data, const si
 		total += (size_t)put;
 	}
 	*done = total;
-
-	if (held)
-	{
-		// A write that met a closed reader left SIGPIPE pending for this thread; it is taken here, not delivered.
-		sigset_t pending;
-		int taken = 0;
-		if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1)
-		{
-			(void)sigwait(&pipe_only, &taken);
-		}
-		(void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
-	}
+	sys_posix_release_sigpipe(held, &previous);
 	return status;
 }
 
@@ -517,6 +539,56 @@ dd_status sys_pipe_write(const sys_file* pipe, dd_view_u8 data, size_t* done, dd
 		return DD_INVALID_ARGUMENT;
 	}
 	return sys_posix_write_all((int)(pipe->native - 1), data.p, data.len, done, error);
+}
+
+// The pipe is made non-blocking, so a reader that never reads holds the writer only for one poll before *stop is looked
+// at again: closing a descriptor from another thread would not end a write already waiting on it.
+void sys_pipe_feed(const sys_file* pipe, dd_view_u8 data, const uint32_t* stop)
+{
+	if (pipe->native == 0)
+	{
+		return;
+	}
+	const int fd = (int)(pipe->native - 1);
+	const int flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+	{
+		return;
+	}
+	sigset_t previous;
+	const bool held = sys_posix_hold_sigpipe(&previous);
+	size_t total = 0;
+	while (total < data.len && sys_atomic_load_u32(stop) == 0)
+	{
+		const size_t want = (data.len - total) > SYS_POSIX_PIPE_CHUNK ? SYS_POSIX_PIPE_CHUNK : data.len - total;
+		const ssize_t put = write(fd, data.p + total, want);
+		if (put > 0)
+		{
+			total += (size_t)put;
+			continue;
+		}
+		if (put < 0 && errno == EINTR)
+		{
+			continue;
+		}
+		if (put < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+		{
+			struct pollfd one;
+			one.fd = fd;
+			one.events = POLLOUT;
+			one.revents = 0;
+			(void)poll(&one, 1, SYS_POSIX_WATCH_SLICE_MS);
+			continue;
+		}
+		break;
+	}
+	sys_posix_release_sigpipe(held, &previous);
+}
+
+void sys_pipe_feed_wake(const sys_thread* writer)
+{
+	// The writer polls and looks at its stop between polls, so there is nothing to wake.
+	(void)writer;
 }
 
 static int sys_posix_read_fd(const sys_read* reader)

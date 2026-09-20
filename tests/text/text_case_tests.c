@@ -5,10 +5,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: the case suite: case mapping of every code point, held to the host's golden file (the case mappings differ
-// by host, as each host's C runtime keeps some code points unchanged), the text forms into the caller's slice, the
-// case-insensitive and natural orders and the case-folded hash, by hand and against golden/text_compare.txt, whose
-// corpora hold only text every host folds alike.
+// Purpose: the case suite: case mapping of every code point, held to golden/text_case.txt (the Unicode mappings, the
+// same on every host), the text forms into the caller's slice, the case-insensitive and natural orders, the natural
+// sort key and the case-folded hash, by hand and against golden/text_compare.txt.
 
 #include "text_tests.h"
 
@@ -25,12 +24,12 @@ static int32_t case_natural(const char* a, const char* b)
 	return txt_natural_cmp(dd_string_cstr(a), dd_string_cstr(b));
 }
 
-/* The host's mappings: each record of its golden file names a code point and what an earlier implementation, through
-   the host's C runtime, mapped it to,
+/* The mappings: each record of the golden file names a code point and what an earlier implementation mapped it to on
+   macOS, whose C runtime kept no Unicode mapping unchanged,
      lower <code point, hex> <mapped, hex>
      upper <code point, hex> <mapped, hex>
    for every code point up to U+FFFF that maps to another; every other maps to itself. */
-static void every_code_point_maps_as_the_host_maps_it(dd_test* t)
+static void every_code_point_maps_as_unicode_maps_it(dd_test* t)
 {
 	static uint32_t lower[0x10000];
 	static uint32_t upper[0x10000];
@@ -40,7 +39,7 @@ static void every_code_point_maps_as_the_host_maps_it(dd_test* t)
 		upper[cp] = cp;
 	}
 	txt_golden g;
-	if (!txt_golden_open(t, txt_test_case_golden, &g))
+	if (!txt_golden_open(t, "text_case.txt", &g))
 	{
 		return;
 	}
@@ -133,12 +132,13 @@ static void text_forms_map_each_code_point_into_the_slice(dd_test* t)
 	case_expect_lower(t, (dd_string)DD_STR("\xD0\x96\xCE\x9F"), (dd_string)DD_STR("\xD0\xB6\xCE\xBF"));
 	/* ß has no simple upper case; a code point above U+FFFF is unchanged. */
 	case_expect_upper(t, (dd_string)DD_STR("\xC3\x9F\xF0\x90\x90\x80"), (dd_string)DD_STR("\xC3\x9F\xF0\x90\x90\x80"));
-	/* Malformed text decodes by txt_utf8_pop's rules and is written again as what it decoded to: a stray byte as '?', a
-	   sequence cut short and an overlong NUL as a NUL. */
-	case_expect_lower(t, (dd_string)DD_STR("\x80\xFF"), (dd_string)DD_STR("??"));
-	case_expect_lower(t, (dd_string)DD_STR("A\xE2\x82"), (dd_string)DD_STR("a\0"));
-	case_expect_lower(t, (dd_string)DD_STR("\xC0\x80"), (dd_string)DD_STR("\0"));
-	case_expect_lower(t, (dd_string)DD_STR("\xF5\x80\x80\x80"), (dd_string)DD_STR("\xF5\x80\x80\x80"));
+	/* Malformed text decodes by txt_utf8_pop's rules and is written again as what it decoded to: each byte that starts
+	   no well-formed sequence - a stray byte, a sequence cut short, an overlong NUL, a lead past U+10FFFF - as U+FFFD. */
+	case_expect_lower(t, (dd_string)DD_STR("\x80\xFF"), (dd_string)DD_STR("\xEF\xBF\xBD\xEF\xBF\xBD"));
+	case_expect_lower(t, (dd_string)DD_STR("A\xE2\x82"), (dd_string)DD_STR("a\xEF\xBF\xBD\xEF\xBF\xBD"));
+	case_expect_lower(t, (dd_string)DD_STR("\xC0\x80"), (dd_string)DD_STR("\xEF\xBF\xBD\xEF\xBF\xBD"));
+	case_expect_lower(t, (dd_string)DD_STR("\xF5\x80\x80\x80"),
+	                  (dd_string)DD_STR("\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"));
 	case_expect_lower(t, dd_string_make(NULL, 0), dd_string_make(NULL, 0));
 }
 
@@ -167,7 +167,13 @@ static void icmp_answers_its_values(dd_test* t)
 	DD_EXPECT_EQ_I64(t, 1, case_icmp("abd", "abc"));
 	DD_EXPECT_EQ_I64(t, 0, case_icmp("ABC", "abc"));
 	DD_EXPECT_EQ_I64(t, -233, case_icmp("\xC3\xA9", "\xC3\xA9\xC3\xA9"));
-	DD_EXPECT_EQ_I64(t, 0, txt_icmp((dd_string)DD_STR("\0"), (dd_string)DD_STR("\0\0")));
+	DD_EXPECT_EQ_I64(t, -1, txt_icmp((dd_string)DD_STR("\0"), (dd_string)DD_STR("\0\0")));
+	DD_EXPECT_EQ_I64(t, 1, txt_icmp((dd_string)DD_STR("\0\0"), (dd_string)DD_STR("\0")));
+	DD_EXPECT(t, txt_icmp((dd_string)DD_STR("\0"), (dd_string)DD_STR("\0a")) < 0);
+	DD_EXPECT(t, txt_icmp((dd_string)DD_STR("\0a"), (dd_string)DD_STR("\0b")) < 0);
+	DD_EXPECT(t, txt_icmp((dd_string)DD_STR("\0"), (dd_string)DD_STR("\0b")) < 0);
+	/* Each lone C3 is a U+FFFD, the code point the longer text answers with. */
+	DD_EXPECT_EQ_I64(t, -0xFFFD, txt_icmp((dd_string)DD_STR("\xC3"), (dd_string)DD_STR("\xC3\xC3")));
 	DD_EXPECT_EQ_U64(t, UINT32_C(2166136261), txt_fnv1a_i(dd_string_make(NULL, 0)));
 	DD_EXPECT_EQ_U64(t, txt_fnv1a_i(dd_string_cstr("Mixed")), txt_fnv1a_i(dd_string_cstr("mIXED")));
 }
@@ -179,22 +185,95 @@ static void natural_order_sorts_digit_runs_by_value(dd_test* t)
 	DD_EXPECT_EQ_I64(t, 0, case_natural("file007", "file007"));
 	DD_EXPECT_EQ_I64(t, 1, case_natural("file007", "file7"));
 	DD_EXPECT_EQ_I64(t, -1, case_natural("file07", "file007"));
-	DD_EXPECT_EQ_I64(t, 0, case_natural("abc", "ABC"));
+	/* Equal but for case, the bytes decide: 'a' is 61, 'A' 41. */
+	DD_EXPECT_EQ_I64(t, 1, case_natural("abc", "ABC"));
+	DD_EXPECT_EQ_I64(t, -1, case_natural("File", "file"));
+	DD_EXPECT_EQ_I64(t, 1, case_natural("file", "File"));
 	DD_EXPECT_EQ_I64(t, -1, case_natural("abc", ""));
 	DD_EXPECT_EQ_I64(t, 1, case_natural("", "abc"));
 }
 
-/* A lead byte that decodes to a digit but is not one: both sides of such a pair are compared as characters, so the
-   comparison always moves on; against a real digit, the lead is a run of no digits. */
-static void lenient_digit_leads_order_as_characters(dd_test* t)
+/* An overlong digit is not a digit: C0 B0 is two U+FFFD, which sort after every digit, and texts alike but for such
+   bytes order by their bytes. */
+static void overlong_digits_order_as_replacement_characters(dd_test* t)
 {
 	DD_EXPECT_EQ_I64(t, -1, case_natural("\xC0\xB0", "\xC0\xB1"));
 	DD_EXPECT_EQ_I64(t, 1, case_natural("\xC0\xB1", "\xC0\xB0"));
 	DD_EXPECT_EQ_I64(t, 0, case_natural("\xC0\xB0", "\xC0\xB0"));
 	DD_EXPECT_EQ_I64(t, -1, case_natural("\xC0\xB0x", "\xC0\xB0y"));
-	DD_EXPECT_EQ_I64(t, -1, case_natural("\xC0\xB5", "5"));
-	DD_EXPECT_EQ_I64(t, 1, case_natural("5", "\xC0\xB5"));
-	DD_EXPECT_EQ_I64(t, 1, case_natural("0\xC0\xB5", "\xC0\xB5"));
+	DD_EXPECT_EQ_I64(t, 1, case_natural("\xC0\xB5", "5"));
+	DD_EXPECT_EQ_I64(t, -1, case_natural("5", "\xC0\xB5"));
+	DD_EXPECT_EQ_I64(t, -1, case_natural("0\xC0\xB5", "\xC0\xB5"));
+	DD_EXPECT_EQ_I64(t, 0, txt_icmp((dd_string)DD_STR("\xC0\xB0"), (dd_string)DD_STR("\xC1\xB1")));
+}
+
+/* The sign of memcmp over two keys, the shorter first where one is a prefix of the other. */
+static int32_t case_key_order(const dd_string a, const dd_string b)
+{
+	uint8_t ka[512];
+	uint8_t kb[512];
+	size_t la = 0;
+	size_t lb = 0;
+	if (txt_natural_key(a, dd_slice_u8_make(ka, sizeof ka), &la) != DD_OK ||
+	    txt_natural_key(b, dd_slice_u8_make(kb, sizeof kb), &lb) != DD_OK)
+	{
+		return 99;
+	}
+	const int bytes = memcmp(ka, kb, la < lb ? la : lb);
+	return bytes != 0 ? (bytes < 0 ? -1 : 1) : la == lb ? 0 : la < lb ? -1 : 1;
+}
+
+/* Texts drawn from the pieces natural order treats apart - digits with and without leading zeros, case, NUL, a byte
+   past ASCII, malformed bytes and the empty text - compare by key as txt_natural_cmp compares them, pair by pair. */
+static void natural_keys_order_as_the_natural_order(dd_test* t)
+{
+	static const char* const pieces[] = {"",  "0", "00",       "7",        "07",   "10",       "a",  "A",  "_",
+	                                     "/", ":", "\xC3\xA9", "\xC3\x89", "\xFF", "\xC0\xB1", "x9", "X10"};
+	static const uint8_t nul = 0;
+	enum
+	{
+		piece_count = sizeof pieces / sizeof pieces[0] + 1
+	};
+	txt_rng rng = {77};
+	txt_diff diff = {0, {0}};
+	for (int n = 0; n < 20000; ++n)
+	{
+		uint8_t text[2][64];
+		size_t len[2] = {0, 0};
+		for (int side = 0; side < 2; ++side)
+		{
+			const uint32_t parts = txt_rng_below(&rng, 5);
+			for (uint32_t k = 0; k < parts; ++k)
+			{
+				const uint32_t pick = txt_rng_below(&rng, piece_count);
+				const uint8_t* piece = pick + 1 == piece_count ? &nul : (const uint8_t*)pieces[pick];
+				const size_t piece_len = pick + 1 == piece_count ? 1 : strlen(pieces[pick]);
+				memcpy(text[side] + len[side], piece, piece_len);
+				len[side] += piece_len;
+			}
+		}
+		const dd_string a = dd_string_make(text[0], len[0]);
+		const dd_string b = dd_string_make(text[1], len[1]);
+		const int32_t natural = txt_natural_cmp(a, b);
+		if (case_key_order(a, b) != natural || txt_natural_cmp(b, a) != -natural)
+		{
+			char what[416];
+			(void)snprintf(what, sizeof what, "%s against %s", txt_hex_of(dd_string_bytes(a)).text,
+			               txt_hex_of(dd_string_bytes(b)).text);
+			txt_diff_note(&diff, what);
+		}
+	}
+	txt_diff_none(t, &diff);
+
+	uint8_t out[4] = {0xAA, 0xAA, 0xAA, 0xAA};
+	size_t len = 0;
+	DD_EXPECT_STATUS(t, DD_TOO_SMALL,
+	                 txt_natural_key(dd_string_cstr("file9"), dd_slice_u8_make(out, sizeof out), &len));
+	/* "file", the run's '0', its digit count, its digit and its count of leading zeros, the end, and "file9". */
+	DD_EXPECT_EQ_U64(t, 4 + 1 + 2 + 1 + 2 + 2 + 5, len);
+	DD_EXPECT(t, out[0] == 0 && out[3] == 0);
+	DD_EXPECT_OK(t, txt_natural_key(dd_string_make(NULL, 0), dd_slice_u8_make(out, sizeof out), &len));
+	DD_EXPECT_EQ_U64(t, 3, len);
 }
 
 static void natural_order_sorts_file_names(dd_test* t)
@@ -327,8 +406,11 @@ static void korean_is_caseless(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 0xAC00, txt_to_lower(0xAC00));
 }
 
-/* Each record of golden/text_compare.txt checks one answer of an earlier implementation on the golden corpora, whose
-   text holds no code point the hosts fold apart:
+/* Each record of golden/text_compare.txt checks one answer on the golden corpora. The texts and, for the well-formed
+   ones, the answers are an earlier implementation's; tools/text/ref_text.py, a reference written apart from
+   src/text, answers every record as compare.h and case.h now say, and agrees with that implementation wherever the text
+   is well-formed but for an embedded NUL ending one text's code points (the earlier icmp answered 0 there, which broke
+   transitivity). Its answers for malformed text, which decodes strictly, are the ones kept:
      icmp <a> <b> <value>
      natural <a> <b> <value>
      fnv <text> <hash>
@@ -412,13 +494,14 @@ static void the_corpora_match_the_golden_file(dd_test* t)
 }
 
 static const dd_test_case case_cases[] = {
-	{"every_code_point_maps_as_the_host_maps_it", every_code_point_maps_as_the_host_maps_it},
+	{"every_code_point_maps_as_unicode_maps_it", every_code_point_maps_as_unicode_maps_it},
 	{"code_points_above_u_ffff_are_unchanged", code_points_above_u_ffff_are_unchanged},
 	{"text_forms_map_each_code_point_into_the_slice", text_forms_map_each_code_point_into_the_slice},
 	{"a_short_slice_is_refused_with_the_length_needed", a_short_slice_is_refused_with_the_length_needed},
 	{"icmp_answers_its_values", icmp_answers_its_values},
 	{"natural_order_sorts_digit_runs_by_value", natural_order_sorts_digit_runs_by_value},
-	{"lenient_digit_leads_order_as_characters", lenient_digit_leads_order_as_characters},
+	{"overlong_digits_order_as_replacement_characters", overlong_digits_order_as_replacement_characters},
+	{"natural_keys_order_as_the_natural_order", natural_keys_order_as_the_natural_order},
 	{"natural_order_sorts_file_names", natural_order_sorts_file_names},
 	{"natural_order_sorts_long_digit_runs_by_value", natural_order_sorts_long_digit_runs_by_value},
 	{"natural_order_holds_for_digit_runs_of_any_length", natural_order_holds_for_digit_runs_of_any_length},

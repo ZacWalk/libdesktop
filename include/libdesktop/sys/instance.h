@@ -63,7 +63,10 @@ typedef struct sys_instance_receiver
 } sys_instance_receiver;
 
 // Starts receiving requests for the name. Each request is read into memory from alloc, which must outlive the receiver,
-// and given back once it is answered. DD_EXISTS when another instance already receives them.
+// and given back once it is answered. DD_EXISTS when another instance already receives them, or, on Windows, when another
+// process holds the pipe's name. An instance that holds the lock but no longer serves (one shutting down) is waited for,
+// up to a second, so the call takes over from it. On Windows the pipe is the user's alone, and sys_instance_send speaks
+// only to a pipe the user owns.
 dd_status sys_instance_receive(dd_string name, sys_instance_handler handler, void* ctx, const dd_allocator* alloc,
                                sys_instance_receiver* receiver, dd_error* error);
 // Stops receiving, and releases the lock.

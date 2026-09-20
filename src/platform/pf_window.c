@@ -242,7 +242,28 @@ void pf_window_mark_closing(pf_window* w)
 	}
 }
 
-/* Destroys what was closed, what it owns first, so no native window outlives its owner. */
+void pf_window_dispatch_enter(pf_window* w)
+{
+	if (w != NULL)
+	{
+		++w->dispatch_depth;
+	}
+}
+
+void pf_window_dispatch_leave(pf_window* w)
+{
+	if (w != NULL && w->dispatch_depth != 0)
+	{
+		--w->dispatch_depth;
+		if (w->dispatch_depth == 0 && w->closing && !pf.in_pass && pf_is_running())
+		{
+			pf_native_wake();
+		}
+	}
+}
+
+/* Destroys what was closed, what it owns first, so no native window outlives its owner. A window whose native
+   window procedure is still on the stack (dispatch_depth > 0) is deferred until it unwinds. */
 void pf_windows_reap(void)
 {
 	bool again = true;
@@ -252,7 +273,7 @@ void pf_windows_reap(void)
 		for (uint32_t i = 0; i < PF_MAX_WINDOWS; ++i)
 		{
 			pf_window* w = pf.windows[i];
-			if (w == NULL || !w->closing || has_live_owned(w))
+			if (w == NULL || !w->closing || w->dispatch_depth != 0 || has_live_owned(w))
 			{
 				continue;
 			}
@@ -260,7 +281,7 @@ void pf_windows_reap(void)
 			again = true;
 		}
 	}
-	if (pf.had_window && pf.window_count == 0 && !pf.config.keep_running && !pf.in_pass && pf.running)
+	if (pf.had_window && pf.window_count == 0 && !pf.config.keep_running && !pf.in_pass && pf_is_running())
 	{
 		sys_atomic_store_u32(&pf.quit_flag, 1);
 	}
@@ -324,6 +345,8 @@ static dd_status native_open(pf_window* w, pf_native_desc* nd)
 	w->focused = state.focused;
 	w->maximised_seen = state.maximised;
 	w->fullscreen_seen = state.fullscreen;
+	w->minimised = state.minimised;
+	w->occluded = state.occluded;
 	return DD_OK;
 }
 
@@ -344,7 +367,7 @@ static bool table_put(pf_window* w)
 dd_status pf_window_open(uint64_t key, const pf_window_desc* desc)
 {
 	LD_CHECK(desc != NULL);
-	if (!pf.running)
+	if (!pf_is_running())
 	{
 		return DD_NOT_FOUND;
 	}
@@ -444,6 +467,7 @@ dd_status pf_window_open(uint64_t key, const pf_window_desc* desc)
 
 dd_status pf_window_close(uint64_t key)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->closing)
 	{
@@ -460,8 +484,16 @@ dd_status pf_window_close(uint64_t key)
 
 bool pf_window_exists(uint64_t key)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	const pf_window* w = pf_window_find(key);
 	return w != NULL && !w->closing;
+}
+
+uint32_t pf_display_hz(uint64_t window)
+{
+	LD_CHECK(window == PF_NO_WINDOW || !pf_is_running() || pf_is_ui_thread());
+	const pf_window* w = window != PF_NO_WINDOW ? pf_window_find(window) : NULL;
+	return pf_native_display_hz(w != NULL ? w->native : NULL);
 }
 
 /* ---- Popups ------------------------------------------------------------------------------------------------------ */
@@ -698,6 +730,8 @@ void pf_window_sync_native(pf_window* w)
 	const bool restated = state.maximised != w->maximised_seen || state.fullscreen != w->fullscreen_seen;
 	w->maximised_seen = state.maximised;
 	w->fullscreen_seen = state.fullscreen;
+	w->minimised = state.minimised;
+	w->occluded = state.occluded;
 	if (rescaled)
 	{
 		w->scale = state.scale;
@@ -805,6 +839,7 @@ void pf_window_ask_ime(pf_window* w, bool active, ld_rect caret)
 
 dd_status pf_window_set_cursor(uint64_t key, pf_cursor cursor)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL)
 	{
@@ -820,6 +855,7 @@ dd_status pf_window_set_cursor(uint64_t key, pf_cursor cursor)
 
 dd_status pf_window_capture(uint64_t key, bool capture)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL)
 	{
@@ -831,6 +867,7 @@ dd_status pf_window_capture(uint64_t key, bool capture)
 
 dd_status pf_window_set_ime(uint64_t key, bool active, ld_rect caret)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL)
 	{
@@ -842,6 +879,7 @@ dd_status pf_window_set_ime(uint64_t key, bool active, ld_rect caret)
 
 dd_status pf_window_requests(uint64_t key, pf_requests* out)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	const pf_window* w = pf_window_find(key);
 	if (w == NULL || out == NULL)
 	{
@@ -959,9 +997,28 @@ static void tell_accessibility(pf_window* w)
 	w->access_dirty = false;
 }
 
+/* A window nothing of which can be seen: minimised or occluded once shown, or opened hidden and not shown yet. It is
+   not painted, and so asks for no pass until that changes. */
+static bool window_hidden_away(const pf_window* w)
+{
+	if (!w->shown)
+	{
+		return (w->flags & PF_WINDOW_HIDDEN) != 0;
+	}
+	return w->minimised || w->occluded;
+}
+
 bool pf_window_wants_pass(const pf_window* w, uint64_t now_ns)
 {
-	if (w->closing || w->native_dirty || w->needs_frame)
+	if ((w->closing && w->dispatch_depth == 0) || w->native_dirty)
+	{
+		return true;
+	}
+	if (window_hidden_away(w))
+	{
+		return false;
+	}
+	if (w->needs_frame)
 	{
 		return true;
 	}
@@ -983,6 +1040,10 @@ bool pf_window_wants_pass(const pf_window* w, uint64_t now_ns)
 
 uint64_t pf_window_next_ns(const pf_window* w)
 {
+	if (window_hidden_away(w))
+	{
+		return UINT64_MAX;
+	}
 	uint64_t next = UINT64_MAX;
 	if (w->frame_due_ns != 0)
 	{
@@ -1009,7 +1070,15 @@ bool pf_windows_caught_up(void)
 		{
 			continue;
 		}
-		if (w->closing || w->native_dirty || w->needs_frame || (w->ui_wake_ns != 0 && w->ui_wake_ns <= now_ns))
+		if (w->closing || w->native_dirty)
+		{
+			return false;
+		}
+		if (window_hidden_away(w))
+		{
+			continue;
+		}
+		if (w->needs_frame || (w->ui_wake_ns != 0 && w->ui_wake_ns <= now_ns))
 		{
 			return false;
 		}
@@ -1026,12 +1095,12 @@ void pf_window_run(pf_window* w, uint64_t now_ns)
 {
 	(void)now_ns;
 	pf_window_sync_native(w);
-	if (w->native == NULL)
+	if (w->native == NULL || w->closing)
 	{
 		return;
 	}
-	/* Hidden by its flag until it is shown, a window does not even draw. */
-	if (!w->shown && (w->flags & PF_WINDOW_HIDDEN) != 0)
+	/* Hidden by its flag until it is shown, or minimised/occluded once shown: skip painting and presenting. */
+	if (window_hidden_away(w))
 	{
 		return;
 	}
@@ -1044,9 +1113,21 @@ void pf_window_run(pf_window* w, uint64_t now_ns)
 		pf_busy_enter();
 		ui_window_tick(w->ui, (double)frame_now_ns / 1e9);
 		pf_busy_leave();
+		if (w->closing)
+		{
+			return;
+		}
 	}
 	pf_window_paint(w, frame_now_ns);
+	if (w->closing)
+	{
+		return;
+	}
 	tell_accessibility(w);
+	if (w->closing)
+	{
+		return;
+	}
 	const pf_window* owner = w->kind == PF_WINDOW_POPUP ? w->owner : w;
 	if (!ld_rect_is_empty(w->damage) && (!w->blocked || frame_now_ns >= w->blocked_until_ns) && owner != NULL &&
 	    owner->framed && w->framed)
@@ -1055,6 +1136,7 @@ void pf_window_run(pf_window* w, uint64_t now_ns)
 		if (!w->shown)
 		{
 			w->shown = true;
+			w->occluded = false;
 			pf_native_command(w->native, PF_CMD_SHOW);
 		}
 		pf_window_present(w);
@@ -1064,6 +1146,7 @@ void pf_window_run(pf_window* w, uint64_t now_ns)
 
 dd_status pf_window_titlebar_insets(uint64_t key, pf_titlebar_insets* out)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	if (out == NULL)
 	{
 		return DD_INVALID_ARGUMENT;
@@ -1083,6 +1166,7 @@ dd_status pf_window_titlebar_insets(uint64_t key, pf_titlebar_insets* out)
 
 dd_status pf_window_get(uint64_t key, pf_window_info* out)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	const pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL)
 	{
@@ -1111,6 +1195,7 @@ dd_status pf_window_get(uint64_t key, pf_window_info* out)
 
 dd_status pf_window_command(uint64_t key, pf_command command)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL)
 	{
@@ -1142,6 +1227,7 @@ dd_status pf_window_command(uint64_t key, pf_command command)
 
 dd_status pf_window_set_title(uint64_t key, dd_string title)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL)
 	{
@@ -1154,6 +1240,7 @@ dd_status pf_window_set_title(uint64_t key, dd_string title)
 
 dd_status pf_window_set_size(uint64_t key, ld_size size)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL)
 	{
@@ -1173,6 +1260,7 @@ dd_status pf_window_set_size(uint64_t key, ld_size size)
 
 dd_status pf_window_set_dark_caption(uint64_t key, bool dark)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL)
 	{
@@ -1184,19 +1272,22 @@ dd_status pf_window_set_dark_caption(uint64_t key, bool dark)
 
 struct ui_window* pf_window_ui(uint64_t key)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	const pf_window* w = pf_window_find(key);
 	return w != NULL && !w->closing ? w->ui : NULL;
 }
 
 void* pf_window_native(uint64_t key)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	const pf_window* w = pf_window_find(key);
 	return w != NULL && w->native != NULL ? pf_native_handle(w->native) : NULL;
 }
 
 struct draw_textures* pf_textures(void)
 {
-	return pf.running ? pf.textures : NULL;
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
+	return pf_is_running() ? pf.textures : NULL;
 }
 
 /* ---- The drawn caption ------------------------------------------------------------------------------------------- */
@@ -1298,6 +1389,7 @@ static pf_hit window_hit(const pf_window* w, ld_point at)
 
 pf_hit pf_window_hit(uint64_t key, ld_point at)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	const pf_window* w = pf_window_find(key);
 	return w != NULL ? window_hit(w, at) : PF_HIT_CLIENT;
 }

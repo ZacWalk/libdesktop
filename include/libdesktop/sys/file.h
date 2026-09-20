@@ -14,6 +14,7 @@
 #define LIBDESKTOP_SYS_FILE_H
 
 #include "libdesktop/base.h"
+#include "libdesktop/sys/sync.h"
 #include "libdesktop/sys/time.h"
 
 #ifdef __cplusplus
@@ -121,6 +122,18 @@ dd_status sys_file_get_info(const sys_file* file, sys_file_info* out, dd_error* 
 // handle: on POSIX the positional calls leave it alone, but on Windows they move it, as the system moves the position of
 // any synchronous handle.
 dd_status sys_file_position(const sys_file* file, uint64_t* position, dd_error* error);
+
+// Locks the whole of an open file against other processes: exclusive keeps out every other lock, shared only exclusive
+// ones. A lock belongs to the open file, so the same program's second open of the file is another holder; closing the
+// file releases it. Waits up to wait_ms (SYS_WAIT_INFINITE for ever, 0 not at all) and answers DD_TIMEOUT when the lock
+// stays held. Windows' LockFileEx and POSIX's flock bind only opens that lock, and hold on a network folder only as far
+// as its server keeps them. A lock on a file that is replaced (sys_path_replace) goes with the old file, so a file that
+// is replaced whole is locked through a sibling that is never replaced or deleted, such as its path with ".lock" added:
+// sys_file_open with SYS_OPEN_OR_CREATE and SYS_SHARE_ALL, then sys_file_lock. Unlike sys_instance_lock, which is one
+// per user and session, the lock is the file's, whoever opens it.
+dd_status sys_file_lock(const sys_file* file, bool exclusive, uint32_t wait_ms, dd_error* error);
+// Releases the lock sys_file_lock took on file. Closing the file does the same.
+void sys_file_unlock(const sys_file* file);
 
 // Reads the whole of the file at path into out, a buffer of its size: *size is the file's length, and out holds that
 // many bytes. A buffer too small answers DD_TOO_SMALL with *size the length it needs and nothing read, so a caller asks

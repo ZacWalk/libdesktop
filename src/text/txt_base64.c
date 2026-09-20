@@ -13,7 +13,13 @@ static const uint8_t txt_base64_alphabet[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef
 
 static bool txt_base64_is_char(const uint8_t c)
 {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' ||
+	       c == '-' || c == '_';
+}
+
+static bool txt_base64_is_space(const uint8_t c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
 static uint32_t txt_base64_value(const uint8_t c)
@@ -30,18 +36,47 @@ static uint32_t txt_base64_value(const uint8_t c)
 	{
 		return (uint32_t)(c - '0') + 52;
 	}
-	return c == '+' ? 62 : 63;
+	return c == '+' || c == '-' ? 62 : 63;
 }
 
-/* The characters the decoder reads: those before the first '=' or the first byte outside the alphabet. */
-static size_t txt_base64_read_count(const dd_string text)
+/* The alphabet characters of text, whatever else it holds. */
+static size_t txt_base64_char_count(const dd_string text)
 {
 	size_t n = 0;
-	while (n < text.len && text.p[n] != '=' && txt_base64_is_char(text.p[n]))
+	for (size_t i = 0; i < text.len; ++i)
 	{
-		++n;
+		n += txt_base64_is_char(text.p[i]) ? 1 : 0;
 	}
 	return n;
+}
+
+/* Whether text is well-formed base64 by txt_base64_decode's rule. */
+static bool txt_base64_well_formed(const dd_string text)
+{
+	size_t chars = 0;
+	size_t pad = 0;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		const uint8_t c = text.p[i];
+		if (txt_base64_is_space(c))
+		{
+			continue;
+		}
+		if (c == '=')
+		{
+			++pad;
+		}
+		else if (pad != 0 || !txt_base64_is_char(c))
+		{
+			return false;
+		}
+		else
+		{
+			++chars;
+		}
+	}
+	const size_t partial = chars % 4;
+	return partial != 1 && (pad == 0 || (partial != 0 && partial + pad == 4));
 }
 
 static size_t txt_base64_bytes_for(const size_t chars)
@@ -108,14 +143,32 @@ dd_status txt_base64_encode(const dd_view_u8 bytes, const dd_slice_u8 out, size_
 
 size_t txt_base64_decoded_size(const dd_string text)
 {
-	return txt_base64_bytes_for(txt_base64_read_count(text));
+	return txt_base64_bytes_for(txt_base64_char_count(text));
+}
+
+static void txt_base64_put_group(const dd_slice_u8 out, size_t* o, uint32_t group, const size_t k)
+{
+	group <<= 6 * (4 - k);
+	txt_base64_put(out, o, (uint8_t)(group >> 16));
+	if (k >= 3)
+	{
+		txt_base64_put(out, o, (uint8_t)(group >> 8));
+	}
+	if (k == 4)
+	{
+		txt_base64_put(out, o, (uint8_t)group);
+	}
 }
 
 dd_status txt_base64_decode(const dd_string text, const dd_slice_u8 out, size_t* written)
 {
 	LD_CHECK(written != NULL);
-	const size_t n = txt_base64_read_count(text);
-	const size_t need = txt_base64_bytes_for(n);
+	if (!txt_base64_well_formed(text))
+	{
+		*written = 0;
+		return DD_INVALID_ARGUMENT;
+	}
+	const size_t need = txt_base64_decoded_size(text);
 	if (need > out.len)
 	{
 		*written = need;
@@ -123,30 +176,25 @@ dd_status txt_base64_decode(const dd_string text, const dd_slice_u8 out, size_t*
 	}
 
 	size_t o = 0;
-	for (size_t i = 0; i < n; i += 4)
+	uint32_t group = 0;
+	size_t k = 0;
+	for (size_t i = 0; i < text.len; ++i)
 	{
-		const size_t k = n - i < 4 ? n - i : 4;
-		uint32_t group = 0;
-		for (size_t j = 0; j < 4; ++j)
+		if (!txt_base64_is_char(text.p[i]))
 		{
-			group <<= 6;
-			if (j < k)
-			{
-				group |= txt_base64_value(text.p[i + j]);
-			}
+			continue;
 		}
-		if (k >= 2)
+		group = (group << 6) | txt_base64_value(text.p[i]);
+		if (++k == 4)
 		{
-			txt_base64_put(out, &o, (uint8_t)(group >> 16));
+			txt_base64_put_group(out, &o, group, k);
+			group = 0;
+			k = 0;
 		}
-		if (k >= 3)
-		{
-			txt_base64_put(out, &o, (uint8_t)(group >> 8));
-		}
-		if (k == 4)
-		{
-			txt_base64_put(out, &o, (uint8_t)group);
-		}
+	}
+	if (k >= 2)
+	{
+		txt_base64_put_group(out, &o, group, k);
 	}
 
 	*written = o;

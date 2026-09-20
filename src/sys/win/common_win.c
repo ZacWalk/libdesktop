@@ -6,7 +6,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: the Windows backend's shared helpers - Win32 errors as statuses with the system's words, and the conversions
-// between UTF-8 and UTF-16 that every path and name passes through.
+// between UTF-8 and UTF-16 that every path and name passes through, as WTF-8 so a name holding a lone surrogate comes
+// back to the same name.
 
 #include "sys_win.h"
 
@@ -69,33 +70,171 @@ dd_status sys_win_fail(dd_error* error, const uint32_t code)
 	return dd_fail(error, status, dd_string_make(text, len));
 }
 
+static bool sys_win_is_high(const uint32_t unit)
+{
+	return unit >= 0xD800u && unit <= 0xDBFFu;
+}
+
+static bool sys_win_is_low(const uint32_t unit)
+{
+	return unit >= 0xDC00u && unit <= 0xDFFFu;
+}
+
+size_t sys_win_wtf8_size(const wchar_t* wide, const size_t units)
+{
+	size_t bytes = 0;
+	for (size_t i = 0; i < units; ++i)
+	{
+		const uint32_t unit = (uint16_t)wide[i];
+		if (unit < 0x80u)
+		{
+			bytes += 1;
+		}
+		else if (unit < 0x800u)
+		{
+			bytes += 2;
+		}
+		else if (sys_win_is_high(unit) && i + 1 < units && sys_win_is_low((uint16_t)wide[i + 1]))
+		{
+			bytes += 4;
+			++i;
+		}
+		else
+		{
+			bytes += 3;
+		}
+	}
+	return bytes;
+}
+
+void sys_win_wtf8_write(const wchar_t* wide, const size_t units, uint8_t* out)
+{
+	size_t at = 0;
+	for (size_t i = 0; i < units; ++i)
+	{
+		uint32_t point = (uint16_t)wide[i];
+		if (sys_win_is_high(point) && i + 1 < units && sys_win_is_low((uint16_t)wide[i + 1]))
+		{
+			point = 0x10000u + ((point - 0xD800u) << 10) + ((uint16_t)wide[i + 1] - 0xDC00u);
+			++i;
+		}
+		if (point < 0x80u)
+		{
+			out[at++] = (uint8_t)point;
+		}
+		else if (point < 0x800u)
+		{
+			out[at++] = (uint8_t)(0xC0u | (point >> 6));
+			out[at++] = (uint8_t)(0x80u | (point & 0x3Fu));
+		}
+		else if (point < 0x10000u)
+		{
+			out[at++] = (uint8_t)(0xE0u | (point >> 12));
+			out[at++] = (uint8_t)(0x80u | ((point >> 6) & 0x3Fu));
+			out[at++] = (uint8_t)(0x80u | (point & 0x3Fu));
+		}
+		else
+		{
+			out[at++] = (uint8_t)(0xF0u | (point >> 18));
+			out[at++] = (uint8_t)(0x80u | ((point >> 12) & 0x3Fu));
+			out[at++] = (uint8_t)(0x80u | ((point >> 6) & 0x3Fu));
+			out[at++] = (uint8_t)(0x80u | (point & 0x3Fu));
+		}
+	}
+}
+
+dd_status sys_win_wtf8_widen(const uint8_t* text, const size_t len, wchar_t* out, size_t* units)
+{
+	size_t count = 0;
+	bool after_high = false;
+	size_t i = 0;
+	while (i < len)
+	{
+		const uint32_t lead = text[i];
+		size_t extra = 0;
+		uint32_t point = 0;
+		uint32_t least = 0;
+		if (lead < 0x80u)
+		{
+			point = lead;
+		}
+		else if (lead >= 0xC2u && lead <= 0xDFu)
+		{
+			extra = 1;
+			point = lead & 0x1Fu;
+			least = 0x80u;
+		}
+		else if (lead >= 0xE0u && lead <= 0xEFu)
+		{
+			extra = 2;
+			point = lead & 0x0Fu;
+			least = 0x800u;
+		}
+		else if (lead >= 0xF0u && lead <= 0xF4u)
+		{
+			extra = 3;
+			point = lead & 0x07u;
+			least = 0x10000u;
+		}
+		else
+		{
+			return DD_INVALID_ARGUMENT;
+		}
+		if (extra > len - i - 1)
+		{
+			return DD_INVALID_ARGUMENT;
+		}
+		for (size_t k = 1; k <= extra; ++k)
+		{
+			const uint32_t next = text[i + k];
+			if ((next & 0xC0u) != 0x80u)
+			{
+				return DD_INVALID_ARGUMENT;
+			}
+			point = (point << 6) | (next & 0x3Fu);
+		}
+		if (point < least || point > 0x10FFFFu)
+		{
+			return DD_INVALID_ARGUMENT;
+		}
+		// A high surrogate then a low one, each on its own, is a pair UTF-8 writes as four bytes: two spellings of one
+		// name are not allowed.
+		if (after_high && sys_win_is_low(point))
+		{
+			return DD_INVALID_ARGUMENT;
+		}
+		after_high = sys_win_is_high(point);
+		if (point >= 0x10000u)
+		{
+			if (out != NULL)
+			{
+				out[count] = (wchar_t)(0xD800u + ((point - 0x10000u) >> 10));
+				out[count + 1] = (wchar_t)(0xDC00u + ((point - 0x10000u) & 0x3FFu));
+			}
+			count += 2;
+		}
+		else
+		{
+			if (out != NULL)
+			{
+				out[count] = (wchar_t)point;
+			}
+			count += 1;
+		}
+		i += extra + 1;
+	}
+	*units = count;
+	return DD_OK;
+}
+
 dd_status sys_win_narrow(const wchar_t* wide, const size_t units, dd_slice_u8 storage, dd_string* out)
 {
-	if (units > INT32_MAX)
-	{
-		return DD_INVALID_ARGUMENT;
-	}
-	size_t needed = 0;
-	if (units > 0)
-	{
-		const int count = WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, NULL, 0, NULL, NULL);
-		if (count < 0)
-		{
-			return DD_IO;
-		}
-		needed = (size_t)count;
-	}
+	const size_t needed = sys_win_wtf8_size(wide, units);
 	if (needed >= storage.len)
 	{
 		return DD_TOO_SMALL;
 	}
-	if (needed > 0)
-	{
-		if (WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, (LPSTR)storage.p, (int)needed, NULL, NULL) != (int)needed)
-		{
-			return DD_IO;
-		}
-	}
+	sys_win_wtf8_write(wide, units, storage.p);
 	storage.p[needed] = 0;
 	out->p = storage.p;
 	out->len = needed;
@@ -104,30 +243,13 @@ dd_status sys_win_narrow(const wchar_t* wide, const size_t units, dd_slice_u8 st
 
 dd_status sys_win_arena_text(dd_arena* scratch, const wchar_t* wide, const size_t units, dd_string* out)
 {
-	size_t needed = 0;
-	if (units > 0)
-	{
-		if (units > INT32_MAX)
-		{
-			return DD_INVALID_ARGUMENT;
-		}
-		const int count = WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, NULL, 0, NULL, NULL);
-		if (count < 0)
-		{
-			return DD_IO;
-		}
-		needed = (size_t)count;
-	}
+	const size_t needed = sys_win_wtf8_size(wide, units);
 	uint8_t* bytes = dd_arena_alloc_uninit(scratch, needed + 1, 1);
 	if (bytes == NULL)
 	{
 		return DD_NO_MEMORY;
 	}
-	if (needed > 0 &&
-	    WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, (LPSTR)bytes, (int)needed, NULL, NULL) != (int)needed)
-	{
-		return DD_IO;
-	}
+	sys_win_wtf8_write(wide, units, bytes);
 	bytes[needed] = 0;
 	out->p = bytes;
 	out->len = needed;
@@ -142,7 +264,7 @@ static void sys_win_path_shape(const wchar_t* text, size_t units, bool* drive, b
 	*unc = units >= 3 && (text[0] == L'\\' || text[0] == L'/') && (text[1] == L'\\' || text[1] == L'/');
 }
 
-// Converts UTF-8 text to UTF-16 at dest, which holds SYS_WIN_MAX_PATH units. Text that is empty, holds a NUL, is not valid UTF-8, or
+// Converts WTF-8 text to UTF-16 at dest, which holds SYS_WIN_MAX_PATH units. Text that is empty, holds a NUL, is not WTF-8, or
 // converts to SYS_WIN_MAX_PATH units or more is DD_INVALID_ARGUMENT, and nothing is written then.
 static dd_status sys_win_convert(const dd_string text, wchar_t* dest, size_t* units, dd_error* error)
 {
@@ -152,18 +274,14 @@ static dd_status sys_win_convert(const dd_string text, wchar_t* dest, size_t* un
 		return DD_INVALID_ARGUMENT;
 	}
 
-	const int counted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)text.p, (int)text.len, NULL, 0);
-	if (counted <= 0 || counted >= SYS_WIN_MAX_PATH)
+	size_t counted = 0;
+	if (sys_win_wtf8_widen(text.p, text.len, NULL, &counted) != DD_OK || counted == 0 || counted >= SYS_WIN_MAX_PATH)
 	{
 		(void)dd_fail(error, DD_INVALID_ARGUMENT, dd_string_make(NULL, 0));
 		return DD_INVALID_ARGUMENT;
 	}
-	if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)text.p, (int)text.len, dest, counted) != counted)
-	{
-		(void)dd_fail(error, DD_INVALID_ARGUMENT, dd_string_make(NULL, 0));
-		return DD_INVALID_ARGUMENT;
-	}
-	*units = (size_t)counted;
+	(void)sys_win_wtf8_widen(text.p, text.len, dest, &counted);
+	*units = counted;
 	return DD_OK;
 }
 

@@ -14,6 +14,10 @@
 
 #include <string.h>
 
+/* The lock lines out are written under: outside the run's state, which each run's end clears, so that a thread writing
+   a line as the session stops never finds it cleared under it. */
+static sys_mutex out_lock;
+
 static bool stopping(void)
 {
 	return sys_atomic_load_u32(&pf.agent.stopping) != 0;
@@ -50,6 +54,17 @@ static bool hand_over(pf_agent_state* st, size_t length, bool ended)
 	}
 }
 
+/* A line longer than the transport keeps is not read: the rest of it is skipped, and the client is told, as JSON-RPC
+   tells of a request it cannot parse, so that its session goes on. */
+static void refuse_long_line(void)
+{
+	static const char reply[] =
+		"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error: "
+		"the line is longer than the most the transport reads\"}}";
+	(void)pf_agent_write(dd_string_make((const uint8_t*)reply, sizeof reply - 1));
+	pf_note("agent", "a line longer than the most the transport reads was skipped");
+}
+
 static void reader_main(void* ctx)
 {
 	(void)ctx;
@@ -57,7 +72,7 @@ static void reader_main(void* ctx)
 	sys_thread_set_name(pf_str("agent input"));
 	uint8_t chunk[8 * 1024];
 	size_t length = 0;
-	bool overflow = false;
+	bool overflow = false; /* the line being read is too long: skipped to its end */
 	for (;;)
 	{
 		size_t done = 0;
@@ -66,11 +81,15 @@ static void reader_main(void* ctx)
 		{
 			break;
 		}
-		for (size_t i = 0; i < done && !overflow; ++i)
+		for (size_t i = 0; i < done; ++i)
 		{
 			const uint8_t c = chunk[i];
 			if (c != (uint8_t)'\n')
 			{
+				if (overflow)
+				{
+					continue;
+				}
 				if (length < PF_AGENT_LINE_MAX)
 				{
 					st->reading[length++] = c;
@@ -79,6 +98,13 @@ static void reader_main(void* ctx)
 				{
 					overflow = true;
 				}
+				continue;
+			}
+			if (overflow)
+			{
+				refuse_long_line();
+				overflow = false;
+				length = 0;
 				continue;
 			}
 			if (length != 0 && st->reading[length - 1] == (uint8_t)'\r')
@@ -91,12 +117,8 @@ static void reader_main(void* ctx)
 			}
 			length = 0;
 		}
-		if (overflow)
-		{
-			break;
-		}
 	}
-	/* The client closed its end, or wrote more than a line may be: the session is over. */
+	/* The client closed its end: the session is over. */
 	(void)hand_over(st, 0, true);
 }
 
@@ -110,7 +132,7 @@ static void state_free(pf_agent_state* st)
 
 dd_status pf_agent_start(const pf_agent* agent)
 {
-	if (!pf.running)
+	if (!pf_is_running())
 	{
 		return DD_NOT_FOUND;
 	}
@@ -155,7 +177,7 @@ dd_status pf_agent_start(const pf_agent* agent)
 
 dd_status pf_agent_start_output(void)
 {
-	if (!pf.running)
+	if (!pf_is_running())
 	{
 		return DD_NOT_FOUND;
 	}
@@ -185,14 +207,19 @@ dd_status pf_agent_write(dd_string line)
 	}
 	/* The line and its end go out under one lock, so two threads' lines never mix. */
 	static const uint8_t newline = '\n';
-	sys_mutex_lock_exclusive(&st->out_lock);
+	sys_mutex_lock_exclusive(&out_lock);
+	if (!st->active || stopping())
+	{
+		sys_mutex_unlock_exclusive(&out_lock);
+		return DD_NOT_FOUND;
+	}
 	size_t done = 0;
 	dd_status status = line.len == 0 ? DD_OK : sys_pipe_write(&st->out, dd_string_bytes(line), &done, NULL);
 	if (status == DD_OK)
 	{
 		status = sys_pipe_write(&st->out, dd_view_u8_make(&newline, 1), &done, NULL);
 	}
-	sys_mutex_unlock_exclusive(&st->out_lock);
+	sys_mutex_unlock_exclusive(&out_lock);
 	return status == DD_OK ? DD_OK : DD_IO;
 }
 
@@ -218,7 +245,10 @@ void pf_agent_stop(void)
 	{
 		sys_file_close(&st->in);
 	}
+	sys_mutex_lock_exclusive(&out_lock);
+	st->active = false;
 	sys_file_close(&st->out);
+	sys_mutex_unlock_exclusive(&out_lock);
 	if (st->output_only)
 	{
 		memset(st, 0, sizeof *st);
@@ -283,12 +313,15 @@ void pf_agent_deliver(void)
 		st->agent.line(st->agent.ctx, line);
 	}
 	pf_busy_leave();
-	if (ended || !st->active)
+	if (!st->active)
 	{
 		return;
 	}
 	sys_mutex_lock_exclusive(&st->lock);
 	st->ready = false;
 	sys_mutex_unlock_exclusive(&st->lock);
-	sys_event_set(&st->taken);
+	if (!ended)
+	{
+		sys_event_set(&st->taken);
+	}
 }

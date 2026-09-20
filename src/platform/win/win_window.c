@@ -865,25 +865,34 @@ static void leave_full_screen(pf_native* n)
 	SetWindowPos(n->hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 }
 
-static void enter_full_screen(pf_native* n)
+/* Sets fullscreen and takes the monitor; false, with the window as it was, where its monitor or placement cannot be
+   read. */
+static bool enter_full_screen(pf_native* n)
 {
-	n->restore_style = GetWindowLongPtrW(n->hwnd, GWL_STYLE);
-	n->restore_ex_style = GetWindowLongPtrW(n->hwnd, GWL_EXSTYLE);
-	n->restore_placement.length = sizeof n->restore_placement;
-	GetWindowPlacement(n->hwnd, &n->restore_placement);
-	const DWORD style = (DWORD)n->restore_style & ~(DWORD)(WS_CAPTION | WS_THICKFRAME);
-	const DWORD ex_style = (DWORD)n->restore_ex_style &
-	                       ~(DWORD)(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
-	SetWindowLongPtrW(n->hwnd, GWL_STYLE, (LONG_PTR)style);
-	SetWindowLongPtrW(n->hwnd, GWL_EXSTYLE, (LONG_PTR)ex_style);
 	HMONITOR monitor = MonitorFromWindow(n->hwnd, MONITOR_DEFAULTTONEAREST);
 	MONITORINFO info;
 	memset(&info, 0, sizeof info);
 	info.cbSize = sizeof info;
 	if (monitor == NULL || !GetMonitorInfoW(monitor, &info))
 	{
-		return;
+		return false;
 	}
+	WINDOWPLACEMENT restore;
+	memset(&restore, 0, sizeof restore);
+	restore.length = sizeof restore;
+	if (!GetWindowPlacement(n->hwnd, &restore))
+	{
+		return false;
+	}
+	n->restore_placement = restore;
+	n->fullscreen = true;
+	n->restore_style = GetWindowLongPtrW(n->hwnd, GWL_STYLE);
+	n->restore_ex_style = GetWindowLongPtrW(n->hwnd, GWL_EXSTYLE);
+	const DWORD style = (DWORD)n->restore_style & ~(DWORD)(WS_CAPTION | WS_THICKFRAME);
+	const DWORD ex_style = (DWORD)n->restore_ex_style &
+	                       ~(DWORD)(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+	SetWindowLongPtrW(n->hwnd, GWL_STYLE, (LONG_PTR)style);
+	SetWindowLongPtrW(n->hwnd, GWL_EXSTYLE, (LONG_PTR)ex_style);
 	WINDOWPLACEMENT placement = n->restore_placement;
 	placement.showCmd = SW_SHOWNORMAL;
 	placement.rcNormalPosition = info.rcMonitor;
@@ -895,6 +904,7 @@ static void enter_full_screen(pf_native* n)
 	SetWindowPlacement(n->hwnd, &placement);
 	SetWindowPos(n->hwnd, NULL, info.rcMonitor.left, info.rcMonitor.top, info.rcMonitor.right - info.rcMonitor.left,
 	             info.rcMonitor.bottom - info.rcMonitor.top, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+	return true;
 }
 
 void pf_native_command(pf_native* n, pf_command command)
@@ -936,13 +946,16 @@ void pf_native_command(pf_native* n, pf_command command)
 		{
 			break;
 		}
-		n->fullscreen = !n->fullscreen;
-		if (n->fullscreen)
+		if (!n->fullscreen)
 		{
-			enter_full_screen(n);
+			if (!enter_full_screen(n))
+			{
+				break;
+			}
 		}
 		else
 		{
+			n->fullscreen = false;
 			leave_full_screen(n);
 		}
 		win_update_composition(n);

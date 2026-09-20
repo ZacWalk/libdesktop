@@ -38,6 +38,8 @@ enum
 	PF_DEFERRED_TEXT = 8192,
 	/* How often a window that cannot be seen is asked again whether it can. */
 	PF_BLOCKED_POLL_MS = 250,
+	/* How soon a frame is offered again whose swapchain had no image free (DD_TIMEOUT from pf_native_present). */
+	PF_SWAP_POLL_MS = 2,
 	PF_DEFAULT_WIDTH = 960,
 	PF_DEFAULT_HEIGHT = 600,
 	/* The longest title kept of a window, in bytes: what the agent is told it is. */
@@ -89,6 +91,8 @@ typedef struct pf_mail
 	uint32_t kind; /* pf_mail_kind */
 	struct ui_view* view;
 	const dd_block* block;
+	pf_post_discard_fn* discard; /* PF_MAIL_POST: what releases the payload's own when the view does not hear it */
+	void* discard_ctx;
 	uint64_t window;  /* PF_MAIL_ACCESS: the window's key */
 	ui_action action; /* PF_MAIL_ACCESS: its text in the mailbox's bytes */
 	uint64_t token;
@@ -97,19 +101,29 @@ typedef struct pf_mail
 	uint32_t len;
 } pf_mail;
 
-/* The mailbox, which any thread may post to. Its lock is sys's, so a worker never waits on more than a copy. Its arrays
-   come from the run's allocator: made at begin, doubled - outside the lock - while posts wait for a loop held up, and
-   once grown taken whole by the pass that drains them, so that the next post starts the mailbox small again. */
+typedef struct pf_mail_buf
+{
+	pf_mail* items; /* item_cap */
+	uint8_t* bytes; /* byte_cap */
+	uint32_t item_cap;
+	uint32_t byte_cap;
+} pf_mail_buf;
+
+/* The mailbox, which any thread may post to. Its lock is sys's, so a worker never waits on more than a copy. Two pairs
+   of arrays double-buffer posting and draining so pf_mailbox_drain swaps pointers in O(1) under lock with zero
+   allocations; a copy of the run's allocator is held under lock. It is pf_mail.c's own, outside the run's state, so
+   that its lock outlives every run: a worker still posting as a run ends is refused under it, never left holding a lock
+   the run's end wiped. */
 typedef struct pf_mailbox
 {
 	sys_mutex lock;
-	pf_mail* items; /* item_cap */
+	dd_allocator alloc;
+	pf_mail_buf active;
+	pf_mail_buf spare;
 	uint32_t count;
-	uint32_t item_cap;
-	uint8_t* bytes; /* byte_cap */
 	uint32_t bytes_used;
-	uint32_t byte_cap;
-	bool open; /* a run is going */
+	uint32_t pending; /* count, read without the lock (atomically) by the loop's wait */
+	bool open;        /* a run is going */
 } pf_mailbox;
 
 /* ---- Input that waits -------------------------------------------------------------------------------------------- */
@@ -118,6 +132,7 @@ typedef struct pf_mailbox
 typedef struct pf_deferred
 {
 	struct pf_window* window;
+	uint64_t window_seq;        /* window's seq: a record freed and made again at the same address is not it */
 	pf_event event;             /* its text, if any, is in the state's deferred_text */
 	const pf_paths_block* drop; /* a drop's items, packed as it arrived */
 } pf_deferred;
@@ -171,10 +186,6 @@ typedef struct pf_logging
 	sys_settings* store;    /* the application's own store, which a session's settings lie over */
 	dd_slice_u8 store_block;
 	dd_slice_u8 settings_block; /* the overlay's, where the settings are not the store itself */
-	sys_mutex queue_lock;
-	pf_log_line* queue; /* PF_LOG_QUEUE, a ring, oldest at queue_head; from the run's allocator */
-	uint32_t queue_head;
-	uint32_t queue_count;
 } pf_logging;
 
 /* What a run knows of the GPU's crash guard (pf_guard.c). */
@@ -197,7 +208,8 @@ typedef struct pf_layer
 	uint32_t key;
 	uint32_t surface; /* 0: the window; else the popup it is in */
 	ld_size size;     /* its pixels' size: its bounds' */
-	uint8_t* pixels;  /* BGRA8, straight alpha, size.width * 4 bytes a row, from the run's allocator */
+	ld_size held;     /* what its pixels were made for, which size fits in their top left: they grow, with slack */
+	uint8_t* pixels;  /* BGRA8, straight alpha, held.width * 4 bytes a row, from the run's allocator */
 	size_t bytes;
 	draw_texture_ref texture;
 	ld_rect
@@ -223,12 +235,15 @@ typedef struct pf_ui_texture
    surface's number, and its layers are its owner's. */
 typedef struct pf_window
 {
-	size_t block_size; /* what the block was asked of the allocator for */
-	bool closing;      /* closed: destroyed as the pass ends */
-	bool shown;        /* its first frame has been presented and the system's window shown */
-	bool native_dirty; /* a command was given, or the system reported a change: read it at the next pass */
+	size_t block_size;       /* what the block was asked of the allocator for */
+	uint32_t dispatch_depth; /* active native window-procedure frames on the stack: never reaped while > 0 */
+	bool closing;            /* closed: destroyed as the pass ends */
+	bool shown;              /* its first frame has been presented and the system's window shown */
+	bool native_dirty;       /* a command was given, or the system reported a change: read it at the next pass */
 	bool maximised_seen;
 	bool fullscreen_seen;
+	bool minimised;
+	bool occluded;
 	bool blocked; /* it could not be seen when a frame was offered: offered again when it can */
 	uint64_t blocked_until_ns;
 	bool needs_frame; /* what its ui shows may differ: its ui is asked for a frame */
@@ -270,7 +285,7 @@ typedef struct pf_window
 	dd_arena frame_arena;
 	dd_arena_mark frame_empty;
 	bool frame_ready;
-	pf_layer* layers;
+	pf_layer* layers; /* back to front, in the order the last frame listed them */
 	uint32_t layer_count;
 	uint32_t layer_cap;
 	ui_color ground;       /* what its surface is cleared to under its layers */
@@ -297,9 +312,9 @@ typedef struct pf_window
 /* A run is one at a time, so the platform's state is static, as dd's docs/c.md has an application's state. */
 typedef struct pf_state
 {
-	bool running;
+	uint32_t running;   /* 1 while a run is active; read and written atomically */
 	uint32_t quit_flag; /* set from any thread by pf_quit; read and written atomically */
-	int exit_code;
+	uint32_t exit_code; /* stored as (uint32_t)(int32_t)code; read and written atomically */
 	bool in_pass;
 	bool stopped;  /* the application's stop has been called */
 	uint32_t busy; /* inside a callback of the application's: input waits for its end */
@@ -321,11 +336,12 @@ typedef struct pf_state
 	uint64_t next_step_ns;
 	bool step_rescheduled; /* the running step set the rate, and so when the next is due */
 
-	pf_mailbox mailbox;
 	pf_deferred deferred[PF_DEFERRED_CAP];
 	uint32_t deferred_count;
+	uint32_t deferred_system; /* bitmask of deferred pf_system_event values so system events are never dropped */
 	uint8_t deferred_text[PF_DEFERRED_TEXT];
 	uint32_t deferred_text_used;
+	uint32_t deferred_dropped; /* reports that found no room while a callback ran, told in the log at the next flush */
 	bool flushing;
 
 	/* text: the system's engine, draw's cache over it and the glyph atlas, each from the run's allocator */
@@ -371,7 +387,7 @@ typedef struct pf_state
 	bool session_tool;
 	uint32_t session_presence; /* ui_agent_presence */
 	uint64_t session_next_ns;
-	ui_agent* session;
+	uintptr_t session; /* ui_agent*, read and written atomically (log_observer reads from any thread) */
 	dd_arena session_scratch;
 	uint8_t session_title[PF_TITLE_MAX]; /* the titles the session is told, until it next asks */
 
@@ -430,6 +446,8 @@ pf_window* pf_window_of_ui(const struct ui_window* ui);
 void pf_windows_reap(void);
 void pf_windows_close_all(void);
 void pf_window_mark_closing(pf_window* w);
+void pf_window_dispatch_enter(pf_window* w);
+void pf_window_dispatch_leave(pf_window* w);
 void pf_window_sync_native(pf_window* w);
 /* One pass's work for one window: the system's window read again, its ui ticked and a frame drawn where one is owed,
    and what it owes composited and presented. */
@@ -572,8 +590,9 @@ void pf_ui_appearance(pf_window* w);
 void pf_ui_menu_chosen(pf_window* w, uint32_t command);
 /* What assistive technology asked of a node, through ui_window_act. */
 void pf_ui_act(pf_window* w, const ui_action* action);
-/* A worker's result for view, offered to every window's ui: the one that shows it hears it. */
-void pf_ui_post(struct ui_view* view, uint64_t token, uint64_t generation, dd_view_u8 payload);
+/* A worker's result for view, offered to the windows' ui until one shows it: true when that one heard it, false when no
+   window shows the view. */
+bool pf_ui_post(struct ui_view* view, uint64_t token, uint64_t generation, dd_view_u8 payload);
 /* The game's fixed step, for every window's canvases. */
 void pf_ui_step(void);
 /* The window's snapshot for its accessibility provider, packed from the run's allocator. */

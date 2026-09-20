@@ -81,9 +81,10 @@ typedef struct draw_frame
 	const dd_dispatch* dispatch;
 	/* One arena for each worker of the dispatch, dd_dispatch_width(dispatch) of them: a worker takes its bands' scratch
 	   and its images' column tables from its arena, and restores the arena before the frame returns, so an arena keeps
-	   its chunks from frame to frame. Growable arenas that keep a chunk of a few hundred kilobytes make a steady frame
-	   allocate nothing. With fewer arenas than workers, the bands run on the calling thread, from the first arena or,
-	   with none, from the frame's scratch. */
+	   its chunks from frame to frame. An arena whose chunk a frame outgrew reserves, once the frame is given back, a
+	   region the frame fits in, so a steady frame allocates nothing from the second on. With fewer arenas than workers
+	   but at least two, the bands are spread over as many workers as there are arenas; with one, they run on the
+	   calling thread from it, and with none from the frame's scratch. */
 	draw_arena_slice workers;
 	/* DRAW_CPU_* bits. Zero selects the plain kernels, which every processor runs. */
 	uint32_t cpu;
@@ -103,18 +104,25 @@ typedef struct draw_stats
 	uint64_t bands;
 	uint64_t commands;
 	uint64_t commands_replayed;
+	/* The commands the bands looked at, drawn or passed over: a band whose group was binned looks at its bin's alone,
+	   where a band that scans looks at the group's every command. */
+	uint64_t commands_scanned;
 	uint64_t text_draws;
 	uint64_t glyphs;
 	uint64_t image_draws;
 	uint64_t image_pixels;
 	/* The layers the frame drew: each one whose group was rendered, once, however many bands composited it. */
 	uint64_t layers;
-	/* The workers the frame's bands ran on: the dispatch's width where they were spread, else one. */
+	/* The workers the frame's bands ran on: the dispatch's width, or the arenas given when fewer, where they were
+	   spread; else one. */
 	uint32_t workers_used;
 } draw_stats;
 
 /* Draws the frame. scratch holds the frame's own working storage - the commands' reach, the glyph quads, converted
-   planar textures, layers' groups - and is restored before the call returns. stats, when not null, is written.
+   planar textures, layers' groups - and is restored before the call returns; a growable scratch whose chunk the frame
+   outgrew then reserves a region the frame fits in (dd_arena_reserve), so it keeps one chunk as large as its largest
+   frame until the caller frees it or restores past it. A refused reservation fails nothing: the next frame takes chunks
+   as this one did. stats, when not null, is written.
    DD_INVALID_ARGUMENT for a frame with no list, a target that is not BGRA8 or BGRX8 or has no pixels, or text with no
    atlas; DD_NO_MEMORY when scratch or a worker's arena refuses the frame, whose damage may then be part drawn. An empty
    damage draws nothing and succeeds. */

@@ -84,6 +84,7 @@ static inline dd_slice_u8 ld_slice_u8_sub(dd_slice_u8 s, size_t off, size_t len)
 static inline dd_view_u8 ld_slice_u8_view(dd_slice_u8 s)
 {
 	dd_view_u8 v;
+	LD_CHECK(s.p != NULL || s.len == 0);
 	v.p = s.p;
 	v.len = s.len;
 	return v;
@@ -101,6 +102,7 @@ static inline void ld_slice_u8_copy(dd_slice_u8 dst, dd_view_u8 src)
 
 static inline void ld_slice_u8_fill(dd_slice_u8 dst, uint8_t value)
 {
+	LD_CHECK(dst.p != NULL || dst.len == 0);
 	if (dst.len != 0)
 	{
 		memset(dst.p, value, dst.len);
@@ -158,6 +160,7 @@ static inline dd_slice_u16 ld_slice_u16_sub(dd_slice_u16 s, size_t off, size_t l
 static inline dd_view_u16 ld_slice_u16_view(dd_slice_u16 s)
 {
 	dd_view_u16 v;
+	LD_CHECK(s.p != NULL || s.len == 0);
 	v.p = s.p;
 	v.len = s.len;
 	return v;
@@ -174,6 +177,7 @@ static inline void ld_slice_u16_copy(dd_slice_u16 dst, dd_view_u16 src)
 
 static inline void ld_slice_u16_fill(dd_slice_u16 dst, uint16_t value)
 {
+	LD_CHECK(dst.p != NULL || dst.len == 0);
 	for (size_t i = 0; i < dst.len; ++i)
 	{
 		dst.p[i] = value;
@@ -231,6 +235,7 @@ static inline dd_slice_u32 ld_slice_u32_sub(dd_slice_u32 s, size_t off, size_t l
 static inline dd_view_u32 ld_slice_u32_view(dd_slice_u32 s)
 {
 	dd_view_u32 v;
+	LD_CHECK(s.p != NULL || s.len == 0);
 	v.p = s.p;
 	v.len = s.len;
 	return v;
@@ -247,6 +252,7 @@ static inline void ld_slice_u32_copy(dd_slice_u32 dst, dd_view_u32 src)
 
 static inline void ld_slice_u32_fill(dd_slice_u32 dst, uint32_t value)
 {
+	LD_CHECK(dst.p != NULL || dst.len == 0);
 	for (size_t i = 0; i < dst.len; ++i)
 	{
 		dst.p[i] = value;
@@ -304,6 +310,7 @@ static inline dd_slice_i32 ld_slice_i32_sub(dd_slice_i32 s, size_t off, size_t l
 static inline dd_view_i32 ld_slice_i32_view(dd_slice_i32 s)
 {
 	dd_view_i32 v;
+	LD_CHECK(s.p != NULL || s.len == 0);
 	v.p = s.p;
 	v.len = s.len;
 	return v;
@@ -320,6 +327,7 @@ static inline void ld_slice_i32_copy(dd_slice_i32 dst, dd_view_i32 src)
 
 static inline void ld_slice_i32_fill(dd_slice_i32 dst, int32_t value)
 {
+	LD_CHECK(dst.p != NULL || dst.len == 0);
 	for (size_t i = 0; i < dst.len; ++i)
 	{
 		dst.p[i] = value;
@@ -377,6 +385,7 @@ static inline dd_slice_f32 ld_slice_f32_sub(dd_slice_f32 s, size_t off, size_t l
 static inline dd_view_f32 ld_slice_f32_view(dd_slice_f32 s)
 {
 	dd_view_f32 v;
+	LD_CHECK(s.p != NULL || s.len == 0);
 	v.p = s.p;
 	v.len = s.len;
 	return v;
@@ -393,6 +402,7 @@ static inline void ld_slice_f32_copy(dd_slice_f32 dst, dd_view_f32 src)
 
 static inline void ld_slice_f32_fill(dd_slice_f32 dst, float value)
 {
+	LD_CHECK(dst.p != NULL || dst.len == 0);
 	for (size_t i = 0; i < dst.len; ++i)
 	{
 		dst.p[i] = value;
@@ -477,6 +487,7 @@ static inline dd_slice_string ld_slice_string_sub(dd_slice_string s, size_t off,
 static inline dd_view_string ld_slice_string_view(dd_slice_string s)
 {
 	dd_view_string v;
+	LD_CHECK(s.p != NULL || s.len == 0);
 	v.p = s.p;
 	v.len = s.len;
 	return v;
@@ -493,14 +504,16 @@ static inline void ld_slice_string_copy(dd_slice_string dst, dd_view_string src)
 
 static inline void ld_slice_string_fill(dd_slice_string dst, dd_string value)
 {
+	LD_CHECK(dst.p != NULL || dst.len == 0);
 	for (size_t i = 0; i < dst.len; ++i)
 	{
 		dst.p[i] = value;
 	}
 }
 
-/* Text built into a caller's storage. What does not fit is cut, and `truncated` says so. p[len] is always 0, so the
-   text can be handed to the system as it is. */
+/* Text built into a caller's storage. What does not fit is cut, at the start of the UTF-8 sequence that would not fit
+   whole, and `truncated` says so; nothing is added after the cut. p[len] is always 0, so the text can be handed to the
+   system as it is. */
 typedef struct ld_string_buf
 {
 	uint8_t* p;
@@ -512,6 +525,7 @@ typedef struct ld_string_buf
 static inline ld_string_buf ld_string_buf_make(dd_slice_u8 storage)
 {
 	ld_string_buf b;
+	LD_CHECK(storage.p != NULL || storage.len == 0);
 	b.p = storage.len != 0 ? storage.p : NULL; /* no room even for the terminator: nothing is ever written */
 	b.len = 0;
 	b.cap = storage.len != 0 ? storage.len - 1 : 0;
@@ -525,11 +539,19 @@ static inline ld_string_buf ld_string_buf_make(dd_slice_u8 storage)
 
 static inline void ld_string_buf_add(ld_string_buf* b, dd_string s)
 {
-	size_t take = s.len;
-	if (take > b->cap - b->len)
+	LD_CHECK(b != NULL && (s.p != NULL || s.len == 0));
+	size_t const room = b->cap - b->len;
+	size_t take = b->truncated ? 0 : s.len;
+	if (take > room)
 	{
-		take = b->cap - b->len;
 		b->truncated = true;
+		/* A continuation byte at the cut means the sequence it belongs to began before it: leave that one out. */
+		size_t cut = room;
+		for (size_t back = 0; back < 3 && cut != 0 && cut < s.len && (s.p[cut] & 0xC0u) == 0x80u; ++back)
+		{
+			--cut;
+		}
+		take = cut < s.len && (s.p[cut] & 0xC0u) == 0x80u ? room : cut;
 	}
 	if (take != 0)
 	{

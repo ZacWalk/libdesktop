@@ -793,6 +793,29 @@ static void test_crumbs_by_the_agent(dd_test* t)
 	ui_test_end(fx);
 }
 
+static void test_crumbs_passive_dividers(dd_test* t)
+{
+	nav_view v;
+	ui_test_fixture* fx;
+	nav_node first;
+	nav_node second;
+	nav_init(&v);
+	v.crumb_items[0].flags = UI_CRUMB_DIVIDER;
+	v.crumb_items[1].flags = UI_CRUMB_DIVIDER;
+	v.crumb_items[2].flags = UI_CRUMB_DIVIDER;
+	fx = nav_begin(t, NULL, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	first = nav_find_in(fx, &v.view, ID_CRUMBS, UI_ROLE_BUTTON, "This PC");
+	second = nav_find_in(fx, &v.view, ID_CRUMBS, UI_ROLE_BUTTON, "Pictures");
+	DD_EXPECT(t, first.found && second.found);
+	DD_EXPECT(t, second.node.x > first.node.x + first.node.width + 8);
+	DD_EXPECT(t, (first.node.state & UI_STATE_EXPANDABLE) == 0);
+	ui_test_end(fx);
+}
+
 /* ---- The command bar ------------------------------------------------------------------------------------------ */
 
 static void test_commands_fit_and_run(dd_test* t)
@@ -895,6 +918,58 @@ static void test_commands_keys_and_agent(dd_test* t)
 }
 
 /* ---- The menu bar --------------------------------------------------------------------------------------------- */
+
+static void test_navigation_overflow(dd_test* t)
+{
+	uint8_t states[NAV_COMMANDS] = {0};
+	ui_app_def tables = nav_tables(dd_slice_of(states, sizeof states));
+	nav_view v;
+	ui_def defs[sizeof nav_defs / sizeof nav_defs[0]];
+	nav_init(&v);
+	memcpy(defs, nav_defs, sizeof defs);
+	defs[2].width = 0;
+	defs[2].align = UI_ALIGN_STRETCH;
+	v.view.def = defs;
+	ui_test_fixture* fx = nav_begin(t, &tables, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_test_resize(&fx->window, (ld_size){112, 480}, 1.0f);
+	(void)ui_test_frame(&fx->window);
+	nav_node n = nav_find_in(fx, &v.view, ID_BAR, UI_ROLE_MENU_ITEM, "More");
+	DD_EXPECT(t, n.found && n.node.x + n.node.width <= 112);
+	DD_EXPECT(t, nav_click_node(fx, &n));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 1, nav_open_popups(fx, UI_POPUP_MENU));
+	DD_EXPECT(t, nav_find(fx, &v.view, 0, UI_ROLE_MENU_ITEM, "Help").found);
+	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+	(void)ui_test_key(&fx->window, 'H', UI_MOD_ALT);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 3, v.bar.open);
+	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+	n = nav_find_in(fx, &v.view, ID_TABS, UI_ROLE_BUTTON, "More");
+	DD_EXPECT(t, nav_click_node(fx, &n));
+	(void)ui_test_frame(&fx->window);
+	n = nav_find(fx, &v.view, 0, UI_ROLE_MENU_ITEM, "Advanced");
+	DD_EXPECT(t, nav_click_node(fx, &n));
+	DD_EXPECT_EQ_U64(t, ID_ADVANCED, v.tabs.selected);
+	(void)ui_test_frame(&fx->window);
+	n = nav_find_in(fx, &v.view, ID_TABS, UI_ROLE_TAB, "Advanced");
+	DD_EXPECT(t, n.found && n.node.width > 0 && (n.node.state & UI_STATE_OFFSCREEN) == 0);
+	(void)ui_test_key(&fx->window, UI_KEY_DOWN, UI_MOD_ALT);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 1, nav_open_popups(fx, UI_POPUP_LIST));
+	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+	ui_test_resize(&fx->window, (ld_size){640, 480}, 1.0f);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, !nav_find_in(fx, &v.view, ID_BAR, UI_ROLE_MENU_ITEM, "More").found);
+	DD_EXPECT(t, !nav_find_in(fx, &v.view, ID_TABS, UI_ROLE_BUTTON, "More").found);
+	DD_EXPECT(t, nav_find_in(fx, &v.view, ID_BAR, UI_ROLE_MENU_ITEM, "Help").found);
+	DD_EXPECT(t, v.tabs.scroll == 0.0f);
+	ui_test_end(fx);
+}
 
 static void test_menu_bar_by_pointer(dd_test* t)
 {
@@ -1026,9 +1101,11 @@ static const dd_test_case navigation_cases[] = {
 	{"crumbs_overflow", test_crumbs_overflow},
 	{"crumbs_typed_path", test_crumbs_typed_path},
 	{"crumbs_by_the_agent", test_crumbs_by_the_agent},
+	{"crumbs_passive_dividers", test_crumbs_passive_dividers},
 	{"commands_fit_and_run", test_commands_fit_and_run},
 	{"commands_overflow_into_more", test_commands_overflow_into_more},
 	{"commands_keys_and_agent", test_commands_keys_and_agent},
+	{"navigation_overflow", test_navigation_overflow},
 	{"menu_bar_by_pointer", test_menu_bar_by_pointer},
 	{"menu_bar_by_keys", test_menu_bar_by_keys},
 	{"menu_bar_by_the_agent", test_menu_bar_by_the_agent},

@@ -74,16 +74,20 @@ dd_string sys_path_extension(const dd_string path)
 static bool keys_contain(const dd_string folder, const dd_string path)
 {
 	size_t boundary;
+	if (folder.len == 0)
+	{
+		return false;
+	}
 	if (folder.len >= path.len)
 	{
-		return folder.len == path.len && (folder.len == 0 || memcmp(folder.p, path.p, folder.len) == 0);
+		return folder.len == path.len && memcmp(folder.p, path.p, folder.len) == 0;
 	}
-	if (folder.len != 0 && memcmp(path.p, folder.p, folder.len) != 0)
+	if (memcmp(path.p, folder.p, folder.len) != 0)
 	{
 		return false;
 	}
 	// A root keeps its separator, so the boundary is the text without it.
-	boundary = folder.len == 0 ? 0 : folder.len - (is_separator(folder.p[folder.len - 1]) ? 1 : 0);
+	boundary = folder.len - (is_separator(folder.p[folder.len - 1]) ? 1 : 0);
 	return path.len == boundary || is_separator(path.p[boundary]);
 }
 

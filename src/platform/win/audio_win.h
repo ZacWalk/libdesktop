@@ -25,8 +25,9 @@ extern "C"
 {
 #endif
 
-/* A source renders frames of the endpoint's format into the ring, with the lock held, when the ring has room for them:
-   the default output's mixer is one. */
+/* A source renders frames of the endpoint's format into the ring, with the output's lock held, when the ring has room
+   for them: the default output's mixer is one. The output's lock is the writers': the source's own state is under it,
+   and the render thread never holds it while it calls the endpoint. */
 typedef struct win_output win_output;
 typedef void (*win_source_fn)(void* ctx, win_output* output, uint32_t frames);
 
@@ -55,9 +56,8 @@ void win_output_lock(win_output* output);
 void win_output_unlock(win_output* output);
 /* What the output plays, in the mixer's words. Under the lock. */
 pf_mix_format win_output_mix(const win_output* output);
-/* Whether the ring has room for frames more. Under the lock. */
-bool win_output_room_locked(const win_output* output, uint32_t frames);
-/* Copies bytes - whole frames - to the end of the ring. The caller has checked the room. Under the lock. */
+/* Copies bytes - whole frames - to the end of the ring. A source's, which is asked only when there is room. Under the
+   lock. */
 void win_output_put_locked(win_output* output, dd_view_u8 bytes);
 
 /* ---- The default output and the mixer, audio_win.c --------------------------------------------------------------- */
@@ -66,6 +66,12 @@ void win_output_put_locked(win_output* output, dd_view_u8 bytes);
    default output is opened again as it is when the device really goes. */
 void win_audio_lose_output(pf_audio_output* output);
 void win_audio_lose_engine(void);
+/* The system names id as the default playback device, as its notification does: an output on the default device that
+   is not id is lost. */
+void win_audio_default_changed(pf_audio_output* output, const wchar_t* id);
+/* The render thread waits delay_ms before it opens its endpoint, and an open waits timeout_ms for it; 0 each: no delay,
+   and the real wait. */
+void win_audio_test_connect(uint32_t delay_ms, uint32_t timeout_ms);
 /* Whether the default output that plays sounds and streams is open. */
 bool win_audio_engine_open(void);
 

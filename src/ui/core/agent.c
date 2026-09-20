@@ -16,6 +16,7 @@
 #include "libdesktop/text/json.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 
 enum
@@ -47,14 +48,15 @@ typedef struct agent_job
 	uint32_t structured;
 	uint32_t text_len;
 	uint32_t json_len;
-	uint32_t reserved;
+	uint32_t image_len;
+	uint32_t cut; /* its result was more than a job keeps: its words were cut, its structure or its image dropped */
 	double fraction;
 	ui_agent_cancel_fn cancel;
 	void* cancel_ctx;
-	dd_view_u8 image;
-	dd_string image_type;
 	uint8_t* text;
 	uint8_t* json;
+	uint8_t* image_buf;
+	char image_type[64];
 	char tool[AGENT_NAME];
 	char message[AGENT_MESSAGE];
 	char output[AGENT_OUTPUT];
@@ -75,6 +77,7 @@ struct ui_agent_call
 	void* ready_ctx;
 	ui_agent_answer_fn answer;
 	void* answer_ctx;
+	bool has_ready_since;
 	bool cancelled;
 	bool console;
 	const txt_json* doc; /* its arguments, while its tool runs */
@@ -166,9 +169,88 @@ static void note(const ui_agent* a, dd_string text)
 	}
 }
 
-static size_t align16(size_t v)
+static bool checked_add_size(size_t a, size_t b, size_t* out)
 {
-	return (v + 15u) & ~(size_t)15u;
+	if (a > SIZE_MAX - b)
+	{
+		return false;
+	}
+	*out = a + b;
+	return true;
+}
+
+static bool checked_mul_size(size_t a, size_t b, size_t* out)
+{
+	if (a != 0 && b > SIZE_MAX / a)
+	{
+		return false;
+	}
+	*out = a * b;
+	return true;
+}
+
+static bool checked_align16(size_t v, size_t* out)
+{
+	if (v > SIZE_MAX - 15u)
+	{
+		return false;
+	}
+	*out = (v + 15u) & ~(size_t)15u;
+	return true;
+}
+
+static bool double_to_u32(double v, uint32_t* out)
+{
+	if (!isfinite(v) || v < 0.0 || v > (double)UINT32_MAX)
+	{
+		return false;
+	}
+	*out = (uint32_t)v;
+	return true;
+}
+
+static bool double_to_u64(double v, uint64_t* out)
+{
+	if (!isfinite(v) || v < 0.0 || v >= 18446744073709551616.0)
+	{
+		return false;
+	}
+	*out = (uint64_t)v;
+	return true;
+}
+
+static bool double_to_i32(double v, int32_t* out)
+{
+	if (!isfinite(v) || v < (double)INT32_MIN || v > (double)INT32_MAX)
+	{
+		return false;
+	}
+	*out = (int32_t)v;
+	return true;
+}
+
+static bool double_to_size(double v, size_t* out)
+{
+	uint64_t u = 0;
+	if (!double_to_u64(v, &u))
+	{
+		return false;
+	}
+	*out = (size_t)u;
+	return (uint64_t)*out == u;
+}
+
+static uint32_t clamp_ms(double ms)
+{
+	if (!isfinite(ms) || ms <= 0.0)
+	{
+		return 0u;
+	}
+	if (ms >= (double)UINT32_MAX)
+	{
+		return UINT32_MAX;
+	}
+	return (uint32_t)ms;
 }
 
 static bool same_text(dd_string a, dd_string b)
@@ -234,6 +316,64 @@ static void say_said(ui_agent_result* r, const agent_said* said, int n)
 		ui_agent_result_say(r, dd_string_make((const uint8_t*)said->text,
 		                                      (size_t)n < sizeof said->text ? (size_t)n : sizeof said->text - 1));
 	}
+}
+
+static void say_cstr(ui_agent_result* r, const char* s)
+{
+	ui_agent_result_say(r, cstr(s));
+}
+
+static void say_prefix(ui_agent_result* r, const char* prefix, dd_string s)
+{
+	ui_agent_result_say(r, cstr(prefix));
+	ui_agent_result_say(r, s);
+}
+
+static void say_wrapped(ui_agent_result* r, const char* before, dd_string s, size_t max_len, const char* after)
+{
+	size_t n = s.len < max_len ? s.len : max_len;
+	ui_agent_result_say(r, cstr(before));
+	ui_agent_result_say(r, dd_string_make(s.p, n));
+	ui_agent_result_say(r, cstr(after));
+}
+
+static void say_u64(ui_agent_result* r, uint64_t v)
+{
+	char buf[32];
+	int n = snprintf(buf, sizeof buf, "%" PRIu64, v);
+	if (n > 0)
+	{
+		size_t len = (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1;
+		ui_agent_result_say(r, dd_string_make((const uint8_t*)buf, len));
+	}
+}
+
+static void say_dims(ui_agent_result* r, int32_t width, int32_t height)
+{
+	char buf[48];
+	int n = snprintf(buf, sizeof buf, "%" PRId32 "x%" PRId32, width, height);
+	if (n > 0)
+	{
+		size_t len = (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1;
+		ui_agent_result_say(r, dd_string_make((const uint8_t*)buf, len));
+	}
+}
+
+static void say_count_word(ui_agent_result* r, size_t count, const char* word)
+{
+	say_u64(r, (uint64_t)count);
+	say_cstr(r, " ");
+	say_cstr(r, word);
+	if (count != 1)
+	{
+		say_cstr(r, "s");
+	}
+}
+
+static void say_refused_name(ui_agent_result* r, dd_string name)
+{
+	ui_agent_result_say(r, name);
+	say_cstr(r, " is never run by an agent");
 }
 
 static void fail(ui_agent_result* r, const char* text)
@@ -314,34 +454,69 @@ typedef struct agent_layout
 	size_t size;
 } agent_layout;
 
-static void plan_agent(const ui_agent_config* c, agent_layout* l)
+static bool plan_agent(const ui_agent_config* c, agent_layout* l)
 {
-	size_t at = align16(sizeof(ui_agent));
+	size_t at = 0;
+	size_t bytes = 0;
+	size_t per_job = 0;
 	memset(l, 0, sizeof *l);
+	if (c == NULL)
+	{
+		return false;
+	}
 	l->jobs = c->jobs != 0 ? c->jobs : 16;
 	l->calls = c->calls != 0 ? c->calls : 16;
 	l->log = c->log_bytes != 0 ? c->log_bytes : 64u * 1024u;
 	l->result = c->result_bytes != 0 ? c->result_bytes : 256u * 1024u;
 	l->job_bytes = l->result / 16u < 4096u ? 4096u : l->result / 16u;
+	if (!checked_align16(sizeof(ui_agent), &at))
+	{
+		return false;
+	}
 	l->at_jobs = at;
-	at = align16(at + (size_t)l->jobs * sizeof(agent_job));
+	if (!checked_mul_size((size_t)l->jobs, sizeof(agent_job), &bytes) || !checked_add_size(at, bytes, &at) ||
+	    !checked_align16(at, &at))
+	{
+		return false;
+	}
 	l->at_job_storage = at;
-	at = align16(at + (size_t)l->jobs * 2u * l->job_bytes);
+	if (!checked_mul_size((size_t)l->job_bytes, 3u, &per_job) || !checked_mul_size((size_t)l->jobs, per_job, &bytes) ||
+	    !checked_add_size(at, bytes, &at) || !checked_align16(at, &at))
+	{
+		return false;
+	}
 	l->at_calls = at;
-	at = align16(at + (size_t)l->calls * sizeof(ui_agent_call));
+	if (!checked_mul_size((size_t)l->calls, sizeof(ui_agent_call), &bytes) || !checked_add_size(at, bytes, &at) ||
+	    !checked_align16(at, &at))
+	{
+		return false;
+	}
 	l->at_log = at;
-	at = align16(at + l->log);
+	if (!checked_add_size(at, (size_t)l->log, &at) || !checked_align16(at, &at))
+	{
+		return false;
+	}
 	l->at_text = at;
-	at = align16(at + l->result);
+	if (!checked_add_size(at, (size_t)l->result, &at) || !checked_align16(at, &at))
+	{
+		return false;
+	}
 	l->at_json = at;
-	at = align16(at + l->result);
+	if (!checked_add_size(at, (size_t)l->result, &at) || !checked_align16(at, &at))
+	{
+		return false;
+	}
 	l->size = at;
+	return true;
 }
 
 size_t ui_agent_size(const ui_agent_config* config)
 {
 	agent_layout l;
-	plan_agent(config, &l);
+	if (!plan_agent(config, &l))
+	{
+		return 0;
+	}
 	return l.size;
 }
 
@@ -350,12 +525,11 @@ dd_status ui_agent_init(dd_slice_u8 block, const ui_agent_config* config, ui_age
 	agent_layout l;
 	ui_agent* a;
 	uint32_t i;
-	if (config == NULL || config->host.now_ms == NULL || config->host.windows == NULL ||
-	    config->transport.write == NULL || config->scratch == NULL)
+	if (out == NULL || config == NULL || config->host.now_ms == NULL || config->host.windows == NULL ||
+	    config->transport.write == NULL || config->scratch == NULL || !plan_agent(config, &l))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	plan_agent(config, &l);
 	if (block.p == NULL || block.len < l.size || ((uintptr_t)block.p & 15u) != 0)
 	{
 		return DD_INVALID_ARGUMENT;
@@ -377,8 +551,9 @@ dd_status ui_agent_init(dd_slice_u8 block, const ui_agent_config* config, ui_age
 	a->json_storage = block.p + l.at_json;
 	for (i = 0; i < l.jobs; ++i)
 	{
-		a->jobs[i].text = block.p + l.at_job_storage + (size_t)i * 2u * l.job_bytes;
+		a->jobs[i].text = block.p + l.at_job_storage + (size_t)i * 3u * l.job_bytes;
 		a->jobs[i].json = a->jobs[i].text + l.job_bytes;
+		a->jobs[i].image_buf = a->jobs[i].json + l.job_bytes;
 	}
 	a->next_job = 1;
 	if (config->app != NULL)
@@ -396,15 +571,16 @@ dd_status ui_agent_init(dd_slice_u8 block, const ui_agent_config* config, ui_age
 dd_status ui_agent_create(const ui_agent_config* config, const dd_allocator* alloc, ui_agent** out)
 {
 	agent_layout l;
+	size_t alloc_size = 0;
 	uint8_t* block;
 	uint8_t* aligned;
 	dd_status st;
-	if (config == NULL || alloc == NULL)
+	if (out == NULL || config == NULL || alloc == NULL || !plan_agent(config, &l) ||
+	    !checked_add_size(l.size, 16u, &alloc_size))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	plan_agent(config, &l);
-	block = (uint8_t*)alloc->alloc(alloc->ctx, l.size + 16u);
+	block = (uint8_t*)alloc->alloc(alloc->ctx, alloc_size);
 	if (block == NULL)
 	{
 		return DD_NO_MEMORY;
@@ -414,12 +590,12 @@ dd_status ui_agent_create(const ui_agent_config* config, const dd_allocator* all
 	st = ui_agent_init(dd_slice_u8_make(aligned, l.size), config, out);
 	if (st != DD_OK)
 	{
-		alloc->free(alloc->ctx, block, l.size + 16u);
+		alloc->free(alloc->ctx, block, alloc_size);
 		return st;
 	}
 	(*out)->alloc = alloc;
 	(*out)->origin = block;
-	(*out)->origin_size = l.size + 16u;
+	(*out)->origin_size = alloc_size;
 	return DD_OK;
 }
 
@@ -1137,6 +1313,19 @@ static agent_job* job_of(const ui_agent* a, ui_agent_job_id id)
 	return NULL;
 }
 
+/* Whether a call waits on job: its result is kept until the call is answered. */
+static bool job_awaited(const ui_agent* a, ui_agent_job_id job)
+{
+	for (uint32_t i = 0; i < a->call_cap; ++i)
+	{
+		if (a->calls[i].state == CALL_WAIT_JOB && a->calls[i].job == job)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 ui_agent_job_id ui_agent_job_start(ui_agent* agent, dd_string tool)
 {
 	agent_job* free_job = NULL;
@@ -1149,7 +1338,8 @@ ui_agent_job_id ui_agent_job_start(ui_agent* agent, dd_string tool)
 		{
 			free_job = j;
 		}
-		if (j->used != 0 && j->done != 0 && (oldest_done == NULL || j->id < oldest_done->id))
+		if (j->used != 0 && j->done != 0 && (oldest_done == NULL || j->id < oldest_done->id) &&
+		    !job_awaited(agent, j->id))
 		{
 			oldest_done = j;
 		}
@@ -1165,9 +1355,11 @@ ui_agent_job_id ui_agent_job_start(ui_agent* agent, dd_string tool)
 	{
 		uint8_t* text = free_job->text;
 		uint8_t* json = free_job->json;
+		uint8_t* image_buf = free_job->image_buf;
 		memset(free_job, 0, sizeof *free_job);
 		free_job->text = text;
 		free_job->json = json;
+		free_job->image_buf = image_buf;
 	}
 	free_job->used = 1;
 	free_job->id = agent->next_job;
@@ -1196,34 +1388,63 @@ void ui_agent_job_output(ui_agent* agent, ui_agent_job_id job, dd_string line)
 	}
 }
 
-void ui_agent_job_complete(ui_agent* agent, ui_agent_job_id job, const ui_agent_result* result)
+dd_status ui_agent_job_complete(ui_agent* agent, ui_agent_job_id job, const ui_agent_result* result)
 {
 	agent_job* j = job_of(agent, job);
 	dd_string text;
-	dd_string json;
+	dd_string json = {0};
+	bool structured;
+	bool image;
 	if (j == NULL || j->done != 0)
 	{
-		return;
+		return DD_OK;
 	}
 	text = ld_string_buf_text(&result->text);
+	j->cut = 0;
 	j->text_len = (uint32_t)(text.len < agent->job_bytes ? text.len : agent->job_bytes);
+	if (j->text_len < text.len)
+	{
+		/* Cut at a character's boundary. */
+		while (j->text_len > 0 && ((uint8_t)text.p[j->text_len] & 0xC0u) == 0x80u)
+		{
+			j->text_len -= 1;
+		}
+		j->cut = 1;
+	}
 	if (j->text_len != 0)
 	{
 		memcpy(j->text, text.p, j->text_len);
 	}
 	j->json_len = 0;
 	j->structured = 0;
-	if (result->structured && txt_json_writer_finish(&result->json, &json) == DD_OK && json.len <= agent->job_bytes)
+	structured = result->structured && txt_json_writer_finish(&result->json, &json) == DD_OK;
+	if (structured && json.len > agent->job_bytes)
+	{
+		j->cut = 1;
+	}
+	else if (structured)
 	{
 		memcpy(j->json, json.p, json.len);
 		j->json_len = (uint32_t)json.len;
 		j->structured = 1;
 	}
 	j->is_error = result->is_error ? 1u : 0u;
-	j->image = result->image;
-	j->image_type = result->image_type;
+	j->image_len = 0;
+	j->image_type[0] = 0;
+	image = result->image.len != 0 && result->image.p != NULL;
+	if (image && result->image.len > agent->job_bytes)
+	{
+		j->cut = 1;
+	}
+	else if (image)
+	{
+		memcpy(j->image_buf, result->image.p, result->image.len);
+		j->image_len = (uint32_t)result->image.len;
+		copy_cstr(dd_slice_u8_make((uint8_t*)j->image_type, sizeof j->image_type), result->image_type);
+	}
 	j->done = 1;
 	j->fraction = 1.0;
+	return j->cut != 0 ? DD_LIMIT : DD_OK;
 }
 
 void ui_agent_job_on_cancel(ui_agent* agent, ui_agent_job_id job, ui_agent_cancel_fn cancel, void* ctx)
@@ -1255,7 +1476,7 @@ void ui_agent_job_cancel(ui_agent* agent, ui_agent_job_id job)
 		uint8_t json[16];
 		ui_agent_result_init(&r, dd_slice_u8_make(text, sizeof text), dd_slice_u8_make(json, sizeof json));
 		ui_agent_result_fail(&r, cstr("cancelled"));
-		ui_agent_job_complete(agent, job, &r);
+		(void)ui_agent_job_complete(agent, job, &r);
 	}
 }
 
@@ -1288,15 +1509,22 @@ static ui_agent_call* call_new(ui_agent* a)
 void ui_agent_call_wait(ui_agent_call* call, ui_agent_job_id job, bool interruptible)
 {
 	double wait_s = AGENT_WAIT_S;
+	uint64_t now = now_ms(call->agent);
+	uint64_t wait_ms = 0;
 	(void)ui_agent_arg_number(call, cstr("wait_s"), &wait_s);
-	if (wait_s < 0.0)
+	if (!isfinite(wait_s) || wait_s < 0.0)
 	{
 		wait_s = 0.0;
 	}
+	else if (wait_s > 86400.0)
+	{
+		wait_s = 86400.0;
+	}
+	wait_ms = (uint64_t)(wait_s * 1000.0);
 	call->state = CALL_WAIT_JOB;
 	call->job = job;
 	call->interruptible = interruptible ? 1u : 0u;
-	call->deadline_ms = now_ms(call->agent) + (uint64_t)(wait_s * 1000.0);
+	call->deadline_ms = now <= UINT64_MAX - wait_ms ? now + wait_ms : UINT64_MAX;
 }
 
 void ui_agent_call_answer_when(ui_agent_call* call, ui_agent_ready_fn ready, void* ready_ctx, uint32_t quiet_ms,
@@ -1311,14 +1539,20 @@ void ui_agent_call_answer_when(ui_agent_call* call, ui_agent_ready_fn ready, voi
 	call->answer = answer_fn;
 	call->answer_ctx = answer_ctx;
 	call->ready_since_ms = 0;
+	call->has_ready_since = false;
+}
+
+static size_t host_windows(ui_agent* a, ui_agent_window_info_slice out)
+{
+	size_t n = a->config.host.windows(a->config.host.ctx, out);
+	return n < out.len ? n : out.len;
 }
 
 /* Whether a dialog shows or a menu is open in any window: what interrupts a call that may be. */
 static bool interrupted(ui_agent* a)
 {
-	ui_agent_window_info infos[16];
-	size_t n = a->config.host.windows(a->config.host.ctx,
-	                                  (ui_agent_window_info_slice){infos, sizeof infos / sizeof infos[0]});
+	ui_agent_window_info infos[UI_AGENT_MAX_WINDOWS];
+	size_t n = host_windows(a, (ui_agent_window_info_slice){infos, UI_AGENT_MAX_WINDOWS});
 	size_t i;
 	for (i = 0; i < n; ++i)
 	{
@@ -1356,56 +1590,46 @@ static void answer_job(ui_agent* a, ui_agent_call* c, bool early)
 	if (j != NULL && j->done != 0)
 	{
 		ui_agent_result_say(r, dd_string_make(j->text, j->text_len));
+		if (j->cut != 0)
+		{
+			say_cstr(r, "\n(the job's result was more than a job keeps: what did not fit was left out)");
+		}
 		if (j->structured != 0)
 		{
 			txt_json_writer_raw(ui_agent_result_json(r), dd_string_make(j->json, j->json_len));
 		}
 		r->is_error = j->is_error != 0;
-		r->image = j->image;
-		r->image_type = j->image_type;
+		r->image = j->image_len != 0 ? dd_view_u8_make(j->image_buf, j->image_len) : dd_view_u8_make(NULL, 0);
+		r->image_type = j->image_type[0] != 0 ? cstr(j->image_type) : dd_string_make(NULL, 0);
 	}
 	else
 	{
 		txt_json_writer* jw = ui_agent_result_json(r);
+		say_cstr(r, "job ");
+		say_u64(r, (uint64_t)c->job);
+		say_cstr(r, " (");
+		say_cstr(r, j != NULL ? j->tool : "?");
+		say_cstr(r, ") is still running");
+		if (early)
 		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "job %" PRIu64 " (%s) is still running%s",
-			                              (uint64_t)c->job, j != NULL ? j->tool : "?",
-			                              early ? ", interrupted by a dialog or a menu" : "");
-			say_said(r, &said, said_len);
+			say_cstr(r, ", interrupted by a dialog or a menu");
 		}
 		if (j != NULL && j->fraction >= 0.0)
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, ": %.0f%% done", j->fraction * 100.0);
-				say_said(r, &said, said_len);
-			}
+			agent_said said;
+			say_said(r, &said, snprintf(said.text, sizeof said.text, ": %.0f%% done", j->fraction * 100.0));
 		}
 		if (j != NULL && j->message[0] != 0)
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, ", %s", j->message);
-				say_said(r, &said, said_len);
-			}
+			say_prefix(r, ", ", cstr(j->message));
 		}
 		if (j != NULL && j->output[0] != 0)
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, "\nlast output: %s", j->output);
-				say_said(r, &said, said_len);
-			}
+			say_prefix(r, "\nlast output: ", cstr(j->output));
 		}
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text,
-			                              "\ncall job_wait with job=%" PRIu64
-			                              " to wait again, or job_cancel to stop it.",
-			                              (uint64_t)c->job);
-			say_said(r, &said, said_len);
-		}
+		say_cstr(r, "\ncall job_wait with job=");
+		say_u64(r, (uint64_t)c->job);
+		say_cstr(r, " to wait again, or job_cancel to stop it.");
 		txt_json_writer_object(jw);
 		txt_json_writer_member_integer(jw, cstr("job"), (int64_t)c->job);
 		txt_json_writer_member_boolean(jw, cstr("done"), false);
@@ -1447,17 +1671,22 @@ uint32_t ui_agent_tick(ui_agent* agent)
 		else
 		{
 			bool ready = c->ready != NULL && c->ready(c->ready_ctx);
-			bool timed_out = now - c->started_ms >= c->timeout_ms;
+			bool timed_out = now >= c->started_ms && (now - c->started_ms) >= (uint64_t)c->timeout_ms;
 			bool early = !ready && c->interruptible != 0 && interrupted(agent);
-			if (ready && c->ready_since_ms == 0)
+			bool quiet_met = false;
+			if (ready && !c->has_ready_since)
 			{
-				c->ready_since_ms = now != 0 ? now : 1;
+				c->ready_since_ms = now;
+				c->has_ready_since = true;
 			}
 			if (!ready)
 			{
 				c->ready_since_ms = 0;
+				c->has_ready_since = false;
 			}
-			if ((ready && now - c->ready_since_ms >= c->quiet_ms) || timed_out || early)
+			quiet_met = ready && c->has_ready_since && now >= c->ready_since_ms &&
+			            (now - c->ready_since_ms) >= (uint64_t)c->quiet_ms;
+			if (quiet_met || timed_out || early)
 			{
 				begin_result(agent);
 				if (c->answer != NULL)
@@ -1486,16 +1715,16 @@ typedef struct target
 
 static size_t windows(ui_agent* a, ui_agent_window_info_slice out)
 {
-	size_t n = a->config.host.windows(a->config.host.ctx, out);
+	size_t n = host_windows(a, out);
 	if (n == 0 && a->config.app != NULL && a->config.app->make_window != NULL)
 	{
 		dd_error e;
 		if (a->config.app->make_window(a->config.app->ctx, &e) == DD_OK)
 		{
-			n = a->config.host.windows(a->config.host.ctx, out);
+			n = host_windows(a, out);
 		}
 	}
-	return n < out.len ? n : out.len;
+	return n;
 }
 
 /* The tiers the session grants, a bit each, as a window holds them (ui_window_set_agent_tiers). */
@@ -1524,22 +1753,13 @@ static bool command_allowed(ui_agent* a, const ui_command* c)
 	tier = ui_agent_tier_name(c->tier);
 	if (c->tier >= (uint8_t)UI_AGENT_TIER_REFUSED)
 	{
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "%.*s is never run by an agent",
-			                              (int)c->name.len, sp(c->name));
-			say_said(&a->result, &said, said_len);
-		}
+		say_refused_name(&a->result, c->name);
 	}
 	else
 	{
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "%.*s needs the %.*s tier: -mcp-allow:%.*s",
-			                              (int)c->name.len, sp(c->name), (int)tier.len, sp(tier), (int)tier.len,
-			                              sp(tier));
-			say_said(&a->result, &said, said_len);
-		}
+		ui_agent_result_say(&a->result, c->name);
+		say_prefix(&a->result, " needs the ", tier);
+		say_prefix(&a->result, " tier: -mcp-allow:", tier);
 	}
 	a->result.is_error = true;
 	return false;
@@ -1550,11 +1770,24 @@ static bool command_allowed(ui_agent* a, const ui_command* c)
 static bool refused(ui_agent* a, ui_window* w)
 {
 	uint32_t command = ui_window_agent_refused(w);
+	const ui_command* c;
 	if (command == 0)
 	{
 		return false;
 	}
-	(void)command_allowed(a, ui_app_command(ui_window_tables(w), command));
+	c = ui_app_command(ui_window_tables(w), command);
+	if (command == (uint32_t)UI_CMD_CLOSE)
+	{
+		say_refused_name(&a->result, c != NULL && c->name.len != 0 ? c->name : cstr("close"));
+	}
+	else if (c != NULL)
+	{
+		(void)command_allowed(a, c);
+	}
+	else
+	{
+		say_refused_name(&a->result, cstr("command"));
+	}
 	a->result.is_error = true;
 	return true;
 }
@@ -1564,17 +1797,18 @@ static bool refused(ui_agent* a, ui_window* w)
 static bool window_of(ui_agent_call* call, target* t)
 {
 	ui_agent* a = call->agent;
-	ui_agent_window_info infos[16];
-	size_t n = windows(a, (ui_agent_window_info_slice){infos, sizeof infos / sizeof infos[0]});
+	ui_agent_window_info infos[UI_AGENT_MAX_WINDOWS];
+	size_t n = windows(a, (ui_agent_window_info_slice){infos, UI_AGENT_MAX_WINDOWS});
 	double index = 0.0;
+	size_t idx = 0;
 	(void)ui_agent_arg_number(call, cstr("window"), &index);
 	memset(t, 0, sizeof *t);
-	if (index < 0.0 || (size_t)index >= n)
+	if (!double_to_size(index, &idx) || idx >= n)
 	{
 		fail(&a->result, n == 0 ? "there is no window yet" : "no such window: list_windows lists them");
 		return false;
 	}
-	t->info = infos[(size_t)index];
+	t->info = infos[idx];
 	t->w = t->info.ui;
 	if (t->w == NULL)
 	{
@@ -1669,7 +1903,13 @@ static bool control_of(ui_agent_call* call, target* t)
 	}
 	if (ui_agent_arg_number(call, cstr("id"), &id))
 	{
-		t->id = (uint32_t)id;
+		uint32_t cid = 0;
+		if (!double_to_u32(id, &cid))
+		{
+			fail(&a->result, "invalid control id");
+			return false;
+		}
+		t->id = cid;
 		return true;
 	}
 	if (name.len != 0)
@@ -1712,11 +1952,7 @@ static void state_words(ui_agent_result* r, uint64_t state)
 	{
 		if ((state & words[i].bit) != 0)
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, " %s", words[i].word);
-				say_said(r, &said, said_len);
-			}
+			say_prefix(r, " ", cstr(words[i].word));
 		}
 	}
 }
@@ -1726,7 +1962,9 @@ static void list_snapshot(ui_agent* a, const ui_snapshot* s, const ui_view* only
 	ui_agent_result* r = &a->result;
 	txt_json_writer* jw = ui_agent_result_json(r);
 	const ui_snapshot_node_list nodes = ui_snapshot_nodes(s);
-	uint32_t depth[64];
+	dd_arena_mark mark = dd_arena_save(a->config.scratch);
+	uint32_t* depths = nodes.len != 0 ? (uint32_t*)dd_arena_array(a->config.scratch, nodes.len, sizeof(uint32_t), 4)
+	                                  : NULL;
 	size_t listed = 0;
 	size_t i;
 	txt_json_writer_object(jw);
@@ -1742,12 +1980,24 @@ static void list_snapshot(ui_agent* a, const ui_snapshot* s, const ui_view* only
 		dd_string hint = ui_snapshot_string(s, n->hint);
 		if (n->parent != UINT32_MAX && n->parent < i)
 		{
-			uint32_t p = n->parent;
-			d = (p < 64 ? depth[p] : 0) + 1;
+			if (depths != NULL)
+			{
+				d = depths[n->parent] + 1u;
+			}
+			else
+			{
+				uint32_t cur = n->parent;
+				d = 1u;
+				while (d < 64u && cur < i && nodes.p[cur].parent != UINT32_MAX && nodes.p[cur].parent < cur)
+				{
+					cur = nodes.p[cur].parent;
+					d += 1u;
+				}
+			}
 		}
-		if (i < 64)
+		if (depths != NULL)
 		{
-			depth[i] = d;
+			depths[i] = d;
 		}
 		if (only != NULL && n->view != only->index)
 		{
@@ -1758,60 +2008,38 @@ static void list_snapshot(ui_agent* a, const ui_snapshot* s, const ui_view* only
 			uint32_t k;
 			for (k = 0; k < d && k < 12; ++k)
 			{
-				ui_agent_result_say(r, cstr("  "));
+				say_cstr(r, "  ");
 			}
 			ui_agent_result_say(r, ui_role_name(n->role));
 			if (name.len != 0)
 			{
-				{
-					agent_said said;
-					const int said_len = snprintf(said.text, sizeof said.text, " \"%.*s\"",
-					                              (int)(name.len < 80 ? name.len : 80), sp(name));
-					say_said(r, &said, said_len);
-				}
+				say_wrapped(r, " \"", name, 80, "\"");
 			}
 			if (text.len != 0)
 			{
-				{
-					agent_said said;
-					const int said_len = snprintf(said.text, sizeof said.text, " = \"%.*s\"",
-					                              (int)(text.len < 80 ? text.len : 80), sp(text));
-					say_said(r, &said, said_len);
-				}
+				say_wrapped(r, " = \"", text, 80, "\"");
 			}
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, " [view %" PRIu32 " id %" PRIu32 "]",
-				                              n->view, n->id);
-				say_said(r, &said, said_len);
-			}
+			say_cstr(r, " [view ");
+			say_u64(r, n->view);
+			say_cstr(r, " id ");
+			say_u64(r, n->id);
+			say_cstr(r, "]");
 			if (n->key != 0)
 			{
-				{
-					agent_said said;
-					const int said_len = snprintf(said.text, sizeof said.text, " key %" PRIu64 "", (uint64_t)n->key);
-					say_said(r, &said, said_len);
-				}
+				say_cstr(r, " key ");
+				say_u64(r, (uint64_t)n->key);
 			}
 			if (n->max > n->min || n->value != 0.0)
 			{
-				{
-					agent_said said;
-					const int said_len = snprintf(said.text, sizeof said.text, " value %g", n->value);
-					say_said(r, &said, said_len);
-				}
+				agent_said said;
+				say_said(r, &said, snprintf(said.text, sizeof said.text, " value %g", n->value));
 			}
 			state_words(r, n->state);
 			if (hint.len != 0)
 			{
-				{
-					agent_said said;
-					const int said_len = snprintf(said.text, sizeof said.text, " (%.*s)",
-					                              (int)(hint.len < 40 ? hint.len : 40), sp(hint));
-					say_said(r, &said, said_len);
-				}
+				say_wrapped(r, " (", hint, 40, ")");
 			}
-			ui_agent_result_say(r, cstr("\n"));
+			say_cstr(r, "\n");
 			txt_json_writer_object(jw);
 			txt_json_writer_member_integer(jw, cstr("view"), n->view);
 			txt_json_writer_member_integer(jw, cstr("id"), n->id);
@@ -1838,13 +2066,11 @@ static void list_snapshot(ui_agent* a, const ui_snapshot* s, const ui_view* only
 	txt_json_writer_end_object(jw);
 	if (listed > AGENT_LISTED)
 	{
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "... and %" PRIu64 " more nodes\n",
-			                              (uint64_t)(listed - AGENT_LISTED));
-			say_said(r, &said, said_len);
-		}
+		say_cstr(r, "... and ");
+		say_u64(r, (uint64_t)(listed - AGENT_LISTED));
+		say_cstr(r, " more nodes\n");
 	}
+	dd_arena_restore(a->config.scratch, mark);
 }
 
 /* ---- The generic tools ---------------------------------------------------------------------------------------- */
@@ -1854,9 +2080,8 @@ static void tool_status(void* ctx, ui_agent_call* call)
 	ui_agent* a = call->agent;
 	ui_agent_result* r = &a->result;
 	txt_json_writer* jw = ui_agent_result_json(r);
-	ui_agent_window_info infos[16];
-	size_t n = a->config.host.windows(a->config.host.ctx,
-	                                  (ui_agent_window_info_slice){infos, sizeof infos / sizeof infos[0]});
+	ui_agent_window_info infos[UI_AGENT_MAX_WINDOWS];
+	size_t n = host_windows(a, (ui_agent_window_info_slice){infos, UI_AGENT_MAX_WINDOWS});
 	dd_string name = a->config.name;
 	uint8_t busy_text[1024];
 	ld_string_buf busy = ld_string_buf_make(dd_slice_u8_make(busy_text, sizeof busy_text));
@@ -1866,20 +2091,12 @@ static void tool_status(void* ctx, ui_agent_call* call)
 		ui_agent_list list = list_of(&busy, NULL, false);
 		a->config.app->busy(a->config.app->ctx, &list);
 	}
-	{
-		agent_said said;
-		const int said_len = snprintf(said.text, sizeof said.text, "%.*s: %zu window%s", (int)name.len, sp(name), n,
-		                              n == 1 ? "" : "s");
-		say_said(r, &said, said_len);
-	}
+	ui_agent_result_say(r, name);
+	say_cstr(r, ": ");
+	say_count_word(r, n, "window");
 	if (busy.len != 0)
 	{
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "; busy: %.*s", (int)busy.len,
-			                              sp(ld_string_buf_text(&busy)));
-			say_said(r, &said, said_len);
-		}
+		say_prefix(r, "; busy: ", ld_string_buf_text(&busy));
 	}
 	txt_json_writer_object(jw);
 	txt_json_writer_member_text(jw, cstr("name"), name);
@@ -1912,44 +2129,29 @@ static void tool_diagnostics(void* ctx, ui_agent_call* call)
 	txt_json_writer* jw = ui_agent_result_json(r);
 	const ui_agent_app* app = a->config.app;
 	const ui_agent_host* h = &a->config.host;
-	ui_agent_window_info infos[16];
-	size_t n = h->windows(h->ctx, (ui_agent_window_info_slice){infos, sizeof infos / sizeof infos[0]});
+	ui_agent_window_info infos[UI_AGENT_MAX_WINDOWS];
+	size_t n = host_windows(a, (ui_agent_window_info_slice){infos, UI_AGENT_MAX_WINDOWS});
 	ui_agent_list list;
 	uint32_t tier;
 	(void)ctx;
 	txt_json_writer_object(jw);
 	txt_json_writer_member_text(jw, cstr("name"), a->config.name);
-	{
-		agent_said said;
-		const int said_len = snprintf(said.text, sizeof said.text, "%.*s", (int)a->config.name.len, sp(a->config.name));
-		say_said(r, &said, said_len);
-	}
+	ui_agent_result_say(r, a->config.name);
 	if (app != NULL && app->version.len != 0)
 	{
 		txt_json_writer_member_text(jw, cstr("version"), app->version);
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, " %.*s", (int)app->version.len,
-			                              sp(app->version));
-			say_said(r, &said, said_len);
-		}
+		say_prefix(r, " ", app->version);
 	}
 	if (h->os != NULL)
 	{
 		dd_string os = h->os(h->ctx);
 		txt_json_writer_member_text(jw, cstr("os"), os);
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, " on %.*s", (int)os.len, sp(os));
-			say_said(r, &said, said_len);
-		}
+		say_prefix(r, " on ", os);
 	}
 	txt_json_writer_member_integer(jw, cstr("windows"), (int64_t)n);
-	{
-		agent_said said;
-		const int said_len = snprintf(said.text, sizeof said.text, ", %zu window%s\n", n, n == 1 ? "" : "s");
-		say_said(r, &said, said_len);
-	}
+	say_cstr(r, ", ");
+	say_count_word(r, n, "window");
+	say_cstr(r, "\n");
 	txt_json_writer_key(jw, cstr("application"));
 	txt_json_writer_object(jw);
 	if (app != NULL && app->facts != NULL)
@@ -1969,7 +2171,7 @@ static void tool_diagnostics(void* ctx, ui_agent_call* call)
 		out.text = &r->text;
 		txt_json_writer_key(jw, cstr("counters"));
 		txt_json_writer_object(jw);
-		ui_agent_result_say(r, cstr("\ncounters:\n"));
+		say_cstr(r, "\ncounters:\n");
 		app->counters(app->ctx, &out);
 		txt_json_writer_end_object(jw);
 	}
@@ -1978,24 +2180,20 @@ static void tool_diagnostics(void* ctx, ui_agent_call* call)
 	txt_json_writer_object(jw);
 	if (h->facts != NULL)
 	{
-		ui_agent_result_say(r, cstr("\n"));
+		say_cstr(r, "\n");
 		h->facts(h->ctx, jw, &r->text);
 	}
 	txt_json_writer_end_object(jw);
 	txt_json_writer_key(jw, cstr("tiers"));
 	txt_json_writer_array(jw);
-	ui_agent_result_say(r, cstr("\ntiers: read"));
+	say_cstr(r, "\ntiers: read");
 	for (tier = (uint32_t)UI_AGENT_TIER_WRITE; tier < (uint32_t)UI_AGENT_TIER_REFUSED; ++tier)
 	{
 		if (ui_agent_allows(&a->config.options.allow, tier))
 		{
 			dd_string word = ui_agent_tier_name(tier);
 			txt_json_writer_text(jw, word);
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, ", %.*s", (int)word.len, sp(word));
-				say_said(r, &said, said_len);
-			}
+			say_prefix(r, ", ", word);
 		}
 	}
 	txt_json_writer_end_array(jw);
@@ -2041,10 +2239,10 @@ static void tool_help(void* ctx, ui_agent_call* call)
 	}
 	if (same_text(topic, cstr("tiers")))
 	{
-		ui_agent_result_say(r, cstr("Reading is always allowed. Beyond it the user grants tiers in the client's "
-		                            "configuration with -mcp-allow: write (acting on the windows), capture "
-		                            "(screenshots), network, dev and launch. A tool that needs a tier not granted "
-		                            "says which."));
+		say_cstr(r, "Reading is always allowed. Beyond it the user grants tiers in the client's "
+		            "configuration with -mcp-allow: write (acting on the windows), capture "
+		            "(screenshots), network, dev and launch. A tool that needs a tier not granted "
+		            "says which.");
 		return;
 	}
 	if (!same_text(topic, cstr("overview")))
@@ -2058,47 +2256,33 @@ static void tool_help(void* ctx, ui_agent_call* call)
 	}
 	else
 	{
-		ui_agent_result_say(r, cstr("snapshot reads a window's views and controls - each with its view number and "
-		                            "id - and act, press, set_text, run_command, keys and type_text work them "
-		                            "through the same events as a person's input. wait_until_idle waits for the "
-		                            "application to catch up; screenshot pictures a window."));
+		say_cstr(r, "snapshot reads a window's views and controls - each with its view number and "
+		            "id - and act, press, set_text, run_command, keys and type_text work them "
+		            "through the same events as a person's input. wait_until_idle waits for the "
+		            "application to catch up; screenshot pictures a window.");
 	}
-	ui_agent_result_say(r, cstr("\nTools:"));
+	say_cstr(r, "\nTools:");
 	for (i = 0; i < generic_count(); ++i)
 	{
 		const ui_agent_tool* t = generic_at(i);
 		if (allowed(a, t))
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, " %.*s", (int)t->name.len, sp(t->name));
-				say_said(r, &said, said_len);
-			}
+			say_prefix(r, " ", t->name);
 		}
 	}
 	for (i = 0; i < a->tool_count; ++i)
 	{
 		if (allowed(a, a->tools[i]))
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, " %.*s", (int)a->tools[i]->name.len,
-				                              sp(a->tools[i]->name));
-				say_said(r, &said, said_len);
-			}
+			say_prefix(r, " ", a->tools[i]->name);
 		}
 	}
 	if (app != NULL && app->topic_count != 0)
 	{
-		ui_agent_result_say(r, cstr("\nTopics: tiers"));
+		say_cstr(r, "\nTopics: tiers");
 		for (i = 0; i < app->topic_count; ++i)
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, ", %.*s", (int)app->topics[i].name.len,
-				                              sp(app->topics[i].name));
-				say_said(r, &said, said_len);
-			}
+			say_prefix(r, ", ", app->topics[i].name);
 		}
 	}
 }
@@ -2108,8 +2292,8 @@ static void tool_list_windows(void* ctx, ui_agent_call* call)
 	ui_agent* a = call->agent;
 	ui_agent_result* r = &a->result;
 	txt_json_writer* jw = ui_agent_result_json(r);
-	ui_agent_window_info infos[16];
-	size_t n = windows(a, (ui_agent_window_info_slice){infos, sizeof infos / sizeof infos[0]});
+	ui_agent_window_info infos[UI_AGENT_MAX_WINDOWS];
+	size_t n = windows(a, (ui_agent_window_info_slice){infos, UI_AGENT_MAX_WINDOWS});
 	size_t i;
 	(void)ctx;
 	txt_json_writer_object(jw);
@@ -2119,14 +2303,19 @@ static void tool_list_windows(void* ctx, ui_agent_call* call)
 	{
 		const ui_agent_window_info* info = &infos[i];
 		uint32_t k;
+		say_u64(r, (uint64_t)i);
+		say_prefix(r, ": \"", info->title);
+		say_cstr(r, "\" ");
+		say_dims(r, info->size.width, info->size.height);
+		if ((info->flags & UI_AGENT_WINDOW_VISIBLE) != 0)
 		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "%zu: \"%.*s\" %" PRId32 "x%" PRId32 "%s%s\n", i,
-			                              (int)info->title.len, sp(info->title), info->size.width, info->size.height,
-			                              (info->flags & UI_AGENT_WINDOW_VISIBLE) != 0 ? " visible" : "",
-			                              (info->flags & UI_AGENT_WINDOW_MINIMISED) != 0 ? " minimised" : "");
-			say_said(r, &said, said_len);
+			say_cstr(r, " visible");
 		}
+		if ((info->flags & UI_AGENT_WINDOW_MINIMISED) != 0)
+		{
+			say_cstr(r, " minimised");
+		}
+		say_cstr(r, "\n");
 		txt_json_writer_object(jw);
 		txt_json_writer_member_integer(jw, cstr("window"), (int64_t)i);
 		txt_json_writer_member_text(jw, cstr("title"), info->title);
@@ -2143,12 +2332,10 @@ static void tool_list_windows(void* ctx, ui_agent_call* call)
 				if (v != NULL)
 				{
 					txt_json_writer_text(jw, v->name);
-					{
-						agent_said said;
-						const int said_len = snprintf(said.text, sizeof said.text, "  view %" PRIu32 " \"%.*s\"\n", k,
-						                              (int)v->name.len, sp(v->name));
-						say_said(r, &said, said_len);
-					}
+					say_cstr(r, "  view ");
+					say_u64(r, k);
+					say_prefix(r, " \"", v->name);
+					say_cstr(r, "\"\n");
 				}
 			}
 		}
@@ -2221,6 +2408,7 @@ static void act(ui_agent_call* call, uint32_t kind)
 	ui_action action;
 	double number = -1.0;
 	double key = 0.0;
+	uint64_t key_u64 = 0;
 	double dx = 0.0;
 	double dy = 0.0;
 	dd_status st;
@@ -2238,10 +2426,10 @@ static void act(ui_agent_call* call, uint32_t kind)
 	action.via = UI_VIA_AGENT;
 	action.view = t.view->index;
 	action.id = t.id;
-	action.key = key > 0.0 ? (uint64_t)key : 0;
-	action.number = number;
+	action.key = double_to_u64(key, &key_u64) ? key_u64 : 0u;
+	action.number = isfinite(number) ? number : -1.0;
 	action.text = ui_agent_arg_text(call, cstr("text"), dd_string_make(NULL, 0));
-	action.delta = ui_pointf((float)dx, (float)dy);
+	action.delta = ui_pointf(isfinite(dx) ? (float)dx : 0.0f, isfinite(dy) ? (float)dy : 0.0f);
 	action.extend = ui_agent_arg_flag(call, cstr("extend"), false) ? 1u : 0u;
 	if (kind == UI_DO_PRESS && t.id == 0)
 	{
@@ -2274,21 +2462,14 @@ static void act(ui_agent_call* call, uint32_t kind)
 	/* Refused for the session's tiers, the result names the command and the tier; otherwise it says why. */
 	if (st == DD_OK)
 	{
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "done: view %" PRIu32 " id %" PRIu32,
-			                              t.view->index, t.id);
-			say_said(r, &said, said_len);
-		}
+		say_cstr(r, "done: view ");
+		say_u64(r, t.view->index);
+		say_cstr(r, " id ");
+		say_u64(r, t.id);
 	}
 	else if (!refused(a, t.w))
 	{
-		dd_string why = dd_status_name(st);
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "could not: %.*s", (int)why.len, sp(why));
-			say_said(r, &said, said_len);
-		}
+		say_prefix(r, "could not: ", dd_status_name(st));
 		r->is_error = true;
 		if (st == DD_NOT_FOUND)
 		{
@@ -2362,23 +2543,20 @@ static void tool_run_command(void* ctx, ui_agent_call* call)
 		const ui_command* c = &tables->commands[i];
 		if (same_text(c->name, name))
 		{
+			uint64_t item_u64 = 0;
 			dd_status st;
 			if (!command_allowed(a, c))
 			{
 				return;
 			}
-			st = ui_command_run(t.w, c->id, item > 0.0 ? (uint64_t)item : 0, UI_VIA_AGENT);
+			st = ui_command_run(t.w, c->id, double_to_u64(item, &item_u64) ? item_u64 : 0u, UI_VIA_AGENT);
 			if (refused(a, t.w))
 			{
 				return;
 			}
 			if (st == DD_OK)
 			{
-				{
-					agent_said said;
-					const int said_len = snprintf(said.text, sizeof said.text, "ran %.*s", (int)name.len, sp(name));
-					say_said(&a->result, &said, said_len);
-				}
+				say_prefix(&a->result, "ran ", name);
 			}
 			else
 			{
@@ -2408,56 +2586,70 @@ static bool send_key(ui_agent* a, const target* t, uint16_t key, uint16_t mods)
 	return true;
 }
 
+static bool press_one_key(ui_agent* a, const target* t, dd_string key_text)
+{
+	uint16_t key = 0;
+	uint16_t mods = 0;
+	if (!ui_agent_parse_key_chord(key_text, &key, &mods))
+	{
+		ui_agent_result_say(&a->result, key_text);
+		say_cstr(&a->result, " is no key: write ctrl+shift+O, enter, page-down, f5");
+		a->result.is_error = true;
+		return false;
+	}
+	if (!send_key(a, t, key, mods))
+	{
+		fail(&a->result, "the window took no input");
+		return false;
+	}
+	if (refused(a, t->w))
+	{
+		say_prefix(&a->result, " - ", key_text);
+		say_cstr(&a->result, " ran it, and was refused");
+		return false;
+	}
+	return true;
+}
+
 static void tool_keys(void* ctx, ui_agent_call* call)
 {
 	ui_agent* a = call->agent;
 	target t;
-	dd_string keys[32];
-	size_t n;
-	size_t i;
+	txt_json_node node;
+	size_t pressed = 0;
 	(void)ctx;
 	if (!window_of(call, &t))
 	{
 		return;
 	}
-	n = ui_agent_arg_texts(call, cstr("keys"), dd_slice_string_make(keys, 32));
-	for (i = 0; i < n && i < 32; ++i)
+	node = arg(call, cstr("keys"));
+	if (node != TXT_JSON_NONE && txt_json_kind_of(call->doc, node) == TXT_JSON_STRING)
 	{
-		uint16_t key = 0;
-		uint16_t mods = 0;
-		if (!ui_agent_parse_key_chord(keys[i], &key, &mods))
+		if (!press_one_key(a, &t, txt_json_string(call->doc, node)))
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text,
-				                              "%.*s is no key: write ctrl+shift+O, enter, page-down, f5",
-				                              (int)keys[i].len, sp(keys[i]));
-				say_said(&a->result, &said, said_len);
-			}
-			a->result.is_error = true;
 			return;
 		}
-		if (!send_key(a, &t, key, mods))
+		pressed = 1;
+	}
+	else if (node != TXT_JSON_NONE && txt_json_kind_of(call->doc, node) == TXT_JSON_ARRAY)
+	{
+		size_t count = txt_json_element_count(call->doc, node);
+		size_t i;
+		for (i = 0; i < count; ++i)
 		{
-			fail(&a->result, "the window took no input");
-			return;
-		}
-		if (refused(a, t.w))
-		{
+			txt_json_node e = txt_json_element(call->doc, node, i);
+			if (txt_json_kind_of(call->doc, e) == TXT_JSON_STRING)
 			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, " - %.*s ran it, and was refused",
-				                              (int)keys[i].len, sp(keys[i]));
-				say_said(&a->result, &said, said_len);
+				if (!press_one_key(a, &t, txt_json_string(call->doc, e)))
+				{
+					return;
+				}
+				pressed += 1;
 			}
-			return;
 		}
 	}
-	{
-		agent_said said;
-		const int said_len = snprintf(said.text, sizeof said.text, "pressed %zu key%s", n, n == 1 ? "" : "s");
-		say_said(&a->result, &said, said_len);
-	}
+	say_cstr(&a->result, "pressed ");
+	say_count_word(&a->result, pressed, "key");
 }
 
 static void tool_type_text(void* ctx, ui_agent_call* call)
@@ -2497,22 +2689,17 @@ static void tool_type_text(void* ctx, ui_agent_call* call)
 			}
 			if (refused(a, t.w))
 			{
-				{
-					agent_said said;
-					const int said_len = snprintf(said.text, sizeof said.text,
-					                              " - what was typed ran it, and was refused after %zu bytes", i);
-					say_said(&a->result, &said, said_len);
-				}
+				say_cstr(&a->result, " - what was typed ran it, and was refused after ");
+				say_u64(&a->result, (uint64_t)i);
+				say_cstr(&a->result, " bytes");
 				return;
 			}
 			start = i + 1;
 		}
 	}
-	{
-		agent_said said;
-		const int said_len = snprintf(said.text, sizeof said.text, "typed %zu bytes", text.len);
-		say_said(&a->result, &said, said_len);
-	}
+	say_cstr(&a->result, "typed ");
+	say_u64(&a->result, (uint64_t)text.len);
+	say_cstr(&a->result, " bytes");
 }
 
 static bool idle(void* ctx)
@@ -2574,26 +2761,47 @@ static void tool_wait_until_idle(void* ctx, ui_agent_call* call)
 	(void)ctx;
 	if (ui_agent_arg_number(call, cstr("timeout_s"), &timeout_s))
 	{
-		timeout = timeout_s * 1000.0;
+		timeout = isfinite(timeout_s) ? timeout_s * 1000.0 : 0.0;
 	}
 	(void)ui_agent_arg_number(call, cstr("timeout_ms"), &timeout);
 	(void)ui_agent_arg_number(call, cstr("quiet_ms"), &quiet);
-	ui_agent_call_answer_when(call, idle, call->agent, quiet > 0.0 ? (uint32_t)quiet : 0u,
-	                          timeout > 0.0 ? (uint32_t)timeout : 0u, true, idle_answer, call->agent);
+	ui_agent_call_answer_when(call, idle, call->agent, clamp_ms(quiet), clamp_ms(timeout), true, idle_answer,
+	                          call->agent);
 }
 
 /* ---- Pictures ------------------------------------------------------------------------------------------------- */
 
-static uint32_t crc_table_entry(uint32_t n)
-{
-	uint32_t c = n;
-	uint32_t k;
-	for (k = 0; k < 8; ++k)
-	{
-		c = (c & 1u) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-	}
-	return c;
-}
+static const uint32_t crc32_table[256] = {
+	0x00000000u, 0x77073096u, 0xEE0E612Cu, 0x990951BAu, 0x076DC419u, 0x706AF48Fu, 0xE963A535u, 0x9E6495A3u, 0x0EDB8832u,
+	0x79DCB8A4u, 0xE0D5E91Eu, 0x97D2D988u, 0x09B64C2Bu, 0x7EB17CBDu, 0xE7B82D07u, 0x90BF1D91u, 0x1DB71064u, 0x6AB020F2u,
+	0xF3B97148u, 0x84BE41DEu, 0x1ADAD47Du, 0x6DDDE4EBu, 0xF4D4B551u, 0x83D385C7u, 0x136C9856u, 0x646BA8C0u, 0xFD62F97Au,
+	0x8A65C9ECu, 0x14015C4Fu, 0x63066CD9u, 0xFA0F3D63u, 0x8D080DF5u, 0x3B6E20C8u, 0x4C69105Eu, 0xD56041E4u, 0xA2677172u,
+	0x3C03E4D1u, 0x4B04D447u, 0xD20D85FDu, 0xA50AB56Bu, 0x35B5A8FAu, 0x42B2986Cu, 0xDBBBC9D6u, 0xACBCF940u, 0x32D86CE3u,
+	0x45DF5C75u, 0xDCD60DCFu, 0xABD13D59u, 0x26D930ACu, 0x51DE003Au, 0xC8D75180u, 0xBFD06116u, 0x21B4F4B5u, 0x56B3C423u,
+	0xCFBA9599u, 0xB8BDA50Fu, 0x2802B89Eu, 0x5F058808u, 0xC60CD9B2u, 0xB10BE924u, 0x2F6F7C87u, 0x58684C11u, 0xC1611DABu,
+	0xB6662D3Du, 0x76DC4190u, 0x01DB7106u, 0x98D220BCu, 0xEFD5102Au, 0x71B18589u, 0x06B6B51Fu, 0x9FBFE4A5u, 0xE8B8D433u,
+	0x7807C9A2u, 0x0F00F934u, 0x9609A88Eu, 0xE10E9818u, 0x7F6A0DBBu, 0x086D3D2Du, 0x91646C97u, 0xE6635C01u, 0x6B6B51F4u,
+	0x1C6C6162u, 0x856530D8u, 0xF262004Eu, 0x6C0695EDu, 0x1B01A57Bu, 0x8208F4C1u, 0xF50FC457u, 0x65B0D9C6u, 0x12B7E950u,
+	0x8BBEB8EAu, 0xFCB9887Cu, 0x62DD1DDFu, 0x15DA2D49u, 0x8CD37CF3u, 0xFBD44C65u, 0x4DB26158u, 0x3AB551CEu, 0xA3BC0074u,
+	0xD4BB30E2u, 0x4ADFA541u, 0x3DD895D7u, 0xA4D1C46Du, 0xD3D6F4FBu, 0x4369E96Au, 0x346ED9FCu, 0xAD678846u, 0xDA60B8D0u,
+	0x44042D73u, 0x33031DE5u, 0xAA0A4C5Fu, 0xDD0D7CC9u, 0x5005713Cu, 0x270241AAu, 0xBE0B1010u, 0xC90C2086u, 0x5768B525u,
+	0x206F85B3u, 0xB966D409u, 0xCE61E49Fu, 0x5EDEF90Eu, 0x29D9C998u, 0xB0D09822u, 0xC7D7A8B4u, 0x59B33D17u, 0x2EB40D81u,
+	0xB7BD5C3Bu, 0xC0BA6CADu, 0xEDB88320u, 0x9ABFB3B6u, 0x03B6E20Cu, 0x74B1D29Au, 0xEAD54739u, 0x9DD277AFu, 0x04DB2615u,
+	0x73DC1683u, 0xE3630B12u, 0x94643B84u, 0x0D6D6A3Eu, 0x7A6A5AA8u, 0xE40ECF0Bu, 0x9309FF9Du, 0x0A00AE27u, 0x7D079EB1u,
+	0xF00F9344u, 0x8708A3D2u, 0x1E01F268u, 0x6906C2FEu, 0xF762575Du, 0x806567CBu, 0x196C3671u, 0x6E6B06E7u, 0xFED41B76u,
+	0x89D32BE0u, 0x10DA7A5Au, 0x67DD4ACCu, 0xF9B9DF6Fu, 0x8EBEEFF9u, 0x17B7BE43u, 0x60B08ED5u, 0xD6D6A3E8u, 0xA1D1937Eu,
+	0x38D8C2C4u, 0x4FDFF252u, 0xD1BB67F1u, 0xA6BC5767u, 0x3FB506DDu, 0x48B2364Bu, 0xD80D2BDAu, 0xAF0A1B4Cu, 0x36034AF6u,
+	0x41047A60u, 0xDF60EFC3u, 0xA867DF55u, 0x316E8EEFu, 0x4669BE79u, 0xCB61B38Cu, 0xBC66831Au, 0x256FD2A0u, 0x5268E236u,
+	0xCC0C7795u, 0xBB0B4703u, 0x220216B9u, 0x5505262Fu, 0xC5BA3BBEu, 0xB2BD0B28u, 0x2BB45A92u, 0x5CB36A04u, 0xC2D7FFA7u,
+	0xB5D0CF31u, 0x2CD99E8Bu, 0x5BDEAE1Du, 0x9B64C2B0u, 0xEC63F226u, 0x756AA39Cu, 0x026D930Au, 0x9C0906A9u, 0xEB0E363Fu,
+	0x72076785u, 0x05005713u, 0x95BF4A82u, 0xE2B87A14u, 0x7BB12BAEu, 0x0CB61B38u, 0x92D28E9Bu, 0xE5D5BE0Du, 0x7CDCEFB7u,
+	0x0BDBDF21u, 0x86D3D2D4u, 0xF1D4E242u, 0x68DDB3F8u, 0x1FDA836Eu, 0x81BE16CDu, 0xF6B9265Bu, 0x6FB077E1u, 0x18B74777u,
+	0x88085AE6u, 0xFF0F6A70u, 0x66063BCAu, 0x11010B5Cu, 0x8F659EFFu, 0xF862AE69u, 0x616BFFD3u, 0x166CCF45u, 0xA00AE278u,
+	0xD70DD2EEu, 0x4E048354u, 0x3903B3C2u, 0xA7672661u, 0xD06016F7u, 0x4969474Du, 0x3E6E77DBu, 0xAED16A4Au, 0xD9D65ADCu,
+	0x40DF0B66u, 0x37D83BF0u, 0xA9BCAE53u, 0xDEBB9EC5u, 0x47B2CF7Fu, 0x30B5FFE9u, 0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u,
+	0x24B4A3A6u, 0xBAD03605u, 0xCDD70693u, 0x54DE5729u, 0x23D967BFu, 0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u,
+	0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du,
+};
 
 static uint32_t crc32_of(uint32_t crc, dd_view_u8 bytes)
 {
@@ -2601,7 +2809,7 @@ static uint32_t crc32_of(uint32_t crc, dd_view_u8 bytes)
 	crc = ~crc;
 	for (i = 0; i < bytes.len; ++i)
 	{
-		crc = crc_table_entry((crc ^ bytes.p[i]) & 0xFFu) ^ (crc >> 8);
+		crc = crc32_table[(crc ^ bytes.p[i]) & 0xFFu] ^ (crc >> 8);
 	}
 	return ~crc;
 }
@@ -2763,19 +2971,10 @@ static bool saving_allowed(ui_agent* a, ui_agent_call* call, dd_string path, boo
 		}
 		if (type->len == 0)
 		{
-			{
-				agent_said said;
-				const int said_len = snprintf(said.text, sizeof said.text, "a screenshot is saved as .png");
-				say_said(&a->result, &said, said_len);
-			}
+			say_cstr(&a->result, "a screenshot is saved as .png");
 			for (i = 0; app != NULL && app->encode != NULL && i < app->image_type_count; ++i)
 			{
-				{
-					agent_said said;
-					const int said_len = snprintf(said.text, sizeof said.text, ", %.*s", (int)app->image_types[i].len,
-					                              sp(app->image_types[i]));
-					say_said(&a->result, &said, said_len);
-				}
+				say_prefix(&a->result, ", ", app->image_types[i]);
 			}
 			a->result.is_error = true;
 			return false;
@@ -2837,12 +3036,9 @@ static void tool_screenshot(void* ctx, ui_agent_call* call)
 			fail(&a->result, "the picture could not be written there");
 			return;
 		}
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "saved %" PRId32 "x%" PRId32 " to %.*s",
-			                              image.width, image.height, (int)path.len, sp(path));
-			say_said(&a->result, &said, said_len);
-		}
+		say_cstr(&a->result, "saved ");
+		say_dims(&a->result, image.width, image.height);
+		say_prefix(&a->result, " to ", path);
 		return;
 	}
 	if (a->config.host.encode_png == NULL ||
@@ -2861,19 +3057,12 @@ static void tool_screenshot(void* ctx, ui_agent_call* call)
 			fail(&a->result, "the picture could not be written there");
 			return;
 		}
-		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text, "saved %" PRId32 "x%" PRId32 " to %.*s",
-			                              image.width, image.height, (int)path.len, sp(path));
-			say_said(&a->result, &said, said_len);
-		}
+		say_cstr(&a->result, "saved ");
+		say_dims(&a->result, image.width, image.height);
+		say_prefix(&a->result, " to ", path);
 		return;
 	}
-	{
-		agent_said said;
-		const int said_len = snprintf(said.text, sizeof said.text, "%" PRId32 "x%" PRId32, image.width, image.height);
-		say_said(&a->result, &said, said_len);
-	}
+	say_dims(&a->result, image.width, image.height);
 	{
 		txt_json_writer* jw = ui_agent_result_json(&a->result);
 		txt_json_writer_object(jw);
@@ -2912,17 +3101,35 @@ static void tool_log_read(void* ctx, ui_agent_call* call)
 {
 	ui_agent* a = call->agent;
 	double lines = 50.0;
-	uint32_t want;
+	uint32_t want = 1u;
 	uint32_t seen = 0;
 	uint32_t start = a->log_len;
-	uint32_t k;
 	(void)ctx;
+	if (a->log_len == 0 || a->log_cap == 0)
+	{
+		say_cstr(&a->result, "the log is empty");
+		return;
+	}
 	(void)ui_agent_arg_number(call, cstr("lines"), &lines);
-	want = lines > 0.0 ? (uint32_t)lines : 1u;
+	if (double_to_u32(lines, &want))
+	{
+		if (want == 0)
+		{
+			want = 1u;
+		}
+	}
+	else if (isfinite(lines) && lines > (double)UINT32_MAX)
+	{
+		want = UINT32_MAX;
+	}
+	else
+	{
+		want = 1u;
+	}
 	/* Back from the end to the start of the last `want` lines. */
 	while (start > 0)
 	{
-		uint8_t b = a->log[(a->log_head + start - 1) % a->log_cap];
+		uint8_t b = a->log[((uint64_t)a->log_head + start - 1u) % a->log_cap];
 		if (b == '\n' && start != a->log_len)
 		{
 			seen += 1;
@@ -2933,40 +3140,52 @@ static void tool_log_read(void* ctx, ui_agent_call* call)
 		}
 		start -= 1;
 	}
-	for (k = start; k < a->log_len; ++k)
 	{
-		uint8_t b = a->log[(a->log_head + k) % a->log_cap];
-		ui_agent_result_say(&a->result, dd_string_make(&b, 1));
-	}
-	if (a->log_len == 0)
-	{
-		ui_agent_result_say(&a->result, cstr("the log is empty"));
+		uint32_t pos = (uint32_t)(((uint64_t)a->log_head + start) % a->log_cap);
+		uint32_t count = a->log_len - start;
+		uint32_t first = a->log_cap - pos;
+		if (first > count)
+		{
+			first = count;
+		}
+		if (first != 0)
+		{
+			ui_agent_result_say(&a->result, dd_string_make(a->log + pos, first));
+		}
+		if (count > first)
+		{
+			ui_agent_result_say(&a->result, dd_string_make(a->log, count - first));
+		}
 	}
 }
 
 static void tool_job_wait(void* ctx, ui_agent_call* call)
 {
 	double job = 0.0;
+	uint64_t job_id = 0;
 	(void)ctx;
-	if (!ui_agent_arg_number(call, cstr("job"), &job) || job_of(call->agent, (ui_agent_job_id)job) == NULL)
+	if (!ui_agent_arg_number(call, cstr("job"), &job) || !double_to_u64(job, &job_id) ||
+	    job_of(call->agent, job_id) == NULL)
 	{
 		fail(&call->agent->result, "no such job");
 		return;
 	}
-	ui_agent_call_wait(call, (ui_agent_job_id)job, false);
+	ui_agent_call_wait(call, job_id, false);
 }
 
 static void tool_job_cancel(void* ctx, ui_agent_call* call)
 {
 	double job = 0.0;
+	uint64_t job_id = 0;
 	(void)ctx;
-	if (!ui_agent_arg_number(call, cstr("job"), &job) || job_of(call->agent, (ui_agent_job_id)job) == NULL)
+	if (!ui_agent_arg_number(call, cstr("job"), &job) || !double_to_u64(job, &job_id) ||
+	    job_of(call->agent, job_id) == NULL)
 	{
 		fail(&call->agent->result, "no such job");
 		return;
 	}
-	ui_agent_job_cancel(call->agent, (ui_agent_job_id)job);
-	ui_agent_result_say(&call->agent->result, cstr("cancelled"));
+	ui_agent_job_cancel(call->agent, job_id);
+	say_cstr(&call->agent->result, "cancelled");
 }
 
 static void tool_resize_window(void* ctx, ui_agent_call* call)
@@ -2975,6 +3194,8 @@ static void tool_resize_window(void* ctx, ui_agent_call* call)
 	target t;
 	double width = 0.0;
 	double height = 0.0;
+	int32_t w = 0;
+	int32_t h = 0;
 	ld_size size;
 	(void)ctx;
 	if (!window_of(call, &t))
@@ -2983,20 +3204,21 @@ static void tool_resize_window(void* ctx, ui_agent_call* call)
 	}
 	(void)ui_agent_arg_number(call, cstr("width"), &width);
 	(void)ui_agent_arg_number(call, cstr("height"), &height);
-	size.width = (int32_t)width;
-	size.height = (int32_t)height;
-	if (size.width <= 0 || size.height <= 0 || a->config.host.window_size == NULL ||
-	    a->config.host.window_size(a->config.host.ctx, t.info.key, size) != DD_OK)
+	if (!double_to_i32(width, &w) || !double_to_i32(height, &h) || w <= 0 || h <= 0 ||
+	    a->config.host.window_size == NULL)
 	{
 		fail(&a->result, "the window was not resized");
 		return;
 	}
+	size.width = w;
+	size.height = h;
+	if (a->config.host.window_size(a->config.host.ctx, t.info.key, size) != DD_OK)
 	{
-		agent_said said;
-		const int said_len = snprintf(said.text, sizeof said.text, "resized to %" PRId32 "x%" PRId32, size.width,
-		                              size.height);
-		say_said(&a->result, &said, said_len);
+		fail(&a->result, "the window was not resized");
+		return;
 	}
+	say_cstr(&a->result, "resized to ");
+	say_dims(&a->result, size.width, size.height);
 }
 
 static void tool_window_command(void* ctx, ui_agent_call* call)
@@ -3227,14 +3449,16 @@ static void run(ui_agent* a, ui_agent_call* c, const ui_agent_tool* t, const txt
 	begin_result(a);
 	if (!allowed(a, t))
 	{
-		dd_string tier = ui_agent_tier_name(t->tier);
+		if (t->tier >= (uint32_t)UI_AGENT_TIER_REFUSED)
 		{
-			agent_said said;
-			const int said_len = snprintf(said.text, sizeof said.text,
-			                              "%.*s needs the %.*s tier, which the user grants with -mcp-allow:%.*s",
-			                              (int)t->name.len, sp(t->name), (int)tier.len, sp(tier), (int)tier.len,
-			                              sp(tier));
-			say_said(&a->result, &said, said_len);
+			say_refused_name(&a->result, t->name);
+		}
+		else
+		{
+			dd_string tier = ui_agent_tier_name(t->tier);
+			ui_agent_result_say(&a->result, t->name);
+			say_prefix(&a->result, " needs the ", tier);
+			say_prefix(&a->result, " tier, which the user grants with -mcp-allow:", tier);
 		}
 		a->result.is_error = true;
 		answer(a, c, &a->result);

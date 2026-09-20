@@ -369,27 +369,65 @@ static dd_string property_type(const txt_json* schema, dd_string name, dd_string
 	return txt_json_string(schema, type);
 }
 
-static bool number_text(dd_string s)
+static bool number_text(dd_string s, bool integer_only)
 {
 	size_t i = 0;
-	bool digits = false;
 	if (i < s.len && (s.p[i] == '-' || s.p[i] == '+'))
 	{
 		i += 1;
 	}
-	for (; i < s.len; ++i)
+	if (i >= s.len)
 	{
-		uint8_t c = s.p[i];
-		if (c >= '0' && c <= '9')
+		return false;
+	}
+	if (s.p[i] == '0')
+	{
+		i += 1;
+	}
+	else if (s.p[i] >= '1' && s.p[i] <= '9')
+	{
+		while (i < s.len && s.p[i] >= '0' && s.p[i] <= '9')
 		{
-			digits = true;
+			i += 1;
 		}
-		else if (c != '.' && c != 'e' && c != 'E' && c != '-' && c != '+')
+	}
+	else
+	{
+		return false;
+	}
+	if (integer_only)
+	{
+		return i == s.len;
+	}
+	if (i < s.len && s.p[i] == '.')
+	{
+		i += 1;
+		if (i >= s.len || s.p[i] < '0' || s.p[i] > '9')
 		{
 			return false;
 		}
+		while (i < s.len && s.p[i] >= '0' && s.p[i] <= '9')
+		{
+			i += 1;
+		}
 	}
-	return digits;
+	if (i < s.len && (s.p[i] == 'e' || s.p[i] == 'E'))
+	{
+		i += 1;
+		if (i < s.len && (s.p[i] == '+' || s.p[i] == '-'))
+		{
+			i += 1;
+		}
+		if (i >= s.len || s.p[i] < '0' || s.p[i] > '9')
+		{
+			return false;
+		}
+		while (i < s.len && s.p[i] >= '0' && s.p[i] <= '9')
+		{
+			i += 1;
+		}
+	}
+	return i == s.len;
 }
 
 static void write_typed(txt_json_writer* jw, dd_string type, dd_string value)
@@ -410,9 +448,13 @@ static void write_typed(txt_json_writer* jw, dd_string type, dd_string value)
 
 static bool typed_ok(dd_string type, dd_string value)
 {
-	if (same(type, "number") || same(type, "integer"))
+	if (same(type, "integer"))
 	{
-		return number_text(value);
+		return number_text(value, true);
+	}
+	if (same(type, "number"))
+	{
+		return number_text(value, false);
 	}
 	if (same(type, "boolean"))
 	{
@@ -513,7 +555,8 @@ dd_status ui_agent_tool_arguments_json(dd_string input_schema, dd_view_string pa
 			const txt_json* check = NULL;
 			dd_slice_u8 buf = json_pack_buffer(scratch, value.len * 8 + 1024);
 			dd_pack pack = dd_pack_into(buf);
-			if (buf.p == NULL || txt_json_parse(value, scratch, &pack, &check, NULL) != DD_OK)
+			if (buf.p == NULL || txt_json_parse(value, scratch, &pack, &check, NULL) != DD_OK || check == NULL ||
+			    txt_json_kind_of(check, txt_json_root(check)) != TXT_JSON_OBJECT)
 			{
 				dd_arena_restore(scratch, mark);
 				return dd_fail(error, DD_INVALID_ARGUMENT, dd_string_cstr("an object argument is JSON"));

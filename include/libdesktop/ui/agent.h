@@ -391,8 +391,11 @@ ui_agent_job_id ui_agent_job_start(ui_agent* agent, dd_string tool);
 void ui_agent_job_progress(ui_agent* agent, ui_agent_job_id job, double fraction, dd_string message);
 /* A line of what it reports, the latest of which a call still waiting is shown. */
 void ui_agent_job_output(ui_agent* agent, ui_agent_job_id job, dd_string line);
-/* Its answer, copied. Only the first counts. */
-void ui_agent_job_complete(ui_agent* agent, ui_agent_job_id job, const ui_agent_result* result);
+/* Its answer, copied. Only the first counts. A job keeps a sixteenth of result_bytes, at least 4 KiB, of each of its
+   words, its structure and its image: DD_LIMIT where the answer was more, its words cut at a character's boundary, its
+   structure or image left out, and the call that waits told so; DD_OK otherwise. A job's result is kept until the
+   call waiting on it is answered: a new job never takes its place first. */
+dd_status ui_agent_job_complete(ui_agent* agent, ui_agent_job_id job, const ui_agent_result* result);
 /* How to stop it: called once, on the loop's thread; the job completes itself, cancelled, if that does not. */
 void ui_agent_job_on_cancel(ui_agent* agent, ui_agent_job_id job, ui_agent_cancel_fn cancel, void* ctx);
 void ui_agent_job_cancel(ui_agent* agent, ui_agent_job_id job);

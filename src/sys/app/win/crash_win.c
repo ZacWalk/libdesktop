@@ -6,7 +6,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: the Windows crash handler (crash.h). An unhandled exception, abort, an invalid parameter and a pure virtual call
-// are handed to the reporter thread started at install, which writes the report and then the minidump beside it, and then
+// are handed to the reporter thread started at install - and heap corruption, an overrun stack buffer and a raised
+// fail-fast at their first sight, by a vectored handler, before a handler further down can end the process unreported. A
+// __fastfail, and an abort or invalid parameter in a DLL's own static C runtime, reach none of these and are not reported.
+// The reporter thread writes the report and then the minidump beside it, and then
 // tells the application, while the thread that crashed waits for it, twenty seconds at most. Until both files are written it
 // takes no lock and allocates nothing: the files are opened by name in the reports folder through the kernel's own calls,
 // so a crash that holds the heap's lock is still reported. With no thread the report is written where the crash happened,
@@ -33,6 +36,7 @@ enum
 	SYS_CRASH_WIN_PATH_BYTES = 2048,
 	SYS_CRASH_WIN_THREAD_BYTES = 128,
 	SYS_CRASH_WIN_STAMP_BYTES = 64,
+	SYS_CRASH_WIN_TAIL_MAX = SYS_CRASH_WIN_STAMP_BYTES + 16,
 	SYS_CRASH_WIN_MODULE_CHARS = 512,
 	SYS_CRASH_WIN_MODULE_BYTES = 256
 };
@@ -44,6 +48,8 @@ static const DWORD SYS_CRASH_WIN_CODE_INVALID_PARAMETER = 0xC0000417u;
 static const DWORD SYS_CRASH_WIN_CODE_PURE_CALL = 0xE0505643u;
 static const DWORD SYS_CRASH_WIN_CODE_CPP_EXCEPTION = 0xE06D7363u;
 static const DWORD SYS_CRASH_WIN_CODE_HEAP_CORRUPTION = 0xC0000374u;
+static const DWORD SYS_CRASH_WIN_CODE_STACK_BUFFER_OVERRUN = 0xC0000409u;
+static const DWORD SYS_CRASH_WIN_CODE_FAIL_FAST = 0xC0000602u;
 
 // FileRenameInformation and FileDispositionInformation, which NtSetInformationFile is asked for, and
 // MemoryMappedFilenameInformation, which NtQueryVirtualMemory is asked for the file a module was mapped from.
@@ -61,7 +67,6 @@ typedef NTSTATUS(NTAPI* nt_create_file_fn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBU
 typedef NTSTATUS(NTAPI* nt_set_information_fn)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
 typedef NTSTATUS(NTAPI* nt_query_virtual_memory_fn)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
 typedef LONG(WINAPI* rtl_get_version_fn)(OSVERSIONINFOW*);
-typedef HRESULT(WINAPI* get_thread_description_fn)(HANDLE, PWSTR*);
 typedef HRESULT(WINAPI* set_thread_description_fn)(HANDLE, PCWSTR);
 typedef void(__cdecl* abort_fn)(int);
 
@@ -116,8 +121,8 @@ static struct
 	nt_set_information_fn nt_set_information;
 	nt_query_virtual_memory_fn nt_query_virtual_memory;
 	write_dump_fn write_dump;
-	get_thread_description_fn get_thread_description;
 	LPTOP_LEVEL_EXCEPTION_FILTER previous_filter;
+	PVOID vectored;
 	abort_fn previous_abort;
 	volatile LONG reporting_thread;
 	EXCEPTION_POINTERS* pointers;
@@ -143,6 +148,14 @@ static const char* exception_name(DWORD code)
 	if (code == SYS_CRASH_WIN_CODE_HEAP_CORRUPTION)
 	{
 		return "STATUS_HEAP_CORRUPTION";
+	}
+	if (code == SYS_CRASH_WIN_CODE_STACK_BUFFER_OVERRUN)
+	{
+		return "STATUS_STACK_BUFFER_OVERRUN";
+	}
+	if (code == SYS_CRASH_WIN_CODE_FAIL_FAST)
+	{
+		return "STATUS_FAIL_FAST_EXCEPTION";
 	}
 	if (code == SYS_CRASH_WIN_CODE_ABORT)
 	{
@@ -247,6 +260,10 @@ static HANDLE create_in_folder(const wchar_t* name, size_t length, ACCESS_MASK a
 
 static bool rename_open_file(HANDLE file, const wchar_t* name, size_t length)
 {
+	if (length > SYS_CRASH_WIN_NAME_CHARS)
+	{
+		return false;
+	}
 	win_rename_info info;
 	memset(&info, 0, sizeof info);
 	info.name_bytes = (ULONG)(length * sizeof(wchar_t));
@@ -269,50 +286,107 @@ static void delete_open_file(HANDLE file)
 // NOLINTBEGIN(bugprone-signal-handler): abort's handler writes the report, on the thread that called abort, as the C
 // runtime calls it; what the report calls is chosen to work in a process that is ending.
 
+// Text built in the reporter after a crash, without the C runtime's formatting, which may take locale state the crashed
+// thread holds: appends to out, cap bytes with room kept for the terminator, and cuts what does not fit.
+static void crash_put(char* out, const size_t cap, size_t* at, const char* text, const size_t len)
+{
+	for (size_t i = 0; i < len && *at + 1 < cap; ++i)
+	{
+		out[(*at)++] = text[i];
+	}
+	out[*at] = 0;
+}
+
+static void crash_put_cstr(char* out, const size_t cap, size_t* at, const char* text)
+{
+	crash_put(out, cap, at, text, strlen(text));
+}
+
+// value in decimal, at least min_digits, zeros before it.
+static void crash_put_decimal(char* out, const size_t cap, size_t* at, uint64_t value, const size_t min_digits)
+{
+	char digits[24];
+	size_t n = 0;
+	do
+	{
+		digits[n++] = (char)('0' + value % 10);
+		value /= 10;
+	} while (value != 0 && n < sizeof digits);
+	while (n < min_digits && n < sizeof digits)
+	{
+		digits[n++] = '0';
+	}
+	while (n > 0)
+	{
+		crash_put(out, cap, at, &digits[--n], 1);
+	}
+}
+
 // The stamp of a report, YYYYMMDD-HHMMSS-<process>, and each name is that with its extension.
 static size_t stamp_text(const SYSTEMTIME* time, DWORD process, char* out)
 {
-	const int n = snprintf(out, SYS_CRASH_WIN_STAMP_BYTES, "%04u%02u%02u-%02u%02u%02u-%lu", (unsigned)time->wYear,
-	                       (unsigned)time->wMonth, (unsigned)time->wDay, (unsigned)time->wHour, (unsigned)time->wMinute,
-	                       (unsigned)time->wSecond, (unsigned long)process);
-	return n > 0 ? (size_t)n : 0;
+	size_t at = 0;
+	out[0] = 0;
+	crash_put_decimal(out, SYS_CRASH_WIN_STAMP_BYTES, &at, time->wYear, 4);
+	crash_put_decimal(out, SYS_CRASH_WIN_STAMP_BYTES, &at, time->wMonth, 2);
+	crash_put_decimal(out, SYS_CRASH_WIN_STAMP_BYTES, &at, time->wDay, 2);
+	crash_put(out, SYS_CRASH_WIN_STAMP_BYTES, &at, "-", 1);
+	crash_put_decimal(out, SYS_CRASH_WIN_STAMP_BYTES, &at, time->wHour, 2);
+	crash_put_decimal(out, SYS_CRASH_WIN_STAMP_BYTES, &at, time->wMinute, 2);
+	crash_put_decimal(out, SYS_CRASH_WIN_STAMP_BYTES, &at, time->wSecond, 2);
+	crash_put(out, SYS_CRASH_WIN_STAMP_BYTES, &at, "-", 1);
+	crash_put_decimal(out, SYS_CRASH_WIN_STAMP_BYTES, &at, process, 1);
+	return at;
+}
+
+// The path the application is told of: the folder, then the name in it.
+static size_t report_path(char* out, const size_t cap, const char* stamp, const size_t stamp_len, const char* extension)
+{
+	size_t at = 0;
+	out[0] = 0;
+	crash_put(out, cap, &at, win_crash.folder_path, win_crash.folder_path_len);
+	crash_put(out, cap, &at, "\\", 1);
+	crash_put(out, cap, &at, win_crash.name_prefix, win_crash.name_prefix_len);
+	crash_put(out, cap, &at, stamp, stamp_len);
+	crash_put_cstr(out, cap, &at, extension);
+	return at;
 }
 
 static void make_names(const SYSTEMTIME* time, DWORD process)
 {
 	char stamp[SYS_CRASH_WIN_STAMP_BYTES];
-	(void)stamp_text(time, process, stamp);
+	const size_t stamp_len = stamp_text(time, process, stamp);
 	win_names* names = &win_crash.names;
 
 	static const char* const extensions[4] = {".txt.part", ".txt", ".dmp.part", ".dmp"};
 	wchar_t* const wide[4] = {names->text_part, names->text, names->dump_part, names->dump};
 	size_t* const wide_len[4] = {&names->text_part_len, &names->text_len, &names->dump_part_len, &names->dump_len};
+	const size_t prefix_len = win_crash.wide_prefix_len < SYS_CRASH_WIN_NAME_CHARS ? win_crash.wide_prefix_len
+	                                                                               : SYS_CRASH_WIN_NAME_CHARS;
+	const size_t tail_room = SYS_CRASH_WIN_NAME_CHARS - prefix_len;
 
 	for (size_t i = 0; i < 4; ++i)
 	{
-		char tail[SYS_CRASH_WIN_STAMP_BYTES + 16];
-		snprintf(tail, sizeof tail, "%s%s", stamp, extensions[i]);
-		const size_t tail_len = strlen(tail);
+		char tail[SYS_CRASH_WIN_TAIL_MAX];
+		size_t tail_len = 0;
+		crash_put(tail, sizeof tail, &tail_len, stamp, stamp_len);
+		crash_put_cstr(tail, sizeof tail, &tail_len, extensions[i]);
+		const size_t copy_len = tail_len < tail_room ? tail_len : tail_room;
 
-		memcpy(wide[i], win_crash.wide_prefix, win_crash.wide_prefix_len * sizeof(wchar_t));
-		for (size_t k = 0; k < tail_len; ++k)
+		if (prefix_len != 0)
 		{
-			wide[i][win_crash.wide_prefix_len + k] = (wchar_t)(unsigned char)tail[k];
+			memcpy(wide[i], win_crash.wide_prefix, prefix_len * sizeof(wchar_t));
 		}
-		*wide_len[i] = win_crash.wide_prefix_len + tail_len;
+		for (size_t k = 0; k < copy_len; ++k)
+		{
+			wide[i][prefix_len + k] = (wchar_t)(unsigned char)tail[k];
+		}
+		*wide_len[i] = prefix_len + copy_len;
 	}
 
-	// The paths the application is told of: the folder, then the name in it.
-	const int text_n = snprintf(names->text_path, sizeof names->text_path, "%.*s\\%.*s%s%s",
-	                            (int)win_crash.folder_path_len, win_crash.folder_path, (int)win_crash.name_prefix_len,
-	                            win_crash.name_prefix, stamp, extensions[1]);
-	const int dump_n = snprintf(names->dump_path, sizeof names->dump_path, "%.*s\\%.*s%s%s",
-	                            (int)win_crash.folder_path_len, win_crash.folder_path, (int)win_crash.name_prefix_len,
-	                            win_crash.name_prefix, stamp, extensions[3]);
-	names->text_path_len = text_n > 0 ? (size_t)text_n : 0;
-	names->dump_path_len = dump_n > 0 ? (size_t)dump_n : 0;
+	names->text_path_len = report_path(names->text_path, sizeof names->text_path, stamp, stamp_len, extensions[1]);
+	names->dump_path_len = report_path(names->dump_path, sizeof names->dump_path, stamp, stamp_len, extensions[3]);
 }
-
 static int64_t unix_seconds(const FILETIME* time)
 {
 	const uint64_t ticks = ((uint64_t)time->dwHighDateTime << 32) | time->dwLowDateTime;
@@ -668,30 +742,11 @@ static DWORD WINAPI reporter_main(LPVOID unused)
 	return 0;
 }
 
-// The crashed thread's name, as the system keeps it, copied into the report's static storage; the system's copy is freed.
+// The crashed thread's name, read lock-free from the table updated by sys_thread_set_name, without taking the heap lock.
 static void copy_thread_name(void)
 {
 	win_crash.thread_name[0] = 0;
-	if (win_crash.get_thread_description == NULL)
-	{
-		return;
-	}
-
-	PWSTR name = NULL;
-	const HRESULT result = win_crash.get_thread_description(GetCurrentThread(), &name);
-	if (FAILED(result) || name == NULL)
-	{
-		if (name != NULL)
-		{
-			LocalFree(name);
-		}
-		return;
-	}
-	if (WideCharToMultiByte(CP_UTF8, 0, name, -1, win_crash.thread_name, sizeof win_crash.thread_name, NULL, NULL) == 0)
-	{
-		win_crash.thread_name[0] = 0;
-	}
-	LocalFree(name);
+	(void)sys_win_thread_name((uint32_t)win_crash.crashed_thread, win_crash.thread_name, sizeof win_crash.thread_name);
 }
 
 // The crashed thread's part: it claims the crash, hands it on and waits for the report, a bounded time. Only one crash is
@@ -743,6 +798,21 @@ static LONG WINAPI on_unhandled_exception(EXCEPTION_POINTERS* pointers)
 {
 	hand_off(pointers);
 	// Windows takes it from here as it would have: Error Reporting records the crash and the process ends with its code.
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The first look at every exception, for the codes that end the process without reaching the unhandled filter once
+// handlers are searched: heap corruption, an overrun stack buffer and a raised fail-fast, which a handler further down
+// cannot recover from. The rest pass by untouched. A __fastfail itself raises nothing in the process, and a C runtime
+// other than the program's own (a DLL's static copy) has its own abort: neither reaches a handler here.
+static LONG WINAPI on_vectored_exception(EXCEPTION_POINTERS* pointers)
+{
+	const DWORD code = pointers->ExceptionRecord->ExceptionCode;
+	if (code == SYS_CRASH_WIN_CODE_HEAP_CORRUPTION || code == SYS_CRASH_WIN_CODE_STACK_BUFFER_OVERRUN ||
+	    code == SYS_CRASH_WIN_CODE_FAIL_FAST)
+	{
+		hand_off(pointers);
+	}
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -966,6 +1036,10 @@ static bool prepare_reporter(void)
 		return false;
 	}
 	win_crash.wide_prefix_len = wcslen(win_crash.wide_prefix);
+	if (win_crash.wide_prefix_len + SYS_CRASH_WIN_TAIL_MAX > SYS_CRASH_WIN_NAME_CHARS)
+	{
+		return false;
+	}
 
 	// The system's dbghelp, never one beside the program.
 	HMODULE dbghelp = LoadLibraryExW(L"dbghelp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1031,7 +1105,6 @@ dd_status sys_crash_platform_install(dd_error* error)
 	const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
 	if (kernel32 != NULL)
 	{
-		win_crash.get_thread_description = (get_thread_description_fn)GetProcAddress(kernel32, "GetThreadDescription");
 		const set_thread_description_fn set_description = (set_thread_description_fn)
 			GetProcAddress(kernel32, "SetThreadDescription");
 		if (set_description != NULL && win_crash.thread != NULL)
@@ -1041,6 +1114,7 @@ dd_status sys_crash_platform_install(dd_error* error)
 	}
 
 	win_crash.previous_filter = SetUnhandledExceptionFilter(on_unhandled_exception);
+	win_crash.vectored = AddVectoredExceptionHandler(1, on_vectored_exception);
 	win_crash.previous_abort = signal(SIGABRT, on_abort);
 
 	// A handler of the application's own decides these; most leave them to the C runtime, which ends the process.
@@ -1064,6 +1138,10 @@ void sys_crash_platform_uninstall(void)
 	if (current != on_unhandled_exception)
 	{
 		SetUnhandledExceptionFilter(current);
+	}
+	if (win_crash.vectored != NULL)
+	{
+		RemoveVectoredExceptionHandler(win_crash.vectored);
 	}
 
 	signal(SIGABRT, win_crash.previous_abort == SIG_ERR ? SIG_DFL : win_crash.previous_abort);

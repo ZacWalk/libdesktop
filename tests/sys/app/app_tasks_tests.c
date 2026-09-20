@@ -71,6 +71,10 @@ static void probe_task(void* ctx, dd_view_u8 payload)
 		}
 		sys_sleep_ms(150);
 	}
+	if (dd_string_eq(name, dd_string_cstr("slow")))
+	{
+		sys_sleep_ms(3);
+	}
 	sys_mutex_lock_exclusive(&state->mutex);
 	if (state->count < TASKS_RING)
 	{
@@ -207,7 +211,7 @@ static void expect_settled(dd_test* t, const settlements* s, uint8_t id, uint32_
 
 static dd_status post_owned(sys_queue* q, settlements* s, uint8_t id)
 {
-	return sys_queue_post(q, run_owned, s, (dd_view_u8){&id, 1}, discard_owned);
+	return sys_queue_post_owned(q, run_owned, s, (dd_view_u8){&id, 1}, discard_owned);
 }
 
 // ---- The bench ---------------------------------------------------------------------------------------------------------
@@ -299,7 +303,7 @@ static void bench_close(dd_test* t, bench* b)
 
 static bool post(dd_test* t, sys_queue* queue, sys_task_fn fn, void* ctx, const char* payload)
 {
-	return DD_EXPECT_OK(t, sys_queue_post(queue, fn, ctx, st_bytes(payload), NULL));
+	return DD_EXPECT_OK(t, sys_queue_post(queue, fn, ctx, st_bytes(payload)));
 }
 
 // ---- Strands -----------------------------------------------------------------------------------------------------------
@@ -349,7 +353,7 @@ static void tasks_strand_concurrent(dd_test* t)
 	{
 		for (int i = 0; i < 4; ++i)
 		{
-			DD_EXPECT_OK(t, sys_queue_post(&b.queues[0], overlapping_task, &state, dd_view_u8_make(NULL, 0), NULL));
+			DD_EXPECT_OK(t, sys_queue_post(&b.queues[0], overlapping_task, &state, dd_view_u8_make(NULL, 0)));
 		}
 		DD_EXPECT(t, wait_count(&state.done, 4, 3 * TASKS_BOUND_MS));
 		// More than one task of the strand is in flight at once.
@@ -371,7 +375,7 @@ static void tasks_replace_drops_waiting(dd_test* t)
 	{
 		(void)post(t, &b.queues[0], probe_task, &b.state, "dropped-a");
 		(void)post(t, &b.queues[0], probe_task, &b.state, "dropped-b");
-		DD_EXPECT_OK(t, sys_queue_replace(&b.queues[0], probe_task, &b.state, st_bytes("kept"), NULL));
+		DD_EXPECT_OK(t, sys_queue_replace(&b.queues[0], probe_task, &b.state, st_bytes("kept")));
 		sys_event_set(&b.release);
 		DD_EXPECT(t, wait_count(&b.state.done, 2, TASKS_BOUND_MS));
 		// A replace drops the work that waited and runs only the new work.
@@ -393,10 +397,10 @@ static void tasks_replace_after_holds(dd_test* t)
 	if (bench_strand(t, &b, 0, 0, 1, SYS_PRIORITY_NORMAL, 1))
 	{
 		first_at = sys_monotonic_ns();
-		DD_EXPECT_OK(t, sys_queue_replace_after(&b.queues[0], 4000, probe_task, &b.state, st_bytes("first"), NULL));
+		DD_EXPECT_OK(t, sys_queue_replace_after(&b.queues[0], 4000, probe_task, &b.state, st_bytes("first")));
 		second_at = sys_monotonic_ns();
 		// A second request replaces the first and restarts the hold; work posted after it waits with it.
-		DD_EXPECT_OK(t, sys_queue_replace_after(&b.queues[0], 100, probe_task, &b.state, st_bytes("second"), NULL));
+		DD_EXPECT_OK(t, sys_queue_replace_after(&b.queues[0], 100, probe_task, &b.state, st_bytes("second")));
 		(void)post(t, &b.queues[0], probe_task, &b.state, "third");
 		DD_EXPECT(t, wait_count(&b.state.done, 2, 6 * TASKS_BOUND_MS));
 		DD_EXPECT(t, probe_items_are(&b.state, expected, 2));
@@ -445,7 +449,7 @@ static void tasks_stop_from_own_task(dd_test* t)
 		state.strand = &b.strands[0];
 		state.began = &b.began;
 		state.release = &b.release;
-		DD_EXPECT_OK(t, sys_queue_post(&b.queues[0], stopping_task, &state, dd_view_u8_make(NULL, 0), NULL));
+		DD_EXPECT_OK(t, sys_queue_post(&b.queues[0], stopping_task, &state, dd_view_u8_make(NULL, 0)));
 		if (DD_EXPECT_OK(t, sys_event_wait(&b.began, TASKS_BOUND_MS)))
 		{
 			DD_EXPECT_OK(t, post_owned(&b.queues[0], &s, 0));
@@ -479,12 +483,13 @@ static void tasks_owned_replacement(dd_test* t)
 	sys_queue* q = &b.queues[0];
 	DD_EXPECT_OK(t, post_owned(q, &s, 0));
 	DD_EXPECT_STATUS(t, DD_LIMIT, post_owned(q, &s, 1));
-	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, sys_queue_replace(q, run_owned, &s, (dd_view_u8){NULL, 1}, discard_owned));
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
+	                 sys_queue_replace_owned(q, run_owned, &s, (dd_view_u8){NULL, 1}, discard_owned));
 	uint8_t id = 2;
-	DD_EXPECT_OK(t, sys_queue_replace_after(q, 60000, run_owned, &s, (dd_view_u8){&id, 1}, discard_owned));
+	DD_EXPECT_OK(t, sys_queue_replace_after_owned(q, 60000, run_owned, &s, (dd_view_u8){&id, 1}, discard_owned));
 	expect_settled(t, &s, 0, 0, 1);
 	id = 3;
-	DD_EXPECT_OK(t, sys_queue_replace(q, run_owned, &s, (dd_view_u8){&id, 1}, discard_owned));
+	DD_EXPECT_OK(t, sys_queue_replace_owned(q, run_owned, &s, (dd_view_u8){&id, 1}, discard_owned));
 	expect_settled(t, &s, 2, 0, 1);
 	if (bench_strand(t, &b, 0, 0, 1, SYS_PRIORITY_NORMAL, 1))
 	{
@@ -565,7 +570,7 @@ static void replace_during_work(void* ctx)
 {
 	retirement_race* r = ctx;
 	uint8_t id = 1;
-	r->replace_status = sys_queue_replace(r->queue, run_owned, &r->counts, (dd_view_u8){&id, 1}, discard_owned);
+	r->replace_status = sys_queue_replace_owned(r->queue, run_owned, &r->counts, (dd_view_u8){&id, 1}, discard_owned);
 }
 
 static void stop_during_retirement(void* ctx)
@@ -604,22 +609,22 @@ static void owned_discard_races_stop(dd_test* t, retirement_stop action)
 	const uint8_t old = 0;
 	if (entered && release && bench_strand(t, &b, 0, 0, 2, SYS_PRIORITY_NORMAL, 1) &&
 	    post(t, r.queue, probe_task, &b.state, "hold") && DD_EXPECT_OK(t, sys_event_wait(&b.began, TASKS_BOUND_MS)) &&
-	    DD_EXPECT_OK(t, sys_queue_post(r.queue, run_during_retirement, &r, (dd_view_u8){&old, 1},
-	                                   discard_while_posting)) &&
+	    DD_EXPECT_OK(t, sys_queue_post_owned(r.queue, run_during_retirement, &r, (dd_view_u8){&old, 1},
+	                                         discard_while_posting)) &&
 	    DD_EXPECT_OK(t, sys_thread_start(&replace, replace_during_work, &r, NULL)))
 	{
 		if (DD_EXPECT_OK(t, sys_event_wait(&r.entered, TASKS_BOUND_MS)))
 		{
 			DD_EXPECT_EQ_U64(t, 1, r.visible);
 			DD_EXPECT_OK(t, r.post_status);
-			const uint8_t refused = 3;
-			DD_EXPECT_STATUS(t, DD_LIMIT,
-			                 sys_queue_replace(r.queue, run_owned, &r.counts, (dd_view_u8){&refused, 1},
-			                                   discard_owned));
+			// A replace while another thread's discard runs is taken: what it drops waits behind that discard.
+			const uint8_t newest = 3;
+			DD_EXPECT_OK(t, sys_queue_replace_owned(r.queue, run_owned, &r.counts, (dd_view_u8){&newest, 1},
+			                                        discard_owned));
 			(void)post(t, &b.queues[1], probe_task, &b.state, "unrelated");
 			sys_event_set(&b.release);
 			DD_EXPECT(t, wait_count(&b.state.done, 2, TASKS_BOUND_MS));
-			DD_EXPECT_EQ_U64(t, 2, sys_queue_size(r.queue));
+			DD_EXPECT_EQ_U64(t, 1, sys_queue_size(r.queue));
 			if (DD_EXPECT_OK(t, sys_thread_start(&stop, stop_during_retirement, &r, NULL)))
 			{
 				DD_EXPECT(t, app_wait_for(queue_empty, r.queue, TASKS_BOUND_MS));
@@ -635,7 +640,7 @@ static void owned_discard_races_stop(dd_test* t, retirement_stop action)
 		expect_settled(t, &r.counts, 0, 0, 1);
 		expect_settled(t, &r.counts, 1, 0, 1);
 		expect_settled(t, &r.counts, 2, 0, 1);
-		expect_settled(t, &r.counts, 3, 0, 0);
+		expect_settled(t, &r.counts, 3, 0, 1);
 	}
 	bench_close(t, &b);
 	if (release)
@@ -677,7 +682,7 @@ static void tasks_scheduler_stop(dd_test* t)
 		DD_EXPECT(t, wait_count(&b.state.done, 1, TASKS_BOUND_MS));
 		sys_tasks_stop(b.tasks);
 		DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
-		                 sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0), NULL));
+		                 sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0)));
 		DD_EXPECT_EQ_U64(t, 0, sys_queue_size(&b.queues[0]));
 		DD_EXPECT(t, probe_items_are(&b.state, expected, 1));
 	}
@@ -695,9 +700,9 @@ static void tasks_closed_queue(dd_test* t)
 	sys_queue_close(&b.queues[0]);
 	// A closed queue refuses a post and a replace, and holds nothing.
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
-	                 sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0), NULL));
+	                 sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0)));
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
-	                 sys_queue_replace(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0), NULL));
+	                 sys_queue_replace(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0)));
 	DD_EXPECT_EQ_U64(t, 0, sys_queue_size(&b.queues[0]));
 	bench_close(t, &b);
 }
@@ -713,7 +718,7 @@ static void tasks_full_queue(dd_test* t)
 	(void)post(t, &b.queues[0], probe_task, &b.state, "a");
 	(void)post(t, &b.queues[0], probe_task, &b.state, "b");
 	// A full ring refuses a post, and keeps what it held.
-	DD_EXPECT_STATUS(t, DD_LIMIT, sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0), NULL));
+	DD_EXPECT_STATUS(t, DD_LIMIT, sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0)));
 	DD_EXPECT_EQ_U64(t, 2, sys_queue_size(&b.queues[0]));
 	bench_close(t, &b);
 }
@@ -730,9 +735,8 @@ static void tasks_queue_without_ring(dd_test* t)
 	}
 	sys_queue_init(&b.queues[0], b.tasks, (sys_task_slice){NULL, 0});
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
-	                 sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0), NULL));
-	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
-	                 sys_queue_post(&zeroed, probe_task, &b.state, dd_view_u8_make(NULL, 0), NULL));
+	                 sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(NULL, 0)));
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, sys_queue_post(&zeroed, probe_task, &b.state, dd_view_u8_make(NULL, 0)));
 	DD_EXPECT_EQ_U64(t, 0, sys_queue_size(&b.queues[0]));
 	DD_EXPECT_EQ_U64(t, 0, sys_queue_size(&zeroed));
 	bench_close(t, &b);
@@ -752,7 +756,7 @@ static void tasks_payload_copied(dd_test* t)
 	if (bench_strand(t, &b, 0, 0, 1, SYS_PRIORITY_NORMAL, 1) && post(t, &b.queues[0], probe_task, &b.state, "hold") &&
 	    DD_EXPECT_OK(t, sys_event_wait(&b.began, TASKS_BOUND_MS)))
 	{
-		DD_EXPECT_OK(t, sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(buffer, 3), NULL));
+		DD_EXPECT_OK(t, sys_queue_post(&b.queues[0], probe_task, &b.state, dd_view_u8_make(buffer, 3)));
 		memcpy(buffer, "zzz", 3);
 		sys_event_set(&b.release);
 		DD_EXPECT(t, wait_count(&b.state.done, 2, TASKS_BOUND_MS));
@@ -762,9 +766,9 @@ static void tasks_payload_copied(dd_test* t)
 		memset(oversized, 'x', sizeof oversized);
 		DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
 		                 sys_queue_post(&b.queues[0], probe_task, &b.state,
-		                                dd_view_u8_make(oversized, sizeof oversized), NULL));
+		                                dd_view_u8_make(oversized, sizeof oversized)));
 		DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
-		                 sys_queue_post(&b.queues[0], NULL, &b.state, dd_view_u8_make(NULL, 0), NULL));
+		                 sys_queue_post(&b.queues[0], NULL, &b.state, dd_view_u8_make(NULL, 0)));
 	}
 	bench_close(t, &b);
 }
@@ -791,6 +795,44 @@ static void tasks_interactive_before_bulk(dd_test* t)
 		DD_EXPECT(t, wait_count(&b.state.done, 5, TASKS_BOUND_MS));
 		// The interactive strand is served before the bulk one that was ready first.
 		DD_EXPECT(t, probe_items_are(&b.state, expected, 5));
+	}
+	bench_close(t, &b);
+}
+
+// A long batch of bulk work gives what it has not begun back to its queue, so interactive work posted meanwhile runs
+// before the rest of it rather than after all 24.
+static void tasks_long_batch_yields(dd_test* t)
+{
+	static bench b;
+	enum
+	{
+		SLOW = 24
+	};
+	if (!bench_open(t, &b, 1, 8))
+	{
+		return;
+	}
+	if (bench_strand(t, &b, 0, 0, 1, SYS_PRIORITY_BULK, 1) &&
+	    bench_strand(t, &b, 1, 1, 1, SYS_PRIORITY_INTERACTIVE, 1) &&
+	    post(t, &b.queues[0], probe_task, &b.state, "hold") &&
+	    DD_EXPECT_OK(t, sys_event_wait(&b.began, TASKS_BOUND_MS)))
+	{
+		for (int i = 0; i < SLOW; ++i)
+		{
+			(void)post(t, &b.queues[0], probe_task, &b.state, "slow");
+		}
+		sys_event_set(&b.release);
+		DD_EXPECT(t, wait_count(&b.state.done, 2, TASKS_BOUND_MS));
+		(void)post(t, &b.queues[1], probe_task, &b.state, "interactive");
+		DD_EXPECT(t, wait_count(&b.state.done, SLOW + 2, TASKS_BOUND_MS));
+		uint32_t at = 0;
+		sys_mutex_lock_exclusive(&b.state.mutex);
+		while (at < b.state.count && strcmp(b.state.items[at], "interactive") != 0)
+		{
+			++at;
+		}
+		sys_mutex_unlock_exclusive(&b.state.mutex);
+		DD_EXPECT(t, at < SLOW / 2);
 	}
 	bench_close(t, &b);
 }
@@ -1168,6 +1210,7 @@ static const dd_test_case tasks_cases[] = {
 	{"queue_without_ring", tasks_queue_without_ring},
 	{"payload_copied", tasks_payload_copied},
 	{"interactive_before_bulk", tasks_interactive_before_bulk},
+	{"long_batch_yields", tasks_long_batch_yields},
 	{"queues_in_listed_order", tasks_queues_in_listed_order},
 	{"strand_restarts", tasks_strand_restarts},
 	{"strand_limit", tasks_strand_limit},

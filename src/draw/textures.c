@@ -7,9 +7,10 @@
 
 // Purpose: the texture table: a fixed number of slots in one block, each holding a view - of a copy the table took
 // from its configuration's allocator, or of the caller's pixels it borrows - and the generation that names it, so a ref
-// to a removed or cleared texture is stale. Every view it hands out names its chroma plane, where it has one.
+// to a removed or cleared texture is stale. Every view it hands out names its chroma plane, where it has one. A
+// texture drawn as a panorama keeps its levels with it, made once from the table's allocator.
 
-#include "libdesktop/draw/textures.h"
+#include "textures_internal.h"
 
 #include <string.h>
 
@@ -20,13 +21,19 @@ enum
 	DRAW_TEXTURES_MAX_SLOTS = 1048576
 };
 
+static const uint32_t draw_textures_no_free = UINT32_MAX;
+
 typedef struct draw_texture_slot
 {
 	dd_image_view view;
-	uint8_t* copy;    // the table's copy of the pixels, or null for a borrowed view
-	size_t copy_size; // what the copy was allocated with
+	uint8_t* copy;                  // the table's copy of the pixels, or null for a borrowed view
+	size_t copy_size;               // what the copy was allocated with
+	draw_panorama_source* panorama; // the levels of these pixels, once drawn as a panorama; null until then
+	ld_rect last_dirty;
+	uint32_t dirty_version;
 	uint32_t generation;
 	uint32_t version;
+	uint32_t next_free; // intrusive free list link; draw_textures_no_free at the end
 	bool live;
 } draw_texture_slot;
 
@@ -37,7 +44,8 @@ struct draw_textures
 	const dd_allocator* alloc; // where copies come from; null: borrowed views alone
 	size_t size;               // the block's bytes, as draw_textures_size gave them
 	uint32_t capacity;
-	uint32_t used; // slots that have held a texture: the rest are untouched
+	uint32_t used;      // slots that have held a texture: the rest are untouched
+	uint32_t free_head; // head of the intrusive free list, or draw_textures_no_free
 	size_t live;
 	draw_texture_slot* slots;
 };
@@ -145,14 +153,30 @@ static dd_image_view draw_texture_named(const dd_image_view* view, const draw_te
 static dd_image_view draw_texture_copy_rows(const dd_image_view* view, const draw_texture_rows* rows, uint8_t* copy)
 {
 	dd_image_view v = *view;
-	for (size_t y = 0; y < rows->rows; ++y)
+	if (view->pixels != copy || (size_t)view->stride != rows->row)
 	{
-		memcpy(copy + y * rows->row, view->pixels + y * (size_t)view->stride, rows->row);
+		for (size_t y = 0; y < rows->rows; ++y)
+		{
+			uint8_t* dst = copy + y * rows->row;
+			const uint8_t* src = view->pixels + y * (size_t)view->stride;
+			if (dst != src)
+			{
+				memmove(dst, src, rows->row);
+			}
+		}
 	}
-	for (size_t y = 0; y < rows->chroma_rows; ++y)
+	if (rows->chroma_rows != 0 &&
+	    (rows->chroma != copy + rows->chroma_at || (size_t)rows->chroma_stride != rows->chroma_row))
 	{
-		memcpy(copy + rows->chroma_at + y * rows->chroma_row, rows->chroma + y * (size_t)rows->chroma_stride,
-		       rows->chroma_row);
+		for (size_t y = 0; y < rows->chroma_rows; ++y)
+		{
+			uint8_t* dst = copy + rows->chroma_at + y * rows->chroma_row;
+			const uint8_t* src = rows->chroma + y * (size_t)rows->chroma_stride;
+			if (dst != src)
+			{
+				memmove(dst, src, rows->chroma_row);
+			}
+		}
 	}
 	v.pixels = copy;
 	v.stride = (ptrdiff_t)rows->row;
@@ -173,16 +197,13 @@ static draw_texture_slot* draw_textures_live(const draw_textures* textures, draw
 	return slot->live && slot->generation == ref.generation ? slot : NULL;
 }
 
-// The slot a new texture takes: the first that is not live, else the next never used. DD_LIMIT when every one is live.
+// The slot a new texture takes: the head of the free list, else the next never used. DD_LIMIT when every one is live.
 static dd_status draw_textures_free_slot(const draw_textures* textures, uint32_t* index)
 {
-	for (uint32_t i = 0; i < textures->used; ++i)
+	if (textures->free_head != draw_textures_no_free)
 	{
-		if (!textures->slots[i].live)
-		{
-			*index = i;
-			return DD_OK;
-		}
+		*index = textures->free_head;
+		return DD_OK;
 	}
 	if (textures->used >= textures->capacity)
 	{
@@ -197,13 +218,22 @@ static void draw_textures_commit(draw_textures* textures, uint32_t index, dd_ima
                                  size_t copy_size, draw_texture_ref* out)
 {
 	draw_texture_slot* slot = &textures->slots[index];
-	if (index == textures->used)
+	if (index == textures->free_head)
 	{
+		textures->free_head = slot->next_free;
+		slot->next_free = draw_textures_no_free;
+	}
+	else
+	{
+		LD_CHECK(index == textures->used);
 		++textures->used;
 	}
 	slot->view = view;
 	slot->copy = copy;
 	slot->copy_size = copy_size;
+	slot->panorama = NULL;
+	slot->last_dirty = (ld_rect){0, 0, 0, 0};
+	slot->dirty_version = UINT32_MAX;
 	slot->generation = draw_generation_next(slot->generation);
 	slot->version = 0;
 	slot->live = true;
@@ -212,8 +242,16 @@ static void draw_textures_commit(draw_textures* textures, uint32_t index, dd_ima
 	out->generation = slot->generation;
 }
 
-static void draw_textures_release(draw_textures* textures, draw_texture_slot* slot)
+// Gives back the panorama levels kept with a slot: its pixels are about to change or go.
+static void draw_textures_drop_levels(const draw_textures* textures, draw_texture_slot* slot)
 {
+	draw_panorama_source_destroy(slot->panorama, textures->alloc);
+	slot->panorama = NULL;
+}
+
+static void draw_textures_release_slot(draw_textures* textures, draw_texture_slot* slot)
+{
+	draw_textures_drop_levels(textures, slot);
 	if (slot->copy != NULL)
 	{
 		dd_free(textures->alloc, slot->copy, slot->copy_size);
@@ -222,8 +260,18 @@ static void draw_textures_release(draw_textures* textures, draw_texture_slot* sl
 	slot->copy_size = 0;
 	slot->live = false;
 	slot->version = 0;
+	slot->dirty_version = UINT32_MAX;
+	slot->last_dirty = (ld_rect){0, 0, 0, 0};
 	memset(&slot->view, 0, sizeof slot->view);
 	--textures->live;
+}
+
+static void draw_textures_release(draw_textures* textures, draw_texture_slot* slot)
+{
+	const uint32_t index = (uint32_t)(slot - textures->slots);
+	draw_textures_release_slot(textures, slot);
+	slot->next_free = textures->free_head;
+	textures->free_head = index;
 }
 
 // ---- The instance ---------------------------------------------------------------------------------------------------
@@ -262,6 +310,7 @@ dd_status draw_textures_init(dd_slice_u8 block, const draw_textures_config* conf
 	t->alloc = config->alloc;
 	t->size = size;
 	t->capacity = config->slots;
+	t->free_head = draw_textures_no_free;
 	t->slots = (draw_texture_slot*)(void*)ld_slice_u8_sub(aligned, head, sizeof(draw_texture_slot) * config->slots).p;
 	memset(t->slots, 0, sizeof(draw_texture_slot) * config->slots);
 	*out = t;
@@ -353,7 +402,8 @@ dd_status draw_textures_borrow(draw_textures* textures, dd_image_view view, draw
 	return DD_OK;
 }
 
-dd_status draw_textures_replace(draw_textures* textures, draw_texture_ref ref, dd_image_view view)
+static dd_status draw_textures_replace_impl(draw_textures* textures, draw_texture_ref ref, dd_image_view view,
+                                            bool has_dirty, ld_rect dirty)
 {
 	draw_texture_rows rows;
 	draw_texture_slot* slot = draw_textures_live(textures, ref);
@@ -370,6 +420,7 @@ dd_status draw_textures_replace(draw_textures* textures, draw_texture_ref ref, d
 	{
 		return DD_INVALID_ARGUMENT;
 	}
+	draw_textures_drop_levels(textures, slot);
 	if (slot->copy != NULL)
 	{
 		// The same size and format lay the copy out alike, so it takes the new pixels where the old ones were.
@@ -381,7 +432,28 @@ dd_status draw_textures_replace(draw_textures* textures, draw_texture_ref ref, d
 		slot->view = draw_texture_named(&view, &rows);
 	}
 	++slot->version;
+	if (has_dirty)
+	{
+		const ld_rect bounds = {0, 0, view.width, view.height};
+		slot->last_dirty = ld_rect_intersect(dirty, bounds);
+		slot->dirty_version = slot->version;
+	}
+	else
+	{
+		slot->last_dirty = (ld_rect){0, 0, 0, 0};
+		slot->dirty_version = slot->version - 1u;
+	}
 	return DD_OK;
+}
+
+dd_status draw_textures_replace(draw_textures* textures, draw_texture_ref ref, dd_image_view view)
+{
+	return draw_textures_replace_impl(textures, ref, view, false, (ld_rect){0, 0, 0, 0});
+}
+
+dd_status draw_textures_replace_rect(draw_textures* textures, draw_texture_ref ref, dd_image_view view, ld_rect dirty)
+{
+	return draw_textures_replace_impl(textures, ref, view, true, dirty);
 }
 
 void draw_textures_remove(draw_textures* textures, draw_texture_ref ref)
@@ -399,14 +471,17 @@ void draw_textures_clear(draw_textures* textures)
 	{
 		return;
 	}
-	for (uint32_t i = 0; i < textures->used; ++i)
+	textures->free_head = draw_textures_no_free;
+	for (uint32_t i = textures->used; i-- > 0;)
 	{
 		draw_texture_slot* slot = &textures->slots[i];
 		if (slot->live)
 		{
-			draw_textures_release(textures, slot);
+			draw_textures_release_slot(textures, slot);
 		}
 		slot->generation = draw_generation_next(slot->generation);
+		slot->next_free = textures->free_head;
+		textures->free_head = i;
 	}
 }
 
@@ -420,6 +495,49 @@ uint32_t draw_textures_version(const draw_textures* textures, draw_texture_ref r
 {
 	const draw_texture_slot* slot = draw_textures_live(textures, ref);
 	return slot != NULL ? slot->version : 0;
+}
+
+bool draw_textures_dirty(const draw_textures* textures, draw_texture_ref ref, uint32_t since_version, ld_rect* out)
+{
+	const draw_texture_slot* slot = draw_textures_live(textures, ref);
+	if (slot == NULL || out == NULL)
+	{
+		return false;
+	}
+	if (since_version + 1u == slot->version && slot->dirty_version == slot->version)
+	{
+		*out = slot->last_dirty;
+		return true;
+	}
+	return false;
+}
+
+dd_status draw_textures_panorama_levels(const draw_textures* textures, draw_texture_ref ref, dd_arena* scratch,
+                                        const draw_panorama_levels** out)
+{
+	// The levels are a cache the table keeps, not a change to a texture: the table is const to the raster that asks.
+	draw_texture_slot* slot = draw_textures_live(textures, ref);
+	LD_CHECK(scratch != NULL && out != NULL);
+	if (slot == NULL)
+	{
+		return DD_NOT_FOUND;
+	}
+	if (slot->panorama == NULL)
+	{
+		dd_status status;
+		if (textures->alloc == NULL)
+		{
+			return DD_UNSUPPORTED;
+		}
+		status = draw_panorama_source_create(slot->view, textures->alloc, scratch, &slot->panorama);
+		if (status != DD_OK)
+		{
+			slot->panorama = NULL;
+			return status == DD_INVALID_ARGUMENT ? DD_UNSUPPORTED : status;
+		}
+	}
+	*out = draw_panorama_source_levels(slot->panorama);
+	return DD_OK;
 }
 
 size_t draw_textures_count(const draw_textures* textures)

@@ -63,11 +63,11 @@ dd_status pf_taskbar_progress(uint64_t window, pf_progress state, uint64_t done,
 		break;
 	case PF_PROGRESS_ERROR:
 		shown = SDL_PROGRESS_STATE_ERROR;
-		with_value = true;
+		with_value = total != 0;
 		break;
 	case PF_PROGRESS_PAUSED:
 		shown = SDL_PROGRESS_STATE_PAUSED;
-		with_value = true;
+		with_value = total != 0;
 		break;
 	}
 
@@ -276,8 +276,7 @@ uint32_t sdl_shell_caps(void)
 	{
 		caps |= PF_CAP_TRAY;
 	}
-	uintptr_t speller = 0;
-	if (sdl_os_spell_open(dd_string_make(NULL, 0), &speller) == DD_OK)
+	if (sdl_os_spell_available())
 	{
 		caps |= PF_CAP_SPELLING;
 	}
@@ -297,6 +296,7 @@ void sdl_shell_end(void)
 	{
 		(void)SDL_EnableScreenSaver();
 	}
+	sdl_os_shell_end();
 	shell_screen_saver_off = false;
 	shell_hold_known = false;
 	shell_hold_possible = false;

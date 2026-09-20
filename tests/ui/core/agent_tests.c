@@ -798,7 +798,7 @@ static void test_app_tools_and_jobs(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 16, ui_agent_tick(f.agent));
 	ui_agent_result_init(&r, dd_slice_u8_make(text, sizeof text), dd_slice_u8_make(json, sizeof json));
 	ui_agent_result_say(&r, dd_string_cstr("finished"));
-	ui_agent_job_complete(f.agent, f.job, &r);
+	DD_EXPECT_OK(t, ui_agent_job_complete(f.agent, f.job, &r));
 	DD_EXPECT(t, ui_agent_job_is_done(f.agent, f.job));
 	{
 		uint32_t before = f.lines;
@@ -822,6 +822,53 @@ static void test_app_tools_and_jobs(dd_test* t)
 	DD_EXPECT(t, ui_agent_tool_schema(f.agent, dd_string_cstr("slow")).len != 0);
 	ui_agent_remove_tool(f.agent, dd_string_cstr("slow"));
 	DD_EXPECT_EQ_U64(t, 0, ui_agent_tool_schema(f.agent, dd_string_cstr("slow")).len);
+	agent_end(&f);
+}
+
+/* A job's result is kept while a call waits on it, and one too long for a job is cut at a character and said so. */
+static void test_job_kept_and_cut(dd_test* t)
+{
+	static agent_fixture f;
+	static const ui_agent_tool tools[] = {
+		{DD_STR("slow"), DD_STR("Slow"), DD_STR("Long work."), DD_STR(""), DD_STR(""), UI_AGENT_TIER_READ, 0, slow_tool,
+	     &f},
+	};
+	static uint8_t text[8192];
+	static uint8_t words[5001];
+	ui_agent_app app;
+	ui_agent_result r;
+	uint8_t json[64];
+	ui_agent_job_id held;
+	memset(&app, 0, sizeof app);
+	app.tools = tools;
+	app.tool_count = 1;
+	if (!agent_begin(t, &f, "", &app, false))
+	{
+		return;
+	}
+	DD_EXPECT(t, !say(&f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"slow\"}}"));
+	held = f.job;
+	/* "a" then two-byte characters: a job's 4096 bytes end inside one. */
+	words[0] = 'a';
+	for (uint32_t i = 1; i + 1 < sizeof words; i += 2)
+	{
+		words[i] = 0xC3u;
+		words[i + 1] = 0xA9u;
+	}
+	ui_agent_result_init(&r, dd_slice_u8_make(text, sizeof text), dd_slice_u8_make(json, sizeof json));
+	ui_agent_result_say(&r, dd_string_make(words, sizeof words));
+	DD_EXPECT_STATUS(t, DD_LIMIT, ui_agent_job_complete(f.agent, held, &r));
+	/* Every other job's slot is taken; the done one a call waits on is not given away. */
+	for (uint32_t i = 0; i < 3; ++i)
+	{
+		DD_EXPECT(t, ui_agent_job_start(f.agent, dd_string_cstr("slow")) != 0);
+	}
+	DD_EXPECT_EQ_U64(t, 0, ui_agent_job_start(f.agent, dd_string_cstr("slow")));
+	(void)ui_agent_tick(f.agent);
+	DD_EXPECT(t, heard(&f, "\"id\":1"));
+	DD_EXPECT(t, heard(&f, "\xC3\xA9\\n(the job's result was more than a job keeps"));
+	/* Once answered, its slot is free for the next. */
+	DD_EXPECT(t, ui_agent_job_start(f.agent, dd_string_cstr("slow")) != 0);
 	agent_end(&f);
 }
 
@@ -943,6 +990,7 @@ static const dd_test_case agent_cases[] = {
 	{"diagnostics", test_diagnostics},
 	{"screenshot_saving", test_screenshot_saving},
 	{"app_tools_and_jobs", test_app_tools_and_jobs},
+	{"job_kept_and_cut", test_job_kept_and_cut},
 	{"unreadable_schema", test_unreadable_schema_refuses_the_call},
 	{"tool_from_command_line", test_tool_from_command_line},
 	{"input_ended", test_input_ended},

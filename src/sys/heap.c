@@ -11,7 +11,18 @@
 
 #include "sys_internal.h"
 
+#include "libdesktop/base/check.h"
+
+#include <stdint.h>
 #include <stdlib.h>
+
+// A debug build puts the block's size in a header before it, and a free that names another size is the caller's bug. The
+// header is 16 bytes, the alignment malloc gives on every platform built for, so the block keeps it.
+#ifndef NDEBUG
+#define SYS_HEAP_HEADER ((size_t)16)
+#else
+#define SYS_HEAP_HEADER 0
+#endif
 
 // The counts, kept with sys's atomics so that any thread may allocate.
 static uintptr_t g_live_bytes;
@@ -26,12 +37,21 @@ static void* sys_heap_alloc(void* ctx, size_t size)
 	void* p;
 	(void)ctx;
 	// malloc may answer null for 0 bytes; a byte is asked for instead, so a block of none can still be freed.
-	p = malloc(size != 0 ? size : 1);
+	if (size > SIZE_MAX - SYS_HEAP_HEADER - 1)
+	{
+		(void)sys_atomic_add_uptr(&g_refused, 1);
+		return NULL;
+	}
+	p = malloc(SYS_HEAP_HEADER + (size != 0 ? size : 1));
 	if (p == NULL)
 	{
 		(void)sys_atomic_add_uptr(&g_refused, 1);
 		return NULL;
 	}
+#ifndef NDEBUG
+	*(size_t*)p = size;
+	p = (unsigned char*)p + SYS_HEAP_HEADER;
+#endif
 	live = sys_atomic_add_uptr(&g_live_bytes, (uintptr_t)size) + (uintptr_t)size;
 	(void)sys_atomic_add_uptr(&g_live_count, 1);
 	peak = sys_atomic_load_uptr(&g_peak_bytes);
@@ -48,6 +68,10 @@ static void sys_heap_free(void* ctx, void* p, size_t size)
 	{
 		return;
 	}
+#ifndef NDEBUG
+	p = (unsigned char*)p - SYS_HEAP_HEADER;
+	LD_CHECK(*(const size_t*)p == size);
+#endif
 	free(p);
 	(void)sys_atomic_add_uptr(&g_live_bytes, (uintptr_t)0 - (uintptr_t)size);
 	(void)sys_atomic_add_uptr(&g_live_count, UINTPTR_MAX);

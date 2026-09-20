@@ -30,7 +30,7 @@
 //   UI_Q_TOOLTIP      a range under the pointer - a squiggle, a link, a review's tint: item its value
 //   UI_Q_LINE         virtual text: the text of line item
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include "libdesktop/text/syntax.h"
 
@@ -45,7 +45,8 @@ enum
 	CODE_ZOOM_MAX = 500,
 	CODE_ZOOM_STEP = 10,
 	CODE_MAP_COLUMNS = 120,    /* the columns the minimap's width stands for */
-	CODE_CHECKPOINT = 512,     /* the highlighter's checkpoint is kept on a line that is a multiple of this */
+	CODE_CHECKPOINT = 512,     /* the highlighter's checkpoints are kept on the lines that are multiples of this */
+	CODE_MAP_BUDGET = 65536,   /* the lines the minimap highlights past the checkpoints in a paint */
 	CODE_SQUIGGLE = 256,       /* the most segments a squiggle on one row takes */
 	CODE_FIND_EDIT = 320,      /* the find bar's edit, in dips */
 	CODE_SNAPSHOT_TEXT = 16384 /* the text of the lines shown a snapshot takes */
@@ -54,6 +55,8 @@ enum
 static const uint64_t code_part_map = UINT64_MAX - 1;
 static const uint64_t code_part_bars = UINT64_MAX - 2;
 static const uint64_t code_part_find = UINT64_MAX - 3;
+static const uint64_t code_part_map_view = UINT64_MAX - 4;
+static const uint64_t code_part_map_ticks = UINT64_MAX - 5;
 
 /* Where an editor's parts lie, and the grid its lines are set on. */
 typedef struct code_geo
@@ -136,21 +139,68 @@ static uint8_t code_lower(uint8_t b)
 	return b >= 'A' && b <= 'Z' ? (uint8_t)(b - 'A' + 'a') : b;
 }
 
-/* Whether the input is key with exactly mods, where Ctrl stands for Command on a platform that calls it Meta. */
-static bool code_chord(const ui_input* in, uint16_t key, uint16_t mods)
+/* Whether the cached (first_line, first_row) anchor matches the current buffer revision and wrap width. */
+static bool code_wrap_anchor_valid(const ui_code_state* st, const code_geo* g)
 {
-	const uint16_t m = (uint16_t)(in->mods & UI_MOD_MASK);
-	if (in->key != key)
+	if (g->wrap == 0 || st->document.buffer == NULL || st->rows == 0 || st->wrap_columns != g->wrap)
 	{
 		return false;
 	}
-	if (m == mods)
-	{
-		return true;
-	}
-	return (mods & UI_MOD_CTRL) != 0 && m == (uint16_t)((mods & ~UI_MOD_CTRL) | UI_MOD_META);
+	return st->revision == txt_buffer_revision(st->document.buffer) && st->first_line < g->lines;
 }
 
+static uint32_t code_fnv1a_32(dd_string text)
+{
+	uint32_t h = 2166136261u;
+	size_t i;
+	for (i = 0; i < text.len; ++i)
+	{
+		h ^= text.p[i];
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static void code_find_sync_hash(ui_code_state* st, dd_slice_u8 buffer)
+{
+	st->find_hash = code_fnv1a_32(ui_line_text(&st->find, buffer));
+	st->find_known = 1;
+}
+
+static bool code_find_hash_matches(const ui_code_state* st, dd_string text)
+{
+	return st->find_known != 0 && st->find_hash == code_fnv1a_32(text);
+}
+
+static uint64_t code_fnv1a_64_bytes(uint64_t h, const uint8_t* p, size_t n)
+{
+	size_t i;
+	for (i = 0; i < n; ++i)
+	{
+		h ^= (uint64_t)p[i];
+		h *= UINT64_C(1099511628211);
+	}
+	return h;
+}
+
+/* What a count of matches holds for: the buffer, its revision and the query - not the selection, which find-next
+   moves. */
+static uint64_t code_match_cache_key(const txt_buffer* b, dd_string query)
+{
+	const uint64_t rev = txt_buffer_revision(b);
+	const uintptr_t ptr = (uintptr_t)b;
+	const uint64_t qlen = (uint64_t)query.len;
+	uint64_t h = UINT64_C(14695981039346656037);
+	h = code_fnv1a_64_bytes(h, (const uint8_t*)&ptr, sizeof ptr);
+	h = code_fnv1a_64_bytes(h, (const uint8_t*)&rev, sizeof rev);
+	h = code_fnv1a_64_bytes(h, (const uint8_t*)&qlen, sizeof qlen);
+	return code_fnv1a_64_bytes(h, query.p, query.len);
+}
+
+static void code_match_cache_clear(ui_code_state* st)
+{
+	st->match_known = 0;
+}
 static txt_language code_language(const ui_code_state* st)
 {
 	switch (st->document.language)
@@ -238,6 +288,320 @@ static uint32_t code_line_rows(const ui_code_state* st, const code_geo* g, uint3
 	return cols <= g->wrap ? 1 : (cols + g->wrap - 1) / g->wrap;
 }
 
+/* ---- The kind's block: the highlighter's checkpoints and the wrapped rows ----------------------------------------- */
+
+/* Kept from the context's allocator for a bound buffer, freed as the view closes; where the allocator refuses, the
+   view does without: one checkpoint, and rows counted from the anchor. */
+struct ui_code_cache
+{
+	const dd_allocator* alloc;
+	const txt_buffer* buffer; /* what it describes, at revision, with lines lines */
+	uint64_t revision;
+	uint32_t lines;
+	uint32_t language;
+	/* cookies[i] begins line i * CODE_CHECKPOINT. Those below cookies_known hold; those from it to cookies_kept held
+	   before an edit within one line above them, and hold again from the first the highlighter reaches unchanged. */
+	uint32_t* cookies;
+	uint32_t cookies_cap;
+	uint32_t cookies_known;
+	uint32_t cookies_kept;
+	/* With wrap on: block_rows[i] is the rows lines [i, i + 1) * CODE_ROW_BLOCK wrap to, before[i] those of the
+	   lines before them. Those below rows_known hold, but for blocks dirty_lo to dirty_hi, edited within a line. */
+	uint64_t* before;
+	uint32_t* block_rows;
+	uint32_t rows_cap;
+	uint32_t rows_known;
+	uint32_t rows_wrap;
+	uint32_t rows_tab;
+	uint32_t dirty_lo; /* UINT32_MAX: none */
+	uint32_t dirty_hi;
+	bool compose_one_line; /* the IME's provisional text holds no line break */
+};
+
+enum
+{
+	CODE_ROW_BLOCK = 64, /* the lines a block of the wrapped rows' prefix sums */
+};
+
+static void code_cache_reset(ui_code_cache* m, const ui_code_state* st)
+{
+	m->buffer = st->document.buffer;
+	m->revision = st->document.buffer != NULL ? txt_buffer_revision(st->document.buffer) : 0;
+	m->lines = code_line_count(st);
+	m->language = (uint32_t)code_language(st);
+	m->cookies_known = 0;
+	m->cookies_kept = 0;
+	m->rows_known = 0;
+	m->dirty_lo = UINT32_MAX;
+	m->dirty_hi = 0;
+}
+
+static void code_cache_open(ui_ctx* c, ui_code_state* st)
+{
+	const dd_allocator* a = c->scratch != NULL ? c->scratch->alloc : NULL;
+	ui_code_cache* m;
+	if (st->cache != NULL || a == NULL || st->document.buffer == NULL)
+	{
+		return;
+	}
+	m = (ui_code_cache*)a->alloc(a->ctx, sizeof *m);
+	if (m != NULL)
+	{
+		memset(m, 0, sizeof *m);
+		m->alloc = a;
+		code_cache_reset(m, st);
+	}
+	st->cache = m;
+}
+
+static void code_cache_close(ui_code_state* st)
+{
+	ui_code_cache* m = st->cache;
+	if (m == NULL)
+	{
+		return;
+	}
+	if (m->cookies != NULL)
+	{
+		m->alloc->free(m->alloc->ctx, m->cookies, (size_t)m->cookies_cap * sizeof *m->cookies);
+	}
+	if (m->before != NULL)
+	{
+		m->alloc->free(m->alloc->ctx, m->before, (size_t)m->rows_cap * sizeof *m->before);
+		m->alloc->free(m->alloc->ctx, m->block_rows, (size_t)m->rows_cap * sizeof *m->block_rows);
+	}
+	st->cache = NULL;
+	m->alloc->free(m->alloc->ctx, m, sizeof *m);
+}
+
+/* The block for st's buffer as it is now: one that describes another buffer, revision or language starts over. */
+static ui_code_cache* code_cache_of(const ui_code_state* st)
+{
+	ui_code_cache* m = st->cache;
+	if (m == NULL || st->document.buffer == NULL)
+	{
+		return NULL;
+	}
+	if (m->buffer != st->document.buffer || m->revision != txt_buffer_revision(st->document.buffer) ||
+	    m->language != (uint32_t)code_language(st) || m->lines != code_line_count(st))
+	{
+		code_cache_reset(m, st);
+	}
+	return m;
+}
+
+static uint32_t code_cache_room(uint32_t cap, uint32_t need)
+{
+	uint32_t room = cap != 0 ? cap : 64u;
+	while (room < need && room < UINT32_MAX / 2)
+	{
+		room *= 2;
+	}
+	return room < need ? need : room;
+}
+
+/* The buffer was edited from line from on, from revision before to its revision now; one_line: the edit put in no
+   line break, so where the buffer's lines number as before, it changed line from alone. A block that does not
+   describe revision before missed an edit it cannot place, and starts over. */
+static void code_cache_edit(ui_code_state* st, uint64_t before, uint32_t from, bool one_line)
+{
+	ui_code_cache* m = st->cache;
+	const uint32_t lines = code_line_count(st);
+	const uint32_t cookie_at = from / CODE_CHECKPOINT + 1;
+	const uint32_t block = from / CODE_ROW_BLOCK;
+	if (m == NULL || st->document.buffer == NULL)
+	{
+		return;
+	}
+	if (m->buffer != st->document.buffer || m->revision != before || m->language != (uint32_t)code_language(st))
+	{
+		code_cache_reset(m, st);
+		return;
+	}
+	one_line = one_line && lines == m->lines;
+	if (one_line && cookie_at <= m->cookies_known)
+	{
+		m->cookies_kept = m->cookies_known;
+		m->cookies_known = cookie_at;
+	}
+	else if (one_line)
+	{
+		m->cookies_kept = m->cookies_kept < cookie_at ? m->cookies_kept : cookie_at;
+	}
+	else
+	{
+		m->cookies_known = m->cookies_known < cookie_at ? m->cookies_known : cookie_at;
+		m->cookies_kept = m->cookies_known;
+	}
+	if (one_line && block < m->rows_known)
+	{
+		m->dirty_lo = m->dirty_lo < block ? m->dirty_lo : block;
+		m->dirty_hi = m->dirty_hi > block ? m->dirty_hi : block;
+	}
+	else if (!one_line)
+	{
+		m->rows_known = m->rows_known < block ? m->rows_known : block;
+		if (m->dirty_lo >= m->rows_known)
+		{
+			m->dirty_lo = UINT32_MAX;
+			m->dirty_hi = 0;
+		}
+		else if (m->dirty_hi >= m->rows_known)
+		{
+			m->dirty_hi = m->rows_known - 1;
+		}
+	}
+	m->lines = lines;
+	m->revision = txt_buffer_revision(st->document.buffer);
+}
+
+/* Checkpoint index begins with cookie: kept, or where it matches the one it held before an edit above it, every
+   later one held is good again. */
+static void code_cookie_keep(ui_code_cache* m, uint32_t index, uint32_t cookie)
+{
+	if (index != m->cookies_known)
+	{
+		return;
+	}
+	if (index < m->cookies_kept && m->cookies[index] == cookie)
+	{
+		m->cookies_known = m->cookies_kept;
+		return;
+	}
+	if (index >= m->cookies_cap)
+	{
+		const uint32_t room = code_cache_room(m->cookies_cap, index + 1);
+		uint32_t* wider = (uint32_t*)m->alloc->alloc(m->alloc->ctx, (size_t)room * sizeof *wider);
+		if (wider == NULL)
+		{
+			return;
+		}
+		if (m->cookies != NULL)
+		{
+			memcpy(wider, m->cookies, (size_t)m->cookies_cap * sizeof *wider);
+			m->alloc->free(m->alloc->ctx, m->cookies, (size_t)m->cookies_cap * sizeof *wider);
+		}
+		m->cookies = wider;
+		m->cookies_cap = room;
+	}
+	m->cookies[index] = cookie;
+	m->cookies_known = index + 1;
+	if (m->cookies_kept < m->cookies_known)
+	{
+		m->cookies_kept = m->cookies_known;
+	}
+}
+
+/* The wrapped rows can be counted from the block: wrap is on, and it is st's. */
+static ui_code_cache* code_rows_cache(const ui_code_state* st, const code_geo* g)
+{
+	ui_code_cache* m = g->wrap != 0 ? code_cache_of(st) : NULL;
+	const uint32_t tab = st->document.buffer != NULL ? (uint32_t)txt_buffer_tab_size(st->document.buffer) : 0;
+	if (m == NULL)
+	{
+		return NULL;
+	}
+	if (m->rows_wrap != g->wrap || m->rows_tab != tab)
+	{
+		m->rows_wrap = g->wrap;
+		m->rows_tab = tab;
+		m->rows_known = 0;
+		m->dirty_lo = UINT32_MAX;
+		m->dirty_hi = 0;
+	}
+	return m;
+}
+
+static uint32_t code_block_rows(const ui_code_state* st, const code_geo* g, uint32_t block)
+{
+	const uint32_t first = block * CODE_ROW_BLOCK;
+	const uint32_t end = g->lines - first < CODE_ROW_BLOCK ? g->lines : first + CODE_ROW_BLOCK;
+	uint32_t rows = 0;
+	uint32_t l;
+	for (l = first; l < end; ++l)
+	{
+		rows += code_line_rows(st, g, l);
+	}
+	return rows;
+}
+
+/* Brings the block's prefix sums up to date through block upto; false where the allocator refuses. */
+static bool code_rows_through(ui_code_cache* m, const ui_code_state* st, const code_geo* g, uint32_t upto)
+{
+	uint32_t b;
+	if (m->dirty_lo != UINT32_MAX)
+	{
+		for (b = m->dirty_lo; b <= m->dirty_hi && b < m->rows_known; ++b)
+		{
+			m->block_rows[b] = code_block_rows(st, g, b);
+		}
+		for (b = m->dirty_lo + 1; b < m->rows_known; ++b)
+		{
+			m->before[b] = m->before[b - 1] + m->block_rows[b - 1];
+		}
+		m->dirty_lo = UINT32_MAX;
+		m->dirty_hi = 0;
+	}
+	if (upto < m->rows_known)
+	{
+		return true;
+	}
+	if (upto >= m->rows_cap)
+	{
+		const uint32_t room = code_cache_room(m->rows_cap, upto + 1);
+		uint64_t* before = (uint64_t*)m->alloc->alloc(m->alloc->ctx, (size_t)room * sizeof *before);
+		uint32_t* block_rows = (uint32_t*)m->alloc->alloc(m->alloc->ctx, (size_t)room * sizeof *block_rows);
+		if (before == NULL || block_rows == NULL)
+		{
+			if (before != NULL)
+			{
+				m->alloc->free(m->alloc->ctx, before, (size_t)room * sizeof *before);
+			}
+			if (block_rows != NULL)
+			{
+				m->alloc->free(m->alloc->ctx, block_rows, (size_t)room * sizeof *block_rows);
+			}
+			return false;
+		}
+		if (m->before != NULL)
+		{
+			memcpy(before, m->before, (size_t)m->rows_known * sizeof *before);
+			memcpy(block_rows, m->block_rows, (size_t)m->rows_known * sizeof *block_rows);
+			m->alloc->free(m->alloc->ctx, m->before, (size_t)m->rows_cap * sizeof *m->before);
+			m->alloc->free(m->alloc->ctx, m->block_rows, (size_t)m->rows_cap * sizeof *m->block_rows);
+		}
+		m->before = before;
+		m->block_rows = block_rows;
+		m->rows_cap = room;
+	}
+	for (b = m->rows_known; b <= upto; ++b)
+	{
+		m->before[b] = b != 0 ? m->before[b - 1] + m->block_rows[b - 1] : 0;
+		m->block_rows[b] = code_block_rows(st, g, b);
+	}
+	m->rows_known = upto + 1;
+	return true;
+}
+
+/* The wrapped rows of the lines before line, from the block; UINT64_MAX where it cannot say. */
+static uint64_t code_rows_before(const ui_code_state* st, const code_geo* g, uint32_t line)
+{
+	ui_code_cache* m = code_rows_cache(st, g);
+	const uint32_t block = line / CODE_ROW_BLOCK;
+	uint64_t rows;
+	uint32_t l;
+	if (m == NULL || !code_rows_through(m, st, g, block))
+	{
+		return UINT64_MAX;
+	}
+	rows = m->before[block];
+	for (l = block * CODE_ROW_BLOCK; l < line; ++l)
+	{
+		rows += code_line_rows(st, g, l);
+	}
+	return rows;
+}
+
 /* The visual row line's block - its annotations, then its rows - begins at. */
 static uint64_t code_block_start(const ui_code_state* st, const code_geo* g, uint32_t line)
 {
@@ -246,6 +610,32 @@ static uint64_t code_block_start(const ui_code_state* st, const code_geo* g, uin
 	if (g->wrap == 0)
 	{
 		return (uint64_t)line + code_ann_before(st, line);
+	}
+	row = code_rows_before(st, g, line);
+	if (row != UINT64_MAX)
+	{
+		return row + code_ann_before(st, line);
+	}
+	if (code_wrap_anchor_valid(st, g))
+	{
+		if (line >= st->first_line)
+		{
+			row = st->first_row + (uint64_t)(code_ann_before(st, line) - code_ann_before(st, st->first_line));
+			for (l = st->first_line; l < line; ++l)
+			{
+				row += code_line_rows(st, g, l);
+			}
+			return row;
+		}
+		if (st->first_line - line < line)
+		{
+			row = st->first_row - (uint64_t)(code_ann_before(st, st->first_line) - code_ann_before(st, line));
+			for (l = line; l < st->first_line; ++l)
+			{
+				row -= code_line_rows(st, g, l);
+			}
+			return row;
+		}
 	}
 	row = code_ann_before(st, line);
 	for (l = 0; l < line; ++l)
@@ -285,10 +675,38 @@ static uint32_t code_line_at_row(const ui_code_state* st, const code_geo* g, uin
 	{
 		const ui_annotation* a = st->document.annotations;
 		const uint32_t n = a != NULL ? st->document.annotation_count : 0;
+		ui_code_cache* m = code_rows_cache(st, g);
+		const uint32_t last = (g->lines - 1) / CODE_ROW_BLOCK;
 		uint32_t k = 0;
 		uint64_t at = 0;
-		uint32_t l;
-		for (l = 0; l < g->lines; ++l)
+		uint32_t l = 0;
+		if (m != NULL && code_rows_through(m, st, g, last))
+		{
+			uint32_t lo = 0;
+			uint32_t hi = last;
+			while (lo < hi)
+			{
+				const uint32_t mid = lo + (hi - lo + 1) / 2;
+				if (m->before[mid] + code_ann_before(st, mid * CODE_ROW_BLOCK) <= row)
+				{
+					lo = mid;
+				}
+				else
+				{
+					hi = mid - 1;
+				}
+			}
+			l = lo * CODE_ROW_BLOCK;
+			k = code_ann_before(st, l);
+			at = m->before[lo] + k;
+		}
+		else if (code_wrap_anchor_valid(st, g) && row >= st->first_row)
+		{
+			l = st->first_line;
+			at = st->first_row;
+			k = code_ann_before(st, l);
+		}
+		for (; l < g->lines; ++l)
 		{
 			uint64_t rows = code_line_rows(st, g, l);
 			while (k < n && a[k].line <= l)
@@ -344,7 +762,7 @@ static uint32_t code_indent(dd_string text, uint32_t tab)
 		}
 		else if (text.p[i] == '\t')
 		{
-			col += tab - col % tab;
+			col += ui_ctrl_tab_advance(col, tab);
 		}
 		else
 		{
@@ -370,7 +788,16 @@ static uint32_t code_col_of(const ui_code_state* st, txt_location at)
 /* The visual row at the viewport's top. */
 static uint64_t code_top_row(const ui_code_state* st, const code_geo* g)
 {
-	return g->rh > 0.0f && st->scroll.offset.y > 0.0f ? (uint64_t)(st->scroll.offset.y / g->rh) : 0;
+	return g->rh > 0.0f && st->scroll.offset.y > 0.0 ? (uint64_t)((double)st->scroll.offset.y / (double)g->rh) : 0;
+}
+
+/* The view-space y coordinate of visual row, computed relative to the top visible row to avoid float cancellation. */
+static float code_row_view_y(const ui_code_state* st, const code_geo* g, uint64_t row)
+{
+	const uint64_t top = code_top_row(st, g);
+	const double top_sub = (double)st->scroll.offset.y - (double)top * (double)g->rh;
+	const double delta = row >= top ? (double)(row - top) : -(double)(top - row);
+	return (float)((double)g->text.y + delta * (double)g->rh - top_sub);
 }
 
 /* ---- The grid and the geometry -------------------------------------------------------------------------------- */
@@ -389,17 +816,6 @@ static void code_metrics(ui_ctx* c, uint32_t zoom, draw_font* font, float* cw, f
 	}
 }
 
-static uint32_t code_digits(uint32_t n)
-{
-	uint32_t digits = 1;
-	while (n >= 10)
-	{
-		n /= 10;
-		digits += 1;
-	}
-	return digits;
-}
-
 /* The editor's parts within bounds. With set, the state takes what was laid out: the scroller's content and viewport,
    the rows, the lines that show. */
 static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rectf bounds, bool set, code_geo* g)
@@ -414,7 +830,9 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 	bool vbar;
 	bool hbar;
 	uint64_t revision;
+	bool rows_cached;
 	memset(g, 0, sizeof *g);
+	code_cache_open(c, st);
 	g->bounds = bounds;
 	g->zoom = code_zoom(st);
 	code_metrics(c, g->zoom, &g->font, &g->cw, &g->rh);
@@ -427,7 +845,7 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 	}
 	if ((flags & UI_DOC_NUMBERS) != 0)
 	{
-		const uint32_t digits = code_digits(g->lines);
+		const uint32_t digits = ui_ctrl_u64_digits((uint64_t)g->lines);
 		g->numbers = (float)(digits < 2 ? 2 : digits) * g->cw + g->cw;
 	}
 	if (g->numbers > 0.0f || st->document.mark_count != 0)
@@ -449,7 +867,8 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 		g->wrap = room > g->cw ? (uint32_t)(room / g->cw) : 1u;
 	}
 	revision = st->document.buffer != NULL ? txt_buffer_revision(st->document.buffer) : st->virtual_lines;
-	if (!set && st->revision == revision && st->wrap_columns == g->wrap && st->rows != 0)
+	rows_cached = st->revision == revision && st->wrap_columns == g->wrap && st->rows != 0;
+	if (rows_cached)
 	{
 		g->rows = st->rows;
 	}
@@ -457,7 +876,7 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 	{
 		g->rows = code_total_rows(st, g);
 	}
-	vbar = g->wrap != 0 || (float)g->rows * g->rh > text_h;
+	vbar = g->wrap != 0 || (double)g->rows * (double)g->rh > (double)text_h;
 	content_w = 0.0f;
 	hbar = false;
 	if (g->wrap == 0)
@@ -468,7 +887,7 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 		hbar = content_w > text_w - (vbar ? bar : 0.0f);
 		if (hbar && !vbar)
 		{
-			vbar = (float)g->rows * g->rh > text_h - bar;
+			vbar = (double)g->rows * (double)g->rh > (double)(text_h - bar);
 		}
 	}
 	g->bars = ui_rectf(bounds.x + g->gutter.width, top, text_w, text_h);
@@ -482,8 +901,13 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 	{
 		uint64_t start = 0;
 		const float viewport_rows = g->rh > 0.0f ? g->text.height / g->rh : 0.0f;
-		ui_scroller_set(&st->scroll, ui_sizef(content_w, (float)g->rows * g->rh),
-		                ui_sizef(g->text.width, g->text.height), (uint8_t)(UI_AXIS_X | UI_AXIS_Y));
+		ui_scroller_extend(&st->scroll, (ui_scroll_size){(double)content_w, (double)g->rows * (double)g->rh},
+		                   ui_sizef(g->text.width, g->text.height), (uint8_t)(UI_AXIS_X | UI_AXIS_Y));
+		if (!rows_cached)
+		{
+			st->first_line = 0;
+			st->first_row = 0;
+		}
 		st->rows = g->rows;
 		st->wrap_columns = g->wrap;
 		st->revision = revision;
@@ -508,10 +932,69 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 
 /* The highlighter's cookie line starts with, from the checkpoint where it holds, else from the first line; the
    checkpoint then moves to the last multiple of CODE_CHECKPOINT on the way. */
+
+/* The cookie line starts with, from the block's checkpoints, walking at most *budget lines where budget is not NULL:
+   past it, 0. The checkpoints passed on the way are kept. */
+static uint32_t code_cookie_from(ui_code_state* st, ui_code_cache* m, uint32_t line, uint32_t* budget)
+{
+	txt_buffer* b = st->document.buffer;
+	const txt_language lang = code_language(st);
+	const txt_block_slice none = {NULL, 0};
+	const uint32_t lines = code_line_count(st);
+	uint32_t index = line / CODE_CHECKPOINT;
+	uint32_t cookie;
+	uint32_t l;
+	size_t count = 0;
+	if (m->cookies_known == 0)
+	{
+		code_cookie_keep(m, 0, 0);
+	}
+	if (index >= m->cookies_known)
+	{
+		index = m->cookies_known != 0 ? m->cookies_known - 1 : 0;
+	}
+	cookie = index < m->cookies_known ? m->cookies[index] : 0;
+	for (l = index * CODE_CHECKPOINT; l < line && l < lines; ++l)
+	{
+		if (l % CODE_CHECKPOINT == 0)
+		{
+			const uint32_t at = l / CODE_CHECKPOINT;
+			code_cookie_keep(m, at, cookie);
+			if (m->cookies_known > at + 1 && line / CODE_CHECKPOINT > at)
+			{
+				/* The checkpoints after this one held: go on from the last before line. */
+				const uint32_t next = line / CODE_CHECKPOINT < m->cookies_known ? line / CODE_CHECKPOINT
+				                                                                : m->cookies_known - 1;
+				l = next * CODE_CHECKPOINT;
+				cookie = m->cookies[next];
+				if (l >= line)
+				{
+					break;
+				}
+			}
+		}
+		if (budget != NULL)
+		{
+			if (*budget == 0)
+			{
+				return 0;
+			}
+			*budget -= 1;
+		}
+		cookie = txt_highlight_line(lang, cookie, txt_buffer_line(b, l), none, &count);
+	}
+	if (line % CODE_CHECKPOINT == 0 && line < lines)
+	{
+		code_cookie_keep(m, line / CODE_CHECKPOINT, cookie);
+	}
+	return cookie;
+}
+
 static uint32_t code_cookie_at(ui_code_state* st, uint32_t line)
 {
 	txt_buffer* b = st->document.buffer;
 	const txt_language lang = code_language(st);
+	ui_code_cache* m = code_cache_of(st);
 	txt_block_slice none;
 	uint64_t revision;
 	uint32_t cookie;
@@ -520,6 +1003,10 @@ static uint32_t code_cookie_at(ui_code_state* st, uint32_t line)
 	if (b == NULL)
 	{
 		return 0;
+	}
+	if (m != NULL)
+	{
+		return code_cookie_from(st, m, line, NULL);
 	}
 	none.p = NULL;
 	none.len = 0;
@@ -548,13 +1035,15 @@ static uint32_t code_cookie_at(ui_code_state* st, uint32_t line)
 	return cookie;
 }
 
-/* The document was edited from line on: the checkpoint holds for the lines before it, and for the new revision. */
-static void code_checkpoint_edit(ui_code_state* st, uint32_t line)
+/* The document was edited from line on, from revision before: the checkpoints hold for the lines before it, and for
+   the new revision; one_line: the edit put in no line break. */
+static void code_checkpoint_edit(ui_code_state* st, uint64_t before, uint32_t line, bool one_line)
 {
 	if (st->document.buffer == NULL)
 	{
 		return;
 	}
+	code_cache_edit(st, before, line, one_line);
 	if (line < st->cookie_line)
 	{
 		st->cookie_line = 0;
@@ -597,7 +1086,7 @@ static code_row code_expand(code_work* k, dd_string line, uint32_t tab, uint32_t
 	while (i < line.len && col < col1)
 	{
 		const size_t next = txt_utf8_step(line, i);
-		const uint32_t width = line.p[i] == '\t' ? tab - col % tab : 1u;
+		const uint32_t width = line.p[i] == '\t' ? ui_ctrl_tab_advance(col, tab) : 1u;
 		size_t j;
 		if (col + width <= col0)
 		{
@@ -693,11 +1182,11 @@ static void code_window(const code_geo* g, const ui_code_state* st, uint32_t sub
 		return;
 	}
 	{
-		const float first = g->cw > 0.0f ? floorf(st->scroll.offset.x / g->cw) : 0.0f;
+		const float first = g->cw > 0.0f ? floorf((float)st->scroll.offset.x / g->cw) : 0.0f;
 		const float shown = g->cw > 0.0f ? ceilf(g->text.width / g->cw) + 2.0f : 0.0f;
 		*col0 = first > 0.0f ? (uint32_t)first : 0;
 		*col1 = *col0 + (shown > 0.0f ? (uint32_t)shown : 0);
-		*x = g->text.x + g->pad + (float)*col0 * g->cw - st->scroll.offset.x;
+		*x = g->text.x + g->pad + (float)*col0 * g->cw - (float)st->scroll.offset.x;
 	}
 }
 
@@ -970,6 +1459,24 @@ static void code_paint_row(code_painter* cp, uint32_t line, dd_string text, size
 	for (i = 0; i < cp->shown_count; ++i)
 	{
 		const ui_text_range* rg = &st->document.ranges[cp->shown[i]];
+		ui_color row_band = 0;
+		if (rg->kind == (uint32_t)UI_RANGE_ADDED)
+		{
+			row_band = th->added;
+		}
+		else if (rg->kind == (uint32_t)UI_RANGE_REMOVED)
+		{
+			row_band = th->removed;
+		}
+		else if (rg->kind == (uint32_t)UI_RANGE_HUNK)
+		{
+			row_band = code_tint(th->accent, 0x26u);
+		}
+		if (row_band != 0 && rg->from.y <= (int32_t)line && rg->to.y >= (int32_t)line)
+		{
+			ui_paint_rect(p, ui_rectf(g->text.x, y, g->text.width, g->rh), row_band);
+			continue;
+		}
 		ui_color ground = 0;
 		if (rg->kind == (uint32_t)UI_RANGE_MATCH)
 		{
@@ -990,7 +1497,7 @@ static void code_paint_row(code_painter* cp, uint32_t line, dd_string text, size
 	}
 	ld_rectf link_box = {0};
 	const txt_selection link = st->queried_link;
-	const bool hot_link = link.start.y == (int32_t)line && link.end.x > link.start.x &&
+	const bool hot_link = st->link_passive == 0 && link.start.y == (int32_t)line && link.end.x > link.start.x &&
 	                      code_span_rect(cp, &r, text, x0, y, (uint32_t)link.start.x, (uint32_t)link.end.x, &link_box);
 	if (hot_link)
 	{
@@ -1021,6 +1528,7 @@ static void code_paint_row(code_painter* cp, uint32_t line, dd_string text, size
 	}
 
 	/* The text, in its runs' colours, links in the link colour. */
+	bool hunk_line = false;
 	for (i = 0; i < cp->shown_count; ++i)
 	{
 		const ui_text_range* rg = &st->document.ranges[cp->shown[i]];
@@ -1028,8 +1536,13 @@ static void code_paint_row(code_painter* cp, uint32_t line, dd_string text, size
 		{
 			code_light(cp, &r, a, z > len ? len : z, th->link, &lights);
 		}
+		else if (rg->kind == (uint32_t)UI_RANGE_HUNK && rg->from.y <= (int32_t)line && rg->to.y >= (int32_t)line)
+		{
+			hunk_line = true;
+			code_light(cp, &r, 0, len, th->accent, &lights);
+		}
 	}
-	for (i = 0; i < run_count; ++i)
+	for (i = 0; !hunk_line && i < run_count; ++i)
 	{
 		const size_t from = k->runs[i].pos;
 		const size_t to = i + 1 < run_count ? k->runs[i + 1].pos : text.len;
@@ -1158,7 +1671,6 @@ static void code_paint_gutter(code_painter* cp, uint32_t line, float y, uint32_t
 	const ui_theme* th = cp->th;
 	const ui_code_state* st = cp->st;
 	uint32_t i;
-	bool changed = false;
 	if (g->gutter.width <= 0.0f)
 	{
 		return;
@@ -1190,14 +1702,34 @@ static void code_paint_gutter(code_painter* cp, uint32_t line, float y, uint32_t
 			ui_paint_ellipse(p, ui_rectf(cx - r, cy - r, 2.0f * r, 2.0f * r), color);
 		}
 	}
-	for (i = 0; i < cp->shown_count && !changed; ++i)
+	ui_color bar = 0;
+	for (i = 0; i < cp->shown_count && bar == 0; ++i)
 	{
 		const ui_text_range* rg = &st->document.ranges[cp->shown[i]];
-		changed = rg->kind == (uint32_t)UI_RANGE_CHANGED && rg->from.y <= (int32_t)line && rg->to.y >= (int32_t)line;
+		if (rg->from.y > (int32_t)line || rg->to.y < (int32_t)line)
+		{
+			continue;
+		}
+		if (rg->kind == (uint32_t)UI_RANGE_CHANGED)
+		{
+			bar = th->changed;
+		}
+		else if (rg->kind == (uint32_t)UI_RANGE_ADDED)
+		{
+			bar = th->success;
+		}
+		else if (rg->kind == (uint32_t)UI_RANGE_REMOVED)
+		{
+			bar = th->error;
+		}
+		else if (rg->kind == (uint32_t)UI_RANGE_HUNK)
+		{
+			bar = th->accent;
+		}
 	}
-	if (changed)
+	if (bar != 0)
 	{
-		ui_paint_rect(p, ui_rectf(g->gutter.x + g->gutter.width - 3.0f, y, 3.0f, (float)rows * g->rh), th->changed);
+		ui_paint_rect(p, ui_rectf(g->gutter.x + g->gutter.width - 3.0f, y, 3.0f, (float)rows * g->rh), bar);
 	}
 }
 
@@ -1209,7 +1741,7 @@ static void code_paint_annotations(code_painter* cp, uint32_t line, uint32_t fir
 	const ui_theme* th = cp->th;
 	const ui_code_state* st = cp->st;
 	const uint32_t indent = st->document.buffer != NULL ? code_indent(code_line_text(c, st, line), code_tab(st)) : 0;
-	float x = g->text.x + g->pad + (float)indent * g->cw - (g->wrap != 0 ? 0.0f : st->scroll.offset.x);
+	float x = g->text.x + g->pad + (float)indent * g->cw - (g->wrap != 0 ? 0.0f : (float)st->scroll.offset.x);
 	uint32_t i;
 	x = ui_maxf(x, g->text.x + g->pad + 3.0f);
 	for (i = 0; i < count; ++i)
@@ -1266,14 +1798,11 @@ static void code_painter_begin(code_painter* cp, ui_paint* p, ui_ctx* c, const u
 	}
 	if (cp->focused && b != NULL && st->find_open != 2)
 	{
-		const double period = (double)th->metrics.blink / 1000.0;
-		cp->caret_on = true;
-		if (period > 0.0)
+		double next_at = 0.0;
+		cp->caret_on = ui_ctrl_caret_blink(c, st->blink, &next_at);
+		if (next_at > 0.0)
 		{
-			const double t = c->now - st->blink;
-			const double phase = t > 0.0 ? fmod(t, 2.0 * period) : 0.0;
-			cp->caret_on = phase < period;
-			ui_paint_want(p, c->now + (cp->caret_on ? period - phase : 2.0 * period - phase));
+			ui_paint_want(p, next_at);
 		}
 	}
 	code_shown_lines(st, g, &cp->first_line, &cp->last_line);
@@ -1310,12 +1839,12 @@ static void code_paint_lines(code_painter* cp)
 	ui_ctx* c = cp->c;
 	const code_geo* g = cp->g;
 	ui_code_state* st = cp->st;
-	const float bottom = g->text.y + g->text.height;
+	const double bottom = (double)g->text.y + (double)g->text.height;
 	const txt_language lang = code_language(st);
 	uint64_t start = 0;
 	uint64_t top;
 	uint32_t line;
-	float y;
+	double y_d;
 	uint32_t cookie;
 	if (g->lines == 0 || g->rh <= 0.0f)
 	{
@@ -1323,9 +1852,17 @@ static void code_paint_lines(code_painter* cp)
 	}
 	top = code_top_row(st, g);
 	line = code_line_at_row(st, g, top, &start);
-	y = g->text.y + (float)start * g->rh - st->scroll.offset.y;
+	if (code_wrap_anchor_valid(st, g))
+	{
+		st->first_line = line;
+		st->first_row = start;
+	}
+	{
+		const double top_sub = (double)st->scroll.offset.y - (double)top * (double)g->rh;
+		y_d = (double)g->text.y - ((double)(top - start) * (double)g->rh + top_sub);
+	}
 	cookie = code_cookie_at(st, line);
-	while (line < g->lines && y < bottom)
+	while (line < g->lines && y_d < bottom)
 	{
 		const uint32_t ann = code_ann_at(st, line);
 		const uint32_t rows = code_line_rows(st, g, line);
@@ -1336,39 +1873,43 @@ static void code_paint_lines(code_painter* cp)
 		uint32_t sub;
 		if (ann != 0)
 		{
-			ui_paint_part(p, (uint64_t)line * 2 + 2, ui_rectf(g->bounds.x, y, g->bounds.width, (float)ann * g->rh));
+			const float ay = (float)y_d;
+			ui_paint_part(p, (uint64_t)line * 2 + 2, ui_rectf(g->bounds.x, ay, g->bounds.width, (float)ann * g->rh));
 			if (ui_paint_clip_push(p, g->text))
 			{
-				code_paint_annotations(cp, line, code_ann_before(st, line), ann, y);
+				code_paint_annotations(cp, line, code_ann_before(st, line), ann, ay);
 				ui_paint_clip_pop(p);
 			}
-			y += (float)ann * g->rh;
+			y_d += (double)ann * (double)g->rh;
 		}
 		text = code_line_text(c, st, line);
 		runs.p = cp->k->runs;
 		runs.len = CODE_RUNS;
 		next = txt_highlight_line(lang, st->document.buffer != NULL ? cookie : 0, text, runs, &run_count);
-		ui_paint_part(p, (uint64_t)line * 2 + 1, ui_rectf(g->bounds.x, y, g->bounds.width, (float)rows * g->rh));
-		if (ui_paint_clip_push(p, g->text))
 		{
-			for (sub = 0; sub < rows; ++sub)
+			const float ly = (float)y_d;
+			ui_paint_part(p, (uint64_t)line * 2 + 1, ui_rectf(g->bounds.x, ly, g->bounds.width, (float)rows * g->rh));
+			if (ui_paint_clip_push(p, g->text))
 			{
-				const float ry = y + (float)sub * g->rh;
-				if (ry < bottom && ry + g->rh > g->text.y)
+				for (sub = 0; sub < rows; ++sub)
 				{
-					code_paint_row(cp, line, text, run_count, sub, rows, ry);
+					const float ry = (float)(y_d + (double)sub * (double)g->rh);
+					if (ry < g->text.y + g->text.height && ry + g->rh > g->text.y)
+					{
+						code_paint_row(cp, line, text, run_count, sub, rows, ry);
+					}
 				}
+				ui_paint_clip_pop(p);
 			}
-			ui_paint_clip_pop(p);
+			code_paint_gutter(cp, line, ly, rows);
 		}
-		code_paint_gutter(cp, line, y, rows);
 		if (st->document.buffer == NULL && text.len > st->columns)
 		{
 			/* Virtual text's widest line is only known as its lines show: the content grows to it. */
 			st->columns = text.len > UINT32_MAX ? UINT32_MAX : (uint32_t)text.len;
 			ui_ctx_relayout(c);
 		}
-		y += (float)rows * g->rh;
+		y_d += (double)rows * (double)g->rh;
 		cookie = next;
 		line += 1;
 	}
@@ -1389,6 +1930,9 @@ static void code_paint_map(code_painter* cp)
 	const float col_w = ui_maxf(0.0f, map.width - 4.0f) / (float)CODE_MAP_COLUMNS;
 	const float used = (float)g->rows * per_row;
 	const uint32_t tab = code_tab(st);
+	ui_code_cache* cookies = code_cache_of(st);
+	const bool rows_known = g->wrap != 0 && code_rows_cache(st, g) != NULL;
+	uint32_t budget = CODE_MAP_BUDGET;
 	uint32_t walk_line = 0;
 	uint64_t walk_start = 0;
 	float y;
@@ -1421,7 +1965,7 @@ static void code_paint_map(code_painter* cp)
 		{
 			break;
 		}
-		if (g->wrap == 0)
+		if (g->wrap == 0 || rows_known)
 		{
 			line = code_line_at_row(st, g, row, &start);
 		}
@@ -1445,7 +1989,9 @@ static void code_paint_map(code_painter* cp)
 		text = code_line_text(c, st, line);
 		runs.p = cp->k->runs;
 		runs.len = CODE_RUNS;
-		(void)txt_highlight_line(lang, 0, text, runs, &run_count);
+		/* A line within a comment or a string that began above it is coloured as such where the checkpoints reach. */
+		(void)txt_highlight_line(lang, cookies != NULL ? code_cookie_from(st, cookies, line, &budget) : 0, text, runs,
+		                         &run_count);
 		first = g->wrap != 0 ? sub * g->wrap : 0;
 		end_col = g->wrap != 0 ? first + g->wrap : CODE_MAP_COLUMNS;
 		/* Each run of ink - bytes that are not white, in one style - is one stroke of the map. */
@@ -1475,49 +2021,68 @@ static void code_paint_map(code_painter* cp)
 				ink_style = style;
 				inked = true;
 			}
-			col += text.p[b] == '\t' ? tab - col % tab : 1u;
+			col += text.p[b] == '\t' ? ui_ctrl_tab_advance(col, tab) : 1u;
 			b = txt_utf8_step(text, b);
 		}
 	}
 	if (g->rh > 0.0f)
 	{
-		const float band_y = map.y + st->scroll.offset.y / g->rh * per_row;
+		const float band_y = map.y + (float)((double)st->scroll.offset.y / (double)g->rh * (double)per_row);
 		const float band_h = ui_maxf(2.0f, g->text.height / g->rh * per_row);
+		ui_paint_part(p, code_part_map_view, map);
 		ui_paint_rect(p, ui_rectf(map.x, band_y, map.width, band_h), th->minimap_view);
 	}
-	for (i = 0; st->document.ranges != NULL && i < st->document.range_count; ++i)
+	if ((st->document.ranges != NULL && st->document.range_count != 0) ||
+	    (st->document.marks != NULL && st->document.mark_count != 0))
 	{
-		const ui_text_range* rg = &st->document.ranges[i];
-		ui_color ink = 0;
-		float ty;
-		if (rg->kind == (uint32_t)UI_RANGE_ERROR)
+		ui_paint_part(p, code_part_map_ticks, map);
+		for (i = 0; st->document.ranges != NULL && i < st->document.range_count; ++i)
 		{
-			ink = th->error;
+			const ui_text_range* rg = &st->document.ranges[i];
+			ui_color ink = 0;
+			float ty;
+			if (rg->kind == (uint32_t)UI_RANGE_ERROR)
+			{
+				ink = th->error;
+			}
+			else if (rg->kind == (uint32_t)UI_RANGE_WARNING)
+			{
+				ink = th->warning;
+			}
+			else if (rg->kind == (uint32_t)UI_RANGE_MATCH)
+			{
+				ink = th->find;
+			}
+			else if (rg->kind == (uint32_t)UI_RANGE_CHANGED)
+			{
+				ink = th->changed;
+			}
+			else if (rg->kind == (uint32_t)UI_RANGE_ADDED)
+			{
+				ink = th->success;
+			}
+			else if (rg->kind == (uint32_t)UI_RANGE_REMOVED)
+			{
+				ink = th->error;
+			}
+			else if (rg->kind == (uint32_t)UI_RANGE_HUNK)
+			{
+				ink = th->accent;
+			}
+			if (ink == 0)
+			{
+				continue;
+			}
+			ty = map.y +
+			     ((float)(rg->from.y > 0 ? rg->from.y : 0) + 0.5f) / (float)g->lines * ui_minf(used, map.height);
+			ui_paint_rect(p, ui_rectf(map.x + map.width - 4.0f, ty - 1.0f, 4.0f, 2.0f), ink);
 		}
-		else if (rg->kind == (uint32_t)UI_RANGE_WARNING)
+		for (i = 0; st->document.marks != NULL && i < st->document.mark_count; ++i)
 		{
-			ink = th->warning;
+			const ui_gutter_mark* mark = &st->document.marks[i];
+			const float ty = map.y + ((float)mark->line + 0.5f) / (float)g->lines * ui_minf(used, map.height);
+			ui_paint_rect(p, ui_rectf(map.x, ty - 1.0f, 4.0f, 2.0f), mark->color != 0 ? mark->color : th->text);
 		}
-		else if (rg->kind == (uint32_t)UI_RANGE_MATCH)
-		{
-			ink = th->find;
-		}
-		else if (rg->kind == (uint32_t)UI_RANGE_CHANGED)
-		{
-			ink = th->changed;
-		}
-		if (ink == 0)
-		{
-			continue;
-		}
-		ty = map.y + ((float)(rg->from.y > 0 ? rg->from.y : 0) + 0.5f) / (float)g->lines * ui_minf(used, map.height);
-		ui_paint_rect(p, ui_rectf(map.x + map.width - 4.0f, ty - 1.0f, 4.0f, 2.0f), ink);
-	}
-	for (i = 0; st->document.marks != NULL && i < st->document.mark_count; ++i)
-	{
-		const ui_gutter_mark* mark = &st->document.marks[i];
-		const float ty = map.y + ((float)mark->line + 0.5f) / (float)g->lines * ui_minf(used, map.height);
-		ui_paint_rect(p, ui_rectf(map.x, ty - 1.0f, 4.0f, 2.0f), mark->color != 0 ? mark->color : th->text);
 	}
 }
 
@@ -1537,9 +2102,53 @@ static ld_rectf code_find_text_box(const ui_ctx* c, const code_geo* g)
 	return ui_rectf(edit.x + px, edit.y, ui_maxf(0.0f, edit.width - 2.0f * px), edit.height);
 }
 
-/* The matches the find bar has, and the current one's number among them (0: none is current). */
-static uint32_t code_match_count(const ui_code_state* st, dd_string query, uint32_t* current)
+static bool code_location_before(txt_location a, txt_location b)
 {
+	return a.y < b.y || (a.y == b.y && a.x < b.x);
+}
+
+/* The matches of query that begin at or after from and before to, up to cap. Each line is scanned from its start, as
+   the whole count scans it, so that the two agree where matches could overlap. */
+static uint32_t code_count_matches(const txt_buffer* b, dd_string query, txt_location from, txt_location to,
+                                   uint32_t cap)
+{
+	const size_t lines = txt_buffer_line_count(b);
+	uint32_t total = 0;
+	size_t l = from.y > 0 ? (size_t)from.y : 0;
+	for (; l < lines && (to.y < 0 || l <= (size_t)to.y) && total < cap; ++l)
+	{
+		const dd_string text = txt_buffer_line(b, l);
+		size_t from_x = 0;
+		size_t at = 0;
+		while (total < cap && code_find_in(text, query, from_x, &at))
+		{
+			const txt_location here = {(int32_t)at, (int32_t)l};
+			if (code_location_before(here, to) || to.y < 0)
+			{
+				if (!code_location_before(here, from))
+				{
+					total += 1;
+				}
+			}
+			else
+			{
+				break;
+			}
+			from_x = at + query.len;
+		}
+	}
+	return total;
+}
+
+/* The matches the find bar has, and the current one's number among them (0: none is current). The total is counted
+   once per buffer revision and query; the current one's number moves with the selection by counting the matches
+   between where it was and where it is. */
+static uint32_t code_match_count(ui_code_state* st, dd_string query, uint32_t* current)
+{
+	enum
+	{
+		MOST = 100000
+	};
 	uint32_t total = 0;
 	uint32_t i;
 	bool bound = false;
@@ -1560,28 +2169,36 @@ static uint32_t code_match_count(const ui_code_state* st, dd_string query, uint3
 	{
 		const txt_buffer* b = st->document.buffer;
 		const txt_selection sel = txt_buffer_selection(b);
-		const size_t lines = txt_buffer_line_count(b);
-		size_t l;
-		for (l = 0; l < lines && total < 100000; ++l)
+		const uint64_t key = code_match_cache_key(b, query);
+		const txt_location end = {0, -1};
+		const txt_location at = sel.start;
+		if (st->match_known == 0 || st->match_key != key)
 		{
-			const dd_string text = txt_buffer_line(b, l);
-			size_t from = 0;
-			size_t at = 0;
-			while (code_find_in(text, query, from, &at))
-			{
-				total += 1;
-				if (sel.start.y == (int32_t)l && sel.start.x == (int32_t)at && sel.end.y == (int32_t)l &&
-				    (size_t)sel.end.x == at + query.len)
-				{
-					*current = total;
-				}
-				from = at + query.len;
-			}
+			st->match_total = code_count_matches(b, query, (txt_location){0, 0}, end, MOST);
+			st->match_before = 0;
+			st->match_at = (txt_location){0, 0};
+			st->match_key = key;
+			st->match_known = 1;
+		}
+		if (code_location_before(at, st->match_at))
+		{
+			const uint32_t back = code_count_matches(b, query, at, st->match_at, MOST);
+			st->match_before = back < st->match_before ? st->match_before - back : 0;
+		}
+		else
+		{
+			st->match_before += code_count_matches(b, query, st->match_at, at, MOST);
+		}
+		st->match_at = at;
+		total = st->match_total;
+		if (sel.start.y == sel.end.y && sel.end.x >= sel.start.x && (size_t)(sel.end.x - sel.start.x) == query.len &&
+		    code_count_matches(b, query, at, (txt_location){at.x + 1, at.y}, 1) == 1 && st->match_before < total)
+		{
+			*current = st->match_before + 1;
 		}
 	}
 	return total;
 }
-
 static void code_paint_find(code_painter* cp)
 {
 	ui_paint* p = cp->p;
@@ -1703,8 +2320,9 @@ typedef struct code_hit
 static txt_location code_place_at(const ui_code_state* st, const code_geo* g, uint32_t line, uint32_t sub, float x,
                                   bool nearest)
 {
-	const float fx = g->cw > 0.0f ? (x - g->text.x - g->pad + (g->wrap != 0 ? 0.0f : st->scroll.offset.x)) / g->cw
-	                              : 0.0f;
+	const float fx = g->cw > 0.0f
+	                     ? (x - g->text.x - g->pad + (g->wrap != 0 ? 0.0f : (float)st->scroll.offset.x)) / g->cw
+	                     : 0.0f;
 	if (!nearest && (fx < 0.0f || (g->wrap != 0 && fx >= (float)g->wrap)))
 	{
 		return code_loc(-1, (int32_t)line);
@@ -1762,8 +2380,8 @@ static code_hit code_hit_test(const ui_code_state* st, const code_geo* g, ld_poi
 		return h;
 	}
 	{
-		const float dy = pt.y - g->text.y + st->scroll.offset.y;
-		row = dy > 0.0f ? (uint64_t)(dy / g->rh) : 0;
+		const double dy = (double)pt.y - (double)g->text.y + (double)st->scroll.offset.y;
+		row = dy > 0.0 ? (uint64_t)(dy / (double)g->rh) : 0;
 	}
 	if (row >= g->rows)
 	{
@@ -1796,8 +2414,8 @@ static code_hit code_hit_test(const ui_code_state* st, const code_geo* g, ld_poi
 	return h;
 }
 
-/* The caret's cell at a place, in the content's dips. */
-static ld_rectf code_caret_content(const ui_code_state* st, const code_geo* g, txt_location at)
+/* The caret's cell at a place, in the view's dips, using row-relative y math. */
+static ld_rectf code_caret_view(const ui_code_state* st, const code_geo* g, txt_location at)
 {
 	const uint32_t line = at.y > 0 ? (uint32_t)at.y : 0;
 	const uint32_t rows = code_line_rows(st, g, line);
@@ -1811,34 +2429,62 @@ static ld_rectf code_caret_content(const ui_code_state* st, const code_geo* g, t
 		x_col = col - sub * g->wrap;
 	}
 	row = code_block_start(st, g, line) + code_ann_at(st, line) + sub;
-	return ui_rectf(g->pad + (float)x_col * g->cw, (float)row * g->rh, g->cw, g->rh);
+	return ui_rectf(g->text.x + g->pad + (float)x_col * g->cw - (g->wrap != 0 ? 0.0f : (float)st->scroll.offset.x),
+	                code_row_view_y(st, g, row), g->cw, g->rh);
 }
 
-/* The caret's cell - or virtual text's line - in the content's dips. */
-static ld_rectf code_cursor_content(const ui_code_state* st, const code_geo* g)
+/* The caret's cell - or virtual text's line - in the view's dips. */
+static ld_rectf code_cursor_view(const ui_code_state* st, const code_geo* g)
 {
 	if (st->document.buffer == NULL)
 	{
 		const uint32_t line = st->virtual_line < g->lines ? (uint32_t)st->virtual_line : 0;
 		const uint64_t row = code_block_start(st, g, line) + code_ann_at(st, line);
-		return ui_rectf(0.0f, (float)row * g->rh, g->cw, g->rh);
+		return ui_rectf(g->text.x - (g->wrap != 0 ? 0.0f : (float)st->scroll.offset.x), code_row_view_y(st, g, row),
+		                g->cw, g->rh);
 	}
-	return code_caret_content(st, g, txt_buffer_cursor(st->document.buffer));
+	return code_caret_view(st, g, txt_buffer_cursor(st->document.buffer));
 }
 
-/* A rectangle of the content, in the view's dips. */
-static ld_rectf code_to_view(const ui_code_state* st, const code_geo* g, ld_rectf r)
+/* The caret's cell at a place, in the content's dips: its top in *top, which a float cannot hold precisely. */
+static ld_rectf code_caret_content(const ui_code_state* st, const code_geo* g, txt_location at, double* top)
 {
-	const float x = g->text.x + r.x - (g->wrap != 0 ? 0.0f : st->scroll.offset.x);
-	return ui_rectf(x, g->text.y + r.y - st->scroll.offset.y, r.width, r.height);
+	const uint32_t line = at.y > 0 ? (uint32_t)at.y : 0;
+	const uint32_t rows = code_line_rows(st, g, line);
+	const uint32_t col = code_col_of(st, at);
+	uint32_t sub = 0;
+	uint32_t x_col = col;
+	uint64_t row;
+	if (g->wrap != 0)
+	{
+		sub = col / g->wrap < rows ? col / g->wrap : rows - 1;
+		x_col = col - sub * g->wrap;
+	}
+	row = code_block_start(st, g, line) + code_ann_at(st, line) + sub;
+	*top = (double)row * (double)g->rh;
+	return ui_rectf(g->pad + (float)x_col * g->cw, 0.0f, g->cw, g->rh);
+}
+
+/* The caret's cell - or virtual text's line - in the content's dips, its top in *top. */
+static ld_rectf code_cursor_content(const ui_code_state* st, const code_geo* g, double* top)
+{
+	if (st->document.buffer == NULL)
+	{
+		const uint32_t line = st->virtual_line < g->lines ? (uint32_t)st->virtual_line : 0;
+		const uint64_t row = code_block_start(st, g, line) + code_ann_at(st, line);
+		*top = (double)row * (double)g->rh;
+		return ui_rectf(0.0f, 0.0f, g->cw, g->rh);
+	}
+	return code_caret_content(st, g, txt_buffer_cursor(st->document.buffer), top);
 }
 
 static void code_reveal_cursor(ui_ctx* c, ui_code_state* st, const code_geo* g)
 {
-	ld_rectf r = code_cursor_content(st, g);
+	double top = 0.0;
+	ld_rectf r = code_cursor_content(st, g, &top);
 	r.x = ui_maxf(0.0f, r.x - 2.0f * g->cw);
 	r.width += 4.0f * g->cw;
-	if (ui_scroller_reveal(&st->scroll, r))
+	if (ui_scroller_reveal_at(&st->scroll, (ui_scroll_point){(double)r.x, top}, ui_sizef(r.width, r.height)))
 	{
 		ui_ctx_dirty(c);
 	}
@@ -1854,12 +2500,18 @@ static uint32_t code_first_shown(const ui_code_state* st, const code_geo* g)
 /* The view hears UI_EV_VIEW where the first line that shows is no longer before. */
 static void code_view_moved(ui_input_ctx* ic, ui_code_state* st, const code_geo* g, uint32_t before)
 {
-	const uint32_t now = code_first_shown(st, g);
+	uint64_t start = 0;
+	const uint32_t now = code_line_at_row(st, g, code_top_row(st, g), &start);
 	ui_ctx_dirty(ui_input_base(ic));
 	if (now != before)
 	{
 		st->first_line = now;
+		st->first_row = start;
 		(void)ui_emit(ic, (uint16_t)UI_EV_VIEW, (uint64_t)now + 1);
+	}
+	else if (code_wrap_anchor_valid(st, g))
+	{
+		st->first_row = start;
 	}
 }
 
@@ -1936,10 +2588,14 @@ static void code_follow(ui_input_ctx* ic, const ui_code_state* st, uint32_t inde
 	(void)ui_emit_text(ic, (uint16_t)UI_EV_LINK, rg->value, text);
 }
 
-static bool code_link_at(ui_ctx* c, ui_code_state* st, txt_location at, txt_selection* span)
+static bool code_link_at(ui_ctx* c, ui_code_state* st, txt_location at, txt_selection* span, bool* passive)
 {
 	const uint32_t flags = UI_DOC_NAVIGATE | UI_DOC_QUERY_LINKS;
 	txt_buffer* b = st->document.buffer;
+	if (passive != NULL)
+	{
+		*passive = false;
+	}
 	if ((st->document.flags & flags) != flags || b == NULL || at.y < 0 || at.x < 0 ||
 	    (size_t)at.y >= txt_buffer_line_count(b))
 	{
@@ -1970,18 +2626,26 @@ static bool code_link_at(ui_ctx* c, ui_code_state* st, txt_location at, txt_sele
 		style = (uint32_t)runs[i].style;
 	}
 	dd_arena_restore(c->scratch, mark);
-	return styled && ui_query_code_link(c, at, style, span) && span->start.y == at.y && span->end.y == at.y &&
+	return styled && ui_query_code_link(c, at, style, span, passive) && span->start.y == at.y && span->end.y == at.y &&
 	       span->start.x >= 0 && span->start.x <= at.x && span->end.x > at.x && (size_t)span->end.x <= line.len;
 }
 
-static void code_link_hover(ui_input_ctx* ic, ui_code_state* st, txt_selection link)
+static void code_link_hover(ui_input_ctx* ic, ui_code_state* st, txt_selection link, bool passive)
 {
 	const txt_selection old = st->queried_link;
+	const uint8_t old_passive = st->link_passive;
+	const uint8_t next_passive = link.end.x > link.start.x && passive ? 1u : 0u;
 	if (old.start.x != link.start.x || old.start.y != link.start.y || old.end.x != link.end.x ||
-	    old.end.y != link.end.y)
+	    old.end.y != link.end.y || old_passive != next_passive)
 	{
+		const bool was_lit = old.end.x > old.start.x && old_passive == 0;
+		const bool now_lit = link.end.x > link.start.x && next_passive == 0;
 		st->queried_link = link;
-		ui_ctx_dirty(ui_input_base(ic));
+		st->link_passive = next_passive;
+		if (was_lit || now_lit)
+		{
+			ui_ctx_dirty(ui_input_base(ic));
+		}
 		(void)ui_emit_value(ic, UI_EV_CODE_LINK_HOVER, 0, link.end.x > link.start.x ? 1 : 0);
 	}
 }
@@ -1989,7 +2653,7 @@ static void code_link_hover(ui_input_ctx* ic, ui_code_state* st, txt_selection l
 static bool code_follow_queried(ui_input_ctx* ic, ui_code_state* st, txt_location at)
 {
 	txt_selection span;
-	if (!code_link_at(ui_input_base(ic), st, at, &span))
+	if (!code_link_at(ui_input_base(ic), st, at, &span, NULL))
 	{
 		return false;
 	}
@@ -1998,7 +2662,7 @@ static bool code_follow_queried(ui_input_ctx* ic, ui_code_state* st, txt_locatio
 	txt_buffer_set_cursor(b, at);
 	(void)ui_emit_text(ic, UI_EV_LINK, 0,
 	                   ld_string_sub(line, (size_t)span.start.x, (size_t)(span.end.x - span.start.x)));
-	code_link_hover(ic, st, (txt_selection){0});
+	code_link_hover(ic, st, (txt_selection){0}, false);
 	return true;
 }
 
@@ -2007,7 +2671,7 @@ static void code_place_ime(ui_input_ctx* ic, const ui_code_state* st, const code
 {
 	if (st->document.buffer != NULL)
 	{
-		ui_input_ime(ic, code_to_view(st, g, code_cursor_content(st, g)));
+		ui_input_ime(ic, code_cursor_view(st, g));
 	}
 }
 
@@ -2026,12 +2690,13 @@ static void code_moved(ui_input_ctx* ic, ui_code_state* st, const code_geo* g, b
 	code_emit_select(ic, st);
 }
 
-/* The document was edited from line from on. */
-static void code_edited(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, uint32_t from)
+/* The document was edited from line from on, from revision before; one_line: the edit put in no line break. */
+static void code_edited(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, uint64_t before, uint32_t from,
+                        bool one_line)
 {
 	ui_ctx* c = ui_input_base(ic);
 	code_geo g;
-	code_checkpoint_edit(st, from);
+	code_checkpoint_edit(st, before, from, one_line);
 	code_geometry(c, d, st, st->control.bounds, true, &g);
 	st->preferred_x = 0.0f;
 	st->blink = c->now;
@@ -2093,9 +2758,10 @@ static void code_insert(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, dd
 	txt_buffer* b = st->document.buffer;
 	const dd_string clean = code_without_cr(ui_input_base(ic), text);
 	const uint32_t from = code_edit_line(b, false);
+	const uint64_t before = txt_buffer_revision(b);
 	if (clean.len != 0 && txt_buffer_edit_paste(b, clean) == DD_OK)
 	{
-		code_edited(ic, d, st, from);
+		code_edited(ic, d, st, before, from, memchr(clean.p, '\n', clean.len) == NULL);
 	}
 }
 
@@ -2107,10 +2773,16 @@ static void code_compose_drop(ui_code_state* st)
 	txt_buffer* b = st->document.buffer;
 	if (st->composing != 0 && b != NULL && txt_buffer_revision(b) == st->compose_revision && txt_buffer_can_undo(b))
 	{
-		txt_location at = st->compose_at;
-		if (txt_buffer_undo(b, &at) == DD_OK)
+		const uint64_t before = txt_buffer_revision(b);
+		txt_location end = st->compose_at;
+		if (txt_buffer_undo(b, &end) == DD_OK)
 		{
-			txt_buffer_move_to(b, st->compose_at, false);
+			txt_selection restored;
+			restored.start = st->compose_at;
+			restored.end = end;
+			txt_buffer_select(b, restored);
+			code_checkpoint_edit(st, before, st->compose_at.y > 0 ? (uint32_t)st->compose_at.y : 0u,
+			                     st->cache != NULL && st->cache->compose_one_line);
 		}
 	}
 	st->composing = 0;
@@ -2122,9 +2794,12 @@ static bool code_compose(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, c
 	ui_ctx* c = ui_input_base(ic);
 	txt_buffer* b = st->document.buffer;
 	txt_group group;
+	txt_selection sel;
+	txt_selection replaced;
 	txt_location at;
-	txt_location end;
 	dd_string text;
+	uint64_t before;
+	(void)d;
 	if (!code_editable(c, st))
 	{
 		return false;
@@ -2135,32 +2810,60 @@ static bool code_compose(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, c
 		ui_ctx_dirty(c);
 		return true;
 	}
-	if (txt_buffer_has_selection(b))
-	{
-		const uint32_t from = code_edit_line(b, false);
-		if (txt_buffer_edit_delete(b) == DD_OK)
-		{
-			code_edited(ic, d, st, from);
-		}
-	}
 	text = code_without_cr(c, in->text);
-	at = txt_buffer_cursor(b);
-	end = at;
+	before = txt_buffer_revision(b);
+	sel = txt_buffer_selection(b);
+	at = sel.start;
+	replaced = sel;
 	if (text.len == 0 || txt_group_begin(b, &group) != DD_OK)
 	{
 		return true;
 	}
-	if (txt_buffer_insert_text(&group, at, text, &end) != DD_OK)
+	if (txt_buffer_replace_text(&group, sel, text, &replaced) != DD_OK)
 	{
 		txt_group_end(&group);
 		return true;
 	}
 	txt_group_end(&group);
 	{
-		const int64_t caret = in->value >= 0 && (uint64_t)in->value <= text.len ? in->value : (int64_t)text.len;
-		txt_buffer_move_to(b, code_loc(at.x + (int32_t)caret, at.y), false);
+		const size_t raw_caret = in->value >= 0 && (uint64_t)in->value <= (uint64_t)in->text.len ? (size_t)in->value
+		                                                                                         : in->text.len;
+		size_t mapped = 0;
+		size_t i;
+		txt_location caret_loc = at;
+		for (i = 0; i < raw_caret; ++i)
+		{
+			if (in->text.p[i] != '\r')
+			{
+				mapped += 1;
+			}
+		}
+		if (mapped > text.len)
+		{
+			mapped = text.len;
+		}
+		for (i = 0; i < mapped; ++i)
+		{
+			if (text.p[i] == '\n')
+			{
+				caret_loc.y += 1;
+				caret_loc.x = 0;
+			}
+			else
+			{
+				caret_loc.x += 1;
+			}
+		}
+		txt_buffer_move_to(b, caret_loc, false);
 	}
-	code_checkpoint_edit(st, (uint32_t)at.y);
+	{
+		const bool one_line = text.len == 0 || memchr(text.p, '\n', text.len) == NULL;
+		code_checkpoint_edit(st, before, at.y > 0 ? (uint32_t)at.y : 0u, one_line);
+		if (st->cache != NULL)
+		{
+			st->cache->compose_one_line = one_line;
+		}
+	}
 	st->composing = 1;
 	st->compose_at = at;
 	st->compose_len = text.len > UINT32_MAX ? UINT32_MAX : (uint32_t)text.len;
@@ -2325,6 +3028,7 @@ static void code_find_open(ui_input_ctx* ic, const ui_def* d, ui_code_state* st)
 			if (copy.len == seed.len)
 			{
 				ui_line_set(&st->find, buffer, dd_slice_u8_make(NULL, 0), copy);
+				code_find_sync_hash(st, buffer);
 				(void)ui_emit_text(ic, (uint16_t)UI_EV_CHANGE, 0, ui_line_text(&st->find, buffer));
 			}
 		}
@@ -2349,7 +3053,9 @@ static bool code_find_after(ui_input_ctx* ic, const ui_def* d, ui_code_state* st
 	ui_ctx* c = ui_input_base(ic);
 	if ((did & (uint32_t)UI_LINE_CHANGED) != 0)
 	{
-		const dd_string text = ui_line_text(&st->find, ui_def_buffer(c, d));
+		const dd_slice_u8 buffer = ui_def_buffer(c, d);
+		const dd_string text = ui_line_text(&st->find, buffer);
+		code_find_sync_hash(st, buffer);
 		st->match = 0;
 		(void)ui_emit_text(ic, (uint16_t)UI_EV_CHANGE, 0, text);
 		if (text.len != 0)
@@ -2429,7 +3135,7 @@ static void code_complete(ui_input_ctx* ic, ui_code_state* st, const code_geo* g
 	{
 		return;
 	}
-	anchor = code_to_view(st, g, code_caret_content(st, g, code_loc(start, caret.y)));
+	anchor = code_caret_view(st, g, code_loc(start, caret.y));
 	if (ui_popup_list(ic, anchor, 1) != DD_OK)
 	{
 		return;
@@ -2558,6 +3264,7 @@ static bool code_cut(ui_input_ctx* ic, const ui_def* d, ui_code_state* st)
 	ui_ctx* c = ui_input_base(ic);
 	txt_buffer* b = st->document.buffer;
 	const uint32_t from = code_edit_line(b, false);
+	const uint64_t before = txt_buffer_revision(b);
 	size_t len = 0;
 	dd_slice_u8 out;
 	if (!txt_buffer_has_selection(b))
@@ -2571,7 +3278,7 @@ static bool code_cut(ui_input_ctx* ic, const ui_def* d, ui_code_state* st)
 		return true;
 	}
 	ui_input_clipboard_set(ic, dd_string_make(out.p, len));
-	code_edited(ic, d, st, from);
+	code_edited(ic, d, st, before, from, true);
 	return true;
 }
 
@@ -2588,13 +3295,15 @@ static void code_paste(ui_input_ctx* ic, const ui_def* d, ui_code_state* st)
 static void code_undo(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, bool redo)
 {
 	txt_buffer* b = st->document.buffer;
+	uint64_t before;
 	if (redo ? !txt_buffer_can_redo(b) : !txt_buffer_can_undo(b))
 	{
 		return;
 	}
+	before = txt_buffer_revision(b);
 	if ((redo ? txt_buffer_edit_redo(b) : txt_buffer_edit_undo(b)) == DD_OK)
 	{
-		code_edited(ic, d, st, 0);
+		code_edited(ic, d, st, before, 0, false);
 	}
 }
 
@@ -2628,6 +3337,7 @@ static void code_delete(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, bo
 {
 	txt_buffer* b = st->document.buffer;
 	const uint32_t from = code_edit_line(b, back);
+	const uint64_t before = txt_buffer_revision(b);
 	dd_status status;
 	if (word && !txt_buffer_has_selection(b))
 	{
@@ -2643,7 +3353,7 @@ static void code_delete(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, bo
 	status = back && !word ? txt_buffer_edit_delete_back(b) : txt_buffer_edit_delete(b);
 	if (status == DD_OK)
 	{
-		code_edited(ic, d, st, word && back ? code_edit_line(b, false) : from);
+		code_edited(ic, d, st, before, word && back ? code_edit_line(b, false) : from, true);
 	}
 }
 
@@ -2662,12 +3372,15 @@ static void code_set_zoom(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, 
 	st->zoom = z;
 	code_geometry(c, d, st, st->control.bounds, true, &g);
 	{
-		const float top = (float)code_block_start(st, &g, first) * g.rh;
-		(void)ui_scroller_by(&st->scroll, ui_pointf(0.0f, top - st->scroll.offset.y));
+		const double top = (double)code_block_start(st, &g, first) * (double)g.rh;
+		uint64_t start = 0;
+		(void)ui_scroller_to(&st->scroll, (ui_scroll_point){st->scroll.offset.x, top});
+		st->first_line = code_line_at_row(st, &g, code_top_row(st, &g), &start);
+		st->first_row = start;
 	}
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
-	(void)ui_emit(ic, (uint16_t)UI_EV_VIEW, (uint64_t)code_first_shown(st, &g) + 1);
+	(void)ui_emit(ic, (uint16_t)UI_EV_VIEW, (uint64_t)st->first_line + 1);
 }
 
 /* Moves through virtual text, a line at a time. */
@@ -2682,15 +3395,15 @@ static bool code_virtual_key(ui_input_ctx* ic, ui_code_state* st, const code_geo
 	}
 	if (!ui_key_plain(in))
 	{
-		if (code_chord(in, 'C', (uint16_t)UI_MOD_CTRL))
+		if (ui_ctrl_chord(in, 'C', (uint16_t)UI_MOD_CTRL))
 		{
 			return code_copy(ic, st);
 		}
-		if (code_chord(in, (uint16_t)UI_KEY_HOME, (uint16_t)UI_MOD_CTRL))
+		if (ui_ctrl_chord(in, (uint16_t)UI_KEY_HOME, (uint16_t)UI_MOD_CTRL))
 		{
 			line = 0;
 		}
-		else if (code_chord(in, (uint16_t)UI_KEY_END, (uint16_t)UI_MOD_CTRL))
+		else if (ui_ctrl_chord(in, (uint16_t)UI_KEY_END, (uint16_t)UI_MOD_CTRL))
 		{
 			line = lines - 1;
 		}
@@ -2882,9 +3595,11 @@ static bool code_text_key(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, 
 		}
 		{
 			const uint32_t from = code_edit_line(b, false);
+			const bool one_line = !txt_buffer_has_selection(b);
+			const uint64_t before = txt_buffer_revision(b);
 			if ((shift ? txt_buffer_edit_untab(b) : txt_buffer_edit_tab(b)) == DD_OK)
 			{
-				code_edited(ic, d, st, from);
+				code_edited(ic, d, st, before, from, one_line);
 			}
 		}
 		return true;
@@ -2917,27 +3632,27 @@ static bool code_text_key(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, 
 		return false;
 	case UI_KEY_APPS:
 	{
-		const ld_rectf caret = code_to_view(st, g, code_cursor_content(st, g));
+		const ld_rectf caret = code_cursor_view(st, g);
 		code_emit_context(ic, st, (uint64_t)txt_buffer_cursor(b).y, ui_pointf(caret.x, caret.y + caret.height));
 		return true;
 	}
 	default: break;
 	}
-	if (code_chord(in, 'A', (uint16_t)UI_MOD_CTRL))
+	if (ui_ctrl_chord(in, 'A', (uint16_t)UI_MOD_CTRL))
 	{
 		txt_buffer_select(b, txt_buffer_all(b));
 		code_moved(ic, st, g, false);
 		return true;
 	}
-	if (code_chord(in, 'C', (uint16_t)UI_MOD_CTRL))
+	if (ui_ctrl_chord(in, 'C', (uint16_t)UI_MOD_CTRL))
 	{
 		return code_copy(ic, st);
 	}
-	if (code_chord(in, 'X', (uint16_t)UI_MOD_CTRL))
+	if (ui_ctrl_chord(in, 'X', (uint16_t)UI_MOD_CTRL))
 	{
 		return editable && code_cut(ic, d, st);
 	}
-	if (code_chord(in, 'V', (uint16_t)UI_MOD_CTRL))
+	if (ui_ctrl_chord(in, 'V', (uint16_t)UI_MOD_CTRL))
 	{
 		if (editable)
 		{
@@ -2945,7 +3660,7 @@ static bool code_text_key(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, 
 		}
 		return editable;
 	}
-	if (code_chord(in, 'Z', (uint16_t)UI_MOD_CTRL))
+	if (ui_ctrl_chord(in, 'Z', (uint16_t)UI_MOD_CTRL))
 	{
 		if (editable)
 		{
@@ -2953,7 +3668,7 @@ static bool code_text_key(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, 
 		}
 		return editable;
 	}
-	if (code_chord(in, 'Y', (uint16_t)UI_MOD_CTRL) || code_chord(in, 'Z', (uint16_t)(UI_MOD_CTRL | UI_MOD_SHIFT)))
+	if (ui_ctrl_chord(in, 'Y', (uint16_t)UI_MOD_CTRL) || ui_ctrl_chord(in, 'Z', (uint16_t)(UI_MOD_CTRL | UI_MOD_SHIFT)))
 	{
 		if (editable)
 		{
@@ -2961,9 +3676,9 @@ static bool code_text_key(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, 
 		}
 		return editable;
 	}
-	if (code_chord(in, (uint16_t)(UI_KEY_F1 + 9), (uint16_t)UI_MOD_SHIFT))
+	if (ui_ctrl_chord(in, (uint16_t)(UI_KEY_F1 + 9), (uint16_t)UI_MOD_SHIFT))
 	{
-		const ld_rectf caret = code_to_view(st, g, code_cursor_content(st, g));
+		const ld_rectf caret = code_cursor_view(st, g);
 		code_emit_context(ic, st, (uint64_t)txt_buffer_cursor(b).y, ui_pointf(caret.x, caret.y + caret.height));
 		return true;
 	}
@@ -3069,9 +3784,9 @@ static void code_map_scroll(ui_input_ctx* ic, ui_code_state* st, const code_geo*
 {
 	const float per_row = g->rows != 0 ? ui_minf(2.0f, g->map.height / (float)g->rows) : 2.0f;
 	const float row = per_row > 0.0f ? (at.y - g->map.y) / per_row : 0.0f;
-	const float target = row * g->rh - g->text.height * 0.5f;
+	const double target = (double)row * (double)g->rh - (double)g->text.height * 0.5;
 	const uint32_t before = code_first_shown(st, g);
-	(void)ui_scroller_by(&st->scroll, ui_pointf(0.0f, target - st->scroll.offset.y));
+	(void)ui_scroller_to(&st->scroll, (ui_scroll_point){st->scroll.offset.x, target});
 	code_view_moved(ic, st, g, before);
 }
 
@@ -3176,12 +3891,35 @@ static bool code_pointer_down(ui_input_ctx* ic, const ui_def* d, ui_code_state* 
 			code_follow(ic, st, link);
 			return true;
 		}
-		if (mods == 0 && in->clicks < 2 && code_follow_queried(ic, st, h.glyph))
+		if (mods == 0 && in->clicks < 2)
 		{
-			return true;
+			txt_selection span;
+			bool passive = false;
+			if (code_link_at(c, st, h.glyph, &span, &passive))
+			{
+				if (!passive)
+				{
+					const dd_string line = txt_buffer_line(b, (size_t)h.glyph.y);
+					txt_buffer_set_cursor(b, h.glyph);
+					(void)ui_emit_text(ic, UI_EV_LINK, 0,
+					                   ld_string_sub(line, (size_t)span.start.x, (size_t)(span.end.x - span.start.x)));
+					code_link_hover(ic, st, (txt_selection){0}, false);
+					return true;
+				}
+				code_link_hover(ic, st, (txt_selection){0}, false);
+				if (st->composing != 0)
+				{
+					code_compose_drop(st);
+				}
+				txt_buffer_move_to(b, h.at, false);
+				st->selecting = 4;
+				ui_input_capture(ic);
+				code_moved(ic, st, g, false);
+				return true;
+			}
 		}
 	}
-	code_link_hover(ic, st, (txt_selection){0});
+	code_link_hover(ic, st, (txt_selection){0}, false);
 	if (st->composing != 0)
 	{
 		code_compose_drop(st);
@@ -3225,6 +3963,19 @@ static bool code_pointer_move(ui_input_ctx* ic, const ui_def* d, ui_code_state* 
 		code_view_moved(ic, st, g, before);
 		return true;
 	}
+	if (st->selecting == 4 && b != NULL)
+	{
+		const code_hit h = code_hit_test(st, g,
+		                                 ui_pointf(in->at.x,
+		                                           ui_clampf(in->at.y, g->text.y, g->text.y + g->text.height - 1.0f)),
+		                                 true);
+		const txt_location at = txt_buffer_cursor(b);
+		if (h.at.x == at.x && h.at.y == at.y)
+		{
+			return true;
+		}
+		st->selecting = 1;
+	}
 	if (st->selecting != 0 && b != NULL)
 	{
 		code_hit h;
@@ -3261,6 +4012,7 @@ static bool code_pointer_move(ui_input_ctx* ic, const ui_def* d, ui_code_state* 
 		const code_hit h = code_hit_test(st, g, in->at, false);
 		uint32_t hot = 0;
 		bool link = false;
+		bool passive = false;
 		txt_selection queried = {0};
 		if (h.kind == CODE_HIT_TEXT && b != NULL)
 		{
@@ -3272,10 +4024,10 @@ static bool code_pointer_move(ui_input_ctx* ic, const ui_def* d, ui_code_state* 
 			}
 			if (!link)
 			{
-				link = code_link_at(c, st, h.glyph, &queried);
+				link = code_link_at(c, st, h.glyph, &queried, &passive);
 			}
 		}
-		code_link_hover(ic, st, link ? queried : (txt_selection){0});
+		code_link_hover(ic, st, link ? queried : (txt_selection){0}, passive);
 		if (hot != st->hot_range)
 		{
 			if (hot == 0)
@@ -3295,7 +4047,8 @@ static bool code_pointer_move(ui_input_ctx* ic, const ui_def* d, ui_code_state* 
 		{
 			(void)ui_scroller_input(ic, &st->scroll, g->bars, in);
 		}
-		ui_input_cursor(ic, h.kind == CODE_HIT_TEXT ? (link ? UI_CURSOR_LINK : UI_CURSOR_TEXT) : UI_CURSOR_ARROW);
+		ui_input_cursor(ic, h.kind == CODE_HIT_TEXT ? (link && !passive ? UI_CURSOR_LINK : UI_CURSOR_TEXT)
+		                                            : UI_CURSOR_ARROW);
 		return h.kind != CODE_HIT_NONE;
 	}
 }
@@ -3305,6 +4058,10 @@ static bool code_pointer_up(ui_input_ctx* ic, const ui_def* d, ui_code_state* st
 	ui_ctx* c = ui_input_base(ic);
 	if (st->selecting == 3)
 	{
+		if (in->button != (uint16_t)UI_POINTER_LEFT)
+		{
+			return true;
+		}
 		(void)code_find_after(ic, d, st,
 		                      ui_line_input(ic, &st->find, ui_def_buffer(c, d), dd_slice_u8_make(NULL, 0),
 		                                    code_find_text_box(c, g), UI_FACE_BODY, 0, in));
@@ -3314,6 +4071,10 @@ static bool code_pointer_up(ui_input_ctx* ic, const ui_def* d, ui_code_state* st
 	}
 	if (st->minimap_drag != 0)
 	{
+		if (in->button != (uint16_t)UI_POINTER_LEFT)
+		{
+			return true;
+		}
 		st->minimap_drag = 0;
 		ui_input_release(ic);
 		return true;
@@ -3327,9 +4088,22 @@ static bool code_pointer_up(ui_input_ctx* ic, const ui_def* d, ui_code_state* st
 	}
 	if (st->selecting != 0)
 	{
+		if (in->button != (uint16_t)UI_POINTER_LEFT)
+		{
+			return true;
+		}
+		const bool passive_click = st->selecting == 4;
 		st->selecting = 0;
 		ui_input_release(ic);
 		code_emit_select(ic, st);
+		if (passive_click && st->document.buffer != NULL && !txt_buffer_has_selection(st->document.buffer))
+		{
+			const code_hit h = code_hit_test(st, g, in->at, false);
+			if (h.kind == CODE_HIT_TEXT)
+			{
+				(void)code_follow_queried(ic, st, h.glyph);
+			}
+		}
 		return true;
 	}
 	return false;
@@ -3341,11 +4115,14 @@ static bool code_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 	ui_code_state* st = (ui_code_state*)state;
 	txt_buffer* b = st->document.buffer;
 	code_geo g;
-	code_geometry(c, d, st, st->control.bounds, true, &g);
+	const bool set = (in->kind != UI_IN_POINTER_MOVE && in->kind != UI_IN_POINTER_LEAVE &&
+	                  in->kind != UI_IN_CAPTURE_LOST) ||
+	                 st->revision == UINT64_MAX;
+	code_geometry(c, d, st, st->control.bounds, set, &g);
 	switch (in->kind)
 	{
 	case UI_IN_WHEEL:
-		code_link_hover(ic, st, (txt_selection){0});
+		code_link_hover(ic, st, (txt_selection){0}, false);
 		if ((in->mods & (UI_MOD_CTRL | UI_MOD_META)) != 0)
 		{
 			const float z = st->zoom > 0.0f ? st->zoom : 100.0f;
@@ -3368,17 +4145,19 @@ static bool code_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 	case UI_IN_POINTER_MOVE: return code_pointer_move(ic, d, st, &g, in);
 	case UI_IN_POINTER_UP: return code_pointer_up(ic, d, st, &g, in);
 	case UI_IN_POINTER_LEAVE:
-		code_link_hover(ic, st, (txt_selection){0});
+		code_link_hover(ic, st, (txt_selection){0}, false);
 		if (st->hot_range != 0)
 		{
 			st->hot_range = 0;
 			st->queried_link = (txt_selection){0};
+			st->link_passive = 0;
 			ui_ctx_dirty(c);
 		}
 		return false;
 	case UI_IN_CAPTURE_LOST:
 		st->selecting = 0;
 		st->minimap_drag = 0;
+		(void)ui_scroller_input(ic, &st->scroll, g.bars, in);
 		return true;
 	case UI_IN_KEY_DOWN: return code_key_down(ic, d, st, &g, in);
 	case UI_IN_TEXT: return code_text(ic, d, st, &g, in);
@@ -3538,7 +4317,7 @@ static bool code_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32_
 	case UI_CMD_CONTEXT_MENU:
 		if (run)
 		{
-			const ld_rectf caret = code_to_view(st, &g, code_cursor_content(st, &g));
+			const ld_rectf caret = code_cursor_view(st, &g);
 			code_emit_context(ic, st, b != NULL ? (uint64_t)txt_buffer_cursor(b).y : st->virtual_line,
 			                  ui_pointf(caret.x, caret.y + caret.height));
 		}
@@ -3564,17 +4343,22 @@ static void code_init(ui_ctx* c, const ui_def* d, void* state)
 	ui_code_state* st = (ui_code_state*)state;
 	if (d->buffer != 0)
 	{
-		ui_line_reset(&st->find, ui_def_buffer(c, d));
+		const dd_slice_u8 buffer = ui_def_buffer(c, d);
+		ui_line_reset(&st->find, buffer);
+		code_find_sync_hash(st, buffer);
 	}
 	if (st->document.buffer != NULL)
 	{
 		st->committed = txt_buffer_revision(st->document.buffer);
 	}
 	st->revision = UINT64_MAX;
+	st->first_line = 0;
+	st->first_row = 0;
 	st->composing = 0;
 	st->selecting = 0;
 	st->minimap_drag = 0;
 	st->completion = 0;
+	code_match_cache_clear(st);
 }
 
 static void code_update(ui_ctx* c, const ui_def* d, void* state)
@@ -3582,10 +4366,12 @@ static void code_update(ui_ctx* c, const ui_def* d, void* state)
 	ui_code_state* st = (ui_code_state*)state;
 	if (d->buffer != 0)
 	{
+		const dd_slice_u8 buffer = ui_def_buffer(c, d);
 		const dd_string written = ui_def_text(c, d);
-		if (written.len != st->find.len)
+		if (written.len != st->find.len || !code_find_hash_matches(st, written))
 		{
-			ui_line_reset(&st->find, ui_def_buffer(c, d));
+			ui_line_reset(&st->find, buffer);
+			code_find_sync_hash(st, buffer);
 		}
 	}
 	if (st->document.buffer == NULL && st->virtual_line >= st->virtual_lines)
@@ -3593,6 +4379,9 @@ static void code_update(ui_ctx* c, const ui_def* d, void* state)
 		st->virtual_line = st->virtual_lines != 0 ? st->virtual_lines - 1 : 0;
 	}
 	st->revision = UINT64_MAX;
+	st->first_line = 0;
+	st->first_row = 0;
+	code_match_cache_clear(st);
 	ui_ctx_relayout(c);
 }
 
@@ -3631,7 +4420,8 @@ static void code_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 		const uint32_t line = key - 1 < (uint64_t)g.lines ? (uint32_t)(key - 1) : g.lines - 1;
 		const uint64_t row = code_block_start(st, &g, line);
 		const uint64_t rows = (uint64_t)code_ann_at(st, line) + code_line_rows(st, &g, line);
-		if (ui_scroller_reveal(&st->scroll, ui_rectf(0.0f, (float)row * g.rh, 1.0f, (float)rows * g.rh)))
+		if (ui_scroller_reveal_at(&st->scroll, (ui_scroll_point){0.0, (double)row * (double)g.rh},
+		                          ui_sizef(1.0f, (float)((double)rows * (double)g.rh))))
 		{
 			ui_ctx_dirty(c);
 		}
@@ -3696,13 +4486,18 @@ static dd_status code_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 		}
 		if (!same)
 		{
-			st->scroll.offset = ui_pointf(0.0f, 0.0f);
+			st->scroll.offset = (ui_scroll_point){0.0, 0.0};
 			st->committed = doc->buffer != NULL ? txt_buffer_revision(doc->buffer) : 0;
 			st->cookie_line = 0;
 			st->cookie = 0;
 			st->cookie_revision = doc->buffer != NULL ? txt_buffer_revision(doc->buffer) : 0;
 		}
 		st->document = *doc;
+		if (!same && st->cache != NULL)
+		{
+			code_cache_reset(st->cache, st);
+		}
+		code_cache_open(c, st);
 	}
 	else
 	{
@@ -3713,10 +4508,23 @@ static dd_status code_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 		st->cookie_line = 0;
 		st->cookie = 0;
 	}
+	code_completion_close(c, st);
+	if (st->selecting != 0 || st->minimap_drag != 0 || st->scroll.dragging != 0)
+	{
+		ui_ctx_release_capture(c);
+	}
+	st->selecting = 0;
+	st->minimap_drag = 0;
+	st->scroll.dragging = 0;
+	st->queried_link = (txt_selection){0};
+	st->link_passive = 0;
 	st->revision = UINT64_MAX;
+	st->first_line = 0;
+	st->first_row = 0;
 	st->match = 0;
 	st->hot_range = 0;
 	st->composing = 0;
+	code_match_cache_clear(st);
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
 	return DD_OK;
@@ -3759,7 +4567,7 @@ static void code_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_s
 	{
 		node->actions |= (uint64_t)UI_CAN_SET_TEXT;
 	}
-	if ((float)g.rows * g.rh > g.text.height)
+	if ((double)g.rows * (double)g.rh > (double)g.text.height)
 	{
 		node->state |= (uint64_t)UI_STATE_SCROLLABLE;
 	}
@@ -3774,6 +4582,7 @@ static void code_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_s
 		for (i = code_ann_before(st, first); i < st->document.annotation_count && all[i].line <= last; ++i)
 		{
 			const ui_annotation* a = &all[i];
+			const uint64_t row = code_block_start(st, &g, a->line) + (uint64_t)(i - code_ann_before(st, a->line));
 			ui_snapshot_entry entry;
 			memset(&entry, 0, sizeof entry);
 			entry.key = a->value;
@@ -3781,10 +4590,8 @@ static void code_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_s
 			entry.name = a->text;
 			entry.value = (double)a->line + 1.0;
 			entry.actions = (uint64_t)UI_CAN_PRESS;
-			entry.bounds = code_to_view(
-				st, &g,
-				ui_rectf(0.0f, (float)(code_block_start(st, &g, a->line) + (i - code_ann_before(st, a->line))) * g.rh,
-			             g.text.width, g.rh));
+			entry.bounds = ui_rectf(g.text.x - (g.wrap != 0 ? 0.0f : (float)st->scroll.offset.x),
+			                        code_row_view_y(st, &g, row), g.text.width, g.rh);
 			(void)ui_snapshot_add(s, &entry);
 		}
 	}
@@ -3849,17 +4656,18 @@ static dd_status code_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 		{
 			return DD_INVALID_ARGUMENT;
 		}
+		const uint64_t before = txt_buffer_revision(b);
 		txt_buffer_select(b, txt_buffer_all(b));
 		if (text.len == 0)
 		{
 			if (txt_buffer_has_selection(b) && txt_buffer_edit_delete(b) == DD_OK)
 			{
-				code_edited(ic, d, st, 0);
+				code_edited(ic, d, st, before, 0, false);
 			}
 		}
 		else if (txt_buffer_edit_paste(b, text) == DD_OK)
 		{
-			code_edited(ic, d, st, 0);
+			code_edited(ic, d, st, before, 0, false);
 		}
 		st->committed = txt_buffer_revision(b);
 		(void)ui_emit(ic, (uint16_t)UI_EV_COMMIT, 0);
@@ -3877,11 +4685,20 @@ static dd_status code_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 				return DD_OK;
 			}
 		}
+		for (i = 0; st->document.annotations != NULL && i < st->document.annotation_count; ++i)
+		{
+			const ui_annotation* a = &st->document.annotations[i];
+			if (action->key != 0 && (uint64_t)a->value == action->key)
+			{
+				(void)ui_emit(ic, (uint16_t)UI_EV_PRESS, a->value);
+				return DD_OK;
+			}
+		}
 		return action->key == 0 ? DD_UNSUPPORTED : DD_NOT_FOUND;
 	}
 	case UI_DO_CONTEXT:
 	{
-		const ld_rectf caret = code_to_view(st, &g, code_cursor_content(st, &g));
+		const ld_rectf caret = code_cursor_view(st, &g);
 		code_emit_context(ic, st, b != NULL ? (uint64_t)txt_buffer_cursor(b).y : st->virtual_line,
 		                  ui_pointf(caret.x, caret.y + caret.height));
 		return DD_OK;
@@ -3895,6 +4712,7 @@ static void code_close(ui_ctx* c, const ui_def* d, void* state)
 	ui_code_state* st = (ui_code_state*)state;
 	(void)d;
 	code_completion_close(c, st);
+	code_cache_close(st);
 	st->composing = 0;
 	st->selecting = 0;
 	st->minimap_drag = 0;

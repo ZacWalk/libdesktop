@@ -182,7 +182,7 @@ static bool code_bind(ui_test_fixture* fx, code_view* v, txt_buffer* b, uint32_t
    by code_end after the fixture. */
 static ui_test_fixture* code_begin(dd_test* t, code_view* v, const char* text, uint32_t flags, txt_buffer** out)
 {
-	txt_buffer_config config;
+	txt_buffer_config config = {.alloc = NULL};
 	ui_test_fixture* fx;
 	*out = NULL;
 	code_init(v);
@@ -355,6 +355,36 @@ static void test_code_finds_its_text(dd_test* t)
 	/* Typing goes to the text again. */
 	(void)ui_test_type(&fx->window, "!");
 	DD_EXPECT_STR(t, "gamma !", code_line(b, 1));
+	code_end(t, fx, b);
+}
+
+/* The count of matches is kept between steps and counted again once the text changes. */
+static void test_code_counts_matches_once(dd_test* t)
+{
+	code_view v;
+	txt_buffer* b;
+	ui_test_fixture* fx = code_begin(t, &v, "beta beta beta\nbeta\n", 0, &b);
+	if (fx == NULL)
+	{
+		return;
+	}
+	DD_EXPECT(t, ui_focus(&v.view, ID_CODE));
+	(void)ui_test_key(&fx->window, 'F', UI_MOD_CTRL);
+	(void)ui_test_type(&fx->window, "beta");
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 4, v.code.match_total);
+	DD_EXPECT_EQ_U64(t, 0, v.code.match_before);
+	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 4, v.code.match_total);
+	DD_EXPECT_EQ_U64(t, 2, v.code.match_before);
+	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+	(void)ui_test_key(&fx->window, UI_KEY_END, UI_MOD_CTRL);
+	(void)ui_test_type(&fx->window, "beta");
+	(void)ui_test_key(&fx->window, 'F', UI_MOD_CTRL);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 5, v.code.match_total);
 	code_end(t, fx, b);
 }
 
@@ -571,6 +601,56 @@ static void test_code_queries_links_at_the_pointer_and_caret(dd_test* t)
 	code_end(t, fx, b);
 }
 
+static uint32_t code_answer_passive_link(void* ctx, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	(void)ctx;
+	(void)view;
+	if (e->type != UI_Q_CODE_LINK || e->in.code_link.style == TXT_STYLE_CODE_COMMENT || e->in.code_link.at.x < 6 ||
+	    e->in.code_link.at.x >= 10)
+	{
+		return UI_DEFAULT;
+	}
+	ui_reply_code_link(reply, (txt_selection){{6, e->in.code_link.at.y}, {10, e->in.code_link.at.y}});
+	ui_reply_bool(reply, false);
+	return UI_ANSWERED;
+}
+
+static void test_code_passive_links(dd_test* t)
+{
+	code_view v;
+	txt_buffer* b;
+	ui_test_fixture* fx = code_begin(t, &v, "alpha beta\n", UI_DOC_NAVIGATE | UI_DOC_QUERY_LINKS, &b);
+	if (fx == NULL)
+	{
+		return;
+	}
+	fx->heard.answer = code_answer_passive_link;
+	(void)ui_test_frame(&fx->window);
+	const uint64_t before = ui_test_image_hash(ui_test_pixels(&fx->window, 0));
+	const ld_rectf r = ui_test_rect(&v.view, ID_CODE);
+	const float x = r.x + 4.0f + 7.5f * v.code.cell_width;
+	const float y = r.y + v.code.row_height * 0.5f;
+	/* Hovering a passive link notifies hover without underlining or changing the cursor to a hand. */
+	(void)ui_test_move(&fx->window, x, y);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, before, ui_test_image_hash(ui_test_pixels(&fx->window, 0)));
+	DD_EXPECT_EQ_U64(t, UI_CURSOR_TEXT, fx->host.cursor);
+	DD_EXPECT(t, ui_test_count(&fx->heard, UI_EV_CODE_LINK_HOVER) >= 1);
+	/* Dragging across a passive link selects text instead of firing UI_EV_LINK. */
+	(void)ui_test_drag(&fx->window, (ld_pointf){x, y}, (ld_pointf){r.x + 4.0f + 1.5f * v.code.cell_width, y}, 0);
+	DD_EXPECT(t, txt_buffer_has_selection(b));
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_EV_LINK));
+	/* A clean single click fires UI_EV_LINK on pointer up. */
+	(void)ui_test_click(&fx->window, x, y);
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_LINK));
+	DD_EXPECT_STR(t, "beta", code_last_text(&fx->heard, UI_EV_LINK));
+	/* Enter on a passive link also fires UI_EV_LINK. */
+	txt_buffer_set_cursor(b, (txt_location){7, 0});
+	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+	DD_EXPECT_EQ_U64(t, 2, ui_test_count(&fx->heard, UI_EV_LINK));
+	code_end(t, fx, b);
+}
+
 /* ---- Virtual text and completion ------------------------------------------------------------------------------ */
 
 static void test_code_range_tooltips(dd_test* t)
@@ -781,6 +861,238 @@ static void test_code_scrolls_long_documents(dd_test* t)
 	code_end(t, fx, b);
 }
 
+/* The style the view last asked UI_Q_CODE_LINK with, and its line. */
+typedef struct code_heard_style
+{
+	uint32_t style;
+	int32_t line;
+} code_heard_style;
+
+static uint32_t code_answer_style(void* ctx, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	code_heard_style* heard = (code_heard_style*)ctx;
+	(void)view;
+	(void)reply;
+	if (e->type == UI_Q_CODE_LINK)
+	{
+		heard->style = (uint32_t)e->in.code_link.style;
+		heard->line = e->in.code_link.at.y;
+	}
+	return UI_DEFAULT;
+}
+
+/* Binds b to navigate, asks for the link at line y's second byte, and gives back its style; UINT32_MAX: not asked. */
+static uint32_t code_style_of_line(ui_test_fixture* fx, code_view* v, txt_buffer* b, int32_t y)
+{
+	code_heard_style* heard = (code_heard_style*)fx->heard.answer_ctx;
+	heard->line = -1;
+	if (!code_bind(fx, v, b, UI_DOC_NAVIGATE | UI_DOC_QUERY_LINKS, no_ranges))
+	{
+		return UINT32_MAX;
+	}
+	DD_EXPECT(fx->t, ui_focus(&v->view, ID_CODE));
+	txt_buffer_set_cursor(b, (txt_location){1, y});
+	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+	return heard->line == y ? heard->style : UINT32_MAX;
+}
+
+/* Edits b where the view lets it: types text at line y, byte x. */
+static void code_type_at(ui_test_fixture* fx, code_view* v, txt_buffer* b, int32_t x, int32_t y, const char* text)
+{
+	if (code_bind(fx, v, b, 0, no_ranges))
+	{
+		DD_EXPECT(fx->t, ui_focus(&v->view, ID_CODE));
+		txt_buffer_move_to(b, (txt_location){x, y}, false);
+		(void)ui_test_type(&fx->window, text);
+	}
+}
+
+/* The highlighter keeps a checkpoint every 512 lines: an edit within a line keeps those below it where the
+   highlighter meets them unchanged, and redoes them where it does not. */
+static void test_code_highlighter_checkpoints(dd_test* t)
+{
+	enum
+	{
+		ROOM = 16384
+	};
+	char* text = (char*)dd_alloc(t->alloc, ROOM);
+	size_t used = 0;
+	code_heard_style heard = {0, -1};
+	code_view v;
+	txt_buffer* b;
+	ui_test_fixture* fx;
+	uint32_t i;
+	if (!DD_EXPECT(t, text != NULL))
+	{
+		return;
+	}
+	for (i = 0; i < 1300; ++i)
+	{
+		const char* line = i == 0 ? "/*\n" : i == 1200 ? "*/\n" : "alpha\n";
+		const size_t n = strlen(line);
+		LD_CHECK(used + n < ROOM);
+		memcpy(text + used, line, n);
+		used += n;
+	}
+	text[used] = 0;
+	fx = code_begin(t, &v, text, 0, &b);
+	dd_free(t->alloc, text, ROOM);
+	if (fx == NULL)
+	{
+		return;
+	}
+	fx->heard.answer = code_answer_style;
+	fx->heard.answer_ctx = &heard;
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, code_style_of_line(fx, &v, b, 1100));
+	DD_EXPECT(t, code_style_of_line(fx, &v, b, 1250) != TXT_STYLE_CODE_COMMENT);
+	/* Typed within the comment: the checkpoints below hold as they were. */
+	code_type_at(fx, &v, b, 0, 700, "x");
+	DD_EXPECT(t, code_style_of_line(fx, &v, b, 1250) != TXT_STYLE_CODE_COMMENT);
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, code_style_of_line(fx, &v, b, 1100));
+	/* The comment closed above them: they are redone. */
+	code_type_at(fx, &v, b, 0, 600, "*/");
+	DD_EXPECT_STR(t, "*/alpha", code_line(b, 600));
+	DD_EXPECT(t, code_style_of_line(fx, &v, b, 1100) != TXT_STYLE_CODE_COMMENT);
+	DD_EXPECT(t, code_style_of_line(fx, &v, b, 1050) != TXT_STYLE_CODE_COMMENT);
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, code_style_of_line(fx, &v, b, 300));
+	/* A line broken above them moves every line down. */
+	code_type_at(fx, &v, b, 0, 600, "\n");
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, code_style_of_line(fx, &v, b, 600));
+	DD_EXPECT(t, code_style_of_line(fx, &v, b, 601) != TXT_STYLE_CODE_COMMENT);
+	code_end(t, fx, b);
+}
+
+/* The wrapped rows a buffer's lines take at the view's columns, counted line by line. */
+static uint64_t code_wrapped_rows(const txt_buffer* b, uint32_t columns)
+{
+	uint64_t rows = 0;
+	size_t i;
+	for (i = 0; i < txt_buffer_line_count(b); ++i)
+	{
+		const size_t len = txt_buffer_line(b, i).len;
+		rows += len <= columns ? 1u : (len + columns - 1) / columns;
+	}
+	return rows;
+}
+
+/* With wrap on, the rows follow edits within a line, line breaks and joins far into a long document. */
+static void test_code_wrapped_rows_follow_edits(dd_test* t)
+{
+	enum
+	{
+		ROOM = 65536
+	};
+	char* text = (char*)dd_alloc(t->alloc, ROOM);
+	size_t used = 0;
+	code_view v;
+	txt_buffer* b;
+	ui_test_fixture* fx;
+	uint32_t i;
+	if (!DD_EXPECT(t, text != NULL))
+	{
+		return;
+	}
+	for (i = 0; i < 400; ++i)
+	{
+		const size_t n = (size_t)(i * 37u % 230u);
+		LD_CHECK(used + n + 1 < ROOM);
+		memset(text + used, 'a', n);
+		used += n;
+		text[used++] = '\n';
+	}
+	text[used] = 0;
+	fx = code_begin(t, &v, text, UI_DOC_WRAP, &b);
+	dd_free(t->alloc, text, ROOM);
+	if (fx == NULL)
+	{
+		return;
+	}
+	DD_EXPECT(t, v.code.wrap_columns > 0);
+	DD_EXPECT_EQ_U64(t, code_wrapped_rows(b, v.code.wrap_columns), v.code.rows);
+	DD_EXPECT(t, ui_focus(&v.view, ID_CODE));
+	txt_buffer_move_to(b, (txt_location){0, 300}, false);
+	for (i = 0; i < 3; ++i)
+	{
+		(void)ui_test_type(&fx->window,
+		                   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT_EQ_U64(t, code_wrapped_rows(b, v.code.wrap_columns), v.code.rows);
+	}
+	txt_buffer_move_to(b, (txt_location){40, 300}, false);
+	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 402, txt_buffer_line_count(b));
+	DD_EXPECT_EQ_U64(t, code_wrapped_rows(b, v.code.wrap_columns), v.code.rows);
+	txt_buffer_move_to(b, (txt_location){0, 100}, false);
+	(void)ui_test_key(&fx->window, UI_KEY_BACKSPACE, 0);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 401, txt_buffer_line_count(b));
+	DD_EXPECT_EQ_U64(t, code_wrapped_rows(b, v.code.wrap_columns), v.code.rows);
+	/* Scrolled far down, the first line shows from the rows counted. */
+	{
+		const ld_rectf r = ui_test_rect(&v.view, ID_CODE);
+		uint64_t row = 0;
+		uint32_t line = 0;
+		(void)ui_test_wheel(&fx->window, r.x + r.width * 0.5f, r.y + r.height * 0.5f, 0.0f, 300.0f * v.code.row_height);
+		(void)ui_test_frame(&fx->window);
+		const uint64_t top = (uint64_t)((double)v.code.scroll.offset.y / (double)v.code.row_height);
+		while (line + 1 < txt_buffer_line_count(b))
+		{
+			const size_t len = txt_buffer_line(b, line).len;
+			const uint64_t rows = len <= v.code.wrap_columns ? 1u
+			                                                 : (len + v.code.wrap_columns - 1) / v.code.wrap_columns;
+			if (top < row + rows)
+			{
+				break;
+			}
+			row += rows;
+			line += 1;
+		}
+		DD_EXPECT(t, top > 0);
+		DD_EXPECT_EQ_U64(t, line, v.code.first_line);
+	}
+	code_end(t, fx, b);
+}
+
+static uint64_t code_pixels_hash(dd_image_view img)
+{
+	uint64_t h = UINT64_C(14695981039346656037);
+	for (int32_t y = 0; y < img.height; ++y)
+	{
+		const uint8_t* row = img.pixels + (size_t)y * (size_t)img.stride;
+		const size_t n = (size_t)img.width * 4u;
+		for (size_t i = 0; i < n; ++i)
+		{
+			h ^= row[i];
+			h *= UINT64_C(1099511628211);
+		}
+	}
+	return h;
+}
+
+static void test_code_patch_ranges(dd_test* t)
+{
+	static const ui_text_range ranges[] = {
+		{.from = {0, 0}, .to = {15, 0}, .kind = UI_RANGE_HUNK},
+		{.from = {0, 1}, .to = {10, 1}, .kind = UI_RANGE_REMOVED},
+		{.from = {0, 2}, .to = {10, 2}, .kind = UI_RANGE_ADDED},
+	};
+	code_view v;
+	txt_buffer* b;
+	ui_test_fixture* fx = code_begin(t, &v, "@@ -1,1 +1,1 @@\n-old_line;\n+new_line;\n", UI_DOC_NUMBERS, &b);
+	if (fx == NULL)
+	{
+		return;
+	}
+	const uint64_t plain_hash = code_pixels_hash(ui_test_pixels(&fx->window, 0));
+	if (code_bind(fx, &v, b, UI_DOC_NUMBERS | UI_DOC_MINIMAP, (range_list){ranges, 3}))
+	{
+		const uint64_t tinted_hash = code_pixels_hash(ui_test_pixels(&fx->window, 0));
+		DD_EXPECT(t, tinted_hash != plain_hash);
+	}
+	code_end(t, fx, b);
+}
+
 static void test_code_golden(dd_test* t)
 {
 	static const ui_text_range found[] = {{.from = {4, 1}, .to = {8, 1}, .kind = UI_RANGE_ERROR, .value = 1}};
@@ -805,6 +1117,7 @@ static const dd_test_case code_cases[] = {
 	{"code_ime_composition", test_code_ime_composition},
 	{"code_finds_its_text", test_code_finds_its_text},
 	{"code_steps_bound_matches", test_code_steps_bound_matches},
+	{"code_counts_matches_once", test_code_counts_matches_once},
 	{"code_gutter_marks_and_annotations", test_code_gutter_marks_and_annotations},
 	{"code_decorations_and_minimap", test_code_decorations_and_minimap},
 	{"code_follows_links_where_it_navigates", test_code_follows_links_where_it_navigates},
@@ -814,6 +1127,10 @@ static const dd_test_case code_cases[] = {
 	{"code_asks_for_completions", test_code_asks_for_completions},
 	{"code_by_the_agent", test_code_by_the_agent},
 	{"code_scrolls_long_documents", test_code_scrolls_long_documents},
+	{"code_highlighter_checkpoints", test_code_highlighter_checkpoints},
+	{"code_wrapped_rows_follow_edits", test_code_wrapped_rows_follow_edits},
+	{"code_patch_ranges", test_code_patch_ranges},
+	{"code_passive_links", test_code_passive_links},
 	{"code_golden", test_code_golden},
 };
 

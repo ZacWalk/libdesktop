@@ -98,6 +98,32 @@ static int child_tree(int argc, char** argv)
 	return 0;
 }
 
+// Starts a grandchild that inherits this child's input and never reads it, and ends at once, leaving the input held open
+// by the grandchild for a few seconds.
+static int child_hold(char** argv)
+{
+	dd_string words[3];
+	sys_process_options options;
+	sys_process grandchild;
+	dd_arena scratch;
+	memset(&options, 0, sizeof options);
+	words[0] = dd_string_cstr(argv[0]);
+	words[1] = dd_string_cstr("--sys-child");
+	words[2] = dd_string_cstr("nap");
+	options.argv.p = words;
+	options.argv.len = 3;
+	options.in = SYS_STDIO_INHERIT;
+	options.out = SYS_STDIO_NULL;
+	options.err = SYS_STDIO_NULL;
+	dd_arena_init(&scratch, dd_slice_u8_make(g_child_scratch, sizeof g_child_scratch));
+	if (sys_process_spawn(options, &scratch, &grandchild, NULL) != DD_OK)
+	{
+		return 2;
+	}
+	sys_process_close(&grandchild);
+	return 0;
+}
+
 // Makes the file argv[3] after a delay, which it reaches only if nothing has ended it first.
 static int child_late(int argc, char** argv)
 {
@@ -202,6 +228,15 @@ int sys_child_main(int argc, char** argv)
 	if (strcmp(mode, "tree") == 0)
 	{
 		return child_tree(argc, argv);
+	}
+	if (strcmp(mode, "hold") == 0)
+	{
+		return child_hold(argv);
+	}
+	if (strcmp(mode, "nap") == 0)
+	{
+		sys_sleep_ms(6000);
+		return 0;
 	}
 	if (strcmp(mode, "late") == 0)
 	{

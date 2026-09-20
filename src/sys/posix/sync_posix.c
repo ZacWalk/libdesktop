@@ -51,6 +51,19 @@ static uint32_t g_any_waiters = 0;
 
 static void sys_posix_initialise(void)
 {
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+	pthread_condattr_t attr;
+	(void)pthread_condattr_init(&attr);
+	(void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	for (size_t i = 0; i < SYS_POSIX_BUCKETS; ++i)
+	{
+		(void)pthread_mutex_init(&g_buckets[i].mutex, NULL);
+		(void)pthread_cond_init(&g_buckets[i].cond, &attr);
+	}
+	(void)pthread_mutex_init(&g_hub_mutex, NULL);
+	(void)pthread_cond_init(&g_hub_cond, &attr);
+	(void)pthread_condattr_destroy(&attr);
+#else
 	for (size_t i = 0; i < SYS_POSIX_BUCKETS; ++i)
 	{
 		(void)pthread_mutex_init(&g_buckets[i].mutex, NULL);
@@ -58,6 +71,7 @@ static void sys_posix_initialise(void)
 	}
 	(void)pthread_mutex_init(&g_hub_mutex, NULL);
 	(void)pthread_cond_init(&g_hub_cond, NULL);
+#endif
 }
 
 static void sys_posix_ready(void)
@@ -84,6 +98,9 @@ static void sys_posix_wait_word(const uintptr_t* word, const uintptr_t value)
 	(void)pthread_mutex_unlock(&bucket->mutex);
 }
 
+// Wakes every thread waiting in the word's table entry, which may hold waiters on other words that share it: each
+// rechecks its own word and waits again. Under heavy contention that is a herd, but no wake-up is lost, and the waiting
+// bit means an uncontended unlock never comes here.
 static void sys_posix_wake_word(const uintptr_t* word)
 {
 	sys_posix_ready();
@@ -207,17 +224,52 @@ void sys_mutex_unlock_shared(sys_mutex* mutex)
 
 // ---- Events --------------------------------------------------------------------------------------------------------
 
-// The absolute time a wait of ms milliseconds ends, on the clock condition variables wait on.
-static void sys_posix_deadline(const uint32_t ms, struct timespec* deadline)
+typedef struct sys_posix_timeout
 {
-	(void)clock_gettime(CLOCK_REALTIME, deadline);
-	deadline->tv_sec += (time_t)(ms / 1000u);
-	deadline->tv_nsec += (int64_t)(ms % 1000u) * INT64_C(1000000);
-	if (deadline->tv_nsec >= INT64_C(1000000000))
+#if defined(__APPLE__)
+	uint64_t deadline_ns;
+#else
+	struct timespec deadline;
+#endif
+} sys_posix_timeout;
+
+// The monotonic deadline a wait of ms milliseconds ends at.
+static void sys_posix_deadline(const uint32_t ms, sys_posix_timeout* out)
+{
+#if defined(__APPLE__)
+	out->deadline_ns = sys_monotonic_ns() + (uint64_t)ms * UINT64_C(1000000);
+#else
+#if defined(CLOCK_MONOTONIC)
+	(void)clock_gettime(CLOCK_MONOTONIC, &out->deadline);
+#else
+	(void)clock_gettime(CLOCK_REALTIME, &out->deadline);
+#endif
+	out->deadline.tv_sec += (time_t)(ms / 1000u);
+	out->deadline.tv_nsec += (int64_t)(ms % 1000u) * INT64_C(1000000);
+	if (out->deadline.tv_nsec >= INT64_C(1000000000))
 	{
-		deadline->tv_sec += 1;
-		deadline->tv_nsec -= INT64_C(1000000000);
+		out->deadline.tv_sec += 1;
+		out->deadline.tv_nsec -= INT64_C(1000000000);
 	}
+#endif
+}
+
+static int sys_posix_cond_timedwait(pthread_cond_t* cond, pthread_mutex_t* mutex, const sys_posix_timeout* timeout)
+{
+#if defined(__APPLE__)
+	const uint64_t now = sys_monotonic_ns();
+	if (now >= timeout->deadline_ns)
+	{
+		return ETIMEDOUT;
+	}
+	const uint64_t remaining = timeout->deadline_ns - now;
+	struct timespec rel;
+	rel.tv_sec = (time_t)(remaining / UINT64_C(1000000000));
+	rel.tv_nsec = (long)(remaining % UINT64_C(1000000000));
+	return pthread_cond_timedwait_relative_np(cond, mutex, &rel);
+#else
+	return pthread_cond_timedwait(cond, mutex, &timeout->deadline);
+#endif
 }
 
 static void sys_posix_hub_notify(void)
@@ -235,14 +287,15 @@ dd_status sys_event_init(sys_event* event, const bool manual_reset, const bool i
 {
 	(void)error;
 	sys_posix_ready();
-	event->native = SYS_POSIX_EVENT_LIVE | (manual_reset ? SYS_POSIX_EVENT_MANUAL : (uintptr_t)0) |
-	                (initial_state ? SYS_POSIX_EVENT_SIGNALLED : (uintptr_t)0);
+	const uintptr_t value = SYS_POSIX_EVENT_LIVE | (manual_reset ? SYS_POSIX_EVENT_MANUAL : (uintptr_t)0) |
+	                        (initial_state ? SYS_POSIX_EVENT_SIGNALLED : (uintptr_t)0);
+	sys_atomic_store_uptr(&event->native, value);
 	return DD_OK;
 }
 
 void sys_event_destroy(sys_event* event)
 {
-	event->native = 0;
+	sys_atomic_store_uptr(&event->native, 0);
 }
 
 void sys_event_set(sys_event* event)
@@ -250,10 +303,11 @@ void sys_event_set(sys_event* event)
 	sys_posix_ready();
 	sys_posix_bucket* bucket = sys_posix_bucket_for(event);
 	(void)pthread_mutex_lock(&bucket->mutex);
-	const bool live = event->native != 0;
+	const uintptr_t state = sys_atomic_load_uptr(&event->native);
+	const bool live = state != 0;
 	if (live)
 	{
-		event->native |= SYS_POSIX_EVENT_SIGNALLED;
+		sys_atomic_store_uptr(&event->native, state | SYS_POSIX_EVENT_SIGNALLED);
 		(void)pthread_cond_broadcast(&bucket->cond);
 	}
 	(void)pthread_mutex_unlock(&bucket->mutex);
@@ -268,45 +322,85 @@ void sys_event_reset(sys_event* event)
 	sys_posix_ready();
 	sys_posix_bucket* bucket = sys_posix_bucket_for(event);
 	(void)pthread_mutex_lock(&bucket->mutex);
-	event->native &= ~SYS_POSIX_EVENT_SIGNALLED;
+	const uintptr_t state = sys_atomic_load_uptr(&event->native);
+	sys_atomic_store_uptr(&event->native, state & ~SYS_POSIX_EVENT_SIGNALLED);
 	(void)pthread_mutex_unlock(&bucket->mutex);
 }
 
 dd_status sys_event_wait(sys_event* event, const uint32_t timeout_ms)
 {
 	sys_posix_ready();
-	const bool infinite = timeout_ms == SYS_WAIT_INFINITE;
-	struct timespec deadline;
-	if (!infinite)
+	// Lock-free fast path for non-blocking polls: unsignalled or manual-reset signalled events need no mutex.
+	if (timeout_ms == 0)
 	{
-		sys_posix_deadline(timeout_ms, &deadline);
+		const uintptr_t fast = sys_atomic_load_uptr(&event->native);
+		if (fast == 0)
+		{
+			return DD_INVALID_ARGUMENT;
+		}
+		if ((fast & SYS_POSIX_EVENT_SIGNALLED) == 0)
+		{
+			return DD_TIMEOUT;
+		}
+		if ((fast & SYS_POSIX_EVENT_MANUAL) != 0)
+		{
+			return DD_OK;
+		}
+	}
+
+	const bool infinite = timeout_ms == SYS_WAIT_INFINITE;
+	sys_posix_timeout timeout;
+	if (!infinite && timeout_ms != 0)
+	{
+		sys_posix_deadline(timeout_ms, &timeout);
 	}
 
 	sys_posix_bucket* bucket = sys_posix_bucket_for(event);
 	(void)pthread_mutex_lock(&bucket->mutex);
-	if (event->native == 0)
+	uintptr_t state = sys_atomic_load_uptr(&event->native);
+	if (state == 0)
 	{
 		(void)pthread_mutex_unlock(&bucket->mutex);
 		return DD_INVALID_ARGUMENT;
 	}
 	dd_status result = DD_OK;
-	while ((event->native & SYS_POSIX_EVENT_SIGNALLED) == 0)
+	while ((state & SYS_POSIX_EVENT_SIGNALLED) == 0)
 	{
-		if (infinite)
-		{
-			(void)pthread_cond_wait(&bucket->cond, &bucket->mutex);
-			continue;
-		}
-		if (pthread_cond_timedwait(&bucket->cond, &bucket->mutex, &deadline) == ETIMEDOUT &&
-		    (event->native & SYS_POSIX_EVENT_SIGNALLED) == 0)
+		if (timeout_ms == 0)
 		{
 			result = DD_TIMEOUT;
 			break;
 		}
+		if (infinite)
+		{
+			const int err = pthread_cond_wait(&bucket->cond, &bucket->mutex);
+			state = sys_atomic_load_uptr(&event->native);
+			if (err != 0)
+			{
+				result = sys_posix_status(err);
+				break;
+			}
+			continue;
+		}
+		const int err = sys_posix_cond_timedwait(&bucket->cond, &bucket->mutex, &timeout);
+		state = sys_atomic_load_uptr(&event->native);
+		if (err == ETIMEDOUT)
+		{
+			if ((state & SYS_POSIX_EVENT_SIGNALLED) == 0)
+			{
+				result = DD_TIMEOUT;
+				break;
+			}
+		}
+		else if (err != 0)
+		{
+			result = sys_posix_status(err);
+			break;
+		}
 	}
-	if (result == DD_OK && (event->native & SYS_POSIX_EVENT_MANUAL) == 0)
+	if (result == DD_OK && (state & SYS_POSIX_EVENT_MANUAL) == 0)
 	{
-		event->native &= ~SYS_POSIX_EVENT_SIGNALLED;
+		sys_atomic_store_uptr(&event->native, state & ~SYS_POSIX_EVENT_SIGNALLED);
 	}
 	(void)pthread_mutex_unlock(&bucket->mutex);
 	return result;
@@ -315,12 +409,22 @@ dd_status sys_event_wait(sys_event* event, const uint32_t timeout_ms)
 // Takes the event if it is set: an automatic one is reset by the take. Answers whether it was set.
 static bool sys_posix_take(sys_event* event)
 {
+	const uintptr_t fast = sys_atomic_load_uptr(&event->native);
+	if ((fast & SYS_POSIX_EVENT_SIGNALLED) == 0)
+	{
+		return false;
+	}
+	if ((fast & SYS_POSIX_EVENT_MANUAL) != 0)
+	{
+		return true;
+	}
 	sys_posix_bucket* bucket = sys_posix_bucket_for(event);
 	(void)pthread_mutex_lock(&bucket->mutex);
-	const bool set = (event->native & SYS_POSIX_EVENT_SIGNALLED) != 0;
-	if (set && (event->native & SYS_POSIX_EVENT_MANUAL) == 0)
+	const uintptr_t state = sys_atomic_load_uptr(&event->native);
+	const bool set = (state & SYS_POSIX_EVENT_SIGNALLED) != 0;
+	if (set && (state & SYS_POSIX_EVENT_MANUAL) == 0)
 	{
-		event->native &= ~SYS_POSIX_EVENT_SIGNALLED;
+		sys_atomic_store_uptr(&event->native, state & ~SYS_POSIX_EVENT_SIGNALLED);
 	}
 	(void)pthread_mutex_unlock(&bucket->mutex);
 	return set;
@@ -341,15 +445,7 @@ static bool sys_posix_take_first(const sys_event_list events, size_t* index)
 
 static bool sys_posix_event_live(const sys_event* event)
 {
-	if (event == NULL)
-	{
-		return false;
-	}
-	sys_posix_bucket* bucket = sys_posix_bucket_for(event);
-	(void)pthread_mutex_lock(&bucket->mutex);
-	const bool live = event->native != 0;
-	(void)pthread_mutex_unlock(&bucket->mutex);
-	return live;
+	return event != NULL && sys_atomic_load_uptr(&event->native) != 0;
 }
 
 dd_status sys_event_wait_any(const sys_event_list events, const uint32_t timeout_ms, size_t* index)
@@ -370,11 +466,15 @@ dd_status sys_event_wait_any(const sys_event_list events, const uint32_t timeout
 			return DD_INVALID_ARGUMENT;
 		}
 	}
+	if (timeout_ms == 0)
+	{
+		return sys_posix_take_first(events, index) ? DD_OK : DD_TIMEOUT;
+	}
 	const bool infinite = timeout_ms == SYS_WAIT_INFINITE;
-	struct timespec deadline;
+	sys_posix_timeout timeout;
 	if (!infinite)
 	{
-		sys_posix_deadline(timeout_ms, &deadline);
+		sys_posix_deadline(timeout_ms, &timeout);
 	}
 
 	// A wait is counted before it looks, so a set that does not see it counted is one this look sees.
@@ -385,12 +485,23 @@ dd_status sys_event_wait_any(const sys_event_list events, const uint32_t timeout
 	{
 		if (infinite)
 		{
-			(void)pthread_cond_wait(&g_hub_cond, &g_hub_mutex);
+			const int err = pthread_cond_wait(&g_hub_cond, &g_hub_mutex);
+			if (err != 0)
+			{
+				result = sys_posix_status(err);
+				break;
+			}
 			continue;
 		}
-		if (pthread_cond_timedwait(&g_hub_cond, &g_hub_mutex, &deadline) == ETIMEDOUT)
+		const int err = sys_posix_cond_timedwait(&g_hub_cond, &g_hub_mutex, &timeout);
+		if (err == ETIMEDOUT)
 		{
 			result = sys_posix_take_first(events, index) ? DD_OK : DD_TIMEOUT;
+			break;
+		}
+		if (err != 0)
+		{
+			result = sys_posix_status(err);
 			break;
 		}
 	}

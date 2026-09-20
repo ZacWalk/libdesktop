@@ -492,6 +492,7 @@ typedef struct counting_host
 	int faces;
 	int layouts;
 	int icons;
+	int glyphs;
 } counting_host;
 
 static draw_face counting_face_open(void* ctx, const draw_face_desc* desc)
@@ -523,6 +524,7 @@ static dd_status counting_breaks(void* ctx, dd_string text, dd_slice_u32 out, si
 static dd_status counting_glyph(void* ctx, draw_face face, uint32_t glyph, draw_glyph_raster* out)
 {
 	counting_host* c = (counting_host*)ctx;
+	c->glyphs += 1;
 	return c->inner.glyph(c->inner.ctx, face, glyph, out);
 }
 
@@ -724,6 +726,73 @@ static void atlas_refuses_a_glyph_past_its_largest_size(dd_test* t)
 	fixture_free(&f);
 }
 
+/* A glyph past the largest size is remembered: the host is not asked again, in this frame or the next, and find
+   answers it as a glyph that draws nothing, so a text holding it can be culled. */
+static void atlas_remembers_a_glyph_it_refuses(dd_test* t)
+{
+	text_fixture f;
+	counting_host counting;
+	draw_atlas_config config;
+	draw_atlas* atlas = NULL;
+	const draw_text_layout* layout;
+	draw_atlas_slot slot;
+	int asked;
+	if (!fixture_make(t, &f, 256, 16))
+	{
+		fixture_free(&f);
+		return;
+	}
+	counting_host_init(&counting);
+	memset(&config, 0, sizeof config);
+	config.initial_side = 32;
+	config.max_side = 64;
+	config.max_glyph_side = 32;
+	config.entries = 64;
+	layout = fixture_build(&f, fixture_font(&f, 400.0f, "Test Sans"), DRAW_TEXT_SINGLE_LINE, "WW", INT32_MAX, 0);
+	if (DD_EXPECT_OK(t, draw_atlas_create(&counting.host, &config, t->alloc, &atlas)) &&
+	    DD_EXPECT(t, layout->glyphs.len == 2))
+	{
+		DD_EXPECT_STATUS(t, DD_LIMIT, draw_text_resolve(atlas, layout));
+		asked = counting.glyphs;
+		DD_EXPECT(t, asked <= 1);
+		draw_atlas_frame_begin(atlas);
+		DD_EXPECT_STATUS(t, DD_LIMIT, draw_text_resolve(atlas, layout));
+		DD_EXPECT_EQ_U64(t, (uint64_t)asked, (uint64_t)counting.glyphs);
+		DD_EXPECT_OK(t, draw_atlas_find(atlas, layout->glyphs.p[0].face, layout->glyphs.p[0].glyph, &slot));
+		DD_EXPECT(t, ld_rect_is_empty(slot.rect));
+	}
+	draw_atlas_destroy(atlas, t->alloc);
+	fixture_free(&f);
+}
+
+/* A frame whose glyphs need more than one generation does not retire a generation on every frame: the one that filled
+   in the frame it began is held, so its glyphs stay where they are rather than being copied forward and dropped. */
+static void atlas_holds_a_generation_a_frame_overfills(dd_test* t)
+{
+	text_fixture f;
+	const draw_text_layout* layout;
+	uint64_t start;
+	uint32_t rotations = 0;
+	if (!fixture_make(t, &f, 256, 16) || !fixture_atlas(&f, 64, 64, 16, 32))
+	{
+		fixture_free(&f);
+		return;
+	}
+	/* Twenty distinct glyphs against twelve entries a generation. */
+	layout = fixture_build(&f, fixture_font(&f, 16.0f, "Test Sans"), DRAW_TEXT_SINGLE_LINE, "abcdefghijklmnopqrst",
+	                       INT32_MAX, 0);
+	(void)draw_text_resolve(f.atlas, layout);
+	for (int i = 0; i < 32; ++i)
+	{
+		start = draw_atlas_epoch(f.atlas);
+		draw_atlas_frame_begin(f.atlas);
+		rotations += draw_atlas_epoch(f.atlas) != start ? 1u : 0u;
+		(void)draw_text_resolve(f.atlas, layout);
+	}
+	DD_EXPECT(t, rotations >= 1 && rotations <= 8);
+	fixture_free(&f);
+}
+
 static void atlas_forgets_its_glyphs_and_packs_again_from_the_start(dd_test* t)
 {
 	text_fixture f;
@@ -904,6 +973,8 @@ static const dd_test_case text_cases[] = {
 	{"atlas_keeps_a_frame_and_retires_the_older_generation_whole",
      atlas_keeps_a_frame_and_retires_the_older_generation_whole},
 	{"atlas_refuses_a_glyph_past_its_largest_size", atlas_refuses_a_glyph_past_its_largest_size},
+	{"atlas_remembers_a_glyph_it_refuses", atlas_remembers_a_glyph_it_refuses},
+	{"atlas_holds_a_generation_a_frame_overfills", atlas_holds_a_generation_a_frame_overfills},
 	{"atlas_forgets_its_glyphs_and_packs_again_from_the_start",
      atlas_forgets_its_glyphs_and_packs_again_from_the_start},
 	{"cache_and_atlas_live_in_blocks_their_size_gives", cache_and_atlas_live_in_blocks_their_size_gives},

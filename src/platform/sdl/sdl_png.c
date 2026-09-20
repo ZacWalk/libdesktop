@@ -45,10 +45,13 @@ dd_status sdl_encode_png(const dd_image_view* image, dd_arena* arena, dd_view_u8
 
 	/* The picture as SDL holds one: blue first in memory is what SDL calls ARGB8888 on a little-endian machine, and
 	   XRGB8888 where the fourth byte carries nothing. A surface's pixels are its own to write, and the caller's are
-	   const, so the writer is given a copy of the rows. */
+	   const, so the writer is given a temporary copy of the rows, which is rewound from arena before the encoded PNG
+	   bytes are placed in arena (so callers like clipboard offers never pin uncompressed pixels). */
+	const dd_arena_mark mark = dd_arena_save(arena);
 	uint8_t* pixels = (uint8_t*)dd_arena_alloc_uninit(arena, bytes, 16);
 	if (pixels == NULL)
 	{
+		dd_arena_restore(arena, mark);
 		return DD_NO_MEMORY;
 	}
 	for (int32_t y = 0; y < image->height; ++y)
@@ -60,16 +63,21 @@ dd_status sdl_encode_png(const dd_image_view* image, dd_arena* arena, dd_view_u8
 	                                             (int)row);
 	if (surface == NULL)
 	{
+		dd_arena_restore(arena, mark);
 		return DD_IO;
 	}
 	SDL_IOStream* stream = SDL_IOFromDynamicMem();
 	if (stream == NULL)
 	{
 		SDL_DestroySurface(surface);
+		dd_arena_restore(arena, mark);
 		return DD_NO_MEMORY;
 	}
+	const bool saved = SDL_SavePNG_IO(surface, stream, false);
+	SDL_DestroySurface(surface);
+	dd_arena_restore(arena, mark);
 	dd_status status = DD_IO;
-	if (SDL_SavePNG_IO(surface, stream, false))
+	if (saved)
 	{
 		const void* data = SDL_GetPointerProperty(SDL_GetIOProperties(stream), SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER,
 		                                          NULL);
@@ -91,6 +99,5 @@ dd_status sdl_encode_png(const dd_image_view* image, dd_arena* arena, dd_view_u8
 		}
 	}
 	(void)SDL_CloseIO(stream);
-	SDL_DestroySurface(surface);
 	return status;
 }

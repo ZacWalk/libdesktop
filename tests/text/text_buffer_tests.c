@@ -25,7 +25,7 @@ static dd_string buffer_cstr(const char* text)
 
 static txt_buffer* buffer_new(dd_test* t)
 {
-	const txt_buffer_config config = {t->alloc};
+	const txt_buffer_config config = {.alloc = t->alloc};
 	txt_buffer* b = NULL;
 	if (!DD_EXPECT_OK(t, txt_buffer_create(&config, t->alloc, &b)))
 	{
@@ -120,7 +120,7 @@ static void buffer_delete_before(dd_test* t, txt_buffer* b, const txt_location a
 static void a_buffer_lives_in_the_callers_block(dd_test* t)
 {
 	static uint64_t block[2048];
-	const txt_buffer_config config = {t->alloc};
+	const txt_buffer_config config = {.alloc = t->alloc};
 	const size_t size = txt_buffer_size(&config);
 	if (!DD_EXPECT(t, size <= sizeof block))
 	{
@@ -129,7 +129,7 @@ static void a_buffer_lives_in_the_callers_block(dd_test* t)
 	txt_buffer* b = NULL;
 	DD_EXPECT_STATUS(t, DD_TOO_SMALL, txt_buffer_init(dd_slice_u8_make((uint8_t*)block, size - 1), &config, &b));
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, txt_buffer_init(dd_slice_u8_make((uint8_t*)block + 4, size), &config, &b));
-	const txt_buffer_config none = {NULL};
+	const txt_buffer_config none = {.alloc = NULL};
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, txt_buffer_init(dd_slice_u8_make((uint8_t*)block, size), &none, &b));
 	DD_EXPECT(t, b == NULL);
 	if (!DD_EXPECT_OK(t, txt_buffer_init(dd_slice_u8_make((uint8_t*)block, size), &config, &b)))
@@ -149,7 +149,7 @@ static dd_status buffer_life(dd_test* t, const dd_allocator* alloc, void* ctx)
 {
 	(void)t;
 	(void)ctx;
-	const txt_buffer_config config = {alloc};
+	const txt_buffer_config config = {.alloc = alloc};
 	txt_buffer* b = NULL;
 	dd_status s = txt_buffer_create(&config, alloc, &b);
 	if (s != DD_OK)
@@ -218,6 +218,86 @@ static void the_document_grows_in_a_few_large_pieces(dd_test* t)
 	buffer_free(t, b);
 }
 
+/* Typing into a line of a megabyte grows the line where it lies: its bytes stay put from one keystroke to the next,
+   rather than being copied to the end of the pool each time. */
+static void typing_into_a_long_line_does_not_copy_it(dd_test* t)
+{
+	txt_buffer* b = buffer_new(t);
+	if (b == NULL)
+	{
+		return;
+	}
+	static uint8_t line[1 << 20];
+	memset(line, 'a', sizeof line);
+	DD_EXPECT_OK(t, txt_buffer_set_text(b, dd_string_make(line, sizeof line)));
+	int moves = 0;
+	const uint8_t* where = txt_buffer_line(b, 0).p;
+	for (int32_t i = 0; i < 1000; ++i)
+	{
+		buffer_insert(t, b, buffer_at(1000 + i, 0), "b");
+		moves += txt_buffer_line(b, 0).p != where;
+		where = txt_buffer_line(b, 0).p;
+	}
+	DD_EXPECT(t, moves <= 4);
+	DD_EXPECT_EQ_U64(t, sizeof line + 1000, txt_buffer_line(b, 0).len);
+	DD_EXPECT_EQ_I64(t, (int64_t)sizeof line + 1000, txt_buffer_max_line_length(b));
+	DD_EXPECT_EQ_U64(t, 'b', txt_buffer_line(b, 0).p[1999]);
+	DD_EXPECT_EQ_U64(t, 'a', txt_buffer_line(b, 0).p[2000]);
+	buffer_free(t, b);
+}
+
+/* Undo reserves what the steps of an item append, not every step's whole window: a group of a hundred keystrokes in a
+   line of a megabyte, and a replacement of the whole document, undo and redo in a few megabytes. */
+static void undo_and_redo_reserve_what_the_steps_need(dd_test* t)
+{
+	txt_buffer* b = buffer_new(t);
+	if (b == NULL)
+	{
+		return;
+	}
+	static uint8_t first[1 << 20];
+	static uint8_t second[1 << 20];
+	static uint8_t doc[(1 << 20) + 100];
+	for (size_t i = 0; i < sizeof first; ++i)
+	{
+		first[i] = (uint8_t)(i % 64 == 63 ? '\n' : 'a' + i % 26);
+		second[i] = (uint8_t)('A' + i % 26);
+	}
+	DD_EXPECT_OK(t, txt_buffer_set_text(b, dd_string_make(second, sizeof second)));
+	txt_group g;
+	DD_EXPECT_OK(t, txt_group_begin(b, &g));
+	for (int32_t i = 0; i < 100; ++i)
+	{
+		txt_location after = {0, 0};
+		DD_EXPECT_OK(t, txt_buffer_insert_text(&g, buffer_at(500 + 2 * i, 0), buffer_cstr("x"), &after));
+	}
+	txt_group_end(&g);
+
+	t->tally.peak_bytes = t->tally.live_bytes;
+	uint64_t before = t->tally.live_bytes;
+	txt_location at = {0, 0};
+	DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
+	DD_EXPECT_OK(t, txt_buffer_redo(b, &at));
+	DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
+	DD_EXPECT(t, t->tally.peak_bytes - before <= 8 * sizeof first);
+	size_t len = 0;
+	DD_EXPECT_OK(t, txt_buffer_document(b, dd_slice_u8_make(doc, sizeof doc), &len));
+	DD_EXPECT(t, buffer_same(dd_string_make(doc, len), dd_string_make(second, sizeof second)));
+
+	DD_EXPECT_OK(t, txt_group_begin(b, &g));
+	txt_selection replaced = {{0, 0}, {0, 0}};
+	DD_EXPECT_OK(t, txt_buffer_replace_text(&g, txt_buffer_all(b), dd_string_make(first, sizeof first), &replaced));
+	txt_group_end(&g);
+	t->tally.peak_bytes = t->tally.live_bytes;
+	before = t->tally.live_bytes;
+	DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
+	DD_EXPECT_OK(t, txt_buffer_redo(b, &at));
+	DD_EXPECT(t, t->tally.peak_bytes - before <= 8 * sizeof first);
+	DD_EXPECT_OK(t, txt_buffer_document(b, dd_slice_u8_make(doc, sizeof doc), &len));
+	DD_EXPECT(t, buffer_same(dd_string_make(doc, len), dd_string_make(first, sizeof first)));
+	buffer_free(t, b);
+}
+
 static void text_too_long_for_the_slice_writes_nothing_and_says_what_it_needs(dd_test* t)
 {
 	txt_buffer* b = buffer_new(t);
@@ -246,6 +326,54 @@ static void text_too_long_for_the_slice_writes_nothing_and_says_what_it_needs(dd
 	DD_EXPECT_STR(t, "alpha\r\nbeta", dd_string_make(buffer_storage, len));
 	DD_EXPECT_EQ_U64(t, 0, txt_buffer_line(b, 0).len);
 	buffer_free(t, b);
+}
+
+/* A history past its limit drops its oldest groups, but never the newest, however large. */
+static void the_history_keeps_to_its_limit(dd_test* t)
+{
+	const txt_buffer_config config = {.alloc = t->alloc, .undo_limit = 4096};
+	txt_buffer* b = NULL;
+	if (!DD_EXPECT_OK(t, txt_buffer_create(&config, t->alloc, &b)))
+	{
+		return;
+	}
+	static uint8_t text[100];
+	memset(text, 'q', sizeof text);
+	for (int i = 0; i < 200; ++i)
+	{
+		txt_location end = {0, 0};
+		txt_group g;
+		DD_EXPECT_OK(t, txt_group_begin(b, &g));
+		DD_EXPECT_OK(t, txt_buffer_insert_text(&g, buffer_at(0, 0), dd_string_make(text, sizeof text), &end));
+		txt_group_end(&g);
+	}
+	int undone = 0;
+	txt_location at = {0, 0};
+	while (txt_buffer_can_undo(b))
+	{
+		DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
+		++undone;
+	}
+	DD_EXPECT(t, undone > 10 && undone < 41);
+	DD_EXPECT_EQ_U64(t, (200 - (uint64_t)undone) * sizeof text, txt_buffer_line(b, 0).len);
+	DD_EXPECT(t, txt_buffer_is_modified(b));
+	while (txt_buffer_can_redo(b))
+	{
+		DD_EXPECT_OK(t, txt_buffer_redo(b, &at));
+	}
+	DD_EXPECT_EQ_U64(t, 200 * sizeof text, txt_buffer_line(b, 0).len);
+
+	static uint8_t paste[10000];
+	memset(paste, 'p', sizeof paste);
+	txt_location end = {0, 0};
+	txt_group g;
+	DD_EXPECT_OK(t, txt_group_begin(b, &g));
+	DD_EXPECT_OK(t, txt_buffer_insert_text(&g, buffer_at(0, 0), dd_string_make(paste, sizeof paste), &end));
+	txt_group_end(&g);
+	DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
+	DD_EXPECT(t, !txt_buffer_can_undo(b));
+	DD_EXPECT_EQ_U64(t, 200 * sizeof text, txt_buffer_line(b, 0).len);
+	txt_buffer_destroy(b, t->alloc);
 }
 
 /* ---- Cases by hand ------------------------------------------------------------------------------------------ */
@@ -371,6 +499,36 @@ static void lines_split_and_join_and_the_caret_moves_by_utf8(dd_test* t)
 	buffer_free(t, b);
 }
 
+/* Down from column 2 onto "a\xC3\xA9" lands after the whole of the "\xC3\xA9", and typing and deleting there leave the
+   text well-formed; a position given inside a character moves back to its start. */
+static void the_caret_lands_on_a_character_start(dd_test* t)
+{
+	txt_buffer* b = buffer_new(t);
+	if (b == NULL)
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, txt_buffer_set_text(b, buffer_cstr("xy\na\xC3\xA9z")));
+	txt_buffer_move_to(b, buffer_at(2, 0), false);
+	txt_buffer_move_lines(b, 1, false);
+	DD_EXPECT_EQ_I64(t, 1, txt_buffer_cursor(b).y);
+	DD_EXPECT_EQ_I64(t, 3, txt_buffer_cursor(b).x);
+	DD_EXPECT_EQ_I64(t, 3, txt_buffer_calc_offset_approx(b, 1, 2));
+	buffer_insert(t, b, txt_buffer_cursor(b), "!");
+	buffer_delete_before(t, b, buffer_at(4, 1));
+	DD_EXPECT_STR(t, "xy\na\xC3\xA9z", buffer_document(b));
+
+	txt_buffer_set_cursor(b, buffer_at(2, 1));
+	DD_EXPECT_EQ_I64(t, 1, txt_buffer_cursor(b).x);
+	txt_buffer_select(b, buffer_sel(buffer_at(2, 1), buffer_at(9, 7)));
+	DD_EXPECT(t, txt_buffer_selection(b).start.x == 1 && txt_buffer_selection(b).end.x == 4);
+	txt_buffer_move_to(b, buffer_at(2, 1), false);
+	DD_EXPECT_EQ_I64(t, 1, txt_buffer_cursor(b).x);
+	buffer_insert(t, b, buffer_at(2, 1), "!");
+	DD_EXPECT_STR(t, "xy\na!\xC3\xA9z", buffer_document(b));
+	buffer_free(t, b);
+}
+
 static void positions_are_clamped_after_a_replacement(dd_test* t)
 {
 	txt_buffer* b = buffer_new(t);
@@ -434,8 +592,9 @@ static void set_text_splits_lines_and_revalidates_positions(dd_test* t)
 		return;
 	}
 	DD_EXPECT_EQ_U64(t, 1, txt_buffer_line_count(b));
-	DD_EXPECT(t, !txt_buffer_is_empty(b));
+	DD_EXPECT(t, txt_buffer_is_empty(b));
 	DD_EXPECT_OK(t, txt_buffer_set_text(b, buffer_cstr("one\ntwo\nthree")));
+	DD_EXPECT(t, !txt_buffer_is_empty(b));
 	DD_EXPECT_EQ_U64(t, 3, txt_buffer_line_count(b));
 	DD_EXPECT_STR(t, "one\ntwo\nthree", buffer_document(b));
 	DD_EXPECT_OK(t, txt_buffer_set_text(b, buffer_cstr("a\r\nb\r\nc")));
@@ -445,6 +604,7 @@ static void set_text_splits_lines_and_revalidates_positions(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 2, txt_buffer_line_count(b));
 	DD_EXPECT_OK(t, txt_buffer_set_text(b, buffer_cstr("")));
 	DD_EXPECT_EQ_U64(t, 1, txt_buffer_line_count(b));
+	DD_EXPECT(t, txt_buffer_is_empty(b));
 
 	DD_EXPECT_OK(t, txt_buffer_set_text(b, buffer_cstr("alpha\nbeta")));
 	txt_buffer_set_cursor(b, buffer_at(2, 1));
@@ -512,6 +672,110 @@ static void a_lone_cr_is_undone_with_the_character_after_it(dd_test* t)
 	DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
 	DD_EXPECT_EQ_U64(t, 1, txt_buffer_line_count(b));
 	DD_EXPECT_STR(t, "a", buffer_document(b));
+	buffer_free(t, b);
+}
+
+static void offset_approx_handles_negative_and_tabs(dd_test* t)
+{
+	txt_buffer* b = buffer_new(t);
+	if (b == NULL)
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, txt_buffer_set_text(b, buffer_cstr("\xC3\xA9"
+	                                                   "a\n\ta")));
+	DD_EXPECT_EQ_I64(t, 0, txt_buffer_calc_offset_approx(b, 0, -3));
+	DD_EXPECT_EQ_I64(t, 0, txt_buffer_calc_offset_approx(b, 0, 0));
+
+	DD_EXPECT_EQ_I64(t, 0, txt_buffer_calc_offset_approx(b, 1, 1));
+	DD_EXPECT_EQ_I64(t, 0, txt_buffer_calc_offset_approx(b, 1, 2));
+	DD_EXPECT_EQ_I64(t, 1, txt_buffer_calc_offset_approx(b, 1, 3));
+	buffer_free(t, b);
+}
+
+static void move_to_and_text_clamp_out_of_range_positions(dd_test* t)
+{
+	txt_buffer* b = buffer_new(t);
+	if (b == NULL)
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, txt_buffer_set_text(b, buffer_cstr("abcdef\n123456")));
+	txt_buffer_move_to(b, buffer_at(100, 100), false);
+	DD_EXPECT(t, txt_buffer_cursor(b).y == 1 && txt_buffer_cursor(b).x == 6);
+	txt_buffer_move_to(b, buffer_at(-5, -5), false);
+	DD_EXPECT(t, txt_buffer_cursor(b).y == 0 && txt_buffer_cursor(b).x == 0);
+
+	size_t len = 0;
+	DD_EXPECT_OK(t, txt_buffer_text(b, buffer_sel(buffer_at(-2, -1), buffer_at(99, 99)), buffer_cstr("\n"),
+	                                buffer_out(), &len));
+	DD_EXPECT_STR(t, "abcdef\n123456", dd_string_make(buffer_storage, len));
+	buffer_free(t, b);
+}
+
+static dd_status buffer_atomic_paste_through(dd_test* t, const dd_allocator* alloc, void* ctx)
+{
+	(void)ctx;
+	const txt_buffer_config config = {.alloc = alloc};
+	txt_buffer* b = NULL;
+	dd_status s = txt_buffer_create(&config, alloc, &b);
+	if (s != DD_OK)
+	{
+		return s;
+	}
+	s = txt_buffer_set_text(b, buffer_cstr("alpha\nbeta\ngamma\ndelta"));
+	if (s == DD_OK)
+	{
+		txt_buffer_select(b, buffer_sel(buffer_at(2, 0), buffer_at(2, 2)));
+		static uint8_t big[4096];
+		memset(big, 'Z', sizeof big);
+		s = txt_buffer_edit_paste(b, dd_string_make(big, sizeof big));
+		if (s != DD_OK)
+		{
+			DD_EXPECT_STR(t, "alpha\nbeta\ngamma\ndelta", buffer_document(b));
+			DD_EXPECT_EQ_U64(t, 4, txt_buffer_line_count(b));
+		}
+	}
+	if (s == DD_OK)
+	{
+		txt_buffer_select(b, buffer_sel(buffer_at(0, 0), buffer_at(1, 1)));
+		const dd_string before_doc = buffer_document(b);
+		static uint8_t saved[8192];
+		const size_t saved_len = before_doc.len < sizeof saved ? before_doc.len : sizeof saved;
+		memcpy(saved, before_doc.p, saved_len);
+		s = txt_buffer_edit_tab(b);
+		if (s != DD_OK)
+		{
+			DD_EXPECT(t, buffer_same(buffer_document(b), dd_string_make(saved, saved_len)));
+		}
+	}
+	txt_buffer_destroy(b, alloc);
+	return s;
+}
+
+static void composite_edits_are_atomic_on_oom_and_long_line_undo_succeeds(dd_test* t)
+{
+	dd_test_refuse_each(t, buffer_atomic_paste_through, NULL);
+
+	txt_buffer* b = buffer_new(t);
+	if (b == NULL)
+	{
+		return;
+	}
+	static uint8_t long_line[65536];
+	memset(long_line, 'L', sizeof long_line);
+	DD_EXPECT_OK(t, txt_buffer_set_text(b, dd_string_make(long_line, sizeof long_line)));
+	for (size_t i = 0; i < 40; ++i)
+	{
+		DD_EXPECT_OK(t, txt_buffer_append_line(b, buffer_cstr("short line")));
+	}
+	txt_buffer_select(b, buffer_sel(buffer_at(0, 1), buffer_at(1, 40)));
+	DD_EXPECT_OK(t, txt_buffer_edit_tab(b));
+	DD_EXPECT_STR(t, "\tshort line", txt_buffer_line(b, 1));
+	DD_EXPECT_OK(t, txt_buffer_edit_undo(b));
+	DD_EXPECT_STR(t, "short line", txt_buffer_line(b, 1));
+	DD_EXPECT_OK(t, txt_buffer_edit_redo(b));
+	DD_EXPECT_STR(t, "\tshort line", txt_buffer_line(b, 1));
 	buffer_free(t, b);
 }
 
@@ -896,18 +1160,18 @@ static void buffer_add_state(txt_str_out* out, txt_buffer* b)
 	buffer_add_int(out, txt_buffer_max_line_length(b));
 	buffer_add(out, ";tab=");
 	buffer_add_int(out, txt_buffer_tab_size(b));
-	buffer_add(out, ";copy=");
-	buffer_add_hex(out, buffer_copy(b));
 
 	const txt_location caret = txt_buffer_cursor(b);
-	if (!buffer_valid_location(b, caret) || !buffer_valid_location(b, txt_buffer_anchor(b)))
+	if (!buffer_valid_location(b, caret) || !buffer_valid_location(b, txt_buffer_anchor(b)) ||
+	    !buffer_valid_location(b, txt_buffer_selection(b).start) ||
+	    !buffer_valid_location(b, txt_buffer_selection(b).end))
 	{
 		return;
 	}
+	buffer_add(out, ";copy=");
+	buffer_add_hex(out, buffer_copy(b));
 	buffer_add(out, ";col=");
 	buffer_add_int(out, txt_buffer_calc_offset(b, caret.y, caret.x));
-	buffer_add(out, ";approx=");
-	buffer_add_int(out, txt_buffer_calc_offset_approx(b, caret.y, caret.x));
 	buffer_add(out, ";width=");
 	buffer_add_int(out, txt_buffer_expanded_line_length(b, (size_t)caret.y));
 	buffer_add(out, ";wl=");
@@ -1303,7 +1567,9 @@ static bool buffer_check_append(dd_test* t, txt_buffer** appending, uint64_t* se
      expand <text> <offset> <count> <the text with its tabs expanded>
      text <document> <start x> <start y> <end x> <end y> <separator> <the selection's text>
      append <seed> <first text> <line> <document after> <line count> <longest line>
-     replay <seed> <steps> <the hash of the script's steps, 16 hex digits> */
+     replay <seed> <steps> <the hash of the script's steps, 16 hex digits>
+   The replays leave out the scripts where that implementation put the caret inside a character (seeds 14, 48, 61, 64,
+   69, 77, 107 and 1004), and a step's state leaves out the approximate offset that did it. */
 static void the_corpora_and_scripts_match_the_golden_file(dd_test* t)
 {
 	txt_golden g;
@@ -1366,17 +1632,25 @@ static const dd_test_case buffer_cases[] = {
 	{"a_buffer_lives_in_the_callers_block", a_buffer_lives_in_the_callers_block},
 	{"every_refused_allocation_fails_cleanly", every_refused_allocation_fails_cleanly},
 	{"the_document_grows_in_a_few_large_pieces", the_document_grows_in_a_few_large_pieces},
+	{"typing_into_a_long_line_does_not_copy_it", typing_into_a_long_line_does_not_copy_it},
+	{"undo_and_redo_reserve_what_the_steps_need", undo_and_redo_reserve_what_the_steps_need},
+	{"the_history_keeps_to_its_limit", the_history_keeps_to_its_limit},
 	{"text_too_long_for_the_slice_writes_nothing_and_says_what_it_needs",
      text_too_long_for_the_slice_writes_nothing_and_says_what_it_needs},
 	{"edits_record_the_requests_they_make", edits_record_the_requests_they_make},
 	{"a_full_log_reports_overflow", a_full_log_reports_overflow},
 	{"text_is_edited_and_undone", text_is_edited_and_undone},
 	{"lines_split_and_join_and_the_caret_moves_by_utf8", lines_split_and_join_and_the_caret_moves_by_utf8},
+	{"the_caret_lands_on_a_character_start", the_caret_lands_on_a_character_start},
 	{"positions_are_clamped_after_a_replacement", positions_are_clamped_after_a_replacement},
 	{"set_text_splits_lines_and_revalidates_positions", set_text_splits_lines_and_revalidates_positions},
 	{"the_buffer_keeps_its_own_copy_of_the_text", the_buffer_keeps_its_own_copy_of_the_text},
 	{"appending_a_line_drops_what_was_undone", appending_a_line_drops_what_was_undone},
 	{"a_lone_cr_is_undone_with_the_character_after_it", a_lone_cr_is_undone_with_the_character_after_it},
+	{"offset_approx_handles_negative_and_tabs", offset_approx_handles_negative_and_tabs},
+	{"move_to_and_text_clamp_out_of_range_positions", move_to_and_text_clamp_out_of_range_positions},
+	{"composite_edits_are_atomic_on_oom_and_long_line_undo_succeeds",
+     composite_edits_are_atomic_on_oom_and_long_line_undo_succeeds},
 	{"selected_text_is_copied", selected_text_is_copied},
 	{"the_editing_commands_type_delete_undo_and_redo", the_editing_commands_type_delete_undo_and_redo},
 	{"return_breaks_the_line", return_breaks_the_line},

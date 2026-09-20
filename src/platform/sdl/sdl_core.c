@@ -20,6 +20,7 @@
 #include <string.h>
 
 sdl_state sdl;
+sdl_waking sdl_waker;
 
 /* ---- Helpers ----------------------------------------------------------------------------------------------------- */
 
@@ -93,25 +94,24 @@ void sdl_report_system(uint32_t what)
 /* ---- Waking ------------------------------------------------------------------------------------------------------ */
 
 /* One wake queued is enough: the event that carries it clears the flag as the loop takes it, before the pass that reads
-   what made the wake. A post after the clear queues another, and one before it is read by that pass. */
+   what made the wake. A post after the clear queues another, and one before it is read by that pass. A thread is
+   counted while it is here, and the run's end clears the event type and then waits for none to be: a wake that read
+   the type pushes its event before SDL goes, and one after reads 0 and pushes nothing. */
 void sdl_wake(void)
 {
-	const uint32_t type = sys_atomic_load_u32(&sdl.wake_event);
-	if (type == 0)
+	(void)sys_atomic_add_u32(&sdl_waker.wakers, 1);
+	const uint32_t type = sys_atomic_load_u32(&sdl_waker.event);
+	if (type != 0 && sys_atomic_exchange_u32(&sdl_waker.pending, 1) == 0)
 	{
-		return;
+		SDL_Event event;
+		SDL_zero(event);
+		event.type = type;
+		if (!SDL_PushEvent(&event))
+		{
+			sys_atomic_store_u32(&sdl_waker.pending, 0);
+		}
 	}
-	if (sys_atomic_exchange_u32(&sdl.wake_pending, 1) != 0)
-	{
-		return;
-	}
-	SDL_Event event;
-	SDL_zero(event);
-	event.type = type;
-	if (!SDL_PushEvent(&event))
-	{
-		sys_atomic_store_u32(&sdl.wake_pending, 0);
-	}
+	(void)sys_atomic_add_u32(&sdl_waker.wakers, UINT32_MAX);
 }
 
 void pf_native_wake(void)
@@ -123,36 +123,51 @@ void pf_native_wake(void)
 static Uint64 SDLCALL wake_timer(void* userdata, SDL_TimerID id, Uint64 interval_ns)
 {
 	(void)userdata;
-	(void)id;
 	(void)interval_ns;
-	sys_atomic_store_u32(&sdl.timer_pending, 0);
+	uint32_t expected = (uint32_t)id;
+	(void)sys_atomic_compare_exchange_u32(&sdl_waker.active_timer, &expected, 0);
 	sdl_wake();
 	return 0;
 }
 
-/* The wait ends in ms milliseconds, or at once for 0, or never for PF_WAIT_FOREVER. */
+static void timer_remove(void)
+{
+	if (sdl.timer != 0)
+	{
+		(void)SDL_RemoveTimer(sdl.timer);
+		uint32_t expected = (uint32_t)sdl.timer;
+		(void)sys_atomic_compare_exchange_u32(&sdl_waker.active_timer, &expected, 0);
+		sdl.timer = 0;
+	}
+}
+
+/* The wait ends in ms milliseconds, or at once for 0, or never for PF_WAIT_FOREVER. A timer still armed for no later
+   than that is kept: it wakes the loop in time, and one that wakes it early costs a pass that arms it again. Only a
+   later deadline - or none, after one fired - arms one anew, so a steady frame or step rate does not take SDL's timer
+   lock twice a pass. */
 static void arm_timer(uint32_t ms)
 {
-	if (sys_atomic_load_u32(&sdl.timer_pending) != 0 && sdl.timer != 0)
-	{
-		SDL_RemoveTimer(sdl.timer);
-		sys_atomic_store_u32(&sdl.timer_pending, 0);
-	}
-	sdl.timer = 0;
-	if (ms == PF_WAIT_FOREVER)
-	{
-		return;
-	}
 	if (ms == 0)
 	{
 		sdl_wake();
 		return;
 	}
-	sys_atomic_store_u32(&sdl.timer_pending, 1);
-	sdl.timer = SDL_AddTimerNS((Uint64)ms * UINT64_C(1000000), wake_timer, NULL);
-	if (sdl.timer == 0)
+	if (ms == PF_WAIT_FOREVER)
 	{
-		sys_atomic_store_u32(&sdl.timer_pending, 0);
+		return;
+	}
+	const bool armed = sdl.timer != 0 && sys_atomic_load_u32(&sdl_waker.active_timer) == (uint32_t)sdl.timer;
+	const uint64_t deadline_ns = sys_monotonic_ns() + (uint64_t)ms * UINT64_C(1000000);
+	if (armed && sdl.timer_deadline_ns <= deadline_ns)
+	{
+		return;
+	}
+	timer_remove();
+	sdl.timer = SDL_AddTimerNS((Uint64)ms * UINT64_C(1000000), wake_timer, NULL);
+	if (sdl.timer != 0)
+	{
+		sdl.timer_deadline_ns = deadline_ns;
+		sys_atomic_store_u32(&sdl_waker.active_timer, (uint32_t)sdl.timer);
 	}
 }
 
@@ -301,6 +316,7 @@ dd_status pf_native_begin_run(pf_native_begin* begin)
 		return DD_IO;
 	}
 	sdl.video = true;
+	sdl_primary_hz_refresh();
 	const char* driver = SDL_GetCurrentVideoDriver();
 	(void)snprintf(sdl.driver, sizeof sdl.driver, "%s", driver != NULL ? driver : "");
 	sdl.headless = strcmp(sdl.driver, "offscreen") == 0 || strcmp(sdl.driver, "dummy") == 0;
@@ -312,8 +328,7 @@ dd_status pf_native_begin_run(pf_native_begin* begin)
 	{
 		(void)SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
 	}
-	sdl_os_video_begin(sdl.driver);
-
+	/* The last step that can fail comes before anything outside SDL is set up, so a failure has only SDL to undo. */
 	const uint32_t wake_event = SDL_RegisterEvents(1);
 	if (wake_event == 0)
 	{
@@ -321,7 +336,9 @@ dd_status pf_native_begin_run(pf_native_begin* begin)
 		memset(&sdl, 0, sizeof sdl);
 		return DD_NO_MEMORY;
 	}
-	sys_atomic_store_u32(&sdl.wake_event, wake_event);
+	sdl_os_video_begin(sdl.driver);
+	sys_atomic_store_u32(&sdl_waker.pending, 0);
+	sys_atomic_store_u32(&sdl_waker.event, wake_event);
 	sdl_clipboard_begin();
 	sdl_os_fonts(&begin->fonts);
 	/* The screenshots the agent writes are compressed by SDL's own PNG writer. */
@@ -344,18 +361,20 @@ void pf_native_end_run(void)
 	{
 		return;
 	}
-	/* No more wakes, from this thread or another, before SDL goes. */
-	sys_atomic_store_u32(&sdl.wake_event, 0);
-	if (sdl.timer != 0 && sys_atomic_load_u32(&sdl.timer_pending) != 0)
+	/* No more wakes, from this thread or another, before SDL goes: the type is cleared, and a wake that read it before
+	   has pushed its event by the time none is under way. */
+	sys_atomic_store_u32(&sdl_waker.event, 0);
+	timer_remove();
+	while (sys_atomic_load_u32(&sdl_waker.wakers) != 0)
 	{
-		SDL_RemoveTimer(sdl.timer);
+		sys_thread_yield();
 	}
-	sdl.timer = 0;
 	sdl_clipboard_end();
 	/* The services' state goes while SDL's subsystems are still up. */
 	sdl_dialogs_end();
 	sdl_audio_end();
 	sdl_shell_end();
+	sdl_os_menu_end();
 	sdl_gpu_end();
 	for (int i = 0; i < SDLB_CURSOR_COUNT; ++i)
 	{
@@ -364,7 +383,11 @@ void pf_native_end_run(void)
 			SDL_DestroyCursor(sdl.cursors[i]);
 		}
 	}
-	SDL_Quit();
+	/* Inside SDL's AppQuit, SDL quits itself once it returns. */
+	if (!sdl.in_app_quit)
+	{
+		SDL_Quit();
+	}
 	memset(&sdl, 0, sizeof sdl);
 }
 
@@ -424,7 +447,9 @@ static void SDLCALL app_quit(void* state, SDL_AppResult result)
 	(void)state;
 	(void)result;
 	sdl.callbacks = false;
+	sdl.in_app_quit = true;
 	(void)pf_end();
+	sdl.in_app_quit = false;
 }
 
 dd_status pf_native_run_loop(void)

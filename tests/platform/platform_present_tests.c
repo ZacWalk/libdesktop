@@ -395,6 +395,15 @@ static void test_what_a_screenshot_refuses(dd_test* t)
 	DD_EXPECT_STATUS(t, DD_NOT_FOUND, pf_window_screenshot(99, out));
 	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, PF_WINDOW_HIDDEN, size_of(200, 120)));
 	pt_pump_for(&f, 60);
+	/* A window not shown yet owes a frame it cannot show: the loop waits rather than offering it pass after pass. */
+	uint32_t passes = 0;
+	const uint64_t start = sys_monotonic_ns();
+	while ((sys_monotonic_ns() - start) / 1000000u < 200)
+	{
+		(void)pf_pump(50);
+		++passes;
+	}
+	DD_EXPECT(t, passes <= 20);
 	pf_window_info info;
 	DD_EXPECT_OK(t, pf_window_get(PT_MAIN, &info));
 	DD_EXPECT(t, !info.visible);

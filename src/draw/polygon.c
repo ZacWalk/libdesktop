@@ -593,11 +593,7 @@ dd_status draw_polygon_build_mesh(dd_arena* scratch, const draw_polygon_point* o
 		draw_polygon_outline b;
 		draw_polygon_outline c;
 		draw_polygon_outline d;
-		draw_polygon_outline e;
-		if (draw_polygon_outline_alloc(scratch, m, &a) != DD_OK ||
-		    draw_polygon_outline_alloc(scratch, m, &b) != DD_OK ||
-		    draw_polygon_outline_alloc(scratch, m, &c) != DD_OK ||
-		    draw_polygon_outline_alloc(scratch, m, &d) != DD_OK || draw_polygon_outline_alloc(scratch, m, &e) != DD_OK)
+		if (draw_polygon_outline_alloc(scratch, m, &a) != DD_OK || draw_polygon_outline_alloc(scratch, m, &b) != DD_OK)
 		{
 			return DD_NO_MEMORY;
 		}
@@ -610,6 +606,11 @@ dd_status draw_polygon_build_mesh(dd_arena* scratch, const draw_polygon_point* o
 		}
 		else
 		{
+			if (draw_polygon_outline_alloc(scratch, m, &c) != DD_OK ||
+			    draw_polygon_outline_alloc(scratch, m, &d) != DD_OK)
+			{
+				return DD_NO_MEMORY;
+			}
 			// The border's edges and their fringes, each an offset of the outline.
 			draw_polygon_offset(corners, m, half + 0.5, true, &a);
 			draw_polygon_offset(corners, m, -(half + 0.5), true, &b);
@@ -773,15 +774,15 @@ typedef struct draw_polygon_sweep
 dd_status draw_polygon_scan_alloc(dd_arena* scratch, const size_t edge_cap, const int32_t width, draw_polygon_scan* out)
 {
 	const size_t w = width > 0 ? (size_t)width : 0;
-	out->edges = draw_arena_array(scratch, edge_cap, sizeof(draw_polygon_edge), _Alignof(draw_polygon_edge));
-	out->active = draw_arena_array(scratch, edge_cap, sizeof(size_t), _Alignof(size_t));
-	out->crossings = draw_arena_array(scratch, edge_cap, sizeof(draw_polygon_crossing),
-	                                  _Alignof(draw_polygon_crossing));
-	out->cur_x = draw_arena_array(scratch, edge_cap, sizeof(double), _Alignof(double));
-	out->step_x = draw_arena_array(scratch, edge_cap, sizeof(double), _Alignof(double));
-	out->coverage = draw_arena_array(scratch, w, sizeof(float), _Alignof(float));
-	out->whole_runs = draw_arena_array(scratch, w + 1, sizeof(int32_t), _Alignof(int32_t));
-	out->alphas = draw_arena_array(scratch, w, sizeof(uint16_t), _Alignof(uint16_t));
+	out->edges = draw_arena_array_uninit(scratch, edge_cap, sizeof(draw_polygon_edge), _Alignof(draw_polygon_edge));
+	out->active = draw_arena_array_uninit(scratch, edge_cap, sizeof(size_t), _Alignof(size_t));
+	out->crossings = draw_arena_array_uninit(scratch, edge_cap, sizeof(draw_polygon_crossing),
+	                                         _Alignof(draw_polygon_crossing));
+	out->cur_x = draw_arena_array_uninit(scratch, edge_cap, sizeof(double), _Alignof(double));
+	out->step_x = draw_arena_array_uninit(scratch, edge_cap, sizeof(double), _Alignof(double));
+	out->coverage = draw_arena_array_uninit(scratch, w, sizeof(float), _Alignof(float));
+	out->whole_runs = draw_arena_array_uninit(scratch, w + 1, sizeof(int32_t), _Alignof(int32_t));
+	out->alphas = draw_arena_array_uninit(scratch, w, sizeof(uint16_t), _Alignof(uint16_t));
 	out->edge_cap = edge_cap;
 	out->width = width;
 	if (out->edges == NULL || out->active == NULL || out->crossings == NULL || out->cur_x == NULL ||
@@ -1214,6 +1215,7 @@ void draw_polygon_fill(const draw_painter* p, draw_polygon_scan* scan, const dra
 
 	draw_polygon_sort_edges(scan->edges, edge_count);
 	const int32_t width = area.right - area.left;
+	LD_CHECK(width <= scan->width);
 	for (int32_t i = 0; i < width; ++i)
 	{
 		scan->coverage[i] = 0.0f;

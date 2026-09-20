@@ -173,6 +173,22 @@ static void records_rect_and_shape_commands_with_their_payloads(dd_test* t)
 	dd_arena_free(&arena);
 }
 
+/* A list that has never recorded may hold anything: beginning one reads none of it. */
+static void begins_a_list_that_was_never_initialised(dd_test* t)
+{
+	dd_arena arena;
+	draw_list list;
+	draw_recorder rec;
+	memset(&list, 0xa5, sizeof list);
+	dd_arena_init_growable(&arena, t->alloc, 0);
+	rec = draw_list_begin(&list, &arena);
+	draw_list_fill_rect(&rec, (ld_rect){0, 0, 4, 4}, red());
+	DD_EXPECT_OK(t, draw_list_end(&rec));
+	DD_EXPECT_EQ_U64(t, 1, draw_list_commands(&list).len);
+	DD_EXPECT(t, !arena.failed);
+	dd_arena_free(&arena);
+}
+
 static void records_text_polygon_and_image_commands_with_copies_of_their_side_arrays(dd_test* t)
 {
 	dd_arena arena;
@@ -336,6 +352,30 @@ static void end_reports_a_refused_append_and_begin_starts_again(dd_test* t)
 	dd_arena_free(&arena);
 }
 
+/* An array that is the arena's newest piece grows in place: a recording of one array leaves its final room used, not
+   the room of every size it passed through on the way. */
+static void an_array_at_the_arenas_end_grows_in_place(dd_test* t)
+{
+	static uint8_t block[256 * 1024];
+	dd_arena arena;
+	draw_list list;
+	size_t room = 16; // the fewest entries an array grows to
+	memset(&list, 0, sizeof list);
+	dd_arena_init(&arena, dd_slice_u8_make(block, sizeof block));
+	draw_recorder rec = draw_list_begin(&list, &arena);
+	for (int i = 0; i < 600; ++i)
+	{
+		draw_list_fill_rect(&rec, draw_test_rect(0, 0, i, i), red());
+	}
+	DD_EXPECT_OK(t, draw_list_end(&rec));
+	while (room < 600)
+	{
+		room *= 2;
+	}
+	DD_EXPECT(t, arena.used <= room * sizeof(draw_cmd) + 256);
+	DD_EXPECT_EQ_U64(t, 600, draw_list_commands(&list).len);
+}
+
 /* A recording into a growable arena: each chunk refused fails the list, and freeing the arena leaves nothing. */
 static dd_status record_a_frame(dd_test* t, const dd_allocator* alloc, void* ctx)
 {
@@ -347,9 +387,13 @@ static dd_status record_a_frame(dd_test* t, const dd_allocator* alloc, void* ctx
 	draw_polygon_style style;
 	draw_quad quad = {{0.0f, 0.0f}, {8.0f, 0.0f}, {8.0f, 8.0f}, {0.0f, 8.0f}};
 	draw_text_highlight highlight;
+	draw_panorama_params camera;
 	dd_status s;
 	(void)t;
 	memset(&list, 0, sizeof list);
+	memset(&camera, 0, sizeof camera);
+	camera.tan_half_fov = 0.5f;
+	camera.aspect = 2.0f;
 	memset(&style, 0, sizeof style);
 	style.fill = draw_paint_solid(red());
 	highlight.offset = 0;
@@ -366,6 +410,7 @@ static dd_status record_a_frame(dd_test* t, const dd_allocator* alloc, void* ctx
 		draw_list_polygon(&rec, points_of(zigzag, 6), &style);
 		draw_list_image_quad(&rec, texture_ref(1, 1), &quad, draw_test_rect(0, 0, 0, 0), 1.0f, DRAW_SAMPLER_POINT);
 		draw_list_text(&rec, layout, draw_test_point(0, 0), red(), highlights_of(&highlight, 1));
+		draw_list_panorama(&rec, texture_ref(1, 1), draw_test_rect(0, 0, 64, 32), &camera, 1.0f);
 		draw_list_clip_pop(&rec);
 	}
 	s = draw_list_end(&rec);
@@ -804,7 +849,7 @@ static void panorama_compares_its_camera_by_value(dd_test* t)
 	if (DD_EXPECT_EQ_U64(t, 1, turned.list.commands.len))
 	{
 		DD_EXPECT_EQ_U64(t, DRAW_OP_PANORAMA, turned.list.commands.p[0].op);
-		DD_EXPECT(t, turned.list.commands.p[0].p.panorama.params.yaw == 0.25f);
+		DD_EXPECT(t, draw_list_panorama_params(&turned.list, &turned.list.commands.p[0])->yaw == 0.25f);
 	}
 	other = record_run(t, &arena, 1, spec);
 	DD_EXPECT(t, same_run(&turned, &other));
@@ -815,6 +860,45 @@ static void panorama_compares_its_camera_by_value(dd_test* t)
 	spec.flag = false;
 	other = record_run(t, &arena, 1, spec);
 	DD_EXPECT(t, !same_run(&turned, &other));
+	dd_arena_free(&arena);
+}
+
+/* Each panorama's camera is copied to the list's panoramas, apart from its command, and found again from it. */
+static void panorama_keeps_its_camera_in_a_side_array(dd_test* t)
+{
+	dd_arena arena;
+	draw_list list;
+	draw_recorder rec;
+	draw_panorama_params camera;
+	draw_cmd_view cmds;
+	memset(&list, 0, sizeof list);
+	memset(&camera, 0, sizeof camera);
+	camera.tan_half_fov = 0.5f;
+	camera.aspect = 2.0f;
+	dd_arena_init_growable(&arena, t->alloc, 0);
+	rec = draw_list_begin(&list, &arena);
+	draw_list_owner(&rec, 1);
+	for (int i = 0; i < 3; ++i)
+	{
+		camera.yaw = (float)i;
+		camera.wraps = i == 1;
+		draw_list_panorama(&rec, texture_ref(1, 1), draw_test_rect(0, 0, 64, 32), &camera, 1.0f);
+		draw_list_fill_rect(&rec, draw_test_rect(0, 0, 4, 4), red());
+	}
+	camera.yaw = 9.0f; // the list holds a copy
+	DD_EXPECT_OK(t, draw_list_end(&rec));
+	cmds = draw_list_commands(&list);
+	DD_EXPECT_EQ_U64(t, 3, list.panoramas.len);
+	if (DD_EXPECT_EQ_U64(t, 6, cmds.len))
+	{
+		for (size_t i = 0; i < 3; ++i)
+		{
+			const draw_panorama_params* kept = draw_list_panorama_params(&list, &cmds.p[i * 2]);
+			DD_EXPECT(t, kept->yaw == (float)i);
+			DD_EXPECT(t, kept->wraps == (i == 1));
+			DD_EXPECT(t, kept->aspect == 2.0f);
+		}
+	}
 	dd_arena_free(&arena);
 }
 
@@ -1350,12 +1434,76 @@ static void textures_fail_cleanly_when_the_allocator_refuses(dd_test* t)
 	dd_test_refuse_each(t, textures_with, NULL);
 }
 
+/* Partial dirty tracking across replace_rect, full replace invalidation, self-alias replace, and free-list reuse. */
+static void replace_rect_tracks_dirty_region_and_reuses_slots(dd_test* t)
+{
+	uint8_t first[64];
+	uint8_t second[64];
+	draw_textures* textures = make_textures(t, 4, true);
+	draw_texture_ref ref;
+	draw_texture_ref extra[3];
+	ld_rect dirty = {0, 0, 0, 0};
+	if (textures == NULL)
+	{
+		return;
+	}
+	memset(first, 0x11, sizeof first);
+	memset(second, 0x22, sizeof second);
+	DD_EXPECT_OK(t, draw_textures_put(textures, bgra_view(first, 16, 4, 4), &ref));
+	DD_EXPECT(t, !draw_textures_dirty(textures, ref, 0, &dirty));
+
+	/* Dirty rect is clamped to the texture bounds and reported only for version - 1. */
+	DD_EXPECT_OK(t,
+	             draw_textures_replace_rect(textures, ref, bgra_view(second, 16, 4, 4), draw_test_rect(-2, 1, 3, 10)));
+	DD_EXPECT_EQ_U64(t, 1, draw_textures_version(textures, ref));
+	DD_EXPECT(t, draw_textures_dirty(textures, ref, 0, &dirty));
+	DD_EXPECT(t, dirty.left == 0 && dirty.top == 1 && dirty.right == 3 && dirty.bottom == 4);
+	DD_EXPECT(t, !draw_textures_dirty(textures, ref, 1, &dirty));
+
+	/* A second replace_rect invalidates callers that missed the intermediate version. */
+	DD_EXPECT_OK(t, draw_textures_replace_rect(textures, ref, bgra_view(first, 16, 4, 4), draw_test_rect(1, 0, 4, 2)));
+	DD_EXPECT_EQ_U64(t, 2, draw_textures_version(textures, ref));
+	DD_EXPECT(t, !draw_textures_dirty(textures, ref, 0, &dirty));
+	DD_EXPECT(t, draw_textures_dirty(textures, ref, 1, &dirty));
+	DD_EXPECT(t, dirty.left == 1 && dirty.top == 0 && dirty.right == 4 && dirty.bottom == 2);
+
+	/* Full replace clears partial dirty tracking; self-alias replace preserves pixels. */
+	DD_EXPECT_OK(t, draw_textures_replace(textures, ref, bgra_view(second, 16, 4, 4)));
+	DD_EXPECT_EQ_U64(t, 3, draw_textures_version(textures, ref));
+	DD_EXPECT(t, !draw_textures_dirty(textures, ref, 2, &dirty));
+	DD_EXPECT_OK(t, draw_textures_replace(textures, ref, *draw_textures_get(textures, ref)));
+	DD_EXPECT_EQ_U64(t, 4, draw_textures_version(textures, ref));
+	DD_EXPECT_EQ_U64(t, 0x22, draw_textures_get(textures, ref)->pixels[0]);
+
+	/* Free-list slot reuse across remove and clear. */
+	for (size_t i = 0; i < 3; ++i)
+	{
+		DD_EXPECT_OK(t, draw_textures_put(textures, bgra_view(first, 16, 4, 4), &extra[i]));
+	}
+	DD_EXPECT_EQ_U64(t, 4, draw_textures_count(textures));
+	draw_textures_remove(textures, extra[0]);
+	draw_textures_remove(textures, extra[2]);
+	DD_EXPECT_OK(t, draw_textures_put(textures, bgra_view(first, 16, 4, 4), &extra[0]));
+	DD_EXPECT_OK(t, draw_textures_put(textures, bgra_view(first, 16, 4, 4), &extra[2]));
+	DD_EXPECT_EQ_U64(t, 4, draw_textures_count(textures));
+	draw_textures_clear(textures);
+	for (size_t i = 0; i < 4; ++i)
+	{
+		draw_texture_ref slot;
+		DD_EXPECT_OK(t, draw_textures_put(textures, bgra_view(first, 16, 4, 4), &slot));
+	}
+	DD_EXPECT_EQ_U64(t, 4, draw_textures_count(textures));
+	draw_textures_destroy(textures, t->alloc);
+}
+
 static const dd_test_case list_cases[] = {
 	{"records_rect_and_shape_commands_with_their_payloads", records_rect_and_shape_commands_with_their_payloads},
+	{"begins_a_list_that_was_never_initialised", begins_a_list_that_was_never_initialised},
 	{"records_text_polygon_and_image_commands_with_copies_of_their_side_arrays",
      records_text_polygon_and_image_commands_with_copies_of_their_side_arrays},
 	{"opens_one_span_per_owner_call_and_stamps_its_commands", opens_one_span_per_owner_call_and_stamps_its_commands},
 	{"end_reports_a_refused_append_and_begin_starts_again", end_reports_a_refused_append_and_begin_starts_again},
+	{"an_array_at_the_arenas_end_grows_in_place", an_array_at_the_arenas_end_grows_in_place},
 	{"recording_fails_cleanly_when_the_arena_is_refused", recording_fails_cleanly_when_the_arena_is_refused},
 	{"clip_push_count_is_the_index_of_its_pop_and_clips_nest", clip_push_count_is_the_index_of_its_pop_and_clips_nest},
 	{"refuses_clips_nested_past_their_depth_and_fails_the_list",
@@ -1367,6 +1515,7 @@ static const dd_test_case list_cases[] = {
 	{"span_equal_compares_side_arrays_and_styles_by_value", span_equal_compares_side_arrays_and_styles_by_value},
 	{"records_flat_rects_and_raised_bars", records_flat_rects_and_raised_bars},
 	{"panorama_compares_its_camera_by_value", panorama_compares_its_camera_by_value},
+	{"panorama_keeps_its_camera_in_a_side_array", panorama_keeps_its_camera_in_a_side_array},
 	{"span_equal_compares_texts_by_their_content", span_equal_compares_texts_by_their_content},
 	{"span_equal_compares_a_clip_by_the_distance_to_its_pop", span_equal_compares_a_clip_by_the_distance_to_its_pop},
 	{"span_equal_compares_a_clip_whose_pop_lies_outside_its_span_by_its_rect",
@@ -1387,6 +1536,7 @@ static const dd_test_case textures_cases[] = {
 	{"refuse_a_view_they_cannot_copy", textures_refuse_a_view_they_cannot_copy},
 	{"hold_their_slots_and_borrow_without_an_allocator", textures_hold_their_slots_and_borrow_without_an_allocator},
 	{"replace_keeps_the_ref_and_raises_the_version", replace_keeps_the_ref_and_raises_the_version},
+	{"replace_rect_tracks_dirty_region_and_reuses_slots", replace_rect_tracks_dirty_region_and_reuses_slots},
 	{"live_in_a_block_their_size_gives", textures_live_in_a_block_their_size_gives},
 	{"fail_cleanly_when_the_allocator_refuses", textures_fail_cleanly_when_the_allocator_refuses},
 };

@@ -18,12 +18,19 @@
 #include <stdio.h>
 #include <string.h>
 
+typedef struct stdio_helper_ctx
+{
+	LONG refs; /* 2 initially: 1 for stdio_state, 1 for input_helper */
+	uint32_t stopping;
+	HANDLE input;      /* a duplicate of the real standard input, read by the helper */
+	HANDLE pipe_write; /* owned atomically via InterlockedExchangePointer; closed once */
+} stdio_helper_ctx;
+
 typedef struct stdio_state
 {
 	bool claimed;
-	HANDLE input;      /* a duplicate of the real standard input, read by the helper */
-	HANDLE pipe_read;  /* what the platform's reader gets */
-	HANDLE pipe_write; /* the helper's end */
+	stdio_helper_ctx* ctx;
+	HANDLE pipe_read; /* what the platform's reader gets */
 	HANDLE helper;
 	HANDLE saved_output; /* the real standard output, put back at release */
 	HANDLE null_error;   /* standard error when the process had none */
@@ -32,6 +39,33 @@ typedef struct stdio_state
 } stdio_state;
 
 static stdio_state agent_stdio;
+
+static void helper_ctx_release(stdio_helper_ctx* ctx)
+{
+	if (ctx == NULL || InterlockedDecrement(&ctx->refs) != 0)
+	{
+		return;
+	}
+	HANDLE pw = (HANDLE)InterlockedExchangePointer((PVOID*)&ctx->pipe_write, NULL);
+	if (pw != NULL)
+	{
+		CloseHandle(pw);
+	}
+	if (ctx->input != NULL && ctx->input != INVALID_HANDLE_VALUE)
+	{
+		CloseHandle(ctx->input);
+	}
+	HeapFree(GetProcessHeap(), 0, ctx);
+}
+
+static void helper_close_pipe_write(stdio_helper_ctx* ctx)
+{
+	HANDLE pw = (HANDLE)InterlockedExchangePointer((PVOID*)&ctx->pipe_write, NULL);
+	if (pw != NULL)
+	{
+		CloseHandle(pw);
+	}
+}
 
 static HANDLE duplicate(HANDLE h)
 {
@@ -47,21 +81,27 @@ static HANDLE duplicate(HANDLE h)
 
 static DWORD WINAPI input_helper(LPVOID arg)
 {
-	(void)arg;
+	stdio_helper_ctx* ctx = (stdio_helper_ctx*)arg;
 	BYTE chunk[4096];
-	for (;;)
+	while (sys_atomic_load_u32(&ctx->stopping) == 0)
 	{
 		DWORD got = 0;
-		if (!ReadFile(agent_stdio.input, chunk, sizeof chunk, &got, NULL) || got == 0)
+		if (!ReadFile(ctx->input, chunk, sizeof chunk, &got, NULL) || got == 0 ||
+		    sys_atomic_load_u32(&ctx->stopping) != 0)
+		{
+			break;
+		}
+		HANDLE pw = ctx->pipe_write;
+		if (pw == NULL)
 		{
 			break;
 		}
 		DWORD off = 0;
 		bool failed = false;
-		while (off < got)
+		while (off < got && sys_atomic_load_u32(&ctx->stopping) == 0)
 		{
 			DWORD wrote = 0;
-			if (!WriteFile(agent_stdio.pipe_write, chunk + off, got - off, &wrote, NULL) || wrote == 0)
+			if (!WriteFile(pw, chunk + off, got - off, &wrote, NULL) || wrote == 0)
 			{
 				failed = true;
 				break;
@@ -74,8 +114,8 @@ static DWORD WINAPI input_helper(LPVOID arg)
 		}
 	}
 	/* The reader sees the end of its input. */
-	CloseHandle(agent_stdio.pipe_write);
-	agent_stdio.pipe_write = NULL;
+	helper_close_pipe_write(ctx);
+	helper_ctx_release(ctx);
 	return 0;
 }
 
@@ -94,12 +134,12 @@ dd_status pf_native_stdio_claim(sys_file* in, sys_file* out)
 	HANDLE real_in = GetStdHandle(STD_INPUT_HANDLE);
 	HANDLE real_out = GetStdHandle(STD_OUTPUT_HANDLE);
 	HANDLE out_dup = duplicate(real_out);
-	s->input = reads ? duplicate(real_in) : INVALID_HANDLE_VALUE;
-	if ((reads && s->input == INVALID_HANDLE_VALUE) || out_dup == INVALID_HANDLE_VALUE)
+	HANDLE input_dup = reads ? duplicate(real_in) : INVALID_HANDLE_VALUE;
+	if ((reads && input_dup == INVALID_HANDLE_VALUE) || out_dup == INVALID_HANDLE_VALUE)
 	{
-		if (s->input != INVALID_HANDLE_VALUE)
+		if (input_dup != INVALID_HANDLE_VALUE)
 		{
-			CloseHandle(s->input);
+			CloseHandle(input_dup);
 		}
 		if (out_dup != INVALID_HANDLE_VALUE)
 		{
@@ -110,19 +150,34 @@ dd_status pf_native_stdio_claim(sys_file* in, sys_file* out)
 	}
 	if (reads)
 	{
-		if (!CreatePipe(&s->pipe_read, &s->pipe_write, NULL, 64 * 1024))
+		HANDLE pipe_write = NULL;
+		if (!CreatePipe(&s->pipe_read, &pipe_write, NULL, 64 * 1024))
 		{
-			CloseHandle(s->input);
+			CloseHandle(input_dup);
 			CloseHandle(out_dup);
 			memset(s, 0, sizeof *s);
 			return DD_IO;
 		}
-		s->helper = CreateThread(NULL, 0, input_helper, NULL, 0, NULL);
-		if (s->helper == NULL)
+		stdio_helper_ctx* ctx = (stdio_helper_ctx*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *ctx);
+		if (ctx == NULL)
 		{
 			CloseHandle(s->pipe_read);
-			CloseHandle(s->pipe_write);
-			CloseHandle(s->input);
+			CloseHandle(pipe_write);
+			CloseHandle(input_dup);
+			CloseHandle(out_dup);
+			memset(s, 0, sizeof *s);
+			return DD_NO_MEMORY;
+		}
+		ctx->refs = 2;
+		ctx->input = input_dup;
+		ctx->pipe_write = pipe_write;
+		s->ctx = ctx;
+		s->helper = CreateThread(NULL, 0, input_helper, ctx, 0, NULL);
+		if (s->helper == NULL)
+		{
+			ctx->refs = 1;
+			helper_ctx_release(ctx);
+			CloseHandle(s->pipe_read);
 			CloseHandle(out_dup);
 			memset(s, 0, sizeof *s);
 			return DD_IO;
@@ -182,6 +237,10 @@ void pf_native_stdio_release(void)
 	{
 		return;
 	}
+	if (s->ctx != NULL)
+	{
+		sys_atomic_store_u32(&s->ctx->stopping, 1);
+	}
 	/* A read that is waiting is cancelled until the helper is gone: it may be between two reads when it is asked. */
 	bool gone = s->helper == NULL;
 	for (int attempt = 0; attempt < 100 && !gone; ++attempt)
@@ -189,10 +248,17 @@ void pf_native_stdio_release(void)
 		CancelSynchronousIo(s->helper);
 		gone = WaitForSingleObject(s->helper, 20) == WAIT_OBJECT_0;
 	}
-	if (gone && s->helper != NULL)
+	if (s->ctx != NULL)
+	{
+		/* Always close the pipe's write end so reader_main receives EOF and never deadlocks on join. */
+		helper_close_pipe_write(s->ctx);
+		helper_ctx_release(s->ctx);
+		s->ctx = NULL;
+	}
+	if (s->helper != NULL)
 	{
 		CloseHandle(s->helper);
-		CloseHandle(s->input);
+		s->helper = NULL;
 	}
 	/* Standard output is the process's again. */
 	SetStdHandle(STD_OUTPUT_HANDLE, s->saved_output);

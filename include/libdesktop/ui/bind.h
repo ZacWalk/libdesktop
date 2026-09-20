@@ -248,7 +248,9 @@ typedef struct ui_binding
    that do not cover the order, a template whose rows do not check, or no UI_USE_KEY field. The records, order,
    sections, templates and base are held until bound again or unbound; what the control held before is never read
    again. A refused binding still replaces what the control had: it is left unbound, as every ui_bind_* leaves it,
-   since what it held may be freed already. */
+   since what it held may be freed already. An order is walked whole when it is new to the window: bound again - the
+   same array, as long, over as many records, under the same order tag - it is not walked again, so an order rewritten
+   in place changes its tag. Only the control bound is laid out again, and its view only where its size changes. */
 dd_status ui_bind(ui_view* view, uint32_t id, ui_binding binding);
 
 /* Unbinds whatever control id has bound - records, text, a document, bytes, cells, pixels or a struct - so that ui
@@ -256,8 +258,13 @@ dd_status ui_bind(ui_view* view, uint32_t id, ui_binding binding);
 void ui_unbind(ui_view* view, uint32_t id);
 
 /* One record changed - its picture arrived, a field was written - and is drawn again where it shows. key 0: every
-   record. */
+   record, and a collection counts its selection and finds its keys again: a record whose key changed in place needs key
+   0, or ui_bind again. */
 void ui_changed(ui_view* view, uint32_t id, uint64_t key);
+
+/* The application wrote which records are selected - UI_ITEM_SELECTED in their state bytes - and nothing else: the
+   collection counts its selection again and draws it, without measuring a record again. */
+void ui_changed_selection(ui_view* view, uint32_t id);
 
 /* ---- Text ----------------------------------------------------------------------------------------------------- */
 
@@ -276,7 +283,10 @@ typedef enum ui_range_kind
 	UI_RANGE_INFO,
 	UI_RANGE_REVIEW,  /* what a review found, tinted */
 	UI_RANGE_CHANGED, /* changed since a checkpoint */
-	UI_RANGE_LINK     /* a link: underlined under the pointer, a press is UI_EV_LINK with its value as item */
+	UI_RANGE_LINK,    /* a link: underlined under the pointer, a press is UI_EV_LINK with its value as item */
+	UI_RANGE_ADDED,   /* a patch's added line: full-row added tint and gutter bar */
+	UI_RANGE_REMOVED, /* a patch's removed line: full-row removed tint and gutter bar */
+	UI_RANGE_HUNK     /* a patch's hunk header: full-row accent tint, gutter bar, and accent text */
 } ui_range_kind;
 
 typedef struct ui_text_range

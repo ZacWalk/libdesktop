@@ -186,8 +186,9 @@ dd_status sys_path_delete(const dd_string path, dd_error* error)
 }
 
 // Moves source, already as the system takes it, to to. The target is made in a frame of its own, so that neither frame
-// holds both paths.
-static dd_status sys_win_move_to(const wchar_t* source, const dd_string to, const uint32_t flags, dd_error* error)
+// holds both paths. *code, when not null, is the system's error, 0 on success.
+static dd_status sys_win_move_to(const wchar_t* source, const dd_string to, const uint32_t flags, uint32_t* code,
+                                 dd_error* error)
 {
 	sys_win_path target;
 	const dd_status made = sys_win_path_make(to, &target, error);
@@ -197,12 +198,18 @@ static dd_status sys_win_move_to(const wchar_t* source, const dd_string to, cons
 	}
 	if (!MoveFileExW(source, target.text, (uint32_t)flags))
 	{
-		return sys_win_fail(error, GetLastError());
+		const uint32_t last = GetLastError();
+		if (code != NULL)
+		{
+			*code = last;
+		}
+		return sys_win_fail(error, last);
 	}
 	return DD_OK;
 }
 
-static dd_status sys_win_move(const dd_string from, const dd_string to, const uint32_t flags, dd_error* error)
+static dd_status sys_win_move(const dd_string from, const dd_string to, const uint32_t flags, uint32_t* code,
+                              dd_error* error)
 {
 	sys_win_path source;
 	const dd_status made = sys_win_path_make(from, &source, error);
@@ -210,13 +217,13 @@ static dd_status sys_win_move(const dd_string from, const dd_string to, const ui
 	{
 		return made;
 	}
-	return sys_win_move_to(source.text, to, flags, error);
+	return sys_win_move_to(source.text, to, flags, code, error);
 }
 
 dd_status sys_path_rename(const dd_string from, const dd_string to, dd_error* error)
 {
 	// No flags: the move never replaces, and it never copies across volumes.
-	return sys_win_move(from, to, 0, error);
+	return sys_win_move(from, to, 0, NULL, error);
 }
 
 dd_status sys_path_replace(const dd_string from, const dd_string to, dd_error* error)
@@ -225,7 +232,22 @@ dd_status sys_path_replace(const dd_string from, const dd_string to, dd_error* e
 	{
 		return sys_test_fail(error, "the test set the atomic publish's commit to fail");
 	}
-	return sys_win_move(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH, error);
+	return sys_win_move(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH, NULL, error);
+}
+
+dd_status sys_path_move_native(const dd_string from, const dd_string to, const bool replace, bool* cross_volume,
+                               dd_error* error)
+{
+	uint32_t code = 0;
+	*cross_volume = false;
+	if (replace && sys_test_atomic_forced(SYS_ATOMIC_TEST_COMMIT))
+	{
+		return sys_test_fail(error, "the test set the atomic publish's commit to fail");
+	}
+	const dd_status status = sys_win_move(from, to, replace ? MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH : 0,
+	                                      &code, error);
+	*cross_volume = status != DD_OK && code == ERROR_NOT_SAME_DEVICE;
+	return status;
 }
 
 dd_status sys_dir_create(const dd_string path, dd_error* error)

@@ -27,8 +27,6 @@ enum
 {
 	WIN_PICTURE_SIDE = 16384,
 	WIN_PICTURE_PIXELS = 1 << 26,
-	/* The longest list of files a CF_HDROP is read for. */
-	WIN_HDROP_FILES = 65536,
 	/* The bytes of CF_HTML's header, whose offsets are ten digits each. */
 	WIN_HTML_HEADER = 105
 };
@@ -280,21 +278,19 @@ static dd_status png_bytes(const pf_clip_data* data, dd_arena* arena, dd_view_u8
 	return win_encode_png(&data->image, arena, out);
 }
 
-/* The bytes of a DIB (a BITMAPINFOHEADER) or a DIBV5 (a BITMAPV5HEADER with the standard BGRA masks, alpha included):
-   the header, then the rows bottom-up at four bytes a pixel. */
-dd_status win_encode_dib(const dd_image_view* image, const bool v5, dd_arena* arena, dd_view_u8* out)
+/* The bytes of a DIB or a DIBV5 of a picture that fits. */
+static size_t dib_size(const dd_image_view* image, const bool v5)
 {
-	if (!picture_fits(image))
-	{
-		return DD_INVALID_ARGUMENT;
-	}
+	const size_t header = v5 ? sizeof(BITMAPV5HEADER) : sizeof(BITMAPINFOHEADER);
+	return header + (size_t)image->width * (size_t)image->height * 4;
+}
+
+/* A DIB (a BITMAPINFOHEADER) or a DIBV5 (a BITMAPV5HEADER with the standard BGRA masks, alpha included) written into
+   memory, which holds dib_size's bytes: the header, then the rows bottom-up at four bytes a pixel. */
+static void dib_write(const dd_image_view* image, const bool v5, uint8_t* memory)
+{
 	const size_t pixels = (size_t)image->width * (size_t)image->height * 4;
 	const size_t header = v5 ? sizeof(BITMAPV5HEADER) : sizeof(BITMAPINFOHEADER);
-	uint8_t* memory = (uint8_t*)dd_arena_alloc_uninit(arena, header + pixels, 4);
-	if (memory == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
 	if (v5)
 	{
 		BITMAPV5HEADER info;
@@ -328,8 +324,23 @@ dd_status win_encode_dib(const dd_image_view* image, const bool v5, dd_arena* ar
 		memcpy(memory, &info, sizeof info);
 	}
 	picture_rows_bottom_up(image, memory + header);
+}
+
+dd_status win_encode_dib(const dd_image_view* image, const bool v5, dd_arena* arena, dd_view_u8* out)
+{
+	if (!picture_fits(image))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	const size_t size = dib_size(image, v5);
+	uint8_t* memory = (uint8_t*)dd_arena_alloc_uninit(arena, size, 4);
+	if (memory == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	dib_write(image, v5, memory);
 	out->p = memory;
-	out->len = header + pixels;
+	out->len = size;
 	return DD_OK;
 }
 
@@ -422,7 +433,8 @@ static uint32_t unit_at(const dd_view_u8 region, const bool wide, const size_t i
 	return (uint32_t)region.p[2 * i] | ((uint32_t)region.p[2 * i + 1] << 8);
 }
 
-/* The names of a list that is NUL-terminated, each of them, and ended by an empty one, as UTF-8 in arena. */
+/* The names of a list that is NUL-terminated, each of them, and ended by an empty one, as UTF-8 in arena. There is no
+   limit to their count but the arena's: the list is as long as the sender's bytes, as when the platform writes one. */
 static dd_status read_paths(const dd_view_u8 region, const bool wide, dd_arena* arena, dd_view_string* out)
 {
 	const size_t width = wide ? 2 : 1;
@@ -444,10 +456,7 @@ static dd_status read_paths(const dd_view_u8 region, const bool wide, dd_arena* 
 		{
 			break;
 		}
-		if (++count > WIN_HDROP_FILES)
-		{
-			return DD_LIMIT;
-		}
+		++count;
 		at = end + 1;
 	}
 	dd_string* names = (dd_string*)dd_arena_array(arena, count, sizeof(dd_string), sizeof(dd_string));
@@ -532,16 +541,14 @@ dd_status win_hdrop_read(HGLOBAL memory, dd_arena* arena, dd_view_string* out)
 	return status;
 }
 
-/* The copy of the system's bytes of format into arena; DD_NOT_FOUND where the clipboard does not hold it. */
-static dd_status clipboard_copy(const UINT format, dd_arena* arena, dd_view_u8* out)
+/* The copy of the system's bytes of format into arena while the clipboard is already open. */
+static dd_status clipboard_copy_open(const UINT format, dd_arena* arena, dd_view_u8* out)
 {
-	if (!IsClipboardFormatAvailable(format))
+	out->p = NULL;
+	out->len = 0;
+	if (format == 0)
 	{
 		return DD_NOT_FOUND;
-	}
-	if (!open_clipboard())
-	{
-		return DD_ACCESS_DENIED;
 	}
 	dd_status status = DD_NOT_FOUND;
 	HANDLE data = GetClipboardData(format);
@@ -573,6 +580,21 @@ static dd_status clipboard_copy(const UINT format, dd_arena* arena, dd_view_u8* 
 			GlobalUnlock(data);
 		}
 	}
+	return status;
+}
+
+/* The copy of the system's bytes of format into arena; DD_NOT_FOUND where the clipboard does not hold it. */
+static dd_status clipboard_copy(const UINT format, dd_arena* arena, dd_view_u8* out)
+{
+	if (format == 0 || !IsClipboardFormatAvailable(format))
+	{
+		return DD_NOT_FOUND;
+	}
+	if (!open_clipboard())
+	{
+		return DD_ACCESS_DENIED;
+	}
+	const dd_status status = clipboard_copy_open(format, arena, out);
 	CloseClipboard();
 	return status;
 }
@@ -648,13 +670,50 @@ static dd_status slice_alloc(dd_arena* arena, int32_t width, int32_t height, dd_
 	return DD_OK;
 }
 
-/* A DIB - BITMAPINFOHEADER or a later header, at 24 or 32 bits a pixel - into arena as a top-down BGRA surface. A
-   32-bit one with the standard BGRA masks keeps its alpha; any other is opaque, as a bitmap is. */
-dd_status win_decode_dib(dd_view_u8 data, dd_arena* arena, dd_image_slice* out)
+static uint32_t read_be32(const uint8_t* p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static bool png_header_size(const dd_view_u8 data, ld_size* out)
+{
+	static const uint8_t signature[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+	if (data.p == NULL || data.len < 33 || memcmp(data.p, signature, sizeof signature) != 0)
+	{
+		return false;
+	}
+	if (read_be32(data.p + 8) != 13u || memcmp(data.p + 12, "IHDR", 4) != 0)
+	{
+		return false;
+	}
+	const uint32_t width = read_be32(data.p + 16);
+	const uint32_t height = read_be32(data.p + 20);
+	if (width == 0 || height == 0 || width > WIN_PICTURE_SIDE || height > WIN_PICTURE_SIDE ||
+	    (uint64_t)width * height > WIN_PICTURE_PIXELS)
+	{
+		return false;
+	}
+	out->width = (int32_t)width;
+	out->height = (int32_t)height;
+	return true;
+}
+
+typedef struct dib_info
+{
+	int32_t width;
+	int32_t height;
+	uint16_t bits;
+	size_t pixels_at;
+	size_t stride;
+	bool keep_alpha;
+	bool bottom_up;
+} dib_info;
+
+static dd_status dib_parse_header(const dd_view_u8 data, dib_info* out)
 {
 	const uint8_t* const bytes = data.p;
 	const size_t size = data.len;
-	if (size < 40)
+	if (bytes == NULL || size < 40)
 	{
 		return DD_IO;
 	}
@@ -715,31 +774,51 @@ dd_status win_decode_dib(dd_view_u8 data, dd_arena* arena, dd_image_slice* out)
 	{
 		return DD_UNSUPPORTED;
 	}
-	const bool keep_alpha = bits == 32 && standard && compression == BI_BITFIELDS;
 	const size_t stride = bits == 32 ? (size_t)width * 4 : (((size_t)width * 3) + 3) & ~(size_t)3;
 	size_t pixels = 0;
 	if (!dd_mul_size(stride, (size_t)height, &pixels) || at > size || pixels > size - at)
 	{
 		return DD_IO;
 	}
-	const dd_status made = slice_alloc(arena, width, height, out);
+	out->width = width;
+	out->height = height;
+	out->bits = bits;
+	out->pixels_at = at;
+	out->stride = stride;
+	out->keep_alpha = bits == 32 && standard && compression == BI_BITFIELDS;
+	out->bottom_up = height_signed > 0;
+	return DD_OK;
+}
+
+/* A DIB - BITMAPINFOHEADER or a later header, at 24 or 32 bits a pixel - into arena as a top-down BGRA surface. A
+   32-bit one with the standard BGRA masks keeps its alpha; any other is opaque, as a bitmap is. */
+dd_status win_decode_dib(dd_view_u8 data, dd_arena* arena, dd_image_slice* out)
+{
+	dib_info info;
+	const dd_status parsed = dib_parse_header(data, &info);
+	if (parsed != DD_OK)
+	{
+		return parsed;
+	}
+	const dd_status made = slice_alloc(arena, info.width, info.height, out);
 	if (made != DD_OK)
 	{
 		return made;
 	}
-	const bool bottom_up = height_signed > 0;
-	for (int32_t y = 0; y < height; ++y)
+	const uint8_t* const bytes = data.p;
+	for (int32_t y = 0; y < info.height; ++y)
 	{
-		const uint8_t* source = bytes + at + (size_t)(bottom_up ? height - 1 - y : y) * stride;
+		const uint8_t* source = bytes + info.pixels_at +
+		                        (size_t)(info.bottom_up ? info.height - 1 - y : y) * info.stride;
 		uint8_t* target = out->pixels + (ptrdiff_t)y * out->stride;
-		for (int32_t x = 0; x < width; ++x)
+		for (int32_t x = 0; x < info.width; ++x)
 		{
-			const uint8_t* s = bits == 32 ? source + (size_t)x * 4 : source + (size_t)x * 3;
+			const uint8_t* s = info.bits == 32 ? source + (size_t)x * 4 : source + (size_t)x * 3;
 			uint8_t* t = target + (size_t)x * 4;
 			t[0] = s[0];
 			t[1] = s[1];
 			t[2] = s[2];
-			t[3] = keep_alpha ? s[3] : 0xFF;
+			t[3] = info.keep_alpha ? s[3] : 0xFF;
 		}
 	}
 	return DD_OK;
@@ -996,39 +1075,161 @@ dd_status pf_clipboard_png(dd_pack* pack, const pf_bytes_block** out)
 }
 
 /* The clipboard's picture as pixels in arena: a PNG where it decodes, else a DIBV5 with its alpha, else a DIB, which is
-   opaque. */
+   opaque. Opens the clipboard once and propagates DD_ACCESS_DENIED when another process holds it. */
 static dd_status clipboard_picture(dd_arena* arena, dd_image_slice* out)
 {
-	dd_view_u8 bytes = {NULL, 0};
-	if (clipboard_png(arena, &bytes) == DD_OK && win_decode_png(bytes, arena, out) == DD_OK)
+	const UINT png_fmt = win_clip_format_id(WIN_CLIP_PNG);
+	const bool has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt);
+	const bool has_dibv5 = IsClipboardFormatAvailable(CF_DIBV5) != 0;
+	const bool has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
+	if (!has_png && !has_dibv5 && !has_dib)
+	{
+		return DD_NOT_FOUND;
+	}
+	if (!open_clipboard())
+	{
+		return DD_ACCESS_DENIED;
+	}
+	dd_view_u8 png = {NULL, 0};
+	dd_view_u8 dib = {NULL, 0};
+	dd_status copy_status = DD_NOT_FOUND;
+	if (has_png)
+	{
+		const dd_arena_mark mark = dd_arena_save(arena);
+		dd_view_u8 raw = {NULL, 0};
+		copy_status = clipboard_copy_open(png_fmt, arena, &raw);
+		if (copy_status == DD_OK)
+		{
+			ld_size probe = {0, 0};
+			const size_t length = win_png_length(raw);
+			if (length != 0 && png_header_size(dd_view_u8_make(raw.p, length), &probe))
+			{
+				png = dd_view_u8_make(raw.p, length);
+			}
+			else
+			{
+				dd_arena_restore(arena, mark);
+			}
+		}
+	}
+	if (png.len == 0 && copy_status != DD_NO_MEMORY && has_dibv5)
+	{
+		const dd_arena_mark mark = dd_arena_save(arena);
+		dd_view_u8 raw = {NULL, 0};
+		copy_status = clipboard_copy_open(CF_DIBV5, arena, &raw);
+		dib_info info;
+		if (copy_status == DD_OK && dib_parse_header(raw, &info) == DD_OK)
+		{
+			dib = raw;
+		}
+		else if (copy_status == DD_OK)
+		{
+			dd_arena_restore(arena, mark);
+		}
+	}
+	if (png.len == 0 && dib.len == 0 && copy_status != DD_NO_MEMORY && has_dib)
+	{
+		const dd_arena_mark mark = dd_arena_save(arena);
+		dd_view_u8 raw = {NULL, 0};
+		copy_status = clipboard_copy_open(CF_DIB, arena, &raw);
+		dib_info info;
+		if (copy_status == DD_OK && dib_parse_header(raw, &info) == DD_OK)
+		{
+			dib = raw;
+		}
+		else if (copy_status == DD_OK)
+		{
+			dd_arena_restore(arena, mark);
+		}
+	}
+	CloseClipboard();
+
+	if (copy_status == DD_NO_MEMORY)
+	{
+		return DD_NO_MEMORY;
+	}
+	if (png.len != 0 && win_decode_png(png, arena, out) == DD_OK)
 	{
 		return DD_OK;
 	}
-	if (clipboard_copy(CF_DIBV5, arena, &bytes) == DD_OK && win_decode_dib(bytes, arena, out) == DD_OK)
-	{
-		return DD_OK;
-	}
-	if (clipboard_copy(CF_DIB, arena, &bytes) == DD_OK && win_decode_dib(bytes, arena, out) == DD_OK)
+	if (dib.len != 0 && win_decode_dib(dib, arena, out) == DD_OK)
 	{
 		return DD_OK;
 	}
 	return DD_NOT_FOUND;
 }
 
+static bool probe_dib_handle(HANDLE data, ld_size* out)
+{
+	if (data == NULL)
+	{
+		return false;
+	}
+	const size_t size = GlobalSize(data);
+	const uint8_t* bytes = (const uint8_t*)GlobalLock(data);
+	if (bytes == NULL)
+	{
+		return false;
+	}
+	dib_info info;
+	const bool ok = dib_parse_header(dd_view_u8_make(bytes, size), &info) == DD_OK;
+	GlobalUnlock(data);
+	if (ok)
+	{
+		out->width = info.width;
+		out->height = info.height;
+	}
+	return ok;
+}
+
 dd_status pf_clipboard_image_size(ld_size* out)
 {
-	memset(out, 0, sizeof *out);
-	dd_arena scratch;
-	win_arena(&scratch, 1024 * 1024);
-	dd_image_slice picture;
-	memset(&picture, 0, sizeof picture);
-	const dd_status status = clipboard_picture(&scratch, &picture);
-	if (status == DD_OK)
+	if (out == NULL)
 	{
-		out->width = picture.width;
-		out->height = picture.height;
+		return DD_INVALID_ARGUMENT;
 	}
-	dd_arena_free(&scratch);
+	memset(out, 0, sizeof *out);
+	const UINT png_fmt = win_clip_format_id(WIN_CLIP_PNG);
+	const bool has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt);
+	const bool has_dibv5 = IsClipboardFormatAvailable(CF_DIBV5) != 0;
+	const bool has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
+	if (!has_png && !has_dibv5 && !has_dib)
+	{
+		return DD_NOT_FOUND;
+	}
+	if (!open_clipboard())
+	{
+		return DD_ACCESS_DENIED;
+	}
+	dd_status status = DD_NOT_FOUND;
+	if (has_png)
+	{
+		HANDLE data = GetClipboardData(png_fmt);
+		if (data != NULL)
+		{
+			const size_t size = GlobalSize(data);
+			const uint8_t* bytes = (const uint8_t*)GlobalLock(data);
+			if (bytes != NULL)
+			{
+				const dd_view_u8 view = dd_view_u8_make(bytes, size);
+				const size_t length = win_png_length(view);
+				if (length != 0 && png_header_size(dd_view_u8_make(bytes, length), out))
+				{
+					status = DD_OK;
+				}
+				GlobalUnlock(data);
+			}
+		}
+	}
+	if (status != DD_OK && has_dibv5 && probe_dib_handle(GetClipboardData(CF_DIBV5), out))
+	{
+		status = DD_OK;
+	}
+	if (status != DD_OK && has_dib && probe_dib_handle(GetClipboardData(CF_DIB), out))
+	{
+		status = DD_OK;
+	}
+	CloseClipboard();
 	return status;
 }
 
@@ -1132,6 +1333,156 @@ dd_status pf_clipboard_html(dd_pack* pack, const pf_text_block** out)
 
 /* ---- Setting the clipboard, and the listener --------------------------------------------------------------------- */
 
+/* The picture formats are rendered when a program asks for them (WM_RENDERFORMAT), not when they are set: a picture of
+   64M pixels would otherwise be encoded three times over - two DIBs of 256 MB and a PNG taking seconds - on the loop's
+   thread at every copy. What they are rendered from is a copy of the caller's pixels, held from the set until each
+   has been rendered, another program empties the clipboard (WM_DESTROYCLIPBOARD), or the run ends, which renders
+   whatever is still owed (WM_RENDERALLFORMATS) so that the clipboard outlives the program. */
+typedef struct win_clip_hold
+{
+	uint8_t* block;
+	size_t size;
+	dd_image_view image;
+	uint32_t pending; /* 1 << win_clip_kind, for each format still owed */
+} win_clip_hold;
+
+static win_clip_hold held;
+
+/* A format owed rather than built: only the sink, as the clipboard's owner, can be asked to render one. */
+static bool delayed_kind(const win_clip_kind kind, const pf_clip_data* data)
+{
+	return win.sink != NULL && pf_core_alloc() != NULL &&
+	       (kind == WIN_CLIP_DIB || kind == WIN_CLIP_DIBV5 || (kind == WIN_CLIP_PNG && data->png.len == 0));
+}
+
+static void hold_release(win_clip_hold* hold)
+{
+	if (hold->block != NULL)
+	{
+		dd_free(pf_core_alloc(), hold->block, hold->size);
+	}
+	memset(hold, 0, sizeof *hold);
+}
+
+/* A copy of the picture's rows, top-down and tight, in memory the platform keeps. */
+static bool hold_picture(const dd_image_view* image, win_clip_hold* out)
+{
+	memset(out, 0, sizeof *out);
+	const size_t row = (size_t)image->width * 4;
+	out->size = row * (size_t)image->height;
+	out->block = (uint8_t*)dd_alloc(pf_core_alloc(), out->size);
+	if (out->block == NULL)
+	{
+		out->size = 0;
+		return false;
+	}
+	for (int32_t y = 0; y < image->height; ++y)
+	{
+		memcpy(out->block + (size_t)y * row, image->pixels + (ptrdiff_t)y * image->stride, row);
+	}
+	out->image = *image;
+	out->image.pixels = out->block;
+	out->image.stride = (ptrdiff_t)row;
+	out->image.orientation = DD_ORIENTATION_NONE;
+	return true;
+}
+
+/* One owed format, built from the held picture into memory for the clipboard to take. */
+static HGLOBAL hold_render(const win_clip_hold* hold, const win_clip_kind kind)
+{
+	if (kind == WIN_CLIP_DIB || kind == WIN_CLIP_DIBV5)
+	{
+		const bool v5 = kind == WIN_CLIP_DIBV5;
+		const size_t size = dib_size(&hold->image, v5);
+		HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
+		uint8_t* locked = memory != NULL ? (uint8_t*)GlobalLock(memory) : NULL;
+		if (locked == NULL)
+		{
+			if (memory != NULL)
+			{
+				GlobalFree(memory);
+			}
+			return NULL;
+		}
+		dib_write(&hold->image, v5, locked);
+		GlobalUnlock(memory);
+		return memory;
+	}
+	if (kind == WIN_CLIP_PNG)
+	{
+		dd_arena scratch;
+		win_arena(&scratch, 64 * 1024);
+		dd_view_u8 bytes = {NULL, 0};
+		HGLOBAL memory = win_encode_png(&hold->image, &scratch, &bytes) == DD_OK ? global_from(bytes) : NULL;
+		dd_arena_free(&scratch);
+		return memory;
+	}
+	return NULL;
+}
+
+/* WM_RENDERFORMAT: the clipboard is open, by whoever asked; the format is put on it, and the picture let go once
+   nothing more is owed. */
+static void render_one(const UINT format)
+{
+	for (int kind = 0; kind < WIN_CLIP_COUNT; ++kind)
+	{
+		const uint32_t bit = 1u << kind;
+		if ((held.pending & bit) == 0 || win_clip_format_id((win_clip_kind)kind) != format)
+		{
+			continue;
+		}
+		held.pending &= ~bit;
+		HGLOBAL memory = hold_render(&held, (win_clip_kind)kind);
+		if (memory == NULL)
+		{
+			win_log_failure("WM_RENDERFORMAT", "rendering", ERROR_NOT_ENOUGH_MEMORY);
+		}
+		else if (SetClipboardData(format, memory) == NULL)
+		{
+			win_log_failure("WM_RENDERFORMAT", "SetClipboardData", GetLastError());
+			GlobalFree(memory);
+		}
+		break;
+	}
+	if (held.pending == 0)
+	{
+		hold_release(&held);
+	}
+}
+
+/* WM_RENDERALLFORMATS, or the run's end: every owed format is put on the clipboard while this program still owns it,
+   so a paste after it has gone still finds them. */
+static void render_all(void)
+{
+	if (held.pending != 0 && open_clipboard())
+	{
+		if (GetClipboardOwner() == win.sink)
+		{
+			for (int kind = 0; kind < WIN_CLIP_COUNT && held.pending != 0; ++kind)
+			{
+				if ((held.pending & (1u << kind)) != 0)
+				{
+					render_one(win_clip_format_id((win_clip_kind)kind));
+				}
+			}
+		}
+		(void)CloseClipboard();
+	}
+	hold_release(&held);
+}
+
+void* win_clipboard_test_render(const pf_clip_data* data, const win_clip_kind kind)
+{
+	win_clip_hold hold;
+	if (!win_clip_has(kind, data) || !delayed_kind(kind, data) || !hold_picture(&data->image, &hold))
+	{
+		return NULL;
+	}
+	HGLOBAL memory = hold_render(&hold, kind);
+	hold_release(&hold);
+	return memory;
+}
+
 dd_status pf_clipboard_set(const pf_clip_data* data)
 {
 	if (data == NULL)
@@ -1140,21 +1491,34 @@ dd_status pf_clipboard_set(const pf_clip_data* data)
 	}
 	dd_arena scratch;
 	win_arena(&scratch, 64 * 1024);
-	/* Each format is built before the clipboard is opened, so that it is held for as short a time as may be. */
+	/* Each format not owed is built before the clipboard is opened, so that it is held for as short a time as may be. */
 	HGLOBAL made[WIN_CLIP_COUNT];
 	bool requested = false;
 	bool ready = false;
+	uint32_t delayed = 0;
 	for (int kind = 0; kind < WIN_CLIP_COUNT; ++kind)
 	{
 		made[kind] = NULL;
 		if (win_clip_has((win_clip_kind)kind, data))
 		{
 			requested = true;
+			if (delayed_kind((win_clip_kind)kind, data))
+			{
+				delayed |= 1u << kind;
+				continue;
+			}
 			made[kind] = win_clip_make((win_clip_kind)kind, data, &scratch);
 			ready = ready || made[kind] != NULL;
 		}
 	}
 	dd_arena_free(&scratch);
+	win_clip_hold next;
+	memset(&next, 0, sizeof next);
+	if (delayed != 0 && hold_picture(&data->image, &next))
+	{
+		next.pending = delayed;
+		ready = true;
+	}
 	if (requested && !ready)
 	{
 		return DD_IO;
@@ -1170,7 +1534,32 @@ dd_status pf_clipboard_set(const pf_clip_data* data)
 		win_log_failure("pf_clipboard_set", "EmptyClipboard", GetLastError());
 		status = DD_IO;
 	}
+	else
+	{
+		/* Emptied, the clipboard owes nothing more of the picture set before. */
+		hold_release(&held);
+	}
 	const bool publish = status == DD_OK;
+	if (publish && next.pending != 0)
+	{
+		held = next;
+		memset(&next, 0, sizeof next);
+		for (int kind = 0; kind < WIN_CLIP_COUNT; ++kind)
+		{
+			if ((held.pending & (1u << kind)) != 0 &&
+			    SetClipboardData(win_clip_format_id((win_clip_kind)kind), NULL) == NULL)
+			{
+				win_log_failure("pf_clipboard_set", "SetClipboardData", GetLastError());
+				held.pending &= ~(1u << kind);
+				status = DD_IO;
+			}
+		}
+		if (held.pending == 0)
+		{
+			hold_release(&held);
+		}
+	}
+	hold_release(&next);
 	for (int kind = 0; kind < WIN_CLIP_COUNT; ++kind)
 	{
 		if (made[kind] == NULL)
@@ -1228,12 +1617,29 @@ void win_clipboard_attach(HWND sink)
 void win_clipboard_detach(HWND sink)
 {
 	(void)RemoveClipboardFormatListener(sink);
+	/* The picture is rendered while the run's memory is still here, before the sink goes. */
+	render_all();
 }
 
 bool win_clipboard_message(const UINT message, const WPARAM wparam, const LPARAM lparam, LRESULT* result)
 {
-	(void)wparam;
 	(void)lparam;
+	switch (message)
+	{
+	case WM_RENDERFORMAT:
+		render_one((UINT)wparam);
+		*result = 0;
+		return true;
+	case WM_RENDERALLFORMATS:
+		render_all();
+		*result = 0;
+		return true;
+	case WM_DESTROYCLIPBOARD:
+		hold_release(&held);
+		*result = 0;
+		return true;
+	default: break;
+	}
 	if (message != WM_CLIPBOARDUPDATE)
 	{
 		return false;

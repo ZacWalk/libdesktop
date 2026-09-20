@@ -42,8 +42,15 @@ typedef struct download_sink
 	sys_file file;
 	bool open;
 	uint64_t written;
+	dd_status flush_status;
 	const sys_cancel* cancel;
 } download_sink;
+
+static bool is_unreserved(const uint8_t c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+	       c == '.' || c == '~';
+}
 
 static bool is_blank(const uint8_t c)
 {
@@ -174,8 +181,38 @@ static dd_status join_path(const dd_string folder, const dd_string name, dd_aren
 	{
 		return status;
 	}
-	*out = web_buf_string(&b);
-	return DD_OK;
+	return web_buf_finish(&b, out);
+}
+
+// Percent-encodes file_name as a root URL path segment, followed by suffix, made in arena.
+static dd_status encode_path_segment(const dd_string name, const char* suffix, dd_arena* arena, dd_string* out)
+{
+	static const char hex_digits[] = "0123456789ABCDEF";
+	web_buf b;
+	web_buf_init(&b, arena);
+	dd_status status = web_buf_put_byte(&b, '/');
+	for (size_t i = 0; status == DD_OK && i < name.len; ++i)
+	{
+		const uint8_t c = name.p[i];
+		if (is_unreserved(c))
+		{
+			status = web_buf_put_byte(&b, c);
+		}
+		else if (web_buf_put_byte(&b, '%') != DD_OK || web_buf_put_byte(&b, (uint8_t)hex_digits[c >> 4]) != DD_OK ||
+		         web_buf_put_byte(&b, (uint8_t)hex_digits[c & 15]) != DD_OK)
+		{
+			status = b.status;
+		}
+	}
+	if (status == DD_OK && suffix[0] != '\0')
+	{
+		status = web_buf_put_string(&b, dd_string_cstr(suffix));
+	}
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	return web_buf_finish(&b, out);
 }
 
 // A name, random and in folder, for the file a download is written to before it verifies. It keeps the file's
@@ -214,11 +251,21 @@ static dd_status stage_path(const dd_string folder, const dd_string file_name, d
 	{
 		status = web_buf_put(&b, ld_view_u8_make(file_name.p + dot, file_name.len - dot));
 	}
+	dd_string staged_name = ld_string_make(NULL, 0);
+	if (status == DD_OK)
+	{
+		status = web_buf_finish(&b, &staged_name);
+	}
 	if (status != DD_OK)
 	{
 		return web_fail(error, DD_NO_MEMORY, "no memory for the download's file name");
 	}
-	return join_path(folder, web_buf_string(&b), arena, out);
+	status = join_path(folder, staged_name, arena, out);
+	if (status != DD_OK)
+	{
+		return web_fail(error, status, "no memory for the download's file name");
+	}
+	return DD_OK;
 }
 
 // The digest the publisher serves beside the file. It is asked for before the file, so a host that publishes none is
@@ -226,13 +273,8 @@ static dd_status stage_path(const dd_string folder, const dd_string file_name, d
 static dd_status fetch_digest(web_host* host, const web_download* download, dd_arena* arena,
                               uint8_t digest[WEB_SHA256_BYTES], dd_error* error)
 {
-	web_buf b;
-	web_buf_init(&b, arena);
-	dd_status status = web_buf_put_string(&b, download->file_name);
-	if (status == DD_OK)
-	{
-		status = web_buf_put_string(&b, dd_string_cstr(".sha256"));
-	}
+	dd_string digest_path = ld_string_make(NULL, 0);
+	dd_status status = encode_path_segment(download->file_name, ".sha256", arena, &digest_path);
 	if (status != DD_OK)
 	{
 		return web_fail(error, DD_NO_MEMORY, "no memory for the digest's name");
@@ -240,7 +282,7 @@ static dd_status fetch_digest(web_host* host, const web_download* download, dd_a
 
 	web_request req;
 	memset(&req, 0, sizeof req);
-	req.path = web_buf_string(&b);
+	req.path = digest_path;
 	req.max_response_bytes = DOWNLOAD_DIGEST_MAX_BYTES;
 	req.max_header_bytes = DOWNLOAD_HEADER_MAX_BYTES;
 	req.cancel = download->cancel;
@@ -305,15 +347,26 @@ static void close_sink(download_sink* sink)
 	}
 }
 
+// A complete file is flushed and stays open: the handle that wrote it, which lets no one else write it, is the one it
+// is verified through and held by until it is put in place.
 static void sink_finish(void* ctx, const bool complete)
 {
-	(void)complete;
-	close_sink((download_sink*)ctx);
+	download_sink* const sink = (download_sink*)ctx;
+	if (complete && sink->open)
+	{
+		dd_error serr;
+		memset(&serr, 0, sizeof serr);
+		sink->flush_status = sys_file_flush(&sink->file, &serr);
+		return;
+	}
+	close_sink(sink);
 }
 
-// Removes a file a download made and no longer keeps. One that cannot be removed is left where it is.
-static void discard(const dd_string path)
+// Removes a file a download made and no longer keeps, closing the sink's handle on it first. One that cannot be removed
+// is left where it is.
+static void discard_staged(download_sink* sink, const dd_string path)
 {
+	close_sink(sink);
 	dd_error serr;
 	memset(&serr, 0, sizeof serr);
 	(void)sys_path_delete(dd_string_make(path.p, path.len), &serr);
@@ -354,21 +407,34 @@ static dd_status download_into(web_host* host, const web_download* download, con
 		return status;
 	}
 
+	dd_string request_path = ld_string_make(NULL, 0);
+	status = encode_path_segment(download->file_name, "", arena, &request_path);
+	if (status != DD_OK)
+	{
+		return web_fail(error, DD_NO_MEMORY, "no memory for the download's URL");
+	}
+
 	download_sink sink;
 	memset(&sink, 0, sizeof sink);
+	sink.flush_status = DD_OK;
 	sink.cancel = download->cancel;
 	dd_error file_error;
 	memset(&file_error, 0, sizeof file_error);
-	const sys_open_mode mode = {SYS_ACCESS_WRITE, SYS_CREATE_NEW, SYS_SHARE_ALL, 0, true};
-	if (sys_file_open(dd_string_make(staged.p, staged.len), mode, &sink.file, &file_error) != DD_OK)
+	// Others may read the staged file, and it may be renamed into place while open, but no one else may write it: the
+	// bytes verified are the bytes put in place. POSIX does not enforce the share mode; there the hash is read through
+	// this handle, and the folder is the user's own.
+	const sys_open_mode mode = {SYS_ACCESS_READ | SYS_ACCESS_WRITE, SYS_CREATE_NEW, SYS_SHARE_READ | SYS_SHARE_DELETE,
+	                            0, true};
+	const dd_status opened = sys_file_open(dd_string_make(staged.p, staged.len), mode, &sink.file, &file_error);
+	if (opened != DD_OK)
 	{
-		return fail_named(log, error, web_status_of(file_error.status), "could not make ", staged, "");
+		return fail_named(log, error, opened, "could not make ", staged, "");
 	}
 	sink.open = true;
 
 	web_request req;
 	memset(&req, 0, sizeof req);
-	req.path = download->file_name;
+	req.path = request_path;
 	req.sink.ctx = &sink;
 	req.sink.write = sink_write;
 	req.sink.finish = sink_finish;
@@ -381,27 +447,37 @@ static dd_status download_into(web_host* host, const web_download* download, con
 	const web_response* response = NULL;
 	status = room.p != NULL ? web_send(host, &req, arena, &pack, &response, error)
 	                        : web_fail(error, DD_NO_MEMORY, "no memory for the download's answer");
-	close_sink(&sink);
+	if (status == DD_OK && !sink.open)
+	{
+		status = fail_named(log, error, DD_IO, "could not keep ", download->file_name, " open");
+	}
+	if (status == DD_OK && sink.flush_status != DD_OK)
+	{
+		status = fail_named(log, error, sink.flush_status, "could not flush ", download->file_name, "");
+	}
 	if (status != DD_OK)
 	{
-		discard(staged);
+		discard_staged(&sink, staged);
 		if (sys_cancel_requested(download->cancel))
 		{
 			return DD_OK;
 		}
-		log_named(log, "could not download ", download->file_name, "");
+		if (sink.flush_status == DD_OK)
+		{
+			log_named(log, "could not download ", download->file_name, "");
+		}
 		return status;
 	}
 	LD_CHECK(response != NULL);
 	const int32_t code = response->status;
 	if (sys_cancel_requested(download->cancel))
 	{
-		discard(staged);
+		discard_staged(&sink, staged);
 		return DD_OK;
 	}
 	if (code != 200)
 	{
-		discard(staged);
+		discard_staged(&sink, staged);
 		char answered[64];
 		snprintf(answered, sizeof answered, " was answered with status %" PRId32, code);
 		return fail_named(log, error, DD_IO, "", download->file_name, answered);
@@ -410,10 +486,10 @@ static dd_status download_into(web_host* host, const web_download* download, con
 	if (digested)
 	{
 		uint8_t actual[WEB_SHA256_BYTES] = {0};
-		const bool hashed = web_file_sha256(staged, actual) == DD_OK;
+		const bool hashed = web_open_file_sha256(&sink.file, actual) == DD_OK;
 		if (!hashed || memcmp(actual, expected, sizeof actual) != 0)
 		{
-			discard(staged);
+			discard_staged(&sink, staged);
 			return fail_named(log, error, DD_IO, "", download->file_name, " does not match its published SHA-256");
 		}
 	}
@@ -421,10 +497,10 @@ static dd_status download_into(web_host* host, const web_download* download, con
 	{
 		dd_error reason;
 		memset(&reason, 0, sizeof reason);
-		status = web_download_check_signature(staged, download->expected_signer, arena, &reason);
+		status = web_download_check_signature(staged, &sink.file, download->expected_signer, arena, &reason);
 		if (status != DD_OK)
 		{
-			discard(staged);
+			discard_staged(&sink, staged);
 			log_text(log, reason.text);
 			if (error != NULL)
 			{
@@ -435,7 +511,7 @@ static dd_status download_into(web_host* host, const web_download* download, con
 	}
 	if (sys_cancel_requested(download->cancel))
 	{
-		discard(staged);
+		discard_staged(&sink, staged);
 		return DD_OK;
 	}
 
@@ -443,7 +519,7 @@ static dd_status download_into(web_host* host, const web_download* download, con
 	status = join_path(folder, download->file_name, arena, &destination);
 	if (status != DD_OK)
 	{
-		discard(staged);
+		discard_staged(&sink, staged);
 		return status;
 	}
 	dd_error place_error;
@@ -452,28 +528,11 @@ static dd_status download_into(web_host* host, const web_download* download, con
 	                                          dd_string_make(destination.p, destination.len), &place_error);
 	if (placed != DD_OK)
 	{
-		discard(staged);
-		return fail_named(log, error, web_status_of(placed), "could not place ", download->file_name, "");
+		discard_staged(&sink, staged);
+		return fail_named(log, error, placed, "could not place ", download->file_name, "");
 	}
+	close_sink(&sink);
 	*path = destination;
-	return DD_OK;
-}
-
-// The application's updates folder, made, in arena.
-static dd_status updates_folder_in(const sys_app* app, dd_arena* arena, dd_string* folder, dd_error* error)
-{
-	dd_string made = ld_string_make(NULL, 0);
-	const dd_status status = web_platform_updates_folder(app, arena, &made, error);
-	if (status != DD_OK)
-	{
-		return status;
-	}
-	const dd_status created = sys_dir_create_chain(made, error);
-	if (created != DD_OK)
-	{
-		return created;
-	}
-	*folder = made;
 	return DD_OK;
 }
 
@@ -501,7 +560,15 @@ dd_status web_updates_folder(const sys_app* app, dd_arena* scratch, const dd_sli
 	}
 	const dd_arena_mark mark = dd_arena_save(scratch);
 	dd_string made = ld_string_make(NULL, 0);
-	dd_status status = updates_folder_in(app, scratch, &made, error);
+	dd_status status = web_platform_updates_folder(app, scratch, &made, error);
+	if (status == DD_OK && made.len > out.len)
+	{
+		status = web_fail(error, DD_TOO_SMALL, "the path is longer than its storage");
+	}
+	if (status == DD_OK)
+	{
+		status = sys_dir_create_chain(made, error);
+	}
 	if (status == DD_OK)
 	{
 		status = copy_out(made, out, folder, error);
@@ -528,6 +595,10 @@ dd_status web_download_and_verify(const web_download* download, dd_arena* scratc
 	{
 		return fail_text(log, error, DD_INVALID_ARGUMENT, "no publisher to check the signature against");
 	}
+	if (download->folder.len == 0 && download->app == NULL)
+	{
+		return fail_text(log, error, DD_INVALID_ARGUMENT, "no folder or application for the download");
+	}
 	if (sys_cancel_requested(download->cancel))
 	{
 		return DD_OK;
@@ -539,26 +610,30 @@ dd_status web_download_and_verify(const web_download* download, dd_arena* scratc
 	dd_status status = DD_OK;
 	if (folder.len == 0)
 	{
-		status = updates_folder_in(download->app, arena, &folder, error);
+		status = web_platform_updates_folder(download->app, arena, &folder, error);
 	}
-	else
+
+	// The path the file is put at must fit out before any folder is made or anything is fetched.
+	dd_string destination = ld_string_make(NULL, 0);
+	if (status == DD_OK)
+	{
+		status = join_path(folder, download->file_name, arena, &destination);
+		if (status != DD_OK)
+		{
+			web_fail(error, status, "no memory for the download's path");
+		}
+	}
+	if (status == DD_OK && destination.len > out.len)
+	{
+		status = web_fail(error, DD_TOO_SMALL, "the path is longer than its storage");
+	}
+	if (status == DD_OK)
 	{
 		status = sys_dir_create_chain(folder, error);
 		if (status != DD_OK)
 		{
 			status = fail_named(log, error, status, "could not make ", folder, "");
 		}
-	}
-
-	// The path the file is put at must fit out before anything is fetched.
-	dd_string destination = ld_string_make(NULL, 0);
-	if (status == DD_OK)
-	{
-		status = join_path(folder, download->file_name, arena, &destination);
-	}
-	if (status == DD_OK && destination.len > out.len)
-	{
-		status = web_fail(error, DD_TOO_SMALL, "the path is longer than its storage");
 	}
 
 	web_host* host = NULL;

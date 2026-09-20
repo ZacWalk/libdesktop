@@ -10,7 +10,7 @@
 // children's list, that is typed into as a path; a command bar of a command group, whose buttons that do not fit go
 // under "More"; and the menu bar, whose titles open their menus, by the pointer, Alt and F10, and their letters.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include <math.h>
 
@@ -31,16 +31,33 @@ static dd_string nav_empty(void)
 	return dd_string_make(NULL, 0);
 }
 
-static ui_color nav_fade(ui_color c, float f)
-{
-	float a = (float)(c >> 24) * f;
-	uint32_t alpha = a <= 0.0f ? 0u : (a >= 255.0f ? 255u : (uint32_t)(a + 0.5f));
-	return (c & 0x00FFFFFFu) | (alpha << 24);
-}
-
 static float nav_text_width(ui_ctx* c, dd_string text)
 {
 	return text.len != 0 ? ui_text_size(c, UI_FACE_BODY, text, INFINITY, false).width : 0.0f;
+}
+
+static void nav_more(ui_paint* p, ld_rectf r, bool open, bool hot, bool focus)
+{
+	ui_ctx* c = ui_paint_base(p);
+	const ui_theme* t = c->theme;
+	float dot = ui_maxf(2.0f, r.height / 10.0f);
+	float cx = r.x + r.width * 0.5f;
+	float cy = r.y + r.height * 0.5f;
+	ui_color ink = ui_ctx_disabled(c) ? t->text_disabled : t->text;
+	ui_paint_part(p, UI_CMD_MORE, r);
+	if (open || hot)
+	{
+		ui_paint_round(p, r, (float)t->metrics.radius, open ? t->button_pressed : t->button_hover);
+	}
+	for (int32_t k = -1; k <= 1; ++k)
+	{
+		float x = cx + (float)k * dot * 2.5f;
+		ui_paint_ellipse(p, ui_rectf(x - dot * 0.5f, cy - dot * 0.5f, dot, dot), ink);
+	}
+	if (focus)
+	{
+		ui_paint_focus_ring(p, r, (float)t->metrics.radius);
+	}
 }
 
 /* Text on one line of the body face, centred across box's height; the layout drawn, or null. */
@@ -119,8 +136,8 @@ static void nav_frame(ui_paint* p, ld_rectf b)
 	bool hot = ui_ctx_hot(c) && !disabled;
 	float radius = (float)t->metrics.radius;
 	ui_color border = ui_ctx_focused(c) ? t->accent : (hot ? t->border_hover : t->border);
-	ui_paint_round(p, b, radius, disabled ? nav_fade(t->edit, 0.5f) : t->edit);
-	ui_paint_border(p, b, (float)t->metrics.border, radius, disabled ? nav_fade(border, 0.5f) : border);
+	ui_paint_round(p, b, radius, disabled ? ui_ctrl_color_fade(t->edit, 0.5f) : t->edit);
+	ui_paint_border(p, b, (float)t->metrics.border, radius, disabled ? ui_ctrl_color_fade(border, 0.5f) : border);
 }
 
 /* ---- UI_TABS ------------------------------------------------------------------------------------------------ */
@@ -144,6 +161,7 @@ typedef struct tabs_layout
 	float width[TABS_MAX];
 	float total;
 	ld_rectf strip;
+	ld_rectf more;
 } tabs_layout;
 
 static bool tabs_items(const ui_def* d)
@@ -275,9 +293,11 @@ static void tabs_lay(ui_ctx* c, const ui_def* d, const ui_tabs_state* s, ld_rect
 	uint8_t storage[NAV_LABEL];
 	float widest = 0.0f;
 	float x = 0.0f;
+	size_t text_bytes = 0;
 	out->count = tabs_count(d, s);
 	out->total = 0.0f;
 	out->strip = ui_rectf(b.x, b.y, b.width, ui_minf(b.height, tabs_height(c, d)));
+	out->more = (ld_rectf){0};
 	if (d->style == UI_TABS_SEGMENTED)
 	{
 		out->strip.y = b.y + (b.height - out->strip.height) * 0.5f;
@@ -287,6 +307,7 @@ static void tabs_lay(ui_ctx* c, const ui_def* d, const ui_tabs_state* s, ld_rect
 		tab_info tab;
 		(void)tabs_info(c, d, s, i, dd_slice_u8_make(storage, sizeof storage), &tab);
 		out->width[i] = tabs_natural(c, d, &tab);
+		text_bytes += tab.text.len;
 		widest = ui_maxf(widest, out->width[i]);
 		out->total += out->width[i];
 	}
@@ -306,6 +327,20 @@ static void tabs_lay(ui_ctx* c, const ui_def* d, const ui_tabs_state* s, ld_rect
 		for (uint32_t i = 0; i < out->count; ++i)
 		{
 			out->width[i] = ui_maxf(ui_minf(least, out->width[i]), out->width[i] * share);
+			out->total += out->width[i];
+		}
+	}
+	/* Fixed-width strips and sets too large for a complete chooser keep wheel and keyboard scrolling. */
+	if (d->width == 0 && out->count > 1 && out->count <= UI_POPUP_ROWS && text_bytes <= UI_POPUP_TEXT &&
+	    out->total > b.width + 0.01f && b.width > 0.0f)
+	{
+		const float more = ui_minf(b.width, (float)m->control);
+		out->strip.width -= more;
+		out->more = ui_rectf(b.x + out->strip.width, out->strip.y, more, out->strip.height);
+		out->total = 0.0f;
+		for (uint32_t i = 0; i < out->count; ++i)
+		{
+			out->width[i] = ui_minf(out->width[i], out->strip.width);
 			out->total += out->width[i];
 		}
 	}
@@ -500,7 +535,8 @@ static void tabs_paint_tab(ui_paint* p, const ui_def* d, const ui_tabs_state* s,
 	case UI_TABS_SEGMENTED:
 		if (selected)
 		{
-			ui_paint_round(p, ui_rectf_inset(r, 2.0f), radius, disabled ? nav_fade(t->accent, 0.4f) : t->accent);
+			ui_paint_round(p, ui_rectf_inset(r, 2.0f), radius,
+			               disabled ? ui_ctrl_color_fade(t->accent, 0.4f) : t->accent);
 			ink = disabled ? t->text_disabled : t->accent_text;
 		}
 		else if (hot)
@@ -572,6 +608,11 @@ static void tabs_paint(ui_paint* p, const ui_def* d, void* state)
 	bool clipped;
 	tabs_lay(c, d, s, s->control.bounds, &lay);
 	selected = tabs_selected(c, d, s);
+	if (lay.more.width > 0.0f)
+	{
+		nav_more(p, lay.more, ui_popup_is_open(c), s->hot == UI_CMD_MORE && ui_ctx_hot(c), false);
+	}
+	clipped = ui_paint_clip_push(p, lay.strip);
 	if (d->style == UI_TABS_SEGMENTED && lay.count != 0)
 	{
 		ld_rectf pill = ui_rectf(lay.strip.x - s->scroll, lay.strip.y, lay.total, lay.strip.height);
@@ -583,7 +624,6 @@ static void tabs_paint(ui_paint* p, const ui_def* d, void* state)
 		ld_rectf b = s->control.bounds;
 		ui_paint_rect(p, ui_rectf(b.x, lay.strip.y + lay.strip.height - 1.0f, b.width, 1.0f), t->divider);
 	}
-	clipped = ui_paint_clip_push(p, lay.strip);
 	for (uint32_t i = 0; i < lay.count; ++i)
 	{
 		tab_info tab;
@@ -663,6 +703,47 @@ static uint32_t tabs_step(const ui_ctx* c, const ui_def* d, const ui_tabs_state*
 	return n;
 }
 
+static dd_status tabs_more(ui_input_ctx* ic, const ui_def* d, ui_tabs_state* s, const tabs_layout* lay)
+{
+	ui_ctx* c = ui_input_base(ic);
+	const uint32_t selected = tabs_selected(c, d, s);
+	dd_status st = ui_popup_list(ic, lay->more, 0);
+	for (uint32_t i = 0; st == DD_OK && i < lay->count; ++i)
+	{
+		uint8_t storage[NAV_LABEL];
+		tab_info tab;
+		(void)tabs_info(c, d, s, i, dd_slice_u8_make(storage, sizeof storage), &tab);
+		ui_choice choice = {.text = tab.text, .item = tab.key, .icon = tab.icon};
+		if (i == selected)
+		{
+			choice.flags |= UI_CHOICE_CHECKED;
+		}
+		if (tab.disabled)
+		{
+			choice.flags |= UI_CHOICE_DISABLED;
+		}
+		st = ui_popup_add(ic, &choice);
+	}
+	if (st != DD_OK)
+	{
+		ui_popup_close(c);
+	}
+	return st;
+}
+
+static uint32_t tabs_find(const ui_ctx* c, const ui_def* d, const ui_tabs_state* s, const ui_action* action);
+
+static void tabs_popup(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t news, uint32_t row,
+                       const ui_choice* choice)
+{
+	if (news == UI_POPUP_CHOSEN && choice != NULL)
+	{
+		ui_tabs_state* s = (ui_tabs_state*)state;
+		ui_action action = {.key = choice->item, .number = (double)row};
+		tabs_select(ic, d, s, tabs_find(ui_input_base(ic), d, s, &action));
+	}
+}
+
 static bool tabs_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
 {
 	ui_ctx* c = ui_input_base(ic);
@@ -670,17 +751,37 @@ static bool tabs_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 	tabs_layout lay;
 	bool on_close = false;
 	uint32_t hit;
+	if (in->kind == UI_IN_CAPTURE_LOST)
+	{
+		s->dragging = 0;
+		s->pressed = 0;
+		ui_ctx_dirty(c);
+		return true;
+	}
 	if (ui_ctx_disabled(c))
 	{
 		return false;
 	}
 	tabs_lay(c, d, s, s->control.bounds, &lay);
+	if (in->kind == UI_IN_KEY_DOWN && ui_popup_is_open(c))
+	{
+		switch (in->key)
+		{
+		case UI_KEY_DOWN: return ui_popup_step(ic, 1);
+		case UI_KEY_UP: return ui_popup_step(ic, -1);
+		case UI_KEY_ENTER: return ui_popup_choose(ic);
+		case UI_KEY_ESCAPE: ui_popup_close(c); return true;
+		default: break;
+		}
+	}
+	const bool more = (in->kind == UI_IN_POINTER_MOVE || in->kind == UI_IN_POINTER_DOWN) && lay.more.width > 0.0f &&
+	                  ld_rectf_contains(lay.more, in->at);
 	switch (in->kind)
 	{
 	case UI_IN_POINTER_MOVE:
 	{
 		uint32_t close;
-		hit = tabs_at(c, d, s, &lay, in->at, &on_close);
+		hit = more ? UI_CMD_MORE : tabs_at(c, d, s, &lay, in->at, &on_close);
 		close = on_close ? hit : 0;
 		if (hit != s->hot || close != s->close)
 		{
@@ -702,16 +803,30 @@ static bool tabs_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		return s->pressed != 0;
 	}
 	case UI_IN_POINTER_DOWN:
+	{
+		uint8_t storage[NAV_LABEL];
+		tab_info tab;
+		if (more && in->button == UI_POINTER_LEFT)
+		{
+			if ((s->control.flags & UI_NO_FOCUS) == 0)
+			{
+				ui_input_focus(ic);
+			}
+			if (ui_popup_is_open(c))
+			{
+				ui_popup_close(c);
+				return true;
+			}
+			return tabs_more(ic, d, s, &lay) == DD_OK;
+		}
 		hit = tabs_at(c, d, s, &lay, in->at, &on_close);
-		if (hit == 0)
+		if (hit == 0 || !tabs_info(c, d, s, hit - 1, dd_slice_u8_make(storage, sizeof storage), &tab) || tab.disabled)
 		{
 			return false;
 		}
 		if (in->button == UI_POINTER_MIDDLE)
 		{
-			uint8_t storage[NAV_LABEL];
-			tab_info tab;
-			if (tabs_info(c, d, s, hit - 1, dd_slice_u8_make(storage, sizeof storage), &tab) && tabs_closable(d, &tab))
+			if (tabs_closable(d, &tab))
 			{
 				tabs_close(ic, d, s, hit - 1);
 				return true;
@@ -737,8 +852,9 @@ static bool tabs_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		s->drag_x = in->at.x;
 		ui_input_capture(ic);
 		return true;
+	}
 	case UI_IN_POINTER_UP:
-		if (s->pressed == 0)
+		if (in->button != UI_POINTER_LEFT || s->pressed == 0)
 		{
 			return false;
 		}
@@ -791,6 +907,10 @@ static bool tabs_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		uint32_t to = n;
 		bool ctrl = (in->mods & UI_MOD_CTRL) != 0;
 		bool shift = (in->mods & UI_MOD_SHIFT) != 0;
+		if (lay.more.width > 0.0f && in->key == UI_KEY_DOWN && (in->mods & UI_MOD_MASK) == UI_MOD_ALT)
+		{
+			return tabs_more(ic, d, s, &lay) == DD_OK;
+		}
 		if (n == 0 || (in->mods & (UI_MOD_ALT | UI_MOD_META)) != 0)
 		{
 			return false;
@@ -859,6 +979,19 @@ static void tabs_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_
 	{
 		node->state |= UI_STATE_SCROLLABLE;
 	}
+	if (lay.more.width > 0.0f)
+	{
+		ui_snapshot_entry more = {.role = UI_ROLE_BUTTON,
+		                          .name = DD_STR("More"),
+		                          .bounds = lay.more,
+		                          .state = UI_STATE_EXPANDABLE,
+		                          .actions = UI_CAN_EXPAND | UI_CAN_COLLAPSE};
+		if (ui_popup_is_open(c))
+		{
+			more.state |= UI_STATE_EXPANDED;
+		}
+		(void)ui_snapshot_add(sc, &more);
+	}
 	for (uint32_t i = 0; i < lay.count; ++i)
 	{
 		ui_snapshot_entry entry;
@@ -925,6 +1058,17 @@ static dd_status tabs_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 	uint8_t storage[NAV_LABEL];
 	uint32_t i;
 	tab_info tab;
+	if (action->kind == UI_DO_COLLAPSE)
+	{
+		ui_popup_close(c);
+		return DD_OK;
+	}
+	if (action->kind == UI_DO_EXPAND)
+	{
+		tabs_layout lay;
+		tabs_lay(c, d, s, s->control.bounds, &lay);
+		return lay.more.width > 0.0f ? tabs_more(ic, d, s, &lay) : DD_NOT_FOUND;
+	}
 	if (action->kind != UI_DO_SELECT && action->kind != UI_DO_PRESS && action->kind != UI_DO_DISMISS)
 	{
 		return DD_UNSUPPORTED;
@@ -964,6 +1108,7 @@ static const ui_kind_ops tabs_ops = {
 	.arrange = tabs_arrange,
 	.paint = tabs_paint,
 	.input = tabs_input,
+	.popup = tabs_popup,
 	.reveal = tabs_reveal,
 	.snapshot = tabs_snapshot,
 	.act = tabs_act,
@@ -985,6 +1130,7 @@ typedef struct crumb_layout
 	ld_rectf overflow;            /* empty: every segment shows */
 	ld_rectf seg[CRUMBS_MAX];     /* each segment's button; empty for one behind the overflow button */
 	ld_rectf chevron[CRUMBS_MAX]; /* its children's button, after it; empty where it has none */
+	ld_rectf divider[CRUMBS_MAX]; /* passive separator between segments without a children chevron */
 	ld_rectf rest;                /* after the last: a press there types a path */
 } crumb_layout;
 
@@ -1027,11 +1173,21 @@ static float crumbs_segment_width(ui_ctx* c, const ui_crumb_item* item)
 	return w;
 }
 
+static float crumbs_divider_width(const ui_ctx* c, const ui_crumb_item* item, uint32_t i, uint32_t count)
+{
+	if ((item->flags & UI_CRUMB_CHILDREN) != 0)
+	{
+		return (float)c->theme->metrics.icon;
+	}
+	return (item->flags & UI_CRUMB_DIVIDER) != 0 && i + 1 < count ? (float)c->theme->metrics.icon * 0.75f : 0.0f;
+}
+
 static void crumbs_lay(ui_ctx* c, const ui_def* d, const ui_breadcrumb_state* s, ld_rectf b, crumb_layout* out)
 {
 	const ui_metrics* m = &c->theme->metrics;
 	float widths[CRUMBS_MAX];
 	float chevrons[CRUMBS_MAX];
+	float dividers[CRUMBS_MAX];
 	float overflow = (float)m->icon + 2.0f * (float)m->unit;
 	float total = 0.0f;
 	float x;
@@ -1044,11 +1200,14 @@ static void crumbs_lay(ui_ctx* c, const ui_def* d, const ui_breadcrumb_state* s,
 		const ui_crumb_item* item = crumbs_item(c, d, i);
 		widths[i] = crumbs_segment_width(c, item);
 		chevrons[i] = (item->flags & UI_CRUMB_CHILDREN) != 0 ? (float)m->icon : 0.0f;
-		total += widths[i] + chevrons[i];
+		dividers[i] = chevrons[i] == 0.0f && (item->flags & UI_CRUMB_DIVIDER) != 0 && i + 1 < out->count
+		                  ? (float)m->icon * 0.75f
+		                  : 0.0f;
+		total += widths[i] + chevrons[i] + dividers[i];
 	}
 	while (out->first + 1 < out->count && total > out->inner.width)
 	{
-		total -= widths[out->first] + chevrons[out->first];
+		total -= widths[out->first] + chevrons[out->first] + dividers[out->first];
 		if (out->first == 0)
 		{
 			total += overflow;
@@ -1069,6 +1228,11 @@ static void crumbs_lay(ui_ctx* c, const ui_def* d, const ui_breadcrumb_state* s,
 		{
 			out->chevron[i] = ui_rectf(x, out->inner.y, chevrons[i], out->inner.height);
 			x += chevrons[i];
+		}
+		else if (dividers[i] > 0.0f)
+		{
+			out->divider[i] = ui_rectf(x, out->inner.y, dividers[i], out->inner.height);
+			x += dividers[i];
 		}
 	}
 	out->rest = ui_rectf(x, out->inner.y, ui_maxf(0.0f, out->inner.x + out->inner.width - x), out->inner.height);
@@ -1115,6 +1279,23 @@ static const char* crumbs_check(const ui_check* k)
 	return NULL;
 }
 
+static uint32_t crumbs_hash(dd_string text)
+{
+	const uint64_t h = ui_hash_bytes(0, dd_string_bytes(text));
+	return (uint32_t)(h ^ (h >> 32));
+}
+
+static void crumbs_remember(ui_breadcrumb_state* s, dd_string text)
+{
+	s->text_hash = crumbs_hash(text);
+	s->text_known = 1;
+}
+
+static bool crumbs_matches_hash(const ui_breadcrumb_state* s, dd_string text)
+{
+	return s->text_known != 0 && s->text_hash == crumbs_hash(text);
+}
+
 static void crumbs_update(ui_ctx* c, const ui_def* d, void* state)
 {
 	ui_breadcrumb_state* s = (ui_breadcrumb_state*)state;
@@ -1122,7 +1303,12 @@ static void crumbs_update(ui_ctx* c, const ui_def* d, void* state)
 	s->arrow = 0;
 	if (s->editing != 0)
 	{
-		ui_line_reset(&s->line, ui_def_buffer(c, d));
+		const dd_string current = ui_def_text(c, d);
+		if (current.len != s->line.len || !crumbs_matches_hash(s, current))
+		{
+			ui_line_reset(&s->line, ui_def_buffer(c, d));
+			crumbs_remember(s, ui_line_text(&s->line, ui_def_buffer(c, d)));
+		}
 	}
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
@@ -1140,13 +1326,13 @@ static void crumbs_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef 
 {
 	ui_ctx* c = ui_layout_base(l);
 	const ui_breadcrumb_state* s = (const ui_breadcrumb_state*)state;
+	const uint32_t count = crumbs_count(d, s);
 	float width = 0.0f;
 	(void)avail;
-	for (uint32_t i = 0; i < crumbs_count(d, s); ++i)
+	for (uint32_t i = 0; i < count; ++i)
 	{
 		const ui_crumb_item* item = crumbs_item(c, d, i);
-		width += crumbs_segment_width(c, item) +
-		         ((item->flags & UI_CRUMB_CHILDREN) != 0 ? (float)c->theme->metrics.icon : 0.0f);
+		width += crumbs_segment_width(c, item) + crumbs_divider_width(c, item, i, count);
 	}
 	*out = ui_sizef(width + 2.0f * (float)c->theme->metrics.unit + (float)c->theme->metrics.control,
 	                (float)c->theme->metrics.control);
@@ -1212,6 +1398,14 @@ static void crumbs_paint(ui_paint* p, const ui_def* d, void* state)
 				ui_paint_round(p, ch, radius, open ? t->button_pressed : t->hover);
 			}
 			ui_paint_chevron(p, ui_rectf_inset(ch, ch.width * 0.3f), open ? UI_BOTTOM : UI_RIGHT, muted);
+		}
+		else if (lay.divider[i].width > 0.0f)
+		{
+			const ld_rectf div = lay.divider[i];
+			const float side = ui_minf(div.width, div.height) * 0.55f;
+			const ld_rectf glyph = ui_rectf(div.x + (div.width - side) * 0.5f, div.y + (div.height - side) * 0.5f, side,
+			                                side);
+			ui_paint_chevron(p, glyph, UI_RIGHT, muted);
 		}
 	}
 	if (ui_ctx_focused(c) && s->hot != 0 && s->hot != CRUMB_OVERFLOW && s->hot - 1 < lay.count &&
@@ -1285,6 +1479,7 @@ static void crumbs_overflow(ui_input_ctx* ic, const ui_def* d, ui_breadcrumb_sta
 			break;
 		}
 	}
+	s->overflow_at = lay->first;
 	s->open = CRUMB_OVERFLOW;
 	ui_ctx_dirty(c);
 }
@@ -1302,6 +1497,7 @@ static void crumbs_edit(ui_input_ctx* ic, const ui_def* d, ui_breadcrumb_state* 
 	s->editing = 1;
 	s->hot = 0;
 	ui_line_reset(&s->line, ui_def_buffer(c, d));
+	crumbs_remember(s, ui_line_text(&s->line, ui_def_buffer(c, d)));
 	s->line.anchor = 0;
 	s->line.caret = s->line.len;
 	ui_input_focus(ic);
@@ -1398,6 +1594,7 @@ static bool crumbs_input_editing(ui_input_ctx* ic, const ui_def* d, ui_breadcrum
 	}
 	did = ui_line_input(ic, &s->line, buffer, dd_slice_u8_make(NULL, 0), crumbs_box(c, s->control.bounds), UI_FACE_BODY,
 	                    0, in);
+	crumbs_remember(s, ui_line_text(&s->line, buffer));
 	if ((did & UI_LINE_CHANGED) != 0)
 	{
 		s->line.modified = 1;
@@ -1569,6 +1766,7 @@ static void crumbs_popup(ui_input_ctx* ic, const ui_def* d, void* state, uint32_
 	if (s->editing != 0)
 	{
 		ui_line_set(&s->line, ui_def_buffer(c, d), dd_slice_u8_make(NULL, 0), choice->text);
+		crumbs_remember(s, ui_line_text(&s->line, ui_def_buffer(c, d)));
 		s->line.modified = 1;
 		(void)ui_emit_text(ic, UI_EV_CHANGE, 0, ui_line_text(&s->line, ui_def_buffer(c, d)));
 		crumbs_complete(ic, d, s);
@@ -1576,12 +1774,26 @@ static void crumbs_popup(ui_input_ctx* ic, const ui_def* d, void* state, uint32_
 	}
 	if (open == CRUMB_OVERFLOW)
 	{
-		for (uint32_t i = 0; i < crumbs_count(d, s); ++i)
+		const uint32_t n = crumbs_count(d, s);
+		const uint32_t first = s->overflow_at;
+		if (row < first)
 		{
-			if (crumbs_item(c, d, i)->key == choice->item)
+			const uint32_t idx = first - 1u - row;
+			if (idx < n && (choice->item == 0 || crumbs_item(c, d, idx)->key == choice->item))
 			{
-				crumbs_select(ic, d, i);
+				crumbs_select(ic, d, idx);
 				return;
+			}
+		}
+		if (choice->item != 0)
+		{
+			for (uint32_t i = 0; i < n; ++i)
+			{
+				if (crumbs_item(c, d, i)->key == choice->item)
+				{
+					crumbs_select(ic, d, i);
+					return;
+				}
 			}
 		}
 		return;
@@ -1644,10 +1856,15 @@ static dd_status crumbs_act(ui_input_ctx* ic, const ui_def* d, void* state, cons
 		{
 			return DD_UNSUPPORTED;
 		}
+		if (!txt_utf8_valid(action->text))
+		{
+			return DD_INVALID_ARGUMENT;
+		}
 		ui_popup_close(c);
 		s->editing = 0;
 		s->open = 0;
 		ui_line_set(&s->line, ui_def_buffer(c, d), dd_slice_u8_make(NULL, 0), action->text);
+		crumbs_remember(s, ui_line_text(&s->line, ui_def_buffer(c, d)));
 		ui_ctx_dirty(c);
 		(void)ui_emit_text(ic, UI_EV_CHANGE, 0, ui_line_text(&s->line, ui_def_buffer(c, d)));
 		(void)ui_emit_text(ic, UI_EV_COMMIT, 0, ui_line_text(&s->line, ui_def_buffer(c, d)));
@@ -1799,9 +2016,15 @@ static void commands_lay(ui_ctx* c, const ui_def* d, ld_rectf b, commands_layout
 		total += widths[out->count] + (out->count != 0 ? gap : 0.0f);
 		out->count += 1;
 	}
-	if (total > b.width)
+	if (total > b.width && out->count != 0)
 	{
-		total += gap + more;
+		float shown_width = 0.0f;
+		uint32_t visible = out->count;
+		for (uint32_t i = 0; i < out->count; ++i)
+		{
+			shown_width += widths[i];
+		}
+		total = shown_width + (float)visible * gap + more;
 		for (uint32_t pass = 0; pass < 2 && total > b.width; ++pass)
 		{
 			for (uint32_t k = out->count; k > 0 && total > b.width; --k)
@@ -1813,13 +2036,15 @@ static void commands_lay(ui_ctx* c, const ui_def* d, ld_rectf b, commands_layout
 					continue;
 				}
 				out->shown[k - 1] = false;
-				total -= widths[k - 1] + gap;
+				shown_width -= widths[k - 1];
+				visible -= 1u;
 				hidden = true;
+				total = shown_width + (float)visible * gap + more;
 			}
 		}
 		if (!hidden)
 		{
-			total -= gap + more;
+			total = shown_width + (visible > 1u ? (float)(visible - 1u) * gap : 0.0f);
 		}
 	}
 	x = b.x;
@@ -1917,32 +2142,6 @@ static void commands_arrange(ui_layout* l, const ui_def* d, void* state, ld_rect
 	s->shown = lay.shown_count;
 }
 
-static void commands_paint_more(ui_paint* p, const ui_commands_state* s, ld_rectf r)
-{
-	ui_ctx* c = ui_paint_base(p);
-	const ui_theme* t = c->theme;
-	bool open = ui_popup_is_open(c);
-	bool hot = ui_ctx_hot(c) && s->hot == UI_CMD_MORE && !ui_ctx_disabled(c);
-	float dot = ui_maxf(2.0f, r.height / 10.0f);
-	float cx = r.x + r.width * 0.5f;
-	float cy = r.y + r.height * 0.5f;
-	ui_color ink = ui_ctx_disabled(c) ? t->text_disabled : t->text;
-	ui_paint_part(p, UI_CMD_MORE, r);
-	if (open || hot)
-	{
-		ui_paint_round(p, r, (float)t->metrics.radius, open ? t->button_pressed : t->button_hover);
-	}
-	for (int32_t k = -1; k <= 1; ++k)
-	{
-		float x = cx + (float)k * dot * 2.5f;
-		ui_paint_ellipse(p, ui_rectf(x - dot * 0.5f, cy - dot * 0.5f, dot, dot), ink);
-	}
-	if (s->focus == UI_CMD_MORE)
-	{
-		ui_paint_focus_ring(p, r, (float)t->metrics.radius);
-	}
-}
-
 static void commands_paint(ui_paint* p, const ui_def* d, void* state)
 {
 	ui_ctx* c = ui_paint_base(p);
@@ -1990,6 +2189,7 @@ static void commands_paint(ui_paint* p, const ui_def* d, void* state)
 		{
 			ground = t->button_hover;
 		}
+		ink = ui_button_ink(c, ground, ink, !enabled);
 		ui_paint_part(p, id, r);
 		ui_paint_round(p, r, (float)m->radius, ground);
 		if (checked && !highlight)
@@ -2021,7 +2221,8 @@ static void commands_paint(ui_paint* p, const ui_def* d, void* state)
 	}
 	if (lay.more.width > 0.0f)
 	{
-		commands_paint_more(p, s, lay.more);
+		nav_more(p, lay.more, ui_popup_is_open(c), ui_ctx_hot(c) && s->hot == UI_CMD_MORE && !ui_ctx_disabled(c),
+		         s->focus == UI_CMD_MORE);
 	}
 }
 
@@ -2166,6 +2367,12 @@ static bool commands_input(ui_input_ctx* ic, const ui_def* d, void* state, const
 	ui_commands_state* s = (ui_commands_state*)state;
 	commands_layout lay;
 	uint32_t at;
+	if (in->kind == UI_IN_CAPTURE_LOST)
+	{
+		s->pressed = 0;
+		ui_ctx_dirty(c);
+		return true;
+	}
 	if (ui_ctx_disabled(c))
 	{
 		return false;
@@ -2213,7 +2420,7 @@ static bool commands_input(ui_input_ctx* ic, const ui_def* d, void* state, const
 	case UI_IN_POINTER_UP:
 	{
 		uint32_t pressed = s->pressed;
-		if (pressed == 0)
+		if (in->button != UI_POINTER_LEFT || pressed == 0)
 		{
 			return false;
 		}
@@ -2377,8 +2584,9 @@ const ui_kind_ops* ui_ops_commands(void)
 typedef struct bar_layout
 {
 	uint32_t count;
-	uint32_t menus[MENU_BAR_MAX];
-	ld_rectf rects[MENU_BAR_MAX];
+	uint32_t shown;
+	uint32_t menus[MENU_BAR_MAX + 1];
+	ld_rectf rects[MENU_BAR_MAX + 1];
 } bar_layout;
 
 static const ui_menu* bar_menu(const ui_ctx* c, const ui_def* d)
@@ -2459,18 +2667,33 @@ static void bar_lay(ui_ctx* c, const ui_def* d, ld_rectf b, bar_layout* out)
 		out->count += 1;
 		x += w;
 	}
+	out->shown = out->count;
+	if (bar != NULL && x > b.x + b.width)
+	{
+		const float more = ui_minf(b.width, (float)c->theme->metrics.control);
+		while (out->shown > 0 && x + more > b.x + b.width)
+		{
+			x = out->rects[--out->shown].x;
+		}
+		/* Keep the original indices for Alt+letter and agent actions, anchored at More. */
+		for (uint32_t i = out->shown; i <= out->count; ++i)
+		{
+			out->rects[i] = ui_rectf(x, b.y, more, b.height);
+		}
+		out->menus[out->count] = bar->id;
+	}
 }
 
 static uint32_t bar_at(const bar_layout* lay, ld_pointf at)
 {
-	for (uint32_t i = 0; i < lay->count; ++i)
+	for (uint32_t i = 0; i < lay->shown; ++i)
 	{
 		if (ld_rectf_contains(lay->rects[i], at))
 		{
 			return i + 1;
 		}
 	}
-	return 0;
+	return lay->shown < lay->count && ld_rectf_contains(lay->rects[lay->count], at) ? lay->count + 1 : 0;
 }
 
 /* The title whose mnemonic is key + 1, or 0. */
@@ -2503,7 +2726,7 @@ static void bar_leave(ui_ctx* c, ui_menu_bar_state* s)
 static void bar_open(ui_input_ctx* ic, ui_menu_bar_state* s, const bar_layout* lay, uint32_t i)
 {
 	ui_ctx* c = ui_input_base(ic);
-	if (i >= lay->count || s->open == i + 1)
+	if (i > lay->count || (i == lay->count && lay->shown == lay->count) || s->open == i + 1)
 	{
 		return;
 	}
@@ -2569,7 +2792,12 @@ static void bar_paint(ui_paint* p, const ui_def* d, void* state)
 	bool disabled = ui_ctx_disabled(c);
 	bar_layout lay;
 	bar_lay(c, d, s->control.bounds, &lay);
-	for (uint32_t i = 0; i < lay.count; ++i)
+	if (lay.shown < lay.count)
+	{
+		const bool hot = !disabled && s->hot > lay.shown && (ui_ctx_hot(c) || s->keyboard != 0);
+		nav_more(p, lay.rects[lay.count], s->open > lay.shown, hot, s->keyboard != 0 && hot);
+	}
+	for (uint32_t i = 0; i < lay.shown; ++i)
 	{
 		uint8_t storage[NAV_LABEL];
 		ui_mnemonic m = bar_title(c, d, i, dd_slice_u8_make(storage, sizeof storage));
@@ -2645,9 +2873,13 @@ static bool bar_key(ui_input_ctx* ic, const ui_def* d, ui_menu_bar_state* s, con
 	}
 	if (in->key == UI_KEY_LEFT || in->key == UI_KEY_RIGHT)
 	{
-		uint32_t from = s->hot != 0 && s->hot <= lay->count ? s->hot - 1 : 0;
-		uint32_t to = in->key == UI_KEY_LEFT ? (from == 0 ? lay->count - 1 : from - 1)
-		                                     : (from + 1 >= lay->count ? 0 : from + 1);
+		const uint32_t last = lay->shown < lay->count ? lay->shown : lay->count - 1;
+		const uint32_t from = s->hot > last ? last : (s->hot == 0 ? 0 : s->hot - 1);
+		uint32_t to = in->key == UI_KEY_LEFT ? (from == 0 ? last : from - 1) : (from == last ? 0 : from + 1);
+		if (to == lay->shown)
+		{
+			to = lay->count;
+		}
 		s->hot = to + 1;
 		if (s->open != 0)
 		{
@@ -2660,7 +2892,8 @@ static bool bar_key(ui_input_ctx* ic, const ui_def* d, ui_menu_bar_state* s, con
 	{
 		if (s->open == 0)
 		{
-			bar_open(ic, s, lay, s->hot != 0 ? s->hot - 1 : 0);
+			const uint32_t at_title = s->hot != 0 && s->hot <= lay->count ? s->hot - 1 : 0;
+			bar_open(ic, s, lay, s->hot > lay->shown && lay->shown < lay->count ? lay->count : at_title);
 		}
 		return true;
 	}
@@ -2706,13 +2939,21 @@ static bool bar_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 		return true;
 	case UI_IN_POINTER_MOVE:
 		at = bar_at(&lay, in->at);
-		if (at != 0 && at != s->hot)
+		if (at != s->hot)
 		{
-			s->hot = at;
-			ui_ctx_dirty(c);
-			if (s->open != 0 && at != s->open)
+			if (at != 0)
 			{
-				bar_open(ic, s, &lay, at - 1);
+				s->hot = at;
+				ui_ctx_dirty(c);
+				if (s->open != 0 && at != s->open)
+				{
+					bar_open(ic, s, &lay, at - 1);
+				}
+			}
+			else if (s->keyboard == 0 && s->open == 0)
+			{
+				s->hot = 0;
+				ui_ctx_dirty(c);
 			}
 		}
 		return at != 0;
@@ -2780,6 +3021,20 @@ static void bar_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_s
 	bar_layout lay;
 	(void)node;
 	bar_lay(c, d, s->control.bounds, &lay);
+	if (lay.shown < lay.count)
+	{
+		ui_snapshot_entry more = {.role = UI_ROLE_MENU_ITEM,
+		                          .name = DD_STR("More"),
+		                          .key = lay.menus[lay.count],
+		                          .bounds = lay.rects[lay.count],
+		                          .state = UI_STATE_EXPANDABLE,
+		                          .actions = UI_CAN_EXPAND | UI_CAN_COLLAPSE | UI_CAN_PRESS};
+		if (s->open > lay.shown)
+		{
+			more.state |= UI_STATE_EXPANDED;
+		}
+		(void)ui_snapshot_add(sc, &more);
+	}
 	for (uint32_t i = 0; i < lay.count; ++i)
 	{
 		uint8_t storage[NAV_LABEL];
@@ -2790,6 +3045,10 @@ static void bar_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_s
 		entry.name = bar_title(c, d, i, dd_slice_u8_make(storage, sizeof storage)).text;
 		entry.bounds = lay.rects[i];
 		entry.state = UI_STATE_EXPANDABLE;
+		if (i >= lay.shown)
+		{
+			entry.state |= UI_STATE_OFFSCREEN;
+		}
 		entry.actions = UI_CAN_EXPAND | UI_CAN_COLLAPSE | UI_CAN_PRESS;
 		if (s->open == i + 1)
 		{
@@ -2813,6 +3072,11 @@ static dd_status bar_act(ui_input_ctx* ic, const ui_def* d, void* state, const u
 	if (action->kind != UI_DO_PRESS && action->kind != UI_DO_EXPAND)
 	{
 		return DD_UNSUPPORTED;
+	}
+	if (lay.shown < lay.count && action->key == lay.menus[lay.count])
+	{
+		bar_open(ic, s, &lay, lay.count);
+		return DD_OK;
 	}
 	for (uint32_t i = 0; i < lay.count; ++i)
 	{

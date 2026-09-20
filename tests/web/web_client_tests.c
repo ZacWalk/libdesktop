@@ -29,6 +29,12 @@ static void a_host_checks_its_name_agent_and_block(dd_test* t)
 	config.name = dd_string_cstr("bad/host");
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, web_host_create(&config, web_t_alloc(t), &host, &error));
 
+	config.name = dd_string_cstr("[::1]");
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, web_host_create(&config, web_t_alloc(t), &host, &error));
+
+	config.name = dd_string_cstr("127.0.0.1:80");
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, web_host_create(&config, web_t_alloc(t), &host, &error));
+
 	config.name = dd_string_cstr("127.0.0.1");
 	config.user_agent = dd_string_cstr("bad\nagent");
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, web_host_create(&config, web_t_alloc(t), &host, &error));
@@ -364,6 +370,36 @@ static void a_stalled_transfer_is_given_up_on(dd_test* t)
 		const uint64_t started = sys_monotonic_ns();
 		DD_EXPECT_STATUS(t, DD_IO, web_t_send_status(t, host, &req));
 		DD_EXPECT(t, web_t_ms_since(started) < 4000);
+		web_t_host_done(t, host);
+	}
+	web_server_stop(s);
+}
+
+// A server that trickles its answer, moving within each operation's timeout, is given up on at the request's total.
+static void a_trickling_transfer_is_given_up_on_at_its_total(dd_test* t)
+{
+	web_server_script trickle = {{{"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nab", 0},
+	                              {"cd", 700},
+	                              {"ef", 700},
+	                              {"gh", 700}},
+	                             4};
+	web_server* s = web_server_start(t);
+	if (s == NULL)
+	{
+		return;
+	}
+	web_server_route(s, "/trickle", web_server_scripted_route, &trickle);
+	web_host* host = web_t_host(t, web_server_port(s), NULL);
+	if (host != NULL)
+	{
+		web_request req;
+		memset(&req, 0, sizeof req);
+		req.path = dd_string_cstr("/trickle");
+		req.timeout_ms = 1000;
+		req.total_timeout_ms = 600;
+		const uint64_t started = sys_monotonic_ns();
+		DD_EXPECT_STATUS(t, DD_IO, web_t_send_status(t, host, &req));
+		DD_EXPECT(t, web_t_ms_since(started) < 1800);
 		web_t_host_done(t, host);
 	}
 	web_server_stop(s);
@@ -706,6 +742,13 @@ static void fetch_reads_http_and_data_urls(dd_test* t)
 	}
 	web_t_done(t, &data);
 
+	web_request capped = options;
+	capped.max_response_bytes = 5;
+	web_t_sent capped_data = web_t_fetch(t, dd_string_cstr("data:,Hello%20World"), &capped);
+	DD_EXPECT_STATUS(t, DD_LIMIT, capped_data.status);
+	DD_EXPECT(t, capped_data.response == NULL);
+	web_t_done(t, &capped_data);
+
 	web_t_sent other = web_t_fetch(t, dd_string_cstr("ftp://example.test/file"), &options);
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, other.status);
 	DD_EXPECT(t, other.response == NULL);
@@ -922,6 +965,7 @@ static const dd_test_case client_cases[] = {
 	{"redirects_are_followed_and_say_where_they_led", redirects_are_followed_and_say_where_they_led},
 	{"transfer_failures_are_io", transfer_failures_are_io},
 	{"a_stalled_transfer_is_given_up_on", a_stalled_transfer_is_given_up_on},
+	{"a_trickling_transfer_is_given_up_on_at_its_total", a_trickling_transfer_is_given_up_on_at_its_total},
 	{"limits_refuse_large_bodies_and_headers", limits_refuse_large_bodies_and_headers},
 	{"a_response_packs_into_the_callers_buffer_or_says_what_it_needs",
      a_response_packs_into_the_callers_buffer_or_says_what_it_needs},

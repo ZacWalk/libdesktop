@@ -26,7 +26,7 @@
 //                  it runs between, count the cells in it
 //   UI_EV_CONTEXT  the secondary button: item the cell under it + 1, in.point where
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include <math.h>
 #include <string.h>
@@ -357,7 +357,7 @@ static void cells_paint(ui_paint* p, const ui_def* d, void* state)
 {
 	ui_ctx* c = ui_paint_base(p);
 	ui_cells_state* st = (ui_cells_state*)state;
-	const double period = (double)c->theme->metrics.blink / 1000.0;
+	double next_blink = 0.0;
 	bool blink_on = true;
 	bool blinks = false;
 	cells_geo g;
@@ -371,11 +371,9 @@ static void cells_paint(ui_paint* p, const ui_def* d, void* state)
 	{
 		return;
 	}
-	if (period > 0.0)
+	if (c->theme->metrics.blink > 0)
 	{
-		const double t = c->now - st->blink;
-		const double phase = t > 0.0 ? fmod(t, 2.0 * period) : 0.0;
-		blink_on = phase < period;
+		blink_on = ui_ctrl_caret_blink(c, st->blink, &next_blink);
 		blinks = st->cells.cursor_x >= 0 && st->cells.cursor_y >= 0;
 		for (i = 0; i < g.columns * g.rows && !blinks; ++i)
 		{
@@ -383,7 +381,7 @@ static void cells_paint(ui_paint* p, const ui_def* d, void* state)
 		}
 		if (blinks)
 		{
-			ui_paint_want(p, c->now + (blink_on ? period - phase : 2.0 * period - phase));
+			ui_paint_want(p, next_blink);
 		}
 	}
 	text = (uint8_t*)dd_arena_alloc_uninit(c->scratch, (size_t)g.columns * 3u, 1);
@@ -550,7 +548,7 @@ static bool cells_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 		ui_input_cursor(ic, UI_CURSOR_TEXT);
 		return true;
 	case UI_IN_POINTER_UP:
-		if (st->selecting != 0)
+		if (in->button == (uint16_t)UI_POINTER_LEFT && st->selecting != 0)
 		{
 			st->selecting = 0;
 			ui_input_release(ic);
@@ -768,7 +766,7 @@ static dd_status cells_act(ui_input_ctx* ic, const ui_def* d, void* state, const
 	{
 	case UI_DO_FOCUS: ui_input_focus(ic); return DD_OK;
 	case UI_DO_SET_TEXT:
-		if (action->text.len == 0)
+		if (action->text.len == 0 || !txt_utf8_valid(action->text))
 		{
 			return DD_INVALID_ARGUMENT;
 		}

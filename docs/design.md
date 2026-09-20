@@ -85,17 +85,17 @@ The rules are [threads.md](../../dd/docs/threads.md)'s. libdesktop's threads are
 | `sys`'s strands | an application's background work, in queues served by priority on the pool's threads; a strand of concurrency 1 serialises its queues | `pf_post` or `pf_post_block` to the view that asked |
 | the agent's reader | the client's lines, read from standard input | swapping one of two line buffers and waking the loop |
 | a file dialog's (Windows) | `IFileDialog`, over its owner window, so the loop never nests | storing the answer in its job and waking the loop, whose next pass posts it to the view |
-| a drag's (Windows) | `DoDragDrop` | finishing its job and waking the loop through the thread handle |
 | `web`'s session | asynchronous requests, whose callbacks run there - and on WinHTTP's threads - never on the caller's | the application posts what they carry |
 | audio's | the mix, on a thread the platform keeps | the handle's own calls, from the thread each names |
 | the crash reporter | a report, from a thread of its own that the thread which crashed wakes and waits for; where it could not be started, the thread that crashed writes the report | the next start, which finds the report |
 
 - **The mailbox is the one way in.** `pf_post` copies a token, the view's generation and at most `PF_POST_PAYLOAD`
   bytes; `pf_post_block` hands over a block from the run's allocator (`pf_allocator`), which the platform owns from
-  then and frees on the loop's thread once the view has heard it, or if it never does. The loop takes everything posted
-  after events, backend work and agent delivery, before application steps. It delivers each item only to a view a
-  window is showing, so mail for a view since closed is dropped. The view compares generations to drop work from
-  an earlier showing.
+  then and frees on the loop's thread once the view has heard it, or if it never does; `pf_post_owned` copies a payload
+  that owns something and calls the poster's discard on the loop's thread if no view hears it. The loop takes
+  everything posted after events, backend work and agent delivery, before application steps. It delivers each item
+  only to a view a window is showing, so mail for a view since closed is dropped. The view compares generations to
+  drop work from an earlier showing.
 - **The platform checks the thread**: `pf_window_open`, `pf_pump`, `pf_step_rate`, `pf_system_listen` and `pf_end`
   stop the program (`LD_CHECK`) when called off the loop's thread during a run.
   `pf_post`, `pf_quit`, the log and the settings may be called from any thread.

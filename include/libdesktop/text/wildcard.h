@@ -6,7 +6,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: wildcards and the case-insensitive search that goes with them. A pattern's '*' matches any run of code
-// points, and text compares code point by code point, each normalised for comparison, so case and the accented or
+// points and its '?' any one code point; there is no escape, since a backslash separates the folders of a Windows path
+// and no Windows file name holds '*' or '?'. Text compares code point by code point, each normalised for comparison, so case and the accented or
 // fullwidth forms of Latin letters match their plain letters. The text part of a file selector is here too; the folder
 // it names is the path layer's to normalise. Offsets are UTF-8 bytes. Nothing here allocates: a find's parts go into
 // the caller's slice. C17 that also compiles as C++.
@@ -32,12 +33,13 @@ extern "C"
    letter it shows. Anything else is lower-cased as txt_to_lower does it. Reads nothing. */
 uint32_t txt_normalize_for_compare(uint32_t cp);
 
-/* Whether text matches wildcard. A '*' in wildcard matches any run of code points, none included; every other code
-   point matches the code point in text that normalises to the same value. Malformed UTF-8 decodes as txt_utf8_pop
-   decodes it. Reads text and wildcard. */
+/* Whether text matches wildcard. A '*' in wildcard matches any run of code points, none included, and a '?' exactly one;
+   every other code point, a backslash too, matches the code point in text that normalises to the same value. Malformed
+   UTF-8 decodes as txt_utf8_pop decodes it, each bad byte one code point. Reads text and wildcard. */
 bool txt_wildcard_icmp(dd_string text, dd_string wildcard);
 
-/* Whether text holds a '*' that is not escaped: a backslash escapes the byte after it. Reads text. */
+/* Whether text holds a '*' or a '?', the characters txt_wildcard_icmp treats as wildcards, so that a file selector's
+   pattern and a search term are recognised by the same rule. Reads text. */
 bool txt_is_wildcard(dd_string text);
 
 /* ---- Searching ---------------------------------------------------------------------------------------------- */

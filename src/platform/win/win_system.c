@@ -153,12 +153,11 @@ static void copy_utf8(const win_chars field, const wchar_t* text)
 
 /* The path and the name the display configuration gives each screen, by the GDI name of the view it shows
    (\\.\DISPLAY1). */
-static void name_screens(listing* list)
+static void name_screens(listing* list, const dd_allocator* alloc)
 {
-	/* The screens are asked of outside a run as well as in one: their configuration is read into memory of its own. */
-	static uint8_t storage[64 * 1024];
 	dd_arena arena;
-	dd_arena_init(&arena, dd_slice_u8_make(storage, sizeof storage));
+	dd_arena_init_growable(&arena, alloc, 16 * 1024);
+	const dd_arena_mark start = dd_arena_save(&arena);
 	DISPLAYCONFIG_PATH_INFO* paths = NULL;
 	DISPLAYCONFIG_MODE_INFO* modes = NULL;
 	UINT32 path_count = 0;
@@ -166,6 +165,7 @@ static void name_screens(listing* list)
 	LONG status = ERROR_INSUFFICIENT_BUFFER;
 	for (int attempt = 0; attempt < 3 && status == ERROR_INSUFFICIENT_BUFFER; ++attempt)
 	{
+		dd_arena_restore(&arena, start);
 		status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
 		if (status != ERROR_SUCCESS)
 		{
@@ -227,48 +227,74 @@ static void name_screens(listing* list)
 
 dd_status pf_monitors(pf_monitor_slice out, size_t* count)
 {
-	static listing list;
-	memset(&list, 0, sizeof list);
-	if (!EnumDisplayMonitors(NULL, NULL, add_monitor, (LPARAM)&list))
+	/* The screens may be queried outside a run as well as in one. */
+	const dd_allocator* alloc = pf_core_alloc();
+	if (alloc == NULL)
 	{
+		alloc = sys_heap_allocator();
+	}
+	listing* list = (listing*)dd_alloc(alloc, sizeof *list);
+	if (list == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	memset(list, 0, sizeof *list);
+	if (!EnumDisplayMonitors(NULL, NULL, add_monitor, (LPARAM)list))
+	{
+		dd_free(alloc, list, sizeof *list);
 		return DD_IO;
 	}
-	name_screens(&list);
-	const size_t listed = list.count < MAX_LISTED ? list.count : MAX_LISTED;
+	name_screens(list, alloc);
+	const size_t listed = list->count < MAX_LISTED ? list->count : MAX_LISTED;
 	/* The primary first, the rest in the order the system gave them. */
 	size_t order[MAX_LISTED];
 	size_t n = 0;
 	for (size_t i = 0; i < listed; ++i)
 	{
-		if (list.items[i].primary)
+		if (list->items[i].primary)
 		{
 			order[n++] = i;
 		}
 	}
 	for (size_t i = 0; i < listed; ++i)
 	{
-		if (!list.items[i].primary)
+		if (!list->items[i].primary)
 		{
 			order[n++] = i;
 		}
 	}
+	const size_t total = list->count;
 	if (count != NULL)
 	{
-		*count = list.count;
+		*count = total;
 	}
 	for (size_t i = 0; i < n && i < out.len; ++i)
 	{
-		out.p[i] = list.items[order[i]];
+		out.p[i] = list->items[order[i]];
 	}
-	return list.count > out.len ? DD_TOO_SMALL : DD_OK;
+	dd_free(alloc, list, sizeof *list);
+	return total > out.len ? DD_TOO_SMALL : DD_OK;
 }
 
-uint32_t pf_display_hz(void)
+uint32_t pf_native_display_hz(const pf_native* native)
 {
+	/* The screen the window is most on, or the primary's where there is no window. */
+	const wchar_t* device = NULL;
+	MONITORINFOEXW info;
+	memset(&info, 0, sizeof info);
+	info.cbSize = sizeof info;
+	if (native != NULL && native->hwnd != NULL)
+	{
+		const HMONITOR monitor = MonitorFromWindow(native->hwnd, MONITOR_DEFAULTTONEAREST);
+		if (monitor != NULL && GetMonitorInfoW(monitor, (MONITORINFO*)&info))
+		{
+			device = info.szDevice;
+		}
+	}
 	DEVMODEW mode;
 	memset(&mode, 0, sizeof mode);
 	mode.dmSize = sizeof mode;
-	if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+	if (EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
 	{
 		return mode.dmDisplayFrequency;
 	}

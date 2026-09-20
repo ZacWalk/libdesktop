@@ -79,6 +79,9 @@ typedef struct txt_buffer_config
 {
 	/* What the document's text and its undo history grow through; it must outlive the buffer. */
 	const dd_allocator* alloc;
+	/* Bytes of undo history to keep: when a group ends past it, the oldest groups are dropped, but never the newest.
+	   0: no limit. */
+	size_t undo_limit;
 } txt_buffer_config;
 
 /* An undo group: the edits made between txt_group_begin and txt_group_end form one step of the history. The caller
@@ -164,12 +167,14 @@ txt_location txt_buffer_anchor(const txt_buffer* buffer);
 /* The selection, ordered so that start is not after end. */
 txt_selection txt_buffer_selection(const txt_buffer* buffer);
 bool txt_buffer_has_selection(const txt_buffer* buffer);
-/* Sets the anchor, or the caret, without moving the selection. Reports a caret change when the caret moves. */
+/* Sets the anchor, or the caret, without moving the selection. Reports a caret change when the caret moves. Like every
+   position the buffer is given, at is clamped to the document and moved back to the start of the character it is
+   inside. */
 void txt_buffer_set_anchor(txt_buffer* buffer, txt_location at);
 void txt_buffer_set_cursor(txt_buffer* buffer, txt_location at);
-/* Makes sel the selection, with its end as the caret. Reports what changed. Both positions must be non-negative. */
+/* Makes sel, clamped as above, the selection, with its end as the caret. Reports what changed. */
 void txt_buffer_select(txt_buffer* buffer, txt_selection sel);
-/* Moves the caret to at, clamped to its line, and selects from the anchor to it unless selecting is false. */
+/* Moves the caret to at, clamped as above, and selects from the anchor to it unless selecting is false. */
 void txt_buffer_move_to(txt_buffer* buffer, txt_location at, bool selecting);
 void txt_buffer_move_char_left(txt_buffer* buffer, bool selecting);
 void txt_buffer_move_char_right(txt_buffer* buffer, bool selecting);

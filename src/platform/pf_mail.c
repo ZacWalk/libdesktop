@@ -7,40 +7,39 @@
 
 // Purpose: the mailbox. Any thread posts into it - a copy under its lock, the mailbox growing while the loop is held up
 // rather than refuse. After events, backend work and agent delivery, the loop takes everything posted and hands
-// each item over on its own thread: a post or block to every window's ui, which compares the view it names with those it shows
-// (ui_window_post), and what assistive technology asked to the window it named.
+// each item over on its own thread: a post or block to the windows' ui until the one that shows the view it names hears
+// it (ui_window_post) - an owned post no window heard to its discard - and what assistive technology asked to the window
+// it named.
 
 #include "pf_internal.h"
 
 #include <string.h>
 
+/* The mailbox: outside the run's state, which each run's end clears, so that its lock is never cleared under a thread
+   that holds or waits for it. */
+static pf_mailbox mailbox;
+
 /* ---- The mailbox ------------------------------------------------------------------------------------------------- */
 
-/* The mailbox's arrays: its posts, and their payloads' and texts' bytes, with the room each has. */
-typedef struct mail_arrays
+static void arrays_free(const dd_allocator* alloc, pf_mail_buf* a)
 {
-	pf_mail* items;
-	uint8_t* bytes;
-	uint32_t item_cap;
-	uint32_t byte_cap;
-} mail_arrays;
-
-static void arrays_free(mail_arrays* a)
-{
-	dd_free(pf_alloc(), a->items, (size_t)a->item_cap * sizeof(pf_mail));
-	dd_free(pf_alloc(), a->bytes, a->byte_cap);
+	if (alloc != NULL && alloc->free != NULL)
+	{
+		dd_free(alloc, a->items, (size_t)a->item_cap * sizeof(pf_mail));
+		dd_free(alloc, a->bytes, a->byte_cap);
+	}
 	memset(a, 0, sizeof *a);
 }
 
-static dd_status arrays_alloc(mail_arrays* a, uint32_t item_cap, uint32_t byte_cap)
+static dd_status arrays_alloc(const dd_allocator* alloc, pf_mail_buf* a, uint32_t item_cap, uint32_t byte_cap)
 {
 	memset(a, 0, sizeof *a);
-	pf_mail* items = (pf_mail*)dd_alloc(pf_alloc(), (size_t)item_cap * sizeof(pf_mail));
-	uint8_t* bytes = (uint8_t*)dd_alloc(pf_alloc(), byte_cap);
+	pf_mail* items = (pf_mail*)dd_alloc(alloc, (size_t)item_cap * sizeof(pf_mail));
+	uint8_t* bytes = (uint8_t*)dd_alloc(alloc, byte_cap);
 	if (items == NULL || bytes == NULL)
 	{
-		dd_free(pf_alloc(), items, (size_t)item_cap * sizeof(pf_mail));
-		dd_free(pf_alloc(), bytes, byte_cap);
+		dd_free(alloc, items, (size_t)item_cap * sizeof(pf_mail));
+		dd_free(alloc, bytes, byte_cap);
 		return DD_NO_MEMORY;
 	}
 	a->items = items;
@@ -50,61 +49,78 @@ static dd_status arrays_alloc(mail_arrays* a, uint32_t item_cap, uint32_t byte_c
 	return DD_OK;
 }
 
-/* Takes the mailbox's arrays and what they hold, leaving it none. Under its lock. */
-static mail_arrays take_arrays(pf_mailbox* m)
-{
-	mail_arrays a;
-	a.items = m->items;
-	a.bytes = m->bytes;
-	a.item_cap = m->item_cap;
-	a.byte_cap = m->byte_cap;
-	m->items = NULL;
-	m->bytes = NULL;
-	m->item_cap = 0;
-	m->byte_cap = 0;
-	m->count = 0;
-	m->bytes_used = 0;
-	return a;
-}
-
 dd_status pf_mailbox_open(void)
 {
-	pf_mailbox* m = &pf.mailbox;
-	mail_arrays first;
-	const dd_status status = arrays_alloc(&first, PF_MAILBOX_FIRST, PF_MAILBOX_BYTES);
+	pf_mailbox* m = &mailbox;
+	const dd_allocator alloc = *pf_alloc();
+	pf_mail_buf first;
+	pf_mail_buf second;
+	dd_status status = arrays_alloc(&alloc, &first, PF_MAILBOX_FIRST, PF_MAILBOX_BYTES);
 	if (status != DD_OK)
 	{
 		return status;
 	}
+	status = arrays_alloc(&alloc, &second, PF_MAILBOX_FIRST, PF_MAILBOX_BYTES);
+	if (status != DD_OK)
+	{
+		arrays_free(&alloc, &first);
+		return status;
+	}
 	sys_mutex_lock_exclusive(&m->lock);
-	m->items = first.items;
-	m->bytes = first.bytes;
-	m->item_cap = first.item_cap;
-	m->byte_cap = first.byte_cap;
+	m->alloc = alloc;
+	m->active = first;
+	m->spare = second;
 	m->count = 0;
 	m->bytes_used = 0;
+	sys_atomic_store_u32(&m->pending, 0);
 	m->open = true;
 	sys_mutex_unlock_exclusive(&m->lock);
 	return DD_OK;
 }
 
+/* An owned post its view did not hear: what the payload owns is given back, by the application's discard. */
+static void discard_mail(const pf_mail* mail, dd_view_u8 payload)
+{
+	if (mail->kind == PF_MAIL_POST && mail->discard != NULL)
+	{
+		pf_busy_enter();
+		mail->discard(mail->discard_ctx, mail->token, payload);
+		pf_busy_leave();
+	}
+}
+
 void pf_mailbox_close(void)
 {
-	pf_mailbox* m = &pf.mailbox;
+	pf_mailbox* m = &mailbox;
 	sys_mutex_lock_exclusive(&m->lock);
 	m->open = false;
+	const dd_allocator alloc = m->alloc;
 	const uint32_t count = m->count;
-	mail_arrays held = take_arrays(m);
+	pf_mail_buf active = m->active;
+	pf_mail_buf spare = m->spare;
+	memset(&m->active, 0, sizeof m->active);
+	memset(&m->spare, 0, sizeof m->spare);
+	m->count = 0;
+	m->bytes_used = 0;
+	sys_atomic_store_u32(&m->pending, 0);
+	memset(&m->alloc, 0, sizeof m->alloc);
 	sys_mutex_unlock_exclusive(&m->lock);
-	/* A block posted and not handed over is the platform's to give back. */
+	/* What was posted and not handed over is the platform's to give back: a block to the run's allocator, an owned
+	   post's payload to its discard. Posts made meanwhile are refused: the mailbox is closed. */
 	for (uint32_t i = 0; i < count; ++i)
 	{
-		if (held.items[i].kind == PF_MAIL_BLOCK)
+		const pf_mail* mail = &active.items[i];
+		if (mail->kind == PF_MAIL_BLOCK)
 		{
-			dd_block_free(held.items[i].block, pf_alloc());
+			dd_block_free(mail->block, &alloc);
+		}
+		else
+		{
+			discard_mail(mail, dd_view_u8_make(active.bytes + mail->off, mail->len));
 		}
 	}
-	arrays_free(&held);
+	arrays_free(&alloc, &active);
+	arrays_free(&alloc, &spare);
 }
 
 /* Whether arrays with this room take one more mail of len bytes after what the mailbox holds. */
@@ -123,12 +139,12 @@ static bool room_needed(const pf_mailbox* m, size_t len, uint32_t* item_cap, uin
 	{
 		return false;
 	}
-	uint64_t items = m->item_cap != 0 ? m->item_cap : PF_MAILBOX_FIRST;
+	uint64_t items = m->active.item_cap != 0 ? m->active.item_cap : PF_MAILBOX_FIRST;
 	while (items < items_needed)
 	{
 		items *= 2u;
 	}
-	uint64_t bytes = m->byte_cap != 0 ? m->byte_cap : PF_MAILBOX_BYTES;
+	uint64_t bytes = m->active.byte_cap != 0 ? m->active.byte_cap : PF_MAILBOX_BYTES;
 	while (bytes < bytes_needed)
 	{
 		bytes *= 2u;
@@ -140,24 +156,18 @@ static bool room_needed(const pf_mailbox* m, size_t len, uint32_t* item_cap, uin
 
 /* Moves what the mailbox holds into larger arrays and makes them its own; the arrays it had go to spent. Under its
    lock. */
-static void move_into(pf_mailbox* m, mail_arrays* grown, mail_arrays* spent)
+static void move_into(pf_mailbox* m, pf_mail_buf* grown, pf_mail_buf* spent)
 {
 	if (m->count != 0)
 	{
-		memcpy(grown->items, m->items, (size_t)m->count * sizeof(pf_mail));
+		memcpy(grown->items, m->active.items, (size_t)m->count * sizeof(pf_mail));
 	}
 	if (m->bytes_used != 0)
 	{
-		memcpy(grown->bytes, m->bytes, m->bytes_used);
+		memcpy(grown->bytes, m->active.bytes, m->bytes_used);
 	}
-	spent->items = m->items;
-	spent->bytes = m->bytes;
-	spent->item_cap = m->item_cap;
-	spent->byte_cap = m->byte_cap;
-	m->items = grown->items;
-	m->bytes = grown->bytes;
-	m->item_cap = grown->item_cap;
-	m->byte_cap = grown->byte_cap;
+	*spent = m->active;
+	m->active = *grown;
 	memset(grown, 0, sizeof *grown);
 }
 
@@ -167,13 +177,15 @@ static void move_into(pf_mailbox* m, mail_arrays* grown, mail_arrays* spent)
    between. */
 static dd_status mailbox_put(const pf_mail* mail, dd_view_u8 bytes)
 {
-	pf_mailbox* m = &pf.mailbox;
-	mail_arrays grown;
+	pf_mailbox* m = &mailbox;
+	pf_mail_buf grown;
 	memset(&grown, 0, sizeof grown);
+	dd_allocator alloc;
+	memset(&alloc, 0, sizeof alloc);
 	dd_status status = DD_OK;
 	for (;;)
 	{
-		mail_arrays spent;
+		pf_mail_buf spent;
 		memset(&spent, 0, sizeof spent);
 		uint32_t item_cap = 0;
 		uint32_t byte_cap = 0;
@@ -185,7 +197,8 @@ static dd_status mailbox_put(const pf_mail* mail, dd_view_u8 bytes)
 		}
 		else
 		{
-			bool fits = mail_fits(m, m->item_cap, m->byte_cap, bytes.len);
+			alloc = m->alloc;
+			bool fits = mail_fits(m, m->active.item_cap, m->active.byte_cap, bytes.len);
 			if (!fits && grown.items != NULL && mail_fits(m, grown.item_cap, grown.byte_cap, bytes.len))
 			{
 				move_into(m, &grown, &spent);
@@ -193,16 +206,17 @@ static dd_status mailbox_put(const pf_mail* mail, dd_view_u8 bytes)
 			}
 			if (fits)
 			{
-				pf_mail* slot = &m->items[m->count];
+				pf_mail* slot = &m->active.items[m->count];
 				*slot = *mail;
 				slot->off = m->bytes_used;
 				slot->len = (uint32_t)bytes.len;
 				if (bytes.len != 0)
 				{
-					memcpy(m->bytes + m->bytes_used, bytes.p, bytes.len);
+					memcpy(m->active.bytes + m->bytes_used, bytes.p, bytes.len);
 				}
 				m->bytes_used += (uint32_t)bytes.len;
 				++m->count;
+				sys_atomic_store_u32(&m->pending, m->count);
 			}
 			else if (room_needed(m, bytes.len, &item_cap, &byte_cap))
 			{
@@ -214,20 +228,20 @@ static dd_status mailbox_put(const pf_mail* mail, dd_view_u8 bytes)
 			}
 		}
 		sys_mutex_unlock_exclusive(&m->lock);
-		arrays_free(&spent);
+		arrays_free(&alloc, &spent);
 		if (!grow)
 		{
 			break;
 		}
-		arrays_free(&grown);
-		status = arrays_alloc(&grown, item_cap, byte_cap);
+		arrays_free(&alloc, &grown);
+		status = arrays_alloc(&alloc, &grown, item_cap, byte_cap);
 		if (status != DD_OK)
 		{
 			break;
 		}
 	}
 	/* Made and not needed: another post grew the mailbox, or the loop drained it, first. */
-	arrays_free(&grown);
+	arrays_free(&alloc, &grown);
 	if (status == DD_OK)
 	{
 		pf_native_wake();
@@ -245,6 +259,24 @@ dd_status pf_post(struct ui_view* view, uint64_t token, uint64_t generation, dd_
 	memset(&mail, 0, sizeof mail);
 	mail.kind = PF_MAIL_POST;
 	mail.view = view;
+	mail.token = token;
+	mail.generation = generation;
+	return mailbox_put(&mail, payload);
+}
+
+dd_status pf_post_owned(struct ui_view* view, uint64_t token, uint64_t generation, dd_view_u8 payload,
+                        pf_post_discard_fn* discard, void* ctx)
+{
+	if (view == NULL || discard == NULL || payload.len > PF_POST_PAYLOAD || (payload.len != 0 && payload.p == NULL))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	pf_mail mail;
+	memset(&mail, 0, sizeof mail);
+	mail.kind = PF_MAIL_POST;
+	mail.view = view;
+	mail.discard = discard;
+	mail.discard_ctx = ctx;
 	mail.token = token;
 	mail.generation = generation;
 	return mailbox_put(&mail, payload);
@@ -288,69 +320,59 @@ dd_status pf_access_post(uint64_t window, const ui_action* action)
 	mail.action.text = dd_string_make(NULL, 0);
 	return mailbox_put(&mail, dd_view_u8_make(text.p, len));
 }
+
 bool pf_mailbox_pending(void)
 {
-	sys_mutex_lock_exclusive(&pf.mailbox.lock);
-	const bool pending = pf.mailbox.count != 0;
-	sys_mutex_unlock_exclusive(&pf.mailbox.lock);
-	return pending;
+	/* Read without the lock: a post that lands just after is followed by its own wake. */
+	return sys_atomic_load_u32(&mailbox.pending) != 0;
 }
 
-/* A post or a block for a view: every window's ui is offered it, and the one that shows it hears it. A block is given
-   back after, heard or not. */
+/* A post or a block for a view: the windows' ui are offered it until one shows it. A block is given back after, heard
+   or not; an owned post that no window heard is given to its discard. */
 static void deliver_to_view(const pf_mail* mail, dd_view_u8 payload)
 {
-	pf_ui_post(mail->view, mail->token, mail->generation, payload);
+	const bool heard = pf_ui_post(mail->view, mail->token, mail->generation, payload);
 	if (mail->kind == PF_MAIL_BLOCK)
 	{
 		dd_block_free(mail->block, pf_alloc());
 	}
+	else if (!heard)
+	{
+		discard_mail(mail, payload);
+	}
 }
+
 void pf_mailbox_drain(void)
 {
-	pf_mailbox* m = &pf.mailbox;
-	pf_mail* mails = NULL;
-	uint8_t* bytes = NULL;
-	uint32_t count = 0;
-	mail_arrays taken;
-	memset(&taken, 0, sizeof taken);
+	pf_mailbox* m = &mailbox;
+	pf_mail_buf drained;
+	memset(&drained, 0, sizeof drained);
+	dd_allocator alloc;
+	memset(&alloc, 0, sizeof alloc);
 
+	/* O(1) pointer swap under m->lock: zero allocations and zero copies while holding the lock. */
 	sys_mutex_lock_exclusive(&m->lock);
-	count = m->count;
-	if (m->item_cap > PF_MAILBOX_FIRST || m->byte_cap > PF_MAILBOX_BYTES)
+	const uint32_t count = m->count;
+	if (count != 0)
 	{
-		/* Grown for a burst: the pass takes the arrays themselves, not a copy, and gives them back after, so that the
-		   next post starts the mailbox small again. */
-		taken = take_arrays(m);
-		mails = taken.items;
-		bytes = taken.bytes;
-	}
-	else if (count != 0)
-	{
-		mails = (pf_mail*)dd_arena_array(&pf.pass, count, sizeof(pf_mail), 8);
-		bytes = (uint8_t*)dd_arena_alloc_uninit(&pf.pass, m->bytes_used != 0 ? m->bytes_used : 1, 8);
-		if (mails != NULL && bytes != NULL)
-		{
-			memcpy(mails, m->items, (size_t)count * sizeof(pf_mail));
-			if (m->bytes_used != 0)
-			{
-				memcpy(bytes, m->bytes, m->bytes_used);
-			}
-			m->count = 0;
-			m->bytes_used = 0;
-		}
-		else
-		{
-			/* The pass's scratch refused: the mail waits for the next pass, which has its memory back. */
-			count = 0;
-		}
+		alloc = m->alloc;
+		drained = m->active;
+		m->active = m->spare;
+		memset(&m->spare, 0, sizeof m->spare);
+		m->count = 0;
+		m->bytes_used = 0;
+		sys_atomic_store_u32(&m->pending, 0);
 	}
 	sys_mutex_unlock_exclusive(&m->lock);
+	if (count == 0)
+	{
+		return;
+	}
 
 	for (uint32_t i = 0; i < count; ++i)
 	{
-		const pf_mail* mail = &mails[i];
-		const dd_view_u8 payload = dd_view_u8_make(bytes + mail->off, mail->len);
+		const pf_mail* mail = &drained.items[i];
+		const dd_view_u8 payload = dd_view_u8_make(drained.bytes + mail->off, mail->len);
 		switch ((pf_mail_kind)mail->kind)
 		{
 		case PF_MAIL_POST: deliver_to_view(mail, payload); break;
@@ -370,5 +392,19 @@ void pf_mailbox_drain(void)
 		}
 		}
 	}
-	arrays_free(&taken);
+
+	/* If this buffer grew for a burst, release it and keep a small spare instead. */
+	if (drained.item_cap > PF_MAILBOX_FIRST || drained.byte_cap > PF_MAILBOX_BYTES)
+	{
+		arrays_free(&alloc, &drained);
+		(void)arrays_alloc(&alloc, &drained, PF_MAILBOX_FIRST, PF_MAILBOX_BYTES);
+	}
+	sys_mutex_lock_exclusive(&m->lock);
+	if (m->open && m->spare.items == NULL && drained.items != NULL)
+	{
+		m->spare = drained;
+		memset(&drained, 0, sizeof drained);
+	}
+	sys_mutex_unlock_exclusive(&m->lock);
+	arrays_free(&alloc, &drained);
 }

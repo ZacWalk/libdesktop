@@ -9,9 +9,11 @@
 // joining, replacing, quoting, the words month names are written with, and the URLs in text. Numbers are in number.h.
 //
 // Nothing here allocates. A call that answers a view answers one of the text it was given. A call that makes text
-// writes it into a slice the caller passes, out, and its length to *len: when out is too short it answers DD_TOO_SMALL,
-// writes nothing to out, and *len is the length it needs, so a call with an empty out measures. A call that makes a
-// list fills the caller's slice the same way, with the count it needs. C17 that also compiles as C++.
+// writes it into a slice the caller passes, out, and its length to *len, in one pass: when out is too short it answers
+// DD_TOO_SMALL, leaves the bytes of out it wrote cleared to zeros, and *len is the length it needs, so a call with an
+// empty out measures. out therefore holds no result, nor what it held before, after DD_TOO_SMALL, and must not overlap
+// the text it is made from. A call that makes a list fills the caller's slice as list calls do: DD_TOO_SMALL writes
+// nothing, with the count it needs. C17 that also compiles as C++.
 
 #ifndef LIBDESKTOP_TEXT_STRINGS_H
 #define LIBDESKTOP_TEXT_STRINGS_H
@@ -194,9 +196,8 @@ dd_status txt_str_to_hex_u64(uint64_t value, bool remove_leading_zeros, dd_slice
    bits are lost. Reads text. */
 uint32_t txt_str_hex_to_num(dd_string text);
 
-/* Appends the text for one token of txt_str_replace_tokens to out. It is called twice for each token - measuring, then
-   writing - and must append the same text both times. A status other than DD_OK stops the replacement, and is the
-   answer. */
+/* Appends the text for one token of txt_str_replace_tokens to out. It is called once for each token. A status other
+   than DD_OK stops the replacement, and is the answer. */
 typedef dd_status (*txt_str_substitute_fn)(void* ctx, dd_string token, txt_str_out* out);
 
 /* text with each {token} replaced by what substitute appends for that token, into out. The token is the text between
@@ -247,7 +248,8 @@ dd_status txt_str_url_ranges(dd_string text, txt_str_range_slice ranges, size_t*
 
 /* Each distinct link of text that txt_str_url_ranges finds, as a view of text, in reading order, written to the start
    of links with their number in *count. links must have room for every link txt_str_url_ranges finds, repeats
-   included: DD_TOO_SMALL, writing nothing, when it holds fewer, and *count is then that number. Reads text. */
+   included, and the entries the repeats held, after *count, are left empty: DD_TOO_SMALL, writing nothing, when it holds fewer, and *count is
+   then that number. O(n log n) in the links, with no memory beyond links. Reads text. */
 dd_status txt_str_url_extract_all(dd_string text, dd_slice_string links, size_t* count);
 
 /* url percent-encoded for use in a query or a path: the unreserved characters (letters, digits, '~', '-', '_' and '.')

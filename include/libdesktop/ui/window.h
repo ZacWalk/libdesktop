@@ -185,8 +185,8 @@ void ui_window_step(ui_window* w, double now);
 /* A worker's result, handed over on the window's thread: view hears UI_EV_POSTED with token, payload and the
    generation the work was asked for, by which it drops stale work, unless it is no longer shown in w - then the post is
    dropped. view is only compared until it is found to be shown: a pointer to a block since freed is safe to pass.
-   payload is valid for the call. */
-void ui_window_post(ui_window* w, ui_view* view, uint64_t token, dd_view_u8 payload, uint64_t generation);
+   payload is valid for the call. True when view heard it; false when it was dropped. */
+bool ui_window_post(ui_window* w, ui_view* view, uint64_t token, dd_view_u8 payload, uint64_t generation);
 
 /* A platform timer of view fired: it hears UI_EV_TIMER with item token and in.value count, unless it is no longer shown
    in w. view is only compared, as ui_window_post compares it. */
@@ -261,14 +261,13 @@ typedef struct ui_frame_surface
 	uint32_t reserved;
 } ui_frame_surface;
 
-/* What a frame draws: every layer, back to front, those of the window and then each popup's; the layers whose views
-   have gone, for the platform to release; and the window's ground. Valid until the frame's arena is restored. */
+/* What a frame draws: every layer, back to front, those of the window and then each popup's, and the window's ground.
+   The list is whole: a layer it no longer lists has gone with its view, for the platform to release. Valid until the
+   frame's arena is restored. */
 typedef struct ui_frame
 {
 	const ui_layer* layers;
 	size_t layer_count;
-	const uint32_t* released;
-	size_t released_count;
 	const ui_frame_surface* surfaces;
 	size_t surface_count;
 	ui_color ground; /* the window's ground, under its layers */

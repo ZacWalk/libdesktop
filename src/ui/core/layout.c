@@ -84,6 +84,7 @@ static void at_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element)
 	ui_ctx* c = &l->base;
 	c->row = row;
 	c->base = base;
+	c->base_size = c->view != NULL ? ui_core_block_at(c->view, base).len : 0;
 	c->state = row < c->count ? ui_core_state(base, &c->defs[row]) : NULL;
 	c->element = element;
 }
@@ -196,8 +197,9 @@ ld_rectf ui_core_scroll_track_area(const ui_def* d, ld_rectf bounds)
 {
 	if (ui_core_scroll_split_rail(d))
 	{
-		bounds.height *= 0.5f;
-		bounds.y += bounds.height;
+		const float bottom = bounds.y + bounds.height;
+		bounds.y = ui_rail_seam(bounds);
+		bounds.height = bottom - bounds.y;
 	}
 	return bounds;
 }
@@ -210,7 +212,7 @@ static const ui_def* split_scroll_def(const ui_ctx* c, const ui_def* d)
 		return NULL;
 	}
 	const ui_def* pane = &c->defs[first];
-	if (ui_core_scroll_split_rail(pane))
+	if (ui_core_scroll_split_rail(pane) || (pane->kind == UI_TABLE && (pane->flags & UI_SCROLL_SPLIT_RAIL) != 0))
 	{
 		return pane;
 	}
@@ -258,50 +260,116 @@ static void split_sizes(const ui_ctx* c, const ui_def* d, const ui_split_state* 
 
 /* ---- Measuring ------------------------------------------------------------------------------------------------ */
 
-static ld_sizef measure_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail);
-
-/* A vertical scroll measures its column at natural height, but may give one child a finite share of the viewport. */
-static void fit_scroll_row(ui_layout* l, uint32_t column, uint8_t* base, uint32_t element, ld_sizef avail,
-                           float viewport_height)
+static uint32_t skip_row(const ui_def* defs, uint32_t count, uint32_t row)
 {
-	const ui_def_list defs = ui_def_list_make(l->base.defs, l->base.count);
-	const ui_def* d = &l->base.defs[column];
-	if (d->kind != UI_COLUMN || viewport_height == INFINITY)
+	if (row >= count)
 	{
-		return;
+		return count;
 	}
-	const uint32_t end = ui_def_next(defs, column);
+	return defs[row].children == 0 ? row + 1 : ui_def_next(ui_def_list_make(defs, count), row);
+}
+
+static ld_sizef measure_row_next(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail,
+                                 uint32_t* next_out);
+
+static ld_sizef measure_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail)
+{
+	return measure_row_next(l, row, base, element, avail, NULL);
+}
+
+/* A vertical scroll measures its column at natural height, and may give one child a finite share of the viewport.
+   Measuring both the scroll-fit budget and the column's total size in a single pass avoids measuring every child twice. */
+static ld_sizef measure_scroll_column(ui_layout* l, uint32_t column, uint8_t* base, uint32_t element, ld_sizef avail,
+                                      float viewport_height)
+{
+	const ui_def* defs = l->base.defs;
+	uint32_t count = l->base.count;
+	const ui_def* d;
+	ld_sizef col_avail;
 	uint32_t target = 0;
-	for (uint32_t child = column + 1; child < end; child = ui_def_next(defs, child))
+	uint32_t child;
+	uint32_t i;
+	if (column >= count || viewport_height == INFINITY)
 	{
-		const ui_def* cd = &l->base.defs[child];
+		return measure_row(l, column, base, element, avail);
+	}
+	d = &defs[column];
+	if (d->kind != (uint16_t)UI_COLUMN || row_hidden(d, base))
+	{
+		return measure_row(l, column, base, element, avail);
+	}
+	col_avail = avail_of(d, avail);
+	if (col_avail.height != INFINITY)
+	{
+		return measure_row(l, column, base, element, avail);
+	}
+	child = column + 1;
+	for (i = 0; i < d->children && child < count; ++i)
+	{
+		const ui_def* cd = &defs[child];
 		if ((cd->flags & UI_SCROLL_FIT) != 0 && !row_hidden(cd, base))
 		{
 			target = child;
 			break;
 		}
+		child = skip_row(defs, count, child);
 	}
 	if (target == 0)
 	{
-		return;
+		return measure_row(l, column, base, element, avail);
 	}
-	const ld_sizef room = ui_sizef(less(avail.width, 2.0f * pad_x(d)), INFINITY);
-	float used = 2.0f * pad_y(d);
-	for (uint32_t child = column + 1; child < end; child = ui_def_next(defs, child))
 	{
-		const ui_def* cd = &l->base.defs[child];
-		if (child != target && (cd->flags & UI_SCROLL_DETAIL) == 0 && !row_hidden(cd, base))
+		const ld_sizef room = ui_sizef(less(col_avail.width, 2.0f * pad_x(d)), INFINITY);
+		const float gap = (float)d->gap;
+		float used = 2.0f * pad_y(d);
+		float sum = 0.0f;
+		float cross = 0.0f;
+		uint32_t shown = 0;
+		ld_sizef s;
+		l->depth += 1;
+		child = column + 1;
+		for (i = 0; i < d->children && child < count; ++i)
 		{
-			used += (float)d->gap + measure_row(l, child, base, element, room).height;
+			const ui_def* cd = &defs[child];
+			uint32_t next;
+			if (row_hidden(cd, base))
+			{
+				child = skip_row(defs, count, child);
+				continue;
+			}
+			shown += 1;
+			if (child == target)
+			{
+				child = skip_row(defs, count, child);
+				continue;
+			}
+			s = measure_row_next(l, child, base, element, room, &next);
+			sum += s.height;
+			cross = ui_maxf(cross, s.width);
+			if ((cd->flags & UI_SCROLL_DETAIL) == 0)
+			{
+				used += gap + s.height;
+			}
+			child = next;
 		}
+		l->scroll_fit.row = target;
+		l->scroll_fit.height = ui_maxf(viewport_height * 0.5f, viewport_height - used);
+		s = measure_row(l, target, base, element, room);
+		sum += s.height;
+		cross = ui_maxf(cross, s.width);
+		l->depth -= 1;
+		if (shown > 1)
+		{
+			sum += gap * (float)(shown - 1);
+		}
+		s = ui_sizef(cross + 2.0f * pad_x(d), sum + 2.0f * pad_y(d));
+		return constrain(d, s);
 	}
-	l->scroll_fit.row = target;
-	l->scroll_fit.height = ui_maxf(viewport_height * 0.5f, viewport_height - used);
 }
 
 /* A row's or a column's children: their sum along its axis and their largest across it. */
 static ld_sizef measure_line(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef inner,
-                             bool horizontal)
+                             bool horizontal, uint32_t* next_out)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
@@ -313,6 +381,8 @@ static ld_sizef measure_line(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 	float cross = 0.0f;
 	uint32_t shown = 0;
 	uint32_t grow = 0;
+	uint32_t grow_rows[16];
+	uint32_t grow_count = 0;
 	uint32_t child = row + 1;
 	uint32_t i;
 	if (horizontal && (d->flags & UI_WRAP) != 0 && main_avail != INFINITY)
@@ -323,14 +393,16 @@ static ld_sizef measure_line(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 		float widest = 0.0f;
 		float height = 0.0f;
 		bool first = true;
-		for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+		for (i = 0; i < d->children && child < count; ++i)
 		{
 			ld_sizef s;
+			uint32_t next;
 			if (row_hidden(&defs[child], base))
 			{
+				child = skip_row(defs, count, child);
 				continue;
 			}
-			s = measure_row(l, child, base, element, ui_sizef(main_avail, cross_avail));
+			s = measure_row_next(l, child, base, element, ui_sizef(main_avail, cross_avail), &next);
 			if (!first && wraps(x + gap + s.width, main_avail))
 			{
 				height += line + gap;
@@ -342,47 +414,83 @@ static ld_sizef measure_line(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 			x += (first ? 0.0f : gap) + s.width;
 			line = ui_maxf(line, s.height);
 			first = false;
+			child = next;
+		}
+		if (next_out != NULL)
+		{
+			*next_out = child;
 		}
 		widest = ui_maxf(widest, x);
 		return ui_sizef(widest, height + line);
 	}
-	for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+	for (i = 0; i < d->children && child < count; ++i)
 	{
 		const ui_def* cd = &defs[child];
 		ld_sizef s;
+		uint32_t next;
 		if (row_hidden(cd, base))
 		{
+			child = skip_row(defs, count, child);
 			continue;
 		}
 		shown += 1;
 		if (cd->grow != 0)
 		{
 			grow += cd->grow;
+			if (grow_count < (uint32_t)(sizeof grow_rows / sizeof grow_rows[0]))
+			{
+				grow_rows[grow_count] = child;
+			}
+			grow_count += 1;
+			child = skip_row(defs, count, child);
 			continue;
 		}
-		s = measure_row(l, child, base, element,
-		                horizontal ? ui_sizef(main_avail, cross_avail) : ui_sizef(cross_avail, main_avail));
+		s = measure_row_next(l, child, base, element,
+		                     horizontal ? ui_sizef(main_avail, cross_avail) : ui_sizef(cross_avail, main_avail), &next);
 		sum += horizontal ? s.width : s.height;
 		cross = ui_maxf(cross, horizontal ? s.height : s.width);
+		child = next;
+	}
+	if (next_out != NULL)
+	{
+		*next_out = child;
 	}
 	if (grow != 0)
 	{
 		float rest = less(main_avail, sum + (shown > 1 ? gap * (float)(shown - 1) : 0.0f));
-		child = row + 1;
-		for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+		if (grow_count <= (uint32_t)(sizeof grow_rows / sizeof grow_rows[0]))
 		{
-			const ui_def* cd = &defs[child];
-			float share;
-			ld_sizef s;
-			if (cd->grow == 0 || row_hidden(cd, base))
+			for (i = 0; i < grow_count; ++i)
 			{
-				continue;
+				const ui_def* cd = &defs[grow_rows[i]];
+				float share = rest == INFINITY ? INFINITY : rest * (float)cd->grow / (float)grow;
+				ld_sizef s = measure_row(l, grow_rows[i], base, element,
+				                         horizontal ? ui_sizef(share, cross_avail) : ui_sizef(cross_avail, share));
+				sum += horizontal ? s.width : s.height;
+				cross = ui_maxf(cross, horizontal ? s.height : s.width);
 			}
-			share = rest == INFINITY ? INFINITY : rest * (float)cd->grow / (float)grow;
-			s = measure_row(l, child, base, element,
-			                horizontal ? ui_sizef(share, cross_avail) : ui_sizef(cross_avail, share));
-			sum += horizontal ? s.width : s.height;
-			cross = ui_maxf(cross, horizontal ? s.height : s.width);
+		}
+		else
+		{
+			uint32_t gchild = row + 1;
+			for (i = 0; i < d->children && gchild < count; ++i)
+			{
+				const ui_def* cd = &defs[gchild];
+				float share;
+				ld_sizef s;
+				uint32_t next;
+				if (cd->grow == 0 || row_hidden(cd, base))
+				{
+					gchild = skip_row(defs, count, gchild);
+					continue;
+				}
+				share = rest == INFINITY ? INFINITY : rest * (float)cd->grow / (float)grow;
+				s = measure_row_next(l, gchild, base, element,
+				                     horizontal ? ui_sizef(share, cross_avail) : ui_sizef(cross_avail, share), &next);
+				sum += horizontal ? s.width : s.height;
+				cross = ui_maxf(cross, horizontal ? s.height : s.width);
+				gchild = next;
+			}
 		}
 	}
 	if (shown > 1)
@@ -392,7 +500,8 @@ static ld_sizef measure_line(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 	return horizontal ? ui_sizef(sum, cross) : ui_sizef(cross, sum);
 }
 
-static ld_sizef measure_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef inner)
+static ld_sizef measure_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef inner,
+                             uint32_t* next_out)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
@@ -408,14 +517,16 @@ static ld_sizef measure_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 	uint32_t lines = 0;
 	uint32_t child = row + 1;
 	uint32_t i;
-	for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+	for (i = 0; i < d->children && child < count; ++i)
 	{
 		ld_sizef s;
+		uint32_t next;
 		if (row_hidden(&defs[child], base))
 		{
+			child = skip_row(defs, count, child);
 			continue;
 		}
-		s = measure_row(l, child, base, element, ui_sizef(cell, INFINITY));
+		s = measure_row_next(l, child, base, element, ui_sizef(cell, INFINITY), &next);
 		widest = ui_maxf(widest, s.width);
 		line = ui_maxf(line, s.height);
 		at += 1;
@@ -426,6 +537,11 @@ static ld_sizef measure_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 			line = 0.0f;
 			at = 0;
 		}
+		child = next;
+	}
+	if (next_out != NULL)
+	{
+		*next_out = child;
 	}
 	if (at != 0)
 	{
@@ -439,7 +555,8 @@ static ld_sizef measure_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 	return ui_sizef(widest * (float)columns + gap * (float)(columns - 1), height);
 }
 
-static ld_sizef measure_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef inner)
+static ld_sizef measure_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef inner,
+                             uint32_t* next_out)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
@@ -455,22 +572,26 @@ static ld_sizef measure_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 	float over_y = 0.0f;
 	uint32_t child = row + 1;
 	uint32_t i;
-	for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+	for (i = 0; i < d->children && child < count; ++i)
 	{
 		const ui_def* cd = &defs[child];
 		ld_sizef s;
+		uint32_t next;
 		if (row_hidden(cd, base))
 		{
+			child = skip_row(defs, count, child);
 			continue;
 		}
 		if (cd->dock == UI_OVER)
 		{
-			s = measure_row(l, child, base, element, inner);
+			s = measure_row_next(l, child, base, element, inner, &next);
 			over_x = ui_maxf(over_x, s.width);
 			over_y = ui_maxf(over_y, s.height);
+			child = next;
 			continue;
 		}
-		s = measure_row(l, child, base, element, ui_sizef(less(inner.width, edges_x), less(inner.height, edges_y)));
+		s = measure_row_next(l, child, base, element, ui_sizef(less(inner.width, edges_x), less(inner.height, edges_y)),
+		                     &next);
 		switch (cd->dock)
 		{
 		case UI_TOP:
@@ -488,12 +609,18 @@ static ld_sizef measure_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t
 			fill_y += s.height;
 			break;
 		}
+		child = next;
+	}
+	if (next_out != NULL)
+	{
+		*next_out = child;
 	}
 	return ui_sizef(ui_maxf(over_x, ui_maxf(need_x, edges_x + fill_x)),
 	                ui_maxf(over_y, ui_maxf(need_y, edges_y + fill_y)));
 }
 
-static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail)
+static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail,
+                                uint32_t* next_out)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
@@ -503,28 +630,37 @@ static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint3
 	ui_kind kind;
 	if (!ui_kind_from_u16(d->kind, &kind))
 	{
+		if (next_out != NULL)
+		{
+			*next_out = skip_row(defs, count, row);
+		}
 		return s;
 	}
 	switch (kind)
 	{
-	case UI_ROW: s = measure_line(l, row, base, element, inner, true); break;
-	case UI_COLUMN: s = measure_line(l, row, base, element, inner, false); break;
-	case UI_GRID: s = measure_grid(l, row, base, element, inner); break;
-	case UI_DOCK: s = measure_dock(l, row, base, element, inner); break;
+	case UI_ROW: s = measure_line(l, row, base, element, inner, true, next_out); break;
+	case UI_COLUMN: s = measure_line(l, row, base, element, inner, false, next_out); break;
+	case UI_GRID: s = measure_grid(l, row, base, element, inner, next_out); break;
+	case UI_DOCK: s = measure_dock(l, row, base, element, inner, next_out); break;
 	case UI_SPLIT:
 	{
 		uint32_t a = row + 1;
-		uint32_t b = ui_def_next(ui_def_list_make(defs, count), a);
+		uint32_t b = skip_row(defs, count, a);
 		if (b >= count || row_hidden(&defs[b], base))
 		{
-			return measure_row(l, a, base, element, inner);
+			ld_sizef sa = measure_row(l, a, base, element, inner);
+			if (next_out != NULL)
+			{
+				*next_out = b < count ? skip_row(defs, count, b) : b;
+			}
+			return sa;
 		}
 		if (row_hidden(&defs[a], base))
 		{
-			return measure_row(l, b, base, element, inner);
+			return measure_row_next(l, b, base, element, inner, next_out);
 		}
 		ld_sizef sa = measure_row(l, a, base, element, inner);
-		ld_sizef sb = measure_row(l, b, base, element, inner);
+		ld_sizef sb = measure_row_next(l, b, base, element, inner, next_out);
 		float bar = split_bar_width(&l->base, d);
 		s = d->style == UI_SPLIT_COLUMN ? ui_sizef(ui_maxf(sa.width, sb.width), sa.height + bar + sb.height)
 		                                : ui_sizef(sa.width + bar + sb.width, ui_maxf(sa.height, sb.height));
@@ -537,14 +673,19 @@ static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint3
 		{
 			s = measure_row(l, child, base, element, inner);
 		}
+		if (next_out != NULL)
+		{
+			*next_out = skip_row(defs, count, row);
+		}
 		break;
 	}
 	case UI_SCROLL:
 	{
 		uint8_t axes = scroll_axes(d);
-		ld_sizef cs = measure_row(l, row + 1, base, element,
-		                          ui_sizef((axes & UI_AXIS_X) != 0 ? INFINITY : inner.width,
-		                                   (axes & UI_AXIS_Y) != 0 ? INFINITY : inner.height));
+		ld_sizef cs = measure_row_next(l, row + 1, base, element,
+		                               ui_sizef((axes & UI_AXIS_X) != 0 ? INFINITY : inner.width,
+		                                        (axes & UI_AXIS_Y) != 0 ? INFINITY : inner.height),
+		                               next_out);
 		s.width = (axes & UI_AXIS_X) != 0 && inner.width != INFINITY ? ui_minf(cs.width, inner.width) : cs.width;
 		s.height = (axes & UI_AXIS_Y) != 0 && inner.height != INFINITY ? ui_minf(cs.height, inner.height) : cs.height;
 		break;
@@ -559,6 +700,7 @@ static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint3
 		float line = 0.0f;
 		float widest = 0.0f;
 		float height = 0.0f;
+		uint32_t sub_end = 0;
 		for (e = 0; e < n; ++e)
 		{
 			uint8_t* eb = ui_core_repeat_base(base, d, e);
@@ -567,7 +709,7 @@ static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint3
 			{
 				continue;
 			}
-			es = measure_row(l, row + 1, eb, e + 1, inner);
+			es = measure_row_next(l, row + 1, eb, e + 1, inner, sub_end == 0 ? &sub_end : NULL);
 			if (!across)
 			{
 				widest = ui_maxf(widest, es.width);
@@ -584,6 +726,10 @@ static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint3
 			}
 			x += (x > 0.0f ? gap : 0.0f) + es.width;
 			line = ui_maxf(line, es.height);
+		}
+		if (next_out != NULL)
+		{
+			*next_out = sub_end != 0 ? sub_end : skip_row(defs, count, row);
 		}
 		s = across ? ui_sizef(ui_maxf(widest, x), height + line) : ui_sizef(widest, height);
 		break;
@@ -633,6 +779,10 @@ static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint3
 			at_row(l, row, base, element);
 			ops->measure(l, d, l->base.state, avail, &s);
 		}
+		if (next_out != NULL)
+		{
+			*next_out = skip_row(defs, count, row);
+		}
 		return s;
 	}
 	}
@@ -641,17 +791,78 @@ static ld_sizef measure_content(ui_layout* l, uint32_t row, uint8_t* base, uint3
 	return s;
 }
 
-static ld_sizef measure_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail)
+/* Keeps how a control whose measures are kept measured: each way, up to UI_MEASURE_AVAILS. */
+static void keep_measure(ui_layout* l, uint32_t row, ld_sizef avail, ld_sizef s, bool fit)
+{
+	for (uint32_t i = 0; i < UI_MEASURES; ++i)
+	{
+		ui_measure_rt* m = &l->w->measures[i];
+		if (m->view != l->base.view || m->row != row || m->avails == UINT32_MAX)
+		{
+			continue;
+		}
+		if (fit)
+		{
+			m->avails = UINT32_MAX;
+			return;
+		}
+		for (uint32_t k = 0; k < m->avails; ++k)
+		{
+			if (m->avail[k].width == avail.width && m->avail[k].height == avail.height)
+			{
+				if (m->size[k].width != s.width || m->size[k].height != s.height)
+				{
+					m->avails = UINT32_MAX;
+				}
+				return;
+			}
+		}
+		if (m->avails == UI_MEASURE_AVAILS)
+		{
+			m->avails = UINT32_MAX;
+			return;
+		}
+		m->avail[m->avails] = avail;
+		m->size[m->avails] = s;
+		m->avails += 1;
+		return;
+	}
+}
+
+static ld_sizef measure_row_body(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail,
+                                 uint32_t* next_out);
+
+static ld_sizef measure_row_next(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail,
+                                 uint32_t* next_out)
+{
+	const ld_sizef s = measure_row_body(l, row, base, element, avail, next_out);
+	if (l->kept != 0 && base == (uint8_t*)l->base.view && row < l->base.count)
+	{
+		keep_measure(l, row, avail, s, row != 0 && l->scroll_fit.row == row);
+	}
+	return s;
+}
+
+static ld_sizef measure_row_body(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_sizef avail,
+                                 uint32_t* next_out)
 {
 	const ui_def* d;
 	ld_sizef s;
 	if (row >= l->base.count || l->depth >= UI_MAX_DEPTH + 2)
 	{
+		if (next_out != NULL)
+		{
+			*next_out = l->base.count;
+		}
 		return ui_sizef(0.0f, 0.0f);
 	}
 	d = &l->base.defs[row];
 	if (row_hidden(d, base))
 	{
+		if (next_out != NULL)
+		{
+			*next_out = skip_row(l->base.defs, l->base.count, row);
+		}
 		return ui_sizef(0.0f, 0.0f);
 	}
 	avail = avail_of(d, avail);
@@ -661,7 +872,7 @@ static ld_sizef measure_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t 
 		avail.height = ui_minf(avail.height, l->scroll_fit.height);
 	}
 	l->depth += 1;
-	s = measure_content(l, row, base, element, avail);
+	s = measure_content(l, row, base, element, avail, next_out);
 	l->depth -= 1;
 	s = constrain(d, s);
 	if (fit)
@@ -673,42 +884,67 @@ static ld_sizef measure_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t 
 
 /* ---- Arranging ------------------------------------------------------------------------------------------------ */
 
-static void arrange_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf bounds, bool disabled);
+typedef struct layout_child
+{
+	uint32_t row;
+	ld_sizef size;
+	uint8_t hidden;
+	uint8_t measured;
+} layout_child;
 
-/* Takes the bounds from every control of rows [first, end): they do not show. */
-static void hide_rows(ui_layout* l, uint32_t first, uint32_t end, uint8_t* base)
+static uint32_t arrange_row_next(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf bounds,
+                                 bool disabled);
+
+/* Takes the bounds from every control in row's subtree and returns the row index right after it. */
+static uint32_t hide_node(ui_layout* l, uint32_t row, uint8_t* base)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
-	uint32_t row = first;
-	while (row < end && row < count)
+	const ui_def* d;
+	ui_control* control;
+	if (row >= count)
 	{
-		const ui_def* d = &defs[row];
-		ui_control* control = ui_core_control(base, d);
-		if (control != NULL)
-		{
-			memset(&control->bounds, 0, sizeof control->bounds);
-			control->live &= (uint16_t)~(UI_SHOWN | UI_HOT | UI_PRESSED | UI_RELAYOUT);
-		}
-		if (d->kind == (uint16_t)UI_REPEAT)
-		{
-			uint32_t sub_end = ui_def_next(ui_def_list_make(defs, count), row);
-			uint32_t capacity = ui_core_repeat_capacity(d);
-			uint32_t e;
-			for (e = 0; e < capacity; ++e)
-			{
-				hide_rows(l, row + 1, sub_end, ui_core_repeat_base(base, d, e));
-			}
-			row = sub_end;
-			continue;
-		}
-		row = ui_core_choices(d) ? ui_def_next(ui_def_list_make(defs, count), row) : row + 1;
+		return count;
 	}
-}
-
-static void hide_subtree(ui_layout* l, uint32_t row, uint8_t* base)
-{
-	hide_rows(l, row, ui_def_next(ui_def_list_make(l->base.defs, l->base.count), row), base);
+	d = &defs[row];
+	control = ui_core_control(base, d);
+	if (control != NULL)
+	{
+		memset(&control->bounds, 0, sizeof control->bounds);
+		control->live &= (uint16_t)~(UI_SHOWN | UI_HOT | UI_PRESSED | UI_RELAYOUT);
+	}
+	if (d->children == 0)
+	{
+		return row + 1;
+	}
+	if (ui_core_choices(d))
+	{
+		return ui_def_next(ui_def_list_make(defs, count), row);
+	}
+	if (d->kind == (uint16_t)UI_REPEAT)
+	{
+		uint32_t sub_end = ui_def_next(ui_def_list_make(defs, count), row);
+		uint32_t capacity = ui_core_repeat_capacity(d);
+		uint32_t e;
+		for (e = 0; e < capacity; ++e)
+		{
+			uint32_t c = row + 1;
+			while (c < sub_end)
+			{
+				c = hide_node(l, c, ui_core_repeat_base(base, d, e));
+			}
+		}
+		return sub_end;
+	}
+	{
+		uint32_t c = row + 1;
+		uint32_t i;
+		for (i = 0; i < d->children && c < count; ++i)
+		{
+			c = hide_node(l, c, base);
+		}
+		return c;
+	}
 }
 
 /* Where a child lies across its parent's axis: its own alignment, or its parent's default - stretched where column says
@@ -747,8 +983,8 @@ static void place_across(const ui_def* cd, float start, float room, float asked,
 	}
 }
 
-static void arrange_line(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner, bool horizontal,
-                         bool disabled)
+static uint32_t arrange_line(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner,
+                             bool horizontal, bool disabled)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
@@ -756,156 +992,346 @@ static void arrange_line(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 	float gap = (float)d->gap;
 	float main_room = horizontal ? inner.width : inner.height;
 	float cross_room = horizontal ? inner.height : inner.width;
-	float fixed = 0.0f;
-	uint32_t shown = 0;
-	uint32_t grow = 0;
+	layout_child stack_kids[16];
+	layout_child* kids = NULL;
+	dd_arena_mark scratch_mark = {0};
+	bool used_scratch = false;
+	uint32_t n_kids = 0;
 	uint32_t child = row + 1;
 	uint32_t i;
-	float rest;
-	float at;
-	float between = gap;
+	if (d->children == 0)
+	{
+		return row + 1;
+	}
+	if (d->children <= sizeof stack_kids / sizeof stack_kids[0])
+	{
+		kids = stack_kids;
+	}
+	else if (l->base.scratch != NULL)
+	{
+		scratch_mark = dd_arena_save(l->base.scratch);
+		kids = (layout_child*)dd_arena_array(l->base.scratch, d->children, sizeof(layout_child), 4);
+		used_scratch = kids != NULL;
+	}
 	if (horizontal && (d->flags & UI_WRAP) != 0)
 	{
-		/* Each line is measured, then placed. */
-		uint32_t end = ui_def_next(ui_def_list_make(defs, count), row);
-		uint32_t line_first = row + 1;
 		float y = 0.0f;
-		while (line_first < end)
+		if (kids != NULL)
 		{
-			uint32_t line_end = line_first;
-			float x = 0.0f;
-			float line = 0.0f;
-			uint32_t line_shown = 0;
-			for (child = line_first; child < end; child = ui_def_next(ui_def_list_make(defs, count), child))
+			uint32_t line_first = 0;
+			for (i = 0; i < d->children && child < count; ++i)
 			{
-				ld_sizef s;
+				layout_child* k = &kids[n_kids];
+				uint32_t next;
+				k->row = child;
 				if (row_hidden(&defs[child], base))
 				{
-					line_end = ui_def_next(ui_def_list_make(defs, count), child);
-					continue;
+					k->hidden = 1;
+					k->measured = 0;
+					k->size = ui_sizef(0.0f, 0.0f);
+					next = skip_row(defs, count, child);
 				}
-				s = measure_row(l, child, base, element, ui_sizef(main_room, cross_room));
-				if (line_shown != 0 && wraps(x + gap + s.width, main_room))
+				else
 				{
-					break;
+					k->hidden = 0;
+					k->measured = 1;
+					k->size = measure_row_next(l, child, base, element, ui_sizef(main_room, cross_room), &next);
 				}
-				x += (line_shown != 0 ? gap : 0.0f) + s.width;
-				line = ui_maxf(line, s.height);
-				++line_shown;
-				line_end = ui_def_next(ui_def_list_make(defs, count), child);
+				n_kids += 1;
+				child = next;
 			}
-			float line_gap = gap;
+			while (line_first < n_kids)
 			{
-				const uint32_t justify = d->align & UI_JUSTIFY_MASK;
-				const float left_over = ui_maxf(0.0f, main_room - x);
-				x = justify == UI_JUSTIFY_CENTRE ? left_over * 0.5f : justify == UI_JUSTIFY_END ? left_over : 0.0f;
-				if (justify == UI_JUSTIFY_BETWEEN && line_shown > 1)
+				uint32_t line_end = line_first;
+				float x = 0.0f;
+				float line = 0.0f;
+				uint32_t line_shown = 0;
+				float line_gap = gap;
+				for (i = line_first; i < n_kids; ++i)
 				{
-					line_gap += left_over / (float)(line_shown - 1);
+					if (kids[i].hidden != 0)
+					{
+						line_end = i + 1;
+						continue;
+					}
+					if (line_shown != 0 && wraps(x + gap + kids[i].size.width, main_room))
+					{
+						break;
+					}
+					x += (line_shown != 0 ? gap : 0.0f) + kids[i].size.width;
+					line = ui_maxf(line, kids[i].size.height);
+					++line_shown;
+					line_end = i + 1;
+				}
+				{
+					const uint32_t justify = d->align & UI_JUSTIFY_MASK;
+					const float left_over = ui_maxf(0.0f, main_room - x);
+					x = justify == UI_JUSTIFY_CENTRE ? left_over * 0.5f : justify == UI_JUSTIFY_END ? left_over : 0.0f;
+					if (justify == UI_JUSTIFY_BETWEEN && line_shown > 1)
+					{
+						line_gap += left_over / (float)(line_shown - 1);
+					}
+				}
+				for (i = line_first; i < line_end; ++i)
+				{
+					float cy;
+					float ch;
+					if (kids[i].hidden != 0)
+					{
+						(void)hide_node(l, kids[i].row, base);
+						continue;
+					}
+					place_across(&defs[kids[i].row], inner.y + y, line, kids[i].size.height, false, false, &cy, &ch);
+					(void)arrange_row_next(l, kids[i].row, base, element,
+					                       ui_rectf(inner.x + x, cy, ui_minf(kids[i].size.width, main_room), ch),
+					                       disabled);
+					x += kids[i].size.width + line_gap;
+				}
+				y += line + gap;
+				line_first = line_end;
+			}
+			if (used_scratch)
+			{
+				dd_arena_restore(l->base.scratch, scratch_mark);
+			}
+			return child;
+		}
+		/* Scratch OOM fallback for >16 wrapped children. */
+		{
+			uint32_t end = skip_row(defs, count, row);
+			uint32_t line_first = row + 1;
+			while (line_first < end)
+			{
+				uint32_t line_end = line_first;
+				float x = 0.0f;
+				float line = 0.0f;
+				uint32_t line_shown = 0;
+				float line_gap = gap;
+				for (child = line_first; child < end;)
+				{
+					ld_sizef s;
+					uint32_t next;
+					if (row_hidden(&defs[child], base))
+					{
+						next = skip_row(defs, count, child);
+						line_end = next;
+						child = next;
+						continue;
+					}
+					s = measure_row_next(l, child, base, element, ui_sizef(main_room, cross_room), &next);
+					if (line_shown != 0 && wraps(x + gap + s.width, main_room))
+					{
+						break;
+					}
+					x += (line_shown != 0 ? gap : 0.0f) + s.width;
+					line = ui_maxf(line, s.height);
+					++line_shown;
+					line_end = next;
+					child = next;
+				}
+				{
+					const uint32_t justify = d->align & UI_JUSTIFY_MASK;
+					const float left_over = ui_maxf(0.0f, main_room - x);
+					x = justify == UI_JUSTIFY_CENTRE ? left_over * 0.5f : justify == UI_JUSTIFY_END ? left_over : 0.0f;
+					if (justify == UI_JUSTIFY_BETWEEN && line_shown > 1)
+					{
+						line_gap += left_over / (float)(line_shown - 1);
+					}
+				}
+				for (child = line_first; child < line_end;)
+				{
+					ld_sizef s;
+					float cy;
+					float ch;
+					if (row_hidden(&defs[child], base))
+					{
+						child = hide_node(l, child, base);
+						continue;
+					}
+					s = measure_row(l, child, base, element, ui_sizef(main_room, cross_room));
+					place_across(&defs[child], inner.y + y, line, s.height, false, false, &cy, &ch);
+					child = arrange_row_next(l, child, base, element,
+					                         ui_rectf(inner.x + x, cy, ui_minf(s.width, main_room), ch), disabled);
+					x += s.width + line_gap;
+				}
+				y += line + gap;
+				line_first = line_end;
+			}
+			return end;
+		}
+	}
+	{
+		float fixed = 0.0f;
+		uint32_t shown = 0;
+		uint32_t grow = 0;
+		float rest;
+		float at;
+		float between = gap;
+		for (i = 0; i < d->children && child < count; ++i)
+		{
+			const ui_def* cd = &defs[child];
+			ld_sizef s = ui_sizef(0.0f, 0.0f);
+			uint32_t next;
+			bool hid = row_hidden(cd, base);
+			bool meas = false;
+			if (hid)
+			{
+				next = skip_row(defs, count, child);
+			}
+			else
+			{
+				shown += 1;
+				if (cd->grow != 0)
+				{
+					grow += cd->grow;
+					next = skip_row(defs, count, child);
+				}
+				else
+				{
+					s = measure_row_next(l, child, base, element,
+					                     horizontal ? ui_sizef(main_room, cross_room) : ui_sizef(cross_room, main_room),
+					                     &next);
+					fixed += horizontal ? s.width : s.height;
+					meas = true;
 				}
 			}
-			for (child = line_first; child < line_end; child = ui_def_next(ui_def_list_make(defs, count), child))
+			if (kids != NULL)
 			{
+				kids[n_kids].row = child;
+				kids[n_kids].size = s;
+				kids[n_kids].hidden = hid ? 1 : 0;
+				kids[n_kids].measured = meas ? 1 : 0;
+				n_kids += 1;
+			}
+			child = next;
+		}
+		rest = main_room - fixed - (shown > 1 ? gap * (float)(shown - 1) : 0.0f);
+		at = horizontal ? inner.x : inner.y;
+		if (grow == 0 && rest > 0.0f)
+		{
+			switch (d->align & UI_JUSTIFY_MASK)
+			{
+			case UI_JUSTIFY_CENTRE: at += rest * 0.5f; break;
+			case UI_JUSTIFY_END: at += rest; break;
+			case UI_JUSTIFY_BETWEEN:
+				if (shown > 1)
+				{
+					between = gap + rest / (float)(shown - 1);
+				}
+				break;
+			default: break;
+			}
+		}
+		if (kids != NULL)
+		{
+			for (i = 0; i < n_kids; ++i)
+			{
+				uint32_t crow = kids[i].row;
+				const ui_def* cd = &defs[crow];
+				float length;
+				float cross_at;
+				float cross_size;
 				ld_sizef s;
-				float cy;
-				float ch;
-				if (row_hidden(&defs[child], base))
+				if (kids[i].hidden != 0)
 				{
-					hide_subtree(l, child, base);
+					(void)hide_node(l, crow, base);
 					continue;
 				}
-				s = measure_row(l, child, base, element, ui_sizef(main_room, cross_room));
-				place_across(&defs[child], inner.y + y, line, s.height, false, false, &cy, &ch);
-				arrange_row(l, child, base, element, ui_rectf(inner.x + x, cy, ui_minf(s.width, main_room), ch),
-				            disabled);
-				x += s.width + line_gap;
+				if (cd->grow != 0)
+				{
+					uint32_t align = cd->align & UI_ALIGN_MASK;
+					bool stretched = align == UI_ALIGN_STRETCH || (align == UI_ALIGN_AUTO && !horizontal);
+					length = grow != 0 ? ui_maxf(0.0f, rest) * (float)cd->grow / (float)grow : 0.0f;
+					s = stretched
+					        ? ui_sizef(0.0f, 0.0f)
+					        : measure_row(l, crow, base, element,
+					                      horizontal ? ui_sizef(length, cross_room) : ui_sizef(cross_room, length));
+				}
+				else
+				{
+					s = kids[i].size;
+					length = horizontal ? s.width : s.height;
+				}
+				place_across(cd, horizontal ? inner.y : inner.x, cross_room, horizontal ? s.height : s.width,
+				             !horizontal, !horizontal, &cross_at, &cross_size);
+				if (!horizontal && l->slot_rail.width == 0.0f && cd->kind == UI_LIST &&
+				    (cd->flags & UI_SCROLL_SPLIT_RAIL) != 0)
+				{
+					const ui_list_state* list = (const ui_list_state*)ui_core_state(base, cd);
+					if (list != NULL && list->split_rail.width > 0.0f)
+					{
+						cross_size = list->split_rail.x + list->split_rail.width - cross_at;
+						/* The list reaches the rail's bottom even if the column has a bottom inset. */
+						length = ui_maxf(0.0f, list->split_rail.y + list->split_rail.height - at);
+					}
+				}
+				(void)arrange_row_next(l, crow, base, element,
+				                       horizontal ? ui_rectf(at, cross_at, length, cross_size)
+				                                  : ui_rectf(cross_at, at, cross_size, length),
+				                       disabled);
+				at += length + between;
 			}
-			y += line + gap;
-			line_first = line_end;
-		}
-		return;
-	}
-	for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
-	{
-		const ui_def* cd = &defs[child];
-		ld_sizef s;
-		if (row_hidden(cd, base))
-		{
-			continue;
-		}
-		shown += 1;
-		if (cd->grow != 0)
-		{
-			grow += cd->grow;
-			continue;
-		}
-		s = measure_row(l, child, base, element,
-		                horizontal ? ui_sizef(main_room, cross_room) : ui_sizef(cross_room, main_room));
-		fixed += horizontal ? s.width : s.height;
-	}
-	rest = main_room - fixed - (shown > 1 ? gap * (float)(shown - 1) : 0.0f);
-	at = horizontal ? inner.x : inner.y;
-	if (grow == 0 && rest > 0.0f)
-	{
-		switch (d->align & UI_JUSTIFY_MASK)
-		{
-		case UI_JUSTIFY_CENTRE: at += rest * 0.5f; break;
-		case UI_JUSTIFY_END: at += rest; break;
-		case UI_JUSTIFY_BETWEEN:
-			if (shown > 1)
+			if (used_scratch)
 			{
-				between = gap + rest / (float)(shown - 1);
+				dd_arena_restore(l->base.scratch, scratch_mark);
 			}
-			break;
-		default: break;
+			return child;
 		}
-	}
-	child = row + 1;
-	for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
-	{
-		const ui_def* cd = &defs[child];
-		float length;
-		float cross_at;
-		float cross_size;
-		ld_sizef s;
-		if (row_hidden(cd, base))
+		/* Scratch OOM fallback for >16 children. */
 		{
-			hide_subtree(l, child, base);
-			continue;
-		}
-		if (cd->grow != 0)
-		{
-			length = grow != 0 ? ui_maxf(0.0f, rest) * (float)cd->grow / (float)grow : 0.0f;
-			s = measure_row(l, child, base, element,
-			                horizontal ? ui_sizef(length, cross_room) : ui_sizef(cross_room, length));
-		}
-		else
-		{
-			s = measure_row(l, child, base, element,
-			                horizontal ? ui_sizef(main_room, cross_room) : ui_sizef(cross_room, main_room));
-			length = horizontal ? s.width : s.height;
-		}
-		place_across(cd, horizontal ? inner.y : inner.x, cross_room, horizontal ? s.height : s.width, !horizontal,
-		             !horizontal, &cross_at, &cross_size);
-		if (!horizontal && cd->kind == UI_LIST && (cd->flags & UI_SCROLL_SPLIT_RAIL) != 0)
-		{
-			const ui_list_state* list = (const ui_list_state*)ui_core_state(base, cd);
-			if (list != NULL && list->split_rail.width > 0.0f)
+			uint32_t crow = row + 1;
+			for (i = 0; i < d->children && crow < count; ++i)
 			{
-				cross_size = list->split_rail.x + list->split_rail.width - cross_at;
-				/* The list reaches the rail's bottom even if the column has a bottom inset. */
-				length = ui_maxf(0.0f, list->split_rail.y + list->split_rail.height - at);
+				const ui_def* cd = &defs[crow];
+				float length;
+				float cross_at;
+				float cross_size;
+				ld_sizef s;
+				if (row_hidden(cd, base))
+				{
+					crow = hide_node(l, crow, base);
+					continue;
+				}
+				if (cd->grow != 0)
+				{
+					uint32_t align = cd->align & UI_ALIGN_MASK;
+					bool stretched = align == UI_ALIGN_STRETCH || (align == UI_ALIGN_AUTO && !horizontal);
+					length = grow != 0 ? ui_maxf(0.0f, rest) * (float)cd->grow / (float)grow : 0.0f;
+					s = stretched
+					        ? ui_sizef(0.0f, 0.0f)
+					        : measure_row(l, crow, base, element,
+					                      horizontal ? ui_sizef(length, cross_room) : ui_sizef(cross_room, length));
+				}
+				else
+				{
+					s = measure_row(l, crow, base, element,
+					                horizontal ? ui_sizef(main_room, cross_room) : ui_sizef(cross_room, main_room));
+					length = horizontal ? s.width : s.height;
+				}
+				place_across(cd, horizontal ? inner.y : inner.x, cross_room, horizontal ? s.height : s.width,
+				             !horizontal, !horizontal, &cross_at, &cross_size);
+				if (!horizontal && l->slot_rail.width == 0.0f && cd->kind == UI_LIST &&
+				    (cd->flags & UI_SCROLL_SPLIT_RAIL) != 0)
+				{
+					const ui_list_state* list = (const ui_list_state*)ui_core_state(base, cd);
+					if (list != NULL && list->split_rail.width > 0.0f)
+					{
+						cross_size = list->split_rail.x + list->split_rail.width - cross_at;
+						length = ui_maxf(0.0f, list->split_rail.y + list->split_rail.height - at);
+					}
+				}
+				crow = arrange_row_next(l, crow, base, element,
+				                        horizontal ? ui_rectf(at, cross_at, length, cross_size)
+				                                   : ui_rectf(cross_at, at, cross_size, length),
+				                        disabled);
+				at += length + between;
 			}
+			return crow;
 		}
-		arrange_row(l, child, base, element,
-		            horizontal ? ui_rectf(at, cross_at, length, cross_size)
-		                       : ui_rectf(cross_at, at, cross_size, length),
-		            disabled);
-		at += length + between;
 	}
 }
 
-static void arrange_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner, bool disabled)
+static uint32_t arrange_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner, bool disabled)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
@@ -914,8 +1340,93 @@ static void arrange_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 	float gap = (float)d->gap;
 	float cell = ui_maxf(0.0f, (inner.width - gap * (float)(columns - 1)) / (float)columns);
 	float y = inner.y;
+	layout_child stack_kids[16];
+	layout_child* kids = NULL;
+	dd_arena_mark scratch_mark = {0};
+	bool used_scratch = false;
 	uint32_t child = row + 1;
 	uint32_t i = 0;
+	if (d->children == 0)
+	{
+		return row + 1;
+	}
+	if (d->children <= sizeof stack_kids / sizeof stack_kids[0])
+	{
+		kids = stack_kids;
+	}
+	else if (l->base.scratch != NULL)
+	{
+		scratch_mark = dd_arena_save(l->base.scratch);
+		kids = (layout_child*)dd_arena_array(l->base.scratch, d->children, sizeof(layout_child), 4);
+		used_scratch = kids != NULL;
+	}
+	if (kids != NULL)
+	{
+		uint32_t n_kids = 0;
+		for (i = 0; i < d->children && child < count; ++i)
+		{
+			uint32_t next;
+			kids[n_kids].row = child;
+			if (row_hidden(&defs[child], base))
+			{
+				kids[n_kids].hidden = 1;
+				kids[n_kids].measured = 0;
+				kids[n_kids].size = ui_sizef(0.0f, 0.0f);
+				next = skip_row(defs, count, child);
+			}
+			else
+			{
+				kids[n_kids].hidden = 0;
+				kids[n_kids].measured = 1;
+				kids[n_kids].size = measure_row_next(l, child, base, element, ui_sizef(cell, INFINITY), &next);
+			}
+			n_kids += 1;
+			child = next;
+		}
+		i = 0;
+		while (i < n_kids)
+		{
+			uint32_t first = i;
+			uint32_t at = 0;
+			float line = 0.0f;
+			uint32_t k;
+			while (i < n_kids && at < columns)
+			{
+				if (kids[i].hidden == 0)
+				{
+					line = ui_maxf(line, kids[i].size.height);
+					at += 1;
+				}
+				i += 1;
+			}
+			at = 0;
+			for (k = first; k < i; ++k)
+			{
+				if (kids[k].hidden != 0)
+				{
+					(void)hide_node(l, kids[k].row, base);
+				}
+				else
+				{
+					float cx;
+					float cw;
+					float cy;
+					float ch;
+					place_across(&defs[kids[k].row], inner.x + (cell + gap) * (float)at, cell, kids[k].size.width, true,
+					             true, &cx, &cw);
+					place_across(&defs[kids[k].row], y, line, kids[k].size.height, true, false, &cy, &ch);
+					(void)arrange_row_next(l, kids[k].row, base, element, ui_rectf(cx, cy, cw, ch), disabled);
+					at += 1;
+				}
+			}
+			y += line + gap;
+		}
+		if (used_scratch)
+		{
+			dd_arena_restore(l->base.scratch, scratch_mark);
+		}
+		return child;
+	}
 	while (i < d->children && child < count)
 	{
 		/* One line of cells: its height is its tallest cell's. */
@@ -925,13 +1436,18 @@ static void arrange_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 		float line = 0.0f;
 		while (i < d->children && child < count && at < columns)
 		{
+			uint32_t next;
 			if (!row_hidden(&defs[child], base))
 			{
-				ld_sizef s = measure_row(l, child, base, element, ui_sizef(cell, INFINITY));
+				ld_sizef s = measure_row_next(l, child, base, element, ui_sizef(cell, INFINITY), &next);
 				line = ui_maxf(line, s.height);
 				at += 1;
 			}
-			child = ui_def_next(ui_def_list_make(defs, count), child);
+			else
+			{
+				next = skip_row(defs, count, child);
+			}
+			child = next;
 			i += 1;
 		}
 		at = 0;
@@ -941,7 +1457,7 @@ static void arrange_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 		{
 			if (row_hidden(&defs[child], base))
 			{
-				hide_subtree(l, child, base);
+				child = hide_node(l, child, base);
 			}
 			else
 			{
@@ -952,17 +1468,17 @@ static void arrange_grid(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 				float ch;
 				place_across(&defs[child], inner.x + (cell + gap) * (float)at, cell, s.width, true, true, &cx, &cw);
 				place_across(&defs[child], y, line, s.height, true, false, &cy, &ch);
-				arrange_row(l, child, base, element, ui_rectf(cx, cy, cw, ch), disabled);
+				child = arrange_row_next(l, child, base, element, ui_rectf(cx, cy, cw, ch), disabled);
 				at += 1;
 			}
-			child = ui_def_next(ui_def_list_make(defs, count), child);
 			i += 1;
 		}
 		y += line + gap;
 	}
+	return child;
 }
 
-static void arrange_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner, bool disabled)
+static uint32_t arrange_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner, bool disabled)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
@@ -971,25 +1487,37 @@ static void arrange_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 	ld_rectf rest = inner;
 	uint32_t fills = 0;
 	uint32_t overs = 0;
+	uint32_t fill_rows[16];
+	uint32_t over_rows[16];
 	uint32_t child = row + 1;
 	uint32_t i;
-	for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+	for (i = 0; i < d->children && child < count; ++i)
 	{
 		const ui_def* cd = &defs[child];
 		ld_sizef s;
 		if (row_hidden(cd, base))
 		{
-			hide_subtree(l, child, base);
+			child = hide_node(l, child, base);
 			continue;
 		}
 		if (cd->dock == UI_OVER)
 		{
+			if (overs < (uint32_t)(sizeof over_rows / sizeof over_rows[0]))
+			{
+				over_rows[overs] = child;
+			}
 			overs += 1;
+			child = skip_row(defs, count, child);
 			continue;
 		}
 		if (cd->dock == UI_FILL || cd->dock > UI_RIGHT)
 		{
+			if (fills < (uint32_t)(sizeof fill_rows / sizeof fill_rows[0]))
+			{
+				fill_rows[fills] = child;
+			}
 			fills += 1;
+			child = skip_row(defs, count, child);
 			continue;
 		}
 		s = measure_row(l, child, base, element, ui_sizef(rest.width, rest.height));
@@ -1006,9 +1534,10 @@ static void arrange_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 			{
 				place_across(cd, rest.x, rest.width, s.width, true, true, &cx, &cw);
 			}
-			arrange_row(l, child, base, element,
-			            ui_rectf(cx, cd->dock == UI_TOP ? rest.y : rest.y + rest.height - s.height, cw, s.height),
-			            disabled);
+			child = arrange_row_next(l, child, base, element,
+			                         ui_rectf(cx, cd->dock == UI_TOP ? rest.y : rest.y + rest.height - s.height, cw,
+			                                  s.height),
+			                         disabled);
 			if (cd->dock == UI_TOP)
 			{
 				rest.y += s.height + gap;
@@ -1026,9 +1555,10 @@ static void arrange_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 			{
 				place_across(cd, rest.y, rest.height, s.height, false, false, &cy, &ch);
 			}
-			arrange_row(l, child, base, element,
-			            ui_rectf(cd->dock == UI_LEFT ? rest.x : rest.x + rest.width - s.width, cy, s.width, ch),
-			            disabled);
+			child = arrange_row_next(l, child, base, element,
+			                         ui_rectf(cd->dock == UI_LEFT ? rest.x : rest.x + rest.width - s.width, cy, s.width,
+			                                  ch),
+			                         disabled);
 			if (cd->dock == UI_LEFT)
 			{
 				rest.x += s.width + gap;
@@ -1043,49 +1573,77 @@ static void arrange_dock(ui_layout* l, uint32_t row, uint8_t* base, uint32_t ele
 		/* What is left is shared, one above another. */
 		float each = ui_maxf(0.0f, (rest.height - gap * (float)(fills - 1)) / (float)fills);
 		float y = rest.y;
-		child = row + 1;
-		for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+		if (fills <= (uint32_t)(sizeof fill_rows / sizeof fill_rows[0]))
 		{
-			const ui_def* cd = &defs[child];
-			if (row_hidden(cd, base) || (cd->dock != UI_FILL && cd->dock <= UI_RIGHT) || cd->dock == UI_OVER)
+			for (i = 0; i < fills; ++i)
 			{
-				continue;
+				(void)arrange_row_next(l, fill_rows[i], base, element, ui_rectf(rest.x, y, rest.width, each), disabled);
+				y += each + gap;
 			}
-			arrange_row(l, child, base, element, ui_rectf(rest.x, y, rest.width, each), disabled);
-			y += each + gap;
+		}
+		else
+		{
+			uint32_t c = row + 1;
+			for (i = 0; i < d->children && c < count; ++i)
+			{
+				const ui_def* cd = &defs[c];
+				if (row_hidden(cd, base) || (cd->dock != UI_FILL && cd->dock <= UI_RIGHT) || cd->dock == UI_OVER)
+				{
+					c = skip_row(defs, count, c);
+					continue;
+				}
+				c = arrange_row_next(l, c, base, element, ui_rectf(rest.x, y, rest.width, each), disabled);
+				y += each + gap;
+			}
 		}
 	}
 	if (overs != 0)
 	{
 		/* Over the room the rest were given, taking none of it. */
-		child = row + 1;
-		for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+		if (overs <= (uint32_t)(sizeof over_rows / sizeof over_rows[0]))
 		{
-			const ui_def* cd = &defs[child];
-			if (cd->dock == UI_OVER && !row_hidden(cd, base))
+			for (i = 0; i < overs; ++i)
 			{
-				arrange_row(l, child, base, element, inner, disabled);
+				(void)arrange_row_next(l, over_rows[i], base, element, inner, disabled);
+			}
+		}
+		else
+		{
+			uint32_t c = row + 1;
+			for (i = 0; i < d->children && c < count; ++i)
+			{
+				const ui_def* cd = &defs[c];
+				if (cd->dock == UI_OVER && !row_hidden(cd, base))
+				{
+					c = arrange_row_next(l, c, base, element, inner, disabled);
+				}
+				else
+				{
+					c = skip_row(defs, count, c);
+				}
 			}
 		}
 	}
+	return child;
 }
 
-static void arrange_split(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner, bool disabled)
+static uint32_t arrange_split(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner,
+                              bool disabled)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
 	const ui_def* d = &defs[row];
 	ui_split_state* s = (ui_split_state*)ui_core_state(base, d);
 	uint32_t a = row + 1;
-	uint32_t b = ui_def_next(ui_def_list_make(defs, count), a);
+	uint32_t b = skip_row(defs, count, a);
 	if (b >= count || row_hidden(&defs[a], base) || row_hidden(&defs[b], base))
 	{
-		arrange_row(l, a, base, element, inner, disabled);
+		(void)arrange_row_next(l, a, base, element, inner, disabled);
 		if (b < count)
 		{
-			arrange_row(l, b, base, element, inner, disabled);
+			return arrange_row_next(l, b, base, element, inner, disabled);
 		}
-		return;
+		return b;
 	}
 	bool column = d->style == UI_SPLIT_COLUMN;
 	float first;
@@ -1093,19 +1651,16 @@ static void arrange_split(ui_layout* l, uint32_t row, uint8_t* base, uint32_t el
 	split_sizes(&l->base, d, s, column ? inner.height : inner.width, &first, &bar);
 	if (column)
 	{
-		arrange_row(l, a, base, element, ui_rectf(inner.x, inner.y, inner.width, first), disabled);
-		if (b < count)
-		{
-			arrange_row(l, b, base, element,
-			            ui_rectf(inner.x, inner.y + first + bar, inner.width,
-			                     ui_maxf(0.0f, inner.height - first - bar)),
-			            disabled);
-		}
+		(void)arrange_row_next(l, a, base, element, ui_rectf(inner.x, inner.y, inner.width, first), disabled);
+		return arrange_row_next(l, b, base, element,
+		                        ui_rectf(inner.x, inner.y + first + bar, inner.width,
+		                                 ui_maxf(0.0f, inner.height - first - bar)),
+		                        disabled);
 	}
 	else
 	{
 		const ui_def* scroll = split_scroll_def(&l->base, d);
-		const float scroll_width = scroll != NULL && scroll->kind == UI_SCROLL ? bar : 0.0f;
+		const float scroll_width = scroll != NULL && scroll->kind != UI_LIST ? bar : 0.0f;
 		if (scroll != NULL && scroll->kind == UI_LIST)
 		{
 			ui_list_state* list = (ui_list_state*)ui_core_state(base, scroll);
@@ -1114,18 +1669,17 @@ static void arrange_split(ui_layout* l, uint32_t row, uint8_t* base, uint32_t el
 				list->split_rail = ui_rectf(inner.x + first, inner.y, bar, inner.height);
 			}
 		}
-		arrange_row(l, a, base, element, ui_rectf(inner.x, inner.y, first + scroll_width, inner.height), disabled);
-		if (b < count)
-		{
-			arrange_row(l, b, base, element,
-			            ui_rectf(inner.x + first + bar, inner.y, ui_maxf(0.0f, inner.width - first - bar),
-			                     inner.height),
-			            disabled);
-		}
+		(void)arrange_row_next(l, a, base, element, ui_rectf(inner.x, inner.y, first + scroll_width, inner.height),
+		                       disabled);
+		return arrange_row_next(l, b, base, element,
+		                        ui_rectf(inner.x + first + bar, inner.y, ui_maxf(0.0f, inner.width - first - bar),
+		                                 inner.height),
+		                        disabled);
 	}
 }
 
-static void arrange_switch(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner, bool disabled)
+static uint32_t arrange_switch(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner,
+                               bool disabled)
 {
 	const ui_def* defs = l->base.defs;
 	uint32_t count = l->base.count;
@@ -1134,24 +1688,26 @@ static void arrange_switch(ui_layout* l, uint32_t row, uint8_t* base, uint32_t e
 	uint32_t shown = switch_shown(d, base);
 	uint32_t child = row + 1;
 	uint32_t i;
-	for (i = 0; i < d->children && child < count; ++i, child = ui_def_next(ui_def_list_make(defs, count), child))
+	for (i = 0; i < d->children && child < count; ++i)
 	{
 		if (i == shown)
 		{
-			arrange_row(l, child, base, element, inner, disabled);
+			child = arrange_row_next(l, child, base, element, inner, disabled);
 		}
 		else
 		{
-			hide_subtree(l, child, base);
+			child = hide_node(l, child, base);
 		}
 	}
 	if (s != NULL)
 	{
 		s->previous = shown;
 	}
+	return child;
 }
 
-static void arrange_scroll(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner, bool disabled)
+static uint32_t arrange_scroll(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf inner,
+                               bool disabled)
 {
 	const ui_def* d = &l->base.defs[row];
 	ui_scroll_state* s = (ui_scroll_state*)ui_core_state(base, d);
@@ -1160,49 +1716,143 @@ static void arrange_scroll(ui_layout* l, uint32_t row, uint8_t* base, uint32_t e
 	const bool shared_rail = ui_core_scroll_split_rail(d);
 	ld_sizef avail = ui_sizef((axes & UI_AXIS_X) != 0 ? INFINITY : inner.width,
 	                          (axes & UI_AXIS_Y) != 0 ? INFINITY : inner.height);
+	uint32_t next;
 	if (shared_rail)
 	{
 		avail.width = ui_maxf(0.0f, inner.width - bar);
 	}
 	const uint32_t outer_fit_row = l->scroll_fit.row;
 	const float outer_fit_height = l->scroll_fit.height;
-	if (axes == UI_AXIS_Y)
-	{
-		fit_scroll_row(l, row + 1, base, element, avail, inner.height);
-	}
-	ld_sizef cs = measure_row(l, row + 1, base, element, avail);
+	ld_sizef cs = axes == UI_AXIS_Y ? measure_scroll_column(l, row + 1, base, element, avail, inner.height)
+	                                : measure_row(l, row + 1, base, element, avail);
 	ld_sizef content;
 	ld_pointf offset = {0.0f, 0.0f};
 	if (!shared_rail && (axes & UI_AXIS_X) == 0 && cs.height > inner.height + 0.5f)
 	{
 		/* The vertical bar takes its room from the content. */
 		avail.width = ui_maxf(0.0f, inner.width - bar);
-		if (axes == UI_AXIS_Y)
-		{
-			fit_scroll_row(l, row + 1, base, element, avail, inner.height);
-		}
-		cs = measure_row(l, row + 1, base, element, avail);
+		cs = axes == UI_AXIS_Y ? measure_scroll_column(l, row + 1, base, element, avail, inner.height)
+		                       : measure_row(l, row + 1, base, element, avail);
 	}
 	content.width = (axes & UI_AXIS_X) != 0 ? ui_maxf(cs.width, inner.width) : avail.width;
 	content.height = (axes & UI_AXIS_Y) != 0 ? ui_maxf(cs.height, inner.height) : inner.height;
 	if (s != NULL)
 	{
 		ui_scroller_set(&s->scroll, content, ui_sizef(shared_rail ? avail.width : inner.width, inner.height), axes);
-		offset = s->scroll.offset;
+		offset = ui_scroller_offset(&s->scroll);
 	}
-	arrange_row(l, row + 1, base, element,
-	            ui_rectf(inner.x - offset.x, inner.y - offset.y, content.width, content.height), disabled);
+	next = arrange_row_next(l, row + 1, base, element,
+	                        ui_rectf(inner.x - offset.x, inner.y - offset.y, content.width, content.height), disabled);
 	l->scroll_fit.row = outer_fit_row;
 	l->scroll_fit.height = outer_fit_height;
+	return next;
 }
 
-static void arrange_repeat(ui_layout* l, uint32_t row, uint8_t* base, ld_rectf inner, bool disabled)
+/* Unites into acc the bounds of every control of child_count rows from first, and of their children, at base. */
+static uint32_t unite_rows(const ui_view* view, uint32_t first, uint32_t child_count, uint8_t* base, ld_rectf* acc)
+{
+	const ui_def_list defs = ui_def_list_make(view->def, view->count);
+	uint32_t row = first;
+	uint32_t done = 0;
+	while (done < child_count && row < view->count)
+	{
+		const ui_def* d = &view->def[row];
+		const ui_control* c = d->state != 0 ? (const ui_control*)ui_core_state(base, d) : NULL;
+		if (c != NULL && c->bounds.width > 0.0f && c->bounds.height > 0.0f)
+		{
+			if (acc->width > 0.0f)
+			{
+				float right = ui_maxf(acc->x + acc->width, c->bounds.x + c->bounds.width);
+				float bottom = ui_maxf(acc->y + acc->height, c->bounds.y + c->bounds.height);
+				acc->x = ui_minf(acc->x, c->bounds.x);
+				acc->y = ui_minf(acc->y, c->bounds.y);
+				acc->width = right - acc->x;
+				acc->height = bottom - acc->y;
+			}
+			else
+			{
+				*acc = c->bounds;
+			}
+		}
+		if (d->children == 0)
+		{
+			row += 1;
+		}
+		else if (d->kind == (uint16_t)UI_REPEAT)
+		{
+			uint32_t n = repeat_count(d, base);
+			for (uint32_t e = 0; e < n; ++e)
+			{
+				(void)unite_rows(view, row + 1, d->children, ui_core_repeat_base(base, d, e), acc);
+			}
+			row = ui_def_next(defs, row);
+		}
+		else
+		{
+			row = unite_rows(view, row + 1, d->children, base, acc);
+		}
+		done += 1;
+	}
+	return row;
+}
+
+/* Keeps where the elements of the repeat at row, at base, now lie. */
+static void keep_repeat(ui_layout* l, uint32_t row, uint8_t* base)
+{
+	ui_window* w = l->w;
+	ui_view* view = l->base.view;
+	const ui_def* d = &view->def[row];
+	size_t offset = (size_t)(base - (uint8_t*)view);
+	ui_repeat_rt* r = NULL;
+	ld_rectf united = {0.0f, 0.0f, 0.0f, 0.0f};
+	uint32_t n = repeat_count(d, base);
+	if (w == NULL || view->window != w || offset > UINT32_MAX)
+	{
+		return;
+	}
+	for (uint32_t i = 0; i < (uint32_t)UI_REPEATS; ++i)
+	{
+		if (w->repeats[i].view == view && w->repeats[i].row == row && w->repeats[i].offset == (uint32_t)offset)
+		{
+			r = &w->repeats[i];
+			break;
+		}
+	}
+	if (r == NULL)
+	{
+		r = &w->repeats[w->repeats_next];
+		w->repeats_next = (w->repeats_next + 1) % (uint32_t)UI_REPEATS;
+	}
+	for (uint32_t e = 0; e < n; ++e)
+	{
+		(void)unite_rows(view, row + 1, d->children, ui_core_repeat_base(base, d, e), &united);
+	}
+	r->view = view;
+	r->row = row;
+	r->offset = (uint32_t)offset;
+	r->united = united;
+}
+
+const ld_rectf* ui_core_repeat_united(const ui_window* w, const ui_view* view, uint32_t row, size_t offset)
+{
+	for (uint32_t i = 0; w != NULL && i < (uint32_t)UI_REPEATS; ++i)
+	{
+		const ui_repeat_rt* r = &w->repeats[i];
+		if (r->view == view && r->row == row && r->offset == offset)
+		{
+			return &r->united;
+		}
+	}
+	return NULL;
+}
+
+static uint32_t arrange_repeat(ui_layout* l, uint32_t row, uint8_t* base, ld_rectf inner, bool disabled)
 {
 	const ui_def* defs = l->base.defs;
 	const ui_def* d = &defs[row];
 	uint32_t n = repeat_count(d, base);
 	uint32_t capacity = ui_core_repeat_capacity(d);
-	uint32_t sub_end = ui_def_next(ui_def_list_make(defs, l->base.count), row);
+	uint32_t sub_end = skip_row(defs, l->base.count, row);
 	float gap = (float)d->gap;
 	bool across = d->style == UI_REPEAT_ROW;
 	bool wrap = (d->flags & UI_WRAP) != 0;
@@ -1216,7 +1866,11 @@ static void arrange_repeat(ui_layout* l, uint32_t row, uint8_t* base, ld_rectf i
 		ld_sizef es;
 		if (e >= n || row_hidden(&defs[row + 1], eb))
 		{
-			hide_rows(l, row + 1, sub_end, eb);
+			uint32_t c = row + 1;
+			while (c < sub_end)
+			{
+				c = hide_node(l, c, eb);
+			}
 			continue;
 		}
 		if (!across)
@@ -1225,7 +1879,7 @@ static void arrange_repeat(ui_layout* l, uint32_t row, uint8_t* base, ld_rectf i
 			float cw;
 			es = measure_row(l, row + 1, eb, e + 1, ui_sizef(inner.width, INFINITY));
 			place_across(&defs[row + 1], inner.x, inner.width, es.width, true, true, &cx, &cw);
-			arrange_row(l, row + 1, eb, e + 1, ui_rectf(cx, y, cw, es.height), disabled);
+			(void)arrange_row_next(l, row + 1, eb, e + 1, ui_rectf(cx, y, cw, es.height), disabled);
 			y += es.height + gap;
 			continue;
 		}
@@ -1237,11 +1891,14 @@ static void arrange_repeat(ui_layout* l, uint32_t row, uint8_t* base, ld_rectf i
 			line = 0.0f;
 		}
 		x += x > 0.0f ? gap : 0.0f;
-		arrange_row(l, row + 1, eb, e + 1,
-		            ui_rectf(inner.x + x, y, es.width, wrap ? es.height : ui_maxf(es.height, inner.height)), disabled);
+		(void)arrange_row_next(l, row + 1, eb, e + 1,
+		                       ui_rectf(inner.x + x, y, es.width, wrap ? es.height : ui_maxf(es.height, inner.height)),
+		                       disabled);
 		x += es.width;
 		line = ui_maxf(line, es.height);
 	}
+	keep_repeat(l, row, base);
+	return sub_end;
 }
 
 /* Gives a control its bounds, starting its transition where its row names one and it moved. */
@@ -1280,26 +1937,33 @@ static void set_bounds(ui_layout* l, const ui_def* d, ui_control* control, ld_re
 	control->bounds = bounds;
 }
 
-static void arrange_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf bounds, bool disabled)
+static uint32_t arrange_row_next(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf bounds,
+                                 bool disabled)
 {
 	const ui_def* d;
 	ui_control* control;
 	ld_rectf inner;
 	ui_kind kind;
+	uint32_t next = row + 1;
 	if (row >= l->base.count || l->depth >= UI_MAX_DEPTH + 2)
 	{
-		return;
+		return l->base.count;
 	}
 	d = &l->base.defs[row];
 	control = ui_core_control(base, d);
 	if (!ui_kind_from_u16(d->kind, &kind))
 	{
-		return;
+		return skip_row(l->base.defs, l->base.count, row);
 	}
 	if (row_hidden(d, base))
 	{
-		hide_subtree(l, row, base);
-		return;
+		return hide_node(l, row, base);
+	}
+	if (kind == UI_LIST && control != NULL && l->slot_rail.width > 0.0f && (d->flags & UI_SCROLL_SPLIT_RAIL) != 0)
+	{
+		ui_list_state* list = (ui_list_state*)(void*)control;
+		list->split_rail = l->slot_rail;
+		bounds.width = ui_maxf(0.0f, l->slot_rail.x + l->slot_rail.width - bounds.x);
 	}
 	if (kind == UI_TREE && control != NULL)
 	{
@@ -1338,14 +2002,14 @@ static void arrange_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t elem
 	l->depth += 1;
 	switch (kind)
 	{
-	case UI_ROW: arrange_line(l, row, base, element, inner, true, disabled); break;
-	case UI_COLUMN: arrange_line(l, row, base, element, inner, false, disabled); break;
-	case UI_GRID: arrange_grid(l, row, base, element, inner, disabled); break;
-	case UI_DOCK: arrange_dock(l, row, base, element, inner, disabled); break;
-	case UI_SPLIT: arrange_split(l, row, base, element, inner, disabled); break;
-	case UI_SWITCH: arrange_switch(l, row, base, element, inner, disabled); break;
-	case UI_SCROLL: arrange_scroll(l, row, base, element, inner, disabled); break;
-	case UI_REPEAT: arrange_repeat(l, row, base, inner, disabled); break;
+	case UI_ROW: next = arrange_line(l, row, base, element, inner, true, disabled); break;
+	case UI_COLUMN: next = arrange_line(l, row, base, element, inner, false, disabled); break;
+	case UI_GRID: next = arrange_grid(l, row, base, element, inner, disabled); break;
+	case UI_DOCK: next = arrange_dock(l, row, base, element, inner, disabled); break;
+	case UI_SPLIT: next = arrange_split(l, row, base, element, inner, disabled); break;
+	case UI_SWITCH: next = arrange_switch(l, row, base, element, inner, disabled); break;
+	case UI_SCROLL: next = arrange_scroll(l, row, base, element, inner, disabled); break;
+	case UI_REPEAT: next = arrange_repeat(l, row, base, inner, disabled); break;
 	case UI_LABEL:
 	case UI_MARKDOWN:
 	case UI_ICON:
@@ -1391,10 +2055,12 @@ static void arrange_row(ui_layout* l, uint32_t row, uint8_t* base, uint32_t elem
 			at_row(l, row, base, element);
 			ops->arrange(l, d, l->base.state, bounds);
 		}
+		next = skip_row(l->base.defs, l->base.count, row);
 		break;
 	}
 	}
 	l->depth -= 1;
+	return next;
 }
 
 /* ---- Views and slots ------------------------------------------------------------------------------------------ */
@@ -1407,21 +2073,155 @@ static void begin_layout(ui_window* w, ui_view* view, ui_layout* l)
 	l->depth = 0;
 }
 
+static void begin_view_layout(ui_window* w, ui_view* view, ui_layout* l)
+{
+	begin_layout(w, view, l);
+	const ui_slot_rt* slot = ui_core_content_rail_slot(view);
+	if (slot != NULL)
+	{
+		l->slot_rail = slot->bar;
+		l->slot_rail.x -= view->bounds.x;
+		l->slot_rail.y -= view->bounds.y;
+	}
+}
+
 void ui_core_layout_view(ui_window* w, ui_view* view)
 {
 	ui_layout l;
 	dd_arena_mark mark = dd_arena_save(w->config.scratch);
-	begin_layout(w, view, &l);
-	const ui_slot_rt* slot = ui_core_content_rail_slot(view);
-	if (slot != NULL)
+	begin_view_layout(w, view, &l);
+	/* The measures kept are this layout's: each control's way of measuring may change with its view's size. */
+	for (uint32_t i = 0; i < UI_MEASURES; ++i)
 	{
-		l.slot_rail = slot->bar;
-		l.slot_rail.x -= view->bounds.x;
-		l.slot_rail.y -= view->bounds.y;
+		ui_measure_rt* m = &w->measures[i];
+		if (m->view == view)
+		{
+			m->avails = 0;
+			m->pending = 0;
+			l.kept += 1;
+		}
 	}
-	arrange_row(&l, 0, (uint8_t*)view, 0, ui_core_popup_body(w, view), false);
+	(void)arrange_row_next(&l, 0, (uint8_t*)view, 0, ui_core_popup_body(w, view), false);
 	dd_arena_restore(w->config.scratch, mark);
-	view->flags &= ~(uint32_t)UI_VIEW_LAYOUT;
+	view->flags &= ~(uint32_t)((uint32_t)UI_VIEW_LAYOUT | (uint32_t)UI_VIEW_PARTIAL);
+	/* What moved is read again by assistive technology. */
+	ui_core_access(w, view, (uint32_t)UI_ACCESS_STRUCTURE, 0);
+}
+
+/* Arranges again the controls of view that changed, each in the bounds it had, where each measures every way it did in
+   the view's last layout - so that nothing else of the view would move; false where one does not, and the view is to
+   be laid out whole. */
+static bool layout_changed_controls(ui_window* w, ui_view* view)
+{
+	ui_layout l;
+	bool same = true;
+	dd_arena_mark mark = dd_arena_save(w->config.scratch);
+	begin_view_layout(w, view, &l);
+	for (uint32_t i = 0; i < UI_MEASURES && same; ++i)
+	{
+		const ui_measure_rt* m = &w->measures[i];
+		if (m->view != view || m->pending == 0)
+		{
+			continue;
+		}
+		/* Not measured: its parent placed it by something else - its being hidden, say - so it is laid out whole. */
+		if (m->row >= view->count || m->avails == 0 || m->avails == UINT32_MAX)
+		{
+			same = false;
+			break;
+		}
+		for (uint32_t k = 0; k < m->avails; ++k)
+		{
+			const ld_sizef s = measure_row(&l, m->row, (uint8_t*)view, 0, m->avail[k]);
+			if (s.width != m->size[k].width || s.height != m->size[k].height)
+			{
+				same = false;
+				break;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < UI_MEASURES && same; ++i)
+	{
+		ui_measure_rt* m = &w->measures[i];
+		ui_control* control;
+		if (m->view != view || m->pending == 0)
+		{
+			continue;
+		}
+		m->pending = 0;
+		control = ui_core_control((uint8_t*)view, &view->def[m->row]);
+		if (control == NULL)
+		{
+			continue;
+		}
+		if ((control->live & UI_SHOWN) != 0)
+		{
+			(void)arrange_row_next(&l, m->row, (uint8_t*)view, 0, control->bounds,
+			                       (control->live & UI_LIVE_DISABLED_UP) != 0);
+		}
+		else
+		{
+			control->live &= (uint16_t)~UI_RELAYOUT;
+		}
+	}
+	dd_arena_restore(w->config.scratch, mark);
+	view->flags &= ~(uint32_t)UI_VIEW_PARTIAL;
+	return same;
+}
+
+void ui_core_relayout_control(ui_window* w, ui_view* view, uint32_t row)
+{
+	ui_measure_rt* m = NULL;
+	ui_measure_rt* oldest = NULL;
+	if (row == 0 || row >= view->count || ui_core_repeat_of(view, row) != UINT32_MAX)
+	{
+		ui_core_relayout(w, view);
+		return;
+	}
+	w->measure_stamp += 1;
+	for (uint32_t i = 0; i < UI_MEASURES && m == NULL; ++i)
+	{
+		ui_measure_rt* at = &w->measures[i];
+		if (at->view == view && at->row == row)
+		{
+			m = at;
+		}
+		else if (oldest == NULL || at->view == NULL || (oldest->view != NULL && at->used < oldest->used))
+		{
+			oldest = at;
+		}
+	}
+	if (m == NULL)
+	{
+		/* Kept from the next layout of its view on, which it now asks for. */
+		if (oldest->view != NULL && oldest->pending != 0 && oldest->view->window == w)
+		{
+			ui_core_relayout(w, oldest->view);
+		}
+		memset(oldest, 0, sizeof *oldest);
+		oldest->view = view;
+		oldest->row = row;
+		oldest->used = w->measure_stamp;
+		ui_core_relayout(w, view);
+		return;
+	}
+	m->used = w->measure_stamp;
+	if ((view->flags & UI_VIEW_LAYOUT) != 0 || m->avails == 0 || m->avails == UINT32_MAX)
+	{
+		ui_core_relayout(w, view);
+		return;
+	}
+	m->pending = 1;
+	view->flags |= UI_VIEW_PARTIAL;
+	ui_core_forget_extent(w, view);
+	if (ui_core_draws_alone(view, row))
+	{
+		ui_core_dirty_alone(w, view);
+	}
+	else
+	{
+		ui_core_dirty(w, view);
+	}
 }
 
 ld_sizef ui_core_measure_view(ui_window* w, ui_view* view, ld_sizef avail)
@@ -1433,6 +2233,17 @@ ld_sizef ui_core_measure_view(ui_window* w, ui_view* view, ld_sizef avail)
 	s = measure_row(&l, 0, (uint8_t*)view, 0, avail);
 	dd_arena_restore(w->config.scratch, mark);
 	return s;
+}
+
+void ui_core_forget_extent(ui_window* w, const ui_view* view)
+{
+	for (uint32_t i = 0; w->slots != NULL && i < w->config.slots; ++i)
+	{
+		if (w->slots[i].asked_view == view)
+		{
+			w->slots[i].asked_view = NULL;
+		}
+	}
 }
 
 static bool has_splitter(const ui_slot* s)
@@ -1483,10 +2294,15 @@ static float slot_extent(ui_window* w, ui_slot_rt* s, bool vertical, ld_rectf re
 	}
 	else if (s->view != NULL)
 	{
-		ld_sizef asked = ui_core_measure_view(w, s->view,
-		                                      vertical ? ui_sizef(rest.width, INFINITY)
-		                                               : ui_sizef(INFINITY, rest.height));
-		size = vertical ? asked.height : asked.width;
+		ld_sizef avail = vertical ? ui_sizef(rest.width, INFINITY) : ui_sizef(INFINITY, rest.height);
+		if (s->asked_view != s->view || s->asked_avail.width != avail.width || s->asked_avail.height != avail.height)
+		{
+			ld_sizef asked = ui_core_measure_view(w, s->view, avail);
+			s->asked_view = s->view;
+			s->asked_avail = avail;
+			s->asked = vertical ? asked.height : asked.width;
+		}
+		size = s->asked;
 	}
 	else
 	{
@@ -1495,14 +2311,15 @@ static float slot_extent(ui_window* w, ui_slot_rt* s, bool vertical, ld_rectf re
 	return ui_clampf(size, 0.0f, room);
 }
 
-/* The flagged scroll or tree in a left slot, possibly below a header or behind a switch. */
+/* The flagged scroll, list or tree in a left slot, possibly below a header or behind a switch. */
 static const ui_def* slot_rail_def(ui_view* view, bool shown)
 {
 	const ui_def_list defs = ui_def_list_make(view->def, view->count);
 	for (uint32_t row = 0; row < view->count;)
 	{
 		const ui_def* d = &view->def[row];
-		if (ui_core_scroll_split_rail(d) || (d->kind == UI_TREE && (d->flags & UI_SCROLL_SPLIT_RAIL) != 0))
+		if (ui_core_scroll_split_rail(d) ||
+		    ((d->kind == UI_TREE || d->kind == UI_LIST) && (d->flags & UI_SCROLL_SPLIT_RAIL) != 0))
 		{
 			const ui_control* control = ui_core_control((uint8_t*)view, d);
 			if (control != NULL && (!shown || (control->live & UI_SHOWN) != 0))
@@ -1559,10 +2376,12 @@ ld_rectf ui_core_slot_resize_bar(const ui_slot_rt* slot)
 	}
 	else if (d != NULL)
 	{
-		const ui_tree_state* tree = ui_core_state((uint8_t*)slot->view, d);
-		if (tree->control.bounds.height > 0.0f && ui_scroller_overflows(&tree->items.scroll, UI_AXIS_Y))
+		const ui_control* control = ui_core_control((uint8_t*)slot->view, d);
+		const ui_items* items = d->kind == UI_LIST ? &((const ui_list_state*)(const void*)control)->items
+		                                           : &((const ui_tree_state*)(const void*)control)->items;
+		if (control->bounds.height > 0.0f && ui_scroller_overflows(&items->scroll, UI_AXIS_Y))
 		{
-			bar.height = ui_clampf(tree->control.bounds.y + slot->view->bounds.y - bar.y, bar.height * 0.5f,
+			bar.height = ui_clampf(control->bounds.y + slot->view->bounds.y - bar.y, ui_rail_seam(bar) - bar.y,
 			                       bar.height);
 		}
 	}
@@ -1660,6 +2479,16 @@ void ui_core_layout(ui_window* w)
 		for (i = 0; i < w->view_cap; ++i)
 		{
 			ui_view* view = w->views[i];
+			if (view != NULL &&
+			    (view->flags & ((uint32_t)UI_VIEW_LAYOUT | (uint32_t)UI_VIEW_PARTIAL)) == (uint32_t)UI_VIEW_PARTIAL &&
+			    !layout_changed_controls(w, view))
+			{
+				ui_core_relayout(w, view);
+			}
+		}
+		for (i = 0; i < w->view_cap; ++i)
+		{
+			ui_view* view = w->views[i];
 			if (view != NULL && (view->flags & UI_VIEW_LAYOUT) != 0)
 			{
 				ui_core_layout_view(w, view);
@@ -1682,7 +2511,8 @@ void ui_core_layout(ui_window* w)
 		}
 		for (i = 0; i < w->view_cap; ++i)
 		{
-			if (w->views[i] != NULL && (w->views[i]->flags & UI_VIEW_LAYOUT) != 0)
+			if (w->views[i] != NULL &&
+			    (w->views[i]->flags & ((uint32_t)UI_VIEW_LAYOUT | (uint32_t)UI_VIEW_PARTIAL)) != 0)
 			{
 				again = true;
 			}
@@ -1767,8 +2597,8 @@ static bool reveal_in_scrolls(ui_window* w, ui_view* view, uint32_t row, uint32_
 				{
 					t = ui_rectf(t.x + target_part->x, t.y + target_part->y, target_part->width, target_part->height);
 				}
-				t.x = t.x - vp.x + s->scroll.offset.x;
-				t.y = t.y - vp.y + s->scroll.offset.y;
+				t.x = t.x - vp.x + (float)s->scroll.offset.x;
+				t.y = t.y - vp.y + (float)s->scroll.offset.y;
 				if (ui_scroller_reveal(&s->scroll, t))
 				{
 					ui_core_layout_view(w, view);
@@ -1808,7 +2638,7 @@ void ui_core_reveal_control(ui_window* w, ui_view* view, uint32_t row, uint32_t 
 static const char* box_check(const ui_check* k)
 {
 	const ui_def* d = &k->defs[k->row];
-	uint32_t needs = UI_PANEL | UI_BORDER | UI_CLIP | UI_HIDDEN | UI_DISABLED | UI_CAPTION | UI_TOOLTIP | UI_DROP |
+	uint64_t needs = UI_PANEL | UI_BORDER | UI_CLIP | UI_HIDDEN | UI_DISABLED | UI_CAPTION | UI_TOOLTIP | UI_DROP |
 	                 UI_CHROME;
 	if (d->state == 0 && !k->in_template && (d->id != 0 || (d->flags & needs) != 0 || d->motion != 0))
 	{
@@ -1901,12 +2731,15 @@ static ld_rectf split_bar(const ui_ctx* c, const ui_def* d, const ui_split_state
 	const ui_control* control = scroll != NULL ? layout_control(scroll, base) : NULL;
 	if (control != NULL && (control->live & UI_SHOWN) != 0)
 	{
-		if (scroll->kind == UI_SCROLL)
+		if (scroll->kind == UI_SCROLL || scroll->kind == UI_TABLE)
 		{
-			const ui_scroll_state* pane = (const ui_scroll_state*)(const void*)control;
-			if (ui_scroller_overflows(&pane->scroll, UI_AXIS_Y))
+			const ui_scroller* scroller = scroll->kind == UI_TABLE
+			                                  ? &((const ui_table_state*)(const void*)control)->items.scroll
+			                                  : &((const ui_scroll_state*)(const void*)control)->scroll;
+			if (ui_scroller_overflows(scroller, UI_AXIS_Y))
 			{
-				inner.height *= 0.5f;
+				const float header = scroll->kind == UI_TABLE ? (float)c->theme->metrics.header : 0.0f;
+				inner.height = ui_minf(inner.height, ui_maxf(header, ui_rail_seam(inner) - inner.y));
 			}
 		}
 		else
@@ -1914,7 +2747,7 @@ static ld_rectf split_bar(const ui_ctx* c, const ui_def* d, const ui_split_state
 			const ui_list_state* list = (const ui_list_state*)(const void*)control;
 			if (ui_scroller_overflows(&list->items.scroll, UI_AXIS_Y) && control->bounds.height > 0.0f)
 			{
-				inner.height = ui_clampf(control->bounds.y - inner.y, inner.height * 0.5f, inner.height);
+				inner.height = ui_clampf(control->bounds.y - inner.y, ui_rail_seam(inner) - inner.y, inner.height);
 			}
 		}
 	}
@@ -2077,7 +2910,7 @@ static bool scroll_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_scroll_state* s = (ui_scroll_state*)state;
-	ld_pointf before = s->scroll.offset;
+	const ui_scroll_point before = s->scroll.offset;
 	const ld_rectf bounds = s->control.bounds;
 	const ld_rectf track = ui_core_scroll_track_area(d, ui_core_scroll_split_rail(d) ? bounds : inner_of(d, bounds));
 	bool taken = ui_scroller_input(ic, &s->scroll, track, in);
@@ -2093,14 +2926,16 @@ static void scroll_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, u
 	const ui_scroll_state* s = (const ui_scroll_state*)state;
 	(void)sc;
 	(void)d;
-	if (s->scroll.content.height > s->scroll.viewport.height + 0.5f ||
-	    s->scroll.content.width > s->scroll.viewport.width + 0.5f)
+	if (s->scroll.content.height > (double)s->scroll.viewport.height + 0.5 ||
+	    s->scroll.content.width > (double)s->scroll.viewport.width + 0.5)
 	{
 		node->state |= UI_STATE_SCROLLABLE;
 		node->actions |= UI_CAN_SCROLL;
 	}
 	node->value = (double)s->scroll.offset.y;
-	node->max = (double)ui_maxf(0.0f, s->scroll.content.height - s->scroll.viewport.height);
+	node->max = s->scroll.content.height > (double)s->scroll.viewport.height
+	                ? s->scroll.content.height - (double)s->scroll.viewport.height
+	                : 0.0;
 }
 
 static dd_status scroll_act(ui_input_ctx* ic, const ui_def* d, void* state, const ui_action* action)

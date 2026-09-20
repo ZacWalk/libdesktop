@@ -47,6 +47,11 @@ dd_status sys_find_executable(dd_string name, dd_arena* scratch, dd_slice_u8 sto
 // An argument as the Windows command line parser reads it back: quoted where it has a space, a tab or a quote, with the
 // backslashes that precede a quote doubled, in arena.
 dd_status sys_quote_command_arg(dd_string arg, dd_arena* arena, dd_string* quoted);
+// The arguments of a command line's tail, the part after the program's name, as the Windows parser reads them (the
+// C runtime's rules since 2008): space and tab separate them outside quotes; a quote opens or closes a quoted run, and
+// two in one stand for one; backslashes are taken as they are unless a quote follows, when they are halved and an odd
+// one makes the quote a character. The arguments and their text are in arena; the inverse of sys_quote_command_arg.
+dd_status sys_split_command_args(dd_string tail, dd_arena* arena, dd_view_string* args);
 // Whether text has a character a shell would read: one of ; & | < > ( ) $ ` \ " ' or a line break.
 bool sys_has_shell_metacharacter(dd_string text);
 

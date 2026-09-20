@@ -60,17 +60,31 @@ dd_status sys_win_path_make(dd_string path, sys_win_path* out, dd_error* error);
 // is resolved or prefixed.
 dd_status sys_win_text_make(dd_string text, sys_win_path* out, dd_error* error);
 
-// Converts UTF-16 text to UTF-8 into storage, NUL-terminated after the text. DD_TOO_SMALL, and nothing written, when the
+// Names Windows keeps may hold a surrogate with no partner, which UTF-8 cannot carry. Every name passes between UTF-16
+// and WTF-8: UTF-8, with a lone surrogate as its own three bytes. A valid name converts as UTF-8 does, and one with a
+// lone surrogate comes back to the same units, so it can be opened again. The bytes the UTF-16 text takes as WTF-8.
+size_t sys_win_wtf8_size(const wchar_t* wide, size_t units);
+// Writes UTF-16 text as WTF-8 at out, which holds sys_win_wtf8_size bytes.
+void sys_win_wtf8_write(const wchar_t* wide, size_t units, uint8_t* out);
+// Converts WTF-8 text to UTF-16, writing to out when it is not NULL, and counts the units in *units. Text that is not
+// WTF-8 - a byte UTF-8 does not allow, or a surrogate pair written as two lone surrogates - is DD_INVALID_ARGUMENT.
+dd_status sys_win_wtf8_widen(const uint8_t* text, size_t len, wchar_t* out, size_t* units);
+
+// Converts UTF-16 text to WTF-8 into storage, NUL-terminated after the text. DD_TOO_SMALL, and nothing written, when the
 // storage cannot hold it.
 dd_status sys_win_narrow(const wchar_t* wide, size_t units, dd_slice_u8 storage, dd_string* out);
 
-// Converts UTF-16 text to UTF-8 in scratch memory, as a copy with a terminator kept past its end.
+// Converts UTF-16 text to WTF-8 in scratch memory, as a copy with a terminator kept past its end.
 dd_status sys_win_arena_text(dd_arena* scratch, const wchar_t* wide, size_t units, dd_string* out);
 
 // Keeps 32 KB of the calling thread's stack for its stack overflow's handler, so the crash reporter can hand the crash on
 // from a thread whose own stack is spent. A larger guarantee already kept is left as it is. Every thread sys starts keeps
 // it, as does the thread that installs the crash reporter.
 void sys_win_keep_crash_stack(void);
+
+// Lock-free lookup of the name recorded by sys_thread_set_name for thread_id, safe to call from the crash handler without
+// allocating or taking a heap lock. Writes NUL-terminated UTF-8 into out and returns its length, or 0 if not found.
+size_t sys_win_thread_name(uint32_t thread_id, char* out, size_t cap);
 
 // A FILETIME as sys's time unit, which is the same count of 100-nanosecond intervals since 1601. A zero creation time is
 // absent: sys_win_time answers SYS_TIME_UNSET for both zero fields.

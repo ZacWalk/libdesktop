@@ -75,8 +75,10 @@ it is shown, and `UI_EV_POSTED` carries the one its work belongs to ([threads.md
   consistent, states of the size and alignment their kinds take, each kind's check of its row - and a mismatch stops the
   program.
 - **`ui_update(view, id)`** follows the application's write - 0, or `ui_update_view`, for the whole view: ui reads the
-  state and buffer again, lays out again where a size may have changed, and draws what differs. An id the view lacks
-  stops the program. It only marks, so it may be called at any time on the window's thread, in a callback too.
+  state and buffer again, measures that control again and, where it measures as it did, arranges and draws it alone;
+  only a control whose size changed lays its view out again. A picture, a video, a framebuffer, a canvas or a viewer
+  updated alone is hashed alone, the rest of its view reusing what it drew. An id the view lacks stops the program. It
+  only marks, so it may be called at any time on the window's thread, in a callback too.
 - **Helpers do the common writes**: `ui_set_text` (`DD_NOT_FOUND`, or `DD_INVALID_ARGUMENT` for no buffer; it cuts at a
   character's boundary), `ui_show` and `ui_enable`, running the control's transition, `ui_focus` and `ui_reveal`;
   `ui_state` and `ui_def_find` find a control's state and row, `ui_view_close` closes a view wherever it shows, and
@@ -100,9 +102,16 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
 - **Code links**: `UI_CODE` binds `UI_RANGE_LINK` ranges or, with `UI_DOC_NAVIGATE` and `UI_DOC_QUERY_LINKS`, asks
   `UI_Q_CODE_LINK` for the span holding a UTF-8 byte offset; `UI_EV_CODE_LINK_HOVER` says the pointer entered or left
   one, and a click or Enter on one emits `UI_EV_LINK`.
-- **A viewer**'s `measure_max_height` caps the height it measures. With `UI_VIEWER_CLICK_ZOOM` a press on a fitted photo
-  inspects it under a magnifier, a pixel to a pixel, with the point pressed under the pointer, which then crosses the
-  picture as fast as at Fit: a click keeps it, a drag looks around and its release discards it, the wheel scales it,
+- **Code keeps what it worked out between edits**: the highlighter's state every 512 lines, so an edit colours again
+  only from the checkpoint before it until the state agrees with the one kept; the wrapped rows of each block of lines,
+  so wrapping finds a row without walking the document; and the find bar's count of matches until the text or the
+  search changes.
+- **A viewer**'s `measure_max_height` caps the height it measures. In `UI_COMPARE_SIDE`, a positive `gap` sets
+  the space between pictures. With `overlay` enabled this gap shows a three-dot rail and sends `UI_EV_POINTER`
+  to the view, with four extra dips of hit area on each side. With `UI_VIEWER_CLICK_ZOOM` a press on a fitted photo
+  inspects it under a magnifier, a pixel to a pixel, with the point pressed under the pointer. Panning scales to the
+  travel available on each side of the press so the picture's edges come into view before the pointer reaches the
+  viewer's edges. A click keeps it, a drag looks around and its release discards it, the wheel scales it,
   Space keeps the view and Escape discards it. The inspect's start and end emit `UI_EV_VIEW`; a view that shows the
   magnified picture in a larger viewer hands the press to it with `ui_viewer_hand_over` as it hears the start. `part`
   and `part_scale` say what of the picture the last paint showed, and `overlay` asks the view to paint over it. `hold`
@@ -113,8 +122,11 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
   `UI_VIEWER_WHEEL_ZOOM` the wheel steps the zoom about the pointer without Control, and a tilt pans; with
   `UI_VIEWER_WHEEL_PASS` the vertical wheel without Control is the view's, magnified or not, unless inspecting;
   otherwise the wheel pans a magnified picture and is declined at Fit, so the view can use it.
-- **A drawn caption's maximise button** is a `UI_BUTTON_ICON` running `UI_CMD_MAXIMISE` with `restore_icon` set,
-  following the window's state.
+- **Buttons and command bars** check their ink against the fill over the enclosing panel, chrome or window.
+  Below 3:1 contrast they use a contrasting shade, muted where disabled.
+- **A drawn caption's buttons** use the small icon face when `UI_BUTTON_ICON` takes its icon from `UI_CMD_MINIMISE`,
+  `UI_CMD_MAXIMISE` or `UI_CMD_CLOSE`. An explicit button icon keeps the regular size. Set `restore_icon` on the
+  maximise button to follow the window's state at the same size.
 - **A timeline slider** (`UI_SLIDER_TIMELINE`) seeks by the wheel, draws two tracks on one time axis for two positive
   `track_fraction`s, and reports the pointer by `UI_EV_POINTER`; with `UI_TOOLTIP`, its view may answer with the time at
   `pointer_at` and a preview.
@@ -135,6 +147,10 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
   needed. Rebind after changing the descriptor, or notify the whole collection when fitted record text changes.
   A sort or completed resize names the section in the event, and the application updates its order or widths and
   rebinds. Escape cancels a drag; double-click asks to fit. Photo and collapsed groups have no column band.
+- **A `UI_TREE` with `UI_WRAP`** shows a text `UI_USE_COLUMN` beside the title. A text leaf offers expansion
+  only if wrapping reveals another line of content. Surrounding whitespace does not count.
+  A nonzero `UI_USE_ASPECT` opens a picture; a `UI_USE_BODY` of type `UI_TYPE_U32` counts virtual lines
+  (`UI_Q_LINE` with the line index in `item` and the record key in `in.value`).
 - **`UI_SCROLL_CONTENT`**, on a list, a tree or a hex dump inside a `UI_SCROLL`, scrolls its rows with the controls
   round it, a list painting only the rows that show and revealing what the keyboard reaches.
 
@@ -176,9 +192,11 @@ Layout runs before every input and every frame, for each view whose state asks f
   above the fold, keeping up to half the viewport, or its natural height if smaller; siblings marked `UI_SCROLL_DETAIL`
   scroll at their natural height outside that budget.
 - **`UI_SCROLL_SPLIT_RAIL`** shares the divider between a scrollbar and a splitter, without shortening the viewport.
-  Use it on a vertical `UI_SCROLL` or the last `UI_LIST` in a horizontal split's leading pane, or on a vertical
-  `UI_SCROLL` or `UI_TREE` that reaches the divider of a resizable left slot, including below a fixed header or
-  inside a `UI_SWITCH`. Where the content fits, the whole rail resizes the pane.
+  Use it on a vertical `UI_SCROLL`, a `UI_TABLE` or the last `UI_LIST` in a column in a horizontal split's leading
+  pane, or on a vertical `UI_SCROLL`, `UI_LIST` or `UI_TREE` at the edge of a resizable left slot. The top 40%
+  resizes and the bottom 60% scrolls. The 3% gaps at the ends and between the two marks remain active. When the
+  content fits, the whole rail resizes. Three dots mark the resize grip on shared and standalone dividers.
+  The dots and shared thumb are an odd number of physical pixels wide (at least three), centred on the one-pixel line.
 - **A hidden control takes no room**, and what changes size moves where its `motion` says it glides.
 
 ## Events
@@ -199,10 +217,14 @@ type names.
   tooltip's anchor, pending, yes or no, a code link, an effect, choices, a path, a canvas's nodes - which copy what they
   are given, `ui_reply_room` saying the room left. Text that does not fit is cut at a character's boundary, the writer
   answering `DD_TOO_SMALL`; rows that do not fit are left out.
-- **What comes while a callback runs waits** (`core/events.c`). A query is not asked, the control doing its default, nor
-  an event lending the view something for the call - a drop, a posted payload, a paint, the pointer, a key. Others are
-  told in order once it returns, a later one of the same view, type and id replacing one waiting, but for opened and
-  closed; each keeps 256 bytes of its text, and past 32 waiting, events are dropped.
+- **What comes while a callback runs waits** (`core/events.c`). A query is asked of a view, or a window, whose own
+  callback is not running, while no other query is being answered; one that cannot be asked is answered with the
+  control's default, but a close asked for and an entry's commit and validation as it loses the keyboard wait until
+  the callbacks return, so a veto or a check is never skipped. An event lending the view something for the call - a
+  drop, a posted payload, a paint, the pointer, a key - is not told. Others are told in order once it returns, a later
+  one of the same view, type and id replacing one waiting. Their text is kept whole, up to the window's `reply_bytes`,
+  cut at a character's boundary past that. Past 32 notices waiting, notices are dropped and counted; opened and closed
+  are never dropped, and a view closed while its events wait hears only its close.
 - **`ui_view_timer(view, timer, interval_ms)`** runs a timer, heard as `UI_EV_TIMER` with the timer in `id`, and 0 stops
   it: `DD_LIMIT` when all the window's timers run, `DD_INVALID_ARGUMENT` for a view not shown.
 
@@ -222,11 +244,16 @@ type names.
   (`UI_KIND_ALL_KEYS`: the character-cell grid, a canvas wanting `UI_CANVAS_KEYS`) keeps Tab too, though a key a
   canvas's view leaves can reach the menu bar and command keys; a canvas takes the keyboard only if it wants keys or
   text.
+- **Narrow bars** keep the leading menu titles and put the full menu under More. Alt and a title's letter still open
+  that menu directly. Flexible tab strips shrink document titles first, scroll the selected tab into view and offer
+  More (Alt+Down when focused) to choose a tab. Fixed-width strips and sets larger than the popup's capacity scroll
+  without a chooser.
 - **Menu mode** (Alt alone, or F10) lights the menu bar's first title and underlines the letters. The titles have every
   key - Left and Right move, Down, Enter and Space open one, a letter opens its title - until Escape, F10, Alt, a press
   elsewhere or the window losing the keyboard, the control with the keyboard keeping it throughout.
 - **Text and the IME** go to the control with the keyboard, the host told where the caret is; an edit turns the IME on
-  at the caret as it gains the keyboard, and off as it loses it.
+  at the caret as it gains the keyboard, and off as it loses it. A native dialog reports focus on its own
+  surface so the focused edit's caret blinks while the dialog is active, even when its owner is inactive.
 - **Drags in** reach the control under the pointer, then the nearest holding `UI_DROP`, whose view is asked `UI_Q_DROP`
   and hears `UI_EV_DROP`. Of the source's allowed effects (`ui_input.effects`) one is chosen - a copy before a move
   before a link - and `ui_window_drop_effect` tells the platform what the drag may do there and, after the drop, what it
@@ -278,11 +305,15 @@ Dialogs keep the system caption unless they opt into `UI_DIALOG_DRAWN_CAPTION`. 
 that dismisses the view, not the owner window. Mark inert layout areas with `UI_CAPTION` to move the dialog; controls
 that take input keep their pointer behavior. Keep the dialog title as its accessible name.
 
+Bubbles measure wrapped content at the final width inside the shadow and arrow, limited by the monitor's work area.
 `ui_def.tooltip_delay` overrides the theme's dwell of 500 ms, -1 showing at once. A tooltip can hold a picture and open
 beside an anchor in dips. A timeline slider centers its time on one line and places an anchored preview above the
-slider, or below if there is no room above. `ui_tooltip_refresh` updates an open tooltip whose data changed under a
+slider, or below if there is no room above. Answer with `ui_reply_pending` while a video frame loads to reserve
+the same 160 by 90 dip picture area with a two-dip inset. Time-only replies reserve no frame.
+`ui_tooltip_refresh` updates an open tooltip whose data changed under a
 still pointer; a canvas calls `ui_tooltip_retarget` as the pointer enters a part needing a dwell of its own; and
-`ui_view_set_tooltips_enabled` hides an open view's hover tooltips.
+`ui_view_set_tooltips_enabled` hides an open view's hover tooltips. In ordinary tooltip detail, separate a label and
+one or two values with tabs. Values align right across rows; lines without tabs span the full width.
 
 ## Variable data
 
@@ -303,7 +334,16 @@ shows, and draws each from a template.
   refused, binding again or unbinding never reads the one it replaces, and ui stops the program if anything reads a
   binding past its tag, rather than read freed memory. Unbind before freeing the word itself.
 - **`ui_changed(view, id, key)`** draws one record again - its picture arrived, a field changed - or, with key 0, every
-  one, as after a bound selection or focus changes.
+  one, counting the selection again and finding the keys anew. When only the records' selected bits moved,
+  `ui_changed_selection(view, id)` recounts the selection and draws it without laying the records out again. Selected
+  records the order leaves out are counted apart (`hidden_selected`), and a plain click lets them go with the rest.
+- **Collections address records by key**: the focus, anchor and selection are keys, found through a cache of key to
+  position, so a key far from the focus is found without walking the order. Cmd acts as Ctrl on macOS in every
+  collection, and a table's column widths, hidden columns and sort (`ui_table_column_of`, `sorted_by`) belong to the
+  field, not its slot, so they follow a column when the fields are bound again in another order.
+- **Every byte of a control's state is named**; what remains reserved is 0. A scroller's offset and content are doubles
+  (`ui_scroll_point`, `ui_scroll_size`), so a hex dump or a code document scrolls to a row far past where a float
+  loses whole dips.
 - **Trend cells** (`UI_FIELD_TREND`) take the theme's chart up or down colour by the sign of the record's `UI_USE_TREND`
   field.
 - **A template** is a small definition whose rows name fields (`field`) for block offsets: layout kinds, labels, icons,
@@ -317,16 +357,21 @@ shows, and draws each from a template.
   gives a padded title without a count, and `UI_TILES_MINIMAP_ADAPTIVE` takes room only while the gallery scrolls,
   `UI_TILES_MINIMAP_FIXED` always. `UI_TILES_STRIP` instead shows one unsectioned row centered on `items.focus`.
   Its tiles grow with the viewport height, limited in width so an adjacent record can still be selected on either side.
+  Only whole tiles show; the unused margins on either side have no hit targets.
   Add `UI_TILES_MINIMAP_TOOLTIP` to the style to ask for a tooltip on a keyed section of the overview.
+  `UI_USE_COLOR` tints tile captions, titles and the first detail column, darkened on light themes. A justified
+  overview uses each section's first tint for compressed rows and each item's tint where cells fit. Gallery
+  selections show as accent marks, merging into stripes where rows are too small to distinguish.
   `UI_TOOLTIP_MINIMAP_SECTION` distinguishes that query from item and heading tooltips. The view supplies its own
   text and optional picture; `ui_tooltip_refresh` updates the visible bubble when the picture arrives.
   A section with `UI_SECTION_STATIC_HEADING` keeps its minimap key without adding an expand/collapse affordance to
   the heading. The section still uses its bound collapsed state and keeps any heading actions.
-- **Gallery selection** (`gallery_selection`) selects on release, clears on a plain click on nothing, and shows
+- **Gallery selection** (`gallery_selection`) selects on release, ignores blank clicks and empty bands, and shows
   checkboxes while two or more items are selected. Shift selects the range from the anchor and Ctrl/Cmd+Shift adds it;
   Ctrl/Cmd with the arrows, Home or End moves focus alone and Ctrl/Cmd+Space toggles. A plain press on a selected tile
   drags the selection, and any other press starts a band - Shift adds, Ctrl/Cmd toggles - that emits `UI_EV_SELECT` on
-  release and on Escape restores what it began with. `selection_pin_icon` draws a badge whose press emits `UI_EV_PRESS`
+  release over items. Escape cancels a band and otherwise passes to the view when idle.
+  `selection_pin_icon` draws a badge whose press emits `UI_EV_PRESS`
   with the pinned key.
 - **Documents and the rest bind what they show**: a text buffer and its ranges, gutter marks and annotations
   (`ui_bind_document`), two buffers and their hunks (`ui_bind_diff`), bytes (`ui_bind_bytes`), a grid of character cells
@@ -339,16 +384,20 @@ shows, and draws each from a template.
 - **Each view draws into its own layer**, kept by the platform between frames ([design.md](design.md#drawing)).
   `ui_window_frame` lays out what needs it, records the changed views' layers into the platform's frame arena, finds the
   damage, and answers whether anything is to be drawn; a frame the arena refuses is left for the next call.
-- **A frame** (`ui_frame`) lists the layers back to front - the window's, then each popup's - and those to release, the
-  surfaces, the ground, the damage's union and a serial, valid until the frame arena is restored. A layer (`ui_layer`)
-  is `UI_LAYER_NEW`, drawn whole, or `UI_LAYER_DRAWN`, its list this frame's commands, with its opacity, bounds and
-  damage in pixels, and the transform a transition moves it by.
+- **A frame** (`ui_frame`) lists the layers back to front - the window's, then each popup's - the surfaces, the
+  ground, the damage's union and a serial, valid until the frame arena is restored. The list is whole: a layer it no
+  longer lists has gone, for the platform to release. A layer (`ui_layer`) is `UI_LAYER_NEW`, drawn whole, or
+  `UI_LAYER_DRAWN`, its list this frame's commands, with its opacity, bounds and damage in pixels, and the transform a
+  transition moves it by.
 - **Damage is found by comparison.** Each control's commands are hashed against the last frame's, and a collection's
   records and a document's lines are parts of their own (`ui_paint_part`, within the parts budget), so a record that
-  changes is all that is drawn again; what went - a hidden control, a record scrolled away - is damage too.
+  changes is all that is drawn again; what went - a hidden control, a record scrolled away - is damage too. A layer
+  whose parts outgrow the budget is drawn whole. Where only a control that draws pixels alone changed, its view's
+  other controls keep the hashes they had, so only it is hashed again.
 - **Transitions are data**: a control's or a slot's `motion` - fade, slide, move, size - with a curve (ease out by
   default; linear, ease in, ease in and out) and a `duration` (0: the theme's), run as it shows or hides, as its view is
-  swapped and as its bounds change. A window never ticked has no clock, and takes every transition's end at once.
+  swapped and as its bounds change. A window never ticked has no clock, and takes every transition's end at once. A
+  tick visits the controls that animate, which the window lists as they start; past that list, it visits every one.
 - **The theme** (`ui_theme`, `theme.h`) is colours and metrics, dark and light: `ui_theme_defaults` gives either,
   `ui_theme_resolve` fills a theme's zeros from them, the tables may name one, and `ui_window_set_theme` draws every
   view again.
@@ -414,7 +463,8 @@ The shapes are [memory.md](../../dd/docs/memory.md)'s, and what each layer alloc
   ([threads.md](../../dd/docs/threads.md#callbacks)). Every host function is called on it, with strings valid for the
   call, and every callback runs on it.
 - **Work from another thread is posted** ([threads.md](../../dd/docs/threads.md#posting)): platform's mailbox carries it
-  to the window's thread, which hands it over with `ui_window_post`.
+  to the window's thread, which hands it over with `ui_window_post`; it answers whether a view the window shows heard
+  it, so the platform can give back what an owned post holds when none did.
 - **ui takes no lock and checks no thread.** Platform's entry points check that they run on the window's thread
   ([design.md](design.md#threads)).
 - **The agent's session** runs its tools and jobs on the loop's thread, a worker handing its result to the loop; only

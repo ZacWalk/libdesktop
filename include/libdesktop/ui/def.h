@@ -68,7 +68,7 @@ typedef struct ui_def
 	uint32_t group;    /* the command group a UI_COMMANDS shows; the menu a menu bar, a menu or split button shows */
 	uint16_t style;    /* the kind's variant (controls.h) */
 	uint16_t field;    /* in a template: 1 + the index of the binding's field it shows; 0: none */
-	uint32_t flags;    /* UI_HIDDEN, UI_DISABLED, ...: how it starts */
+	uint64_t flags;    /* UI_HIDDEN, UI_DISABLED, ...: how it starts */
 	uint16_t motion;   /* UI_MOTION_* | UI_CURVE_*: what animates as it shows, hides and moves */
 	uint16_t duration; /* that transition's milliseconds; 0: the theme's */
 	double min;        /* a slider's, a number's, a progress's range, and a chart's axis where it is fixed */
@@ -124,18 +124,19 @@ struct ui_view
 	uint32_t flags;      /* UI_VIEW_* */
 	uint32_t depth;      /* its callbacks running now: a close waits for 0 */
 	uint32_t index;      /* its number in the window while it is shown: the snapshot and ui_action name it by this */
-	uint32_t reserved;
-	double shown_at; /* when it was shown, on the window's clock: its transition's start */
-	ld_rect damage;  /* its layer's pixels changed since it was last drawn */
-	uint64_t frame;  /* the frame it was last drawn in */
+	uint32_t focus_row;  /* 1 + the row of its focused control; 0: none */
+	double shown_at;     /* when it was shown, on the window's clock: its transition's start */
+	ld_rect damage;      /* its layer's pixels changed since it was last drawn */
+	uint64_t frame;      /* the frame it was last drawn in */
 };
 
 /* ---- What the application calls when it has written its block ------------------------------------------------- */
 
-/* Control id's state or buffer changed: ui reads it again, lays the view out again where its size may have changed, and
-   draws what differs. The text of a control with a buffer is its bytes up to the first zero. Nothing is reported back
-   to the view. An id the view does not have stops the program; 0 is the whole view. Any time on the window's thread,
-   inside a callback too: it only marks what is to be done. */
+/* Control id's state or buffer changed: ui reads it again and measures it again - where it measures as it did, it is
+   arranged and drawn alone, and only where its size changed is the view laid out again - and draws what differs. The
+   text of a control with a buffer is its bytes up to the first zero. Nothing is reported back to the view. An id the
+   view does not have stops the program; 0 is the whole view. Any time on the window's thread, inside a callback too:
+   it only marks what is to be done. */
 void ui_update(ui_view* view, uint32_t id);
 
 /* Every control of the view, as ui_update(view, 0). */

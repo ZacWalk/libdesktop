@@ -14,7 +14,7 @@
 // numbered by its place among the source's links, from 1: UI_EV_LINK's item as it is followed, and UI_Q_TOOLTIP's as
 // the pointer rests on it.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include "libdesktop/text/markdown.h"
 #include "libdesktop/text/table.h"
@@ -1184,15 +1184,34 @@ void ui_md_paint(ui_paint* p, dd_string source, ld_rectf box, uint32_t hot_link,
 	md_item item;
 	const uint32_t sel_from = anchor < caret ? anchor : caret;
 	const uint32_t sel_to = anchor < caret ? caret : anchor;
-	const float bottom = box.y + box.height;
+	const bool has_port = c->view != NULL && c->view->bounds.height > 0.0f;
+	const ld_rectf port = has_port ? ui_ctx_scrollport(c) : box;
+	const float clip_top = has_port ? ui_maxf(box.y, port.y) : box.y;
+	const float clip_bottom = box.height > 0.0f
+	                              ? (has_port ? ui_minf(box.y + box.height, port.y + port.height) : box.y + box.height)
+	                              : (has_port ? port.y + port.height : INFINITY);
 	md_walk_begin(&w, c, source, box);
-	while (md_next(&w, &item))
+	for (;;)
 	{
-		if (box.height > 0.0f && item.box.y >= bottom)
+		const dd_arena_mark mark = dd_arena_save(c->scratch);
+		if (!md_next(&w, &item))
 		{
+			dd_arena_restore(c->scratch, mark);
 			break;
 		}
-		md_paint_item(p, &item, hot_link, sel_from, sel_to);
+		if (isfinite(clip_bottom) && item.box.y >= clip_bottom)
+		{
+			dd_arena_restore(c->scratch, mark);
+			break;
+		}
+		if (item.box.y + item.box.height > clip_top)
+		{
+			md_paint_item(p, &item, hot_link, sel_from, sel_to);
+		}
+		else
+		{
+			dd_arena_restore(c->scratch, mark);
+		}
 	}
 }
 
@@ -1257,8 +1276,7 @@ static uint32_t mdk_clamp(size_t value, size_t len)
 /* Whether a key is key with Ctrl, or Command where the platform calls it Meta, and nothing else. */
 static bool mdk_chord(const ui_input* in, uint16_t key)
 {
-	const uint16_t mods = (uint16_t)(in->mods & UI_MOD_MASK);
-	return in->key == key && (mods == (uint16_t)UI_MOD_CTRL || mods == (uint16_t)UI_MOD_META);
+	return ui_ctrl_chord(in, key, (uint16_t)UI_MOD_CTRL);
 }
 
 static void mdk_update(ui_ctx* c, const ui_def* d, void* state)
@@ -1438,7 +1456,6 @@ static bool mdk_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 	}
 	case UI_IN_POINTER_UP:
 	{
-		const uint32_t at = ui_md_hit(c, source, content, in->at, &link, &target);
 		const bool dragged = ui_input_dragged(ic, st->press_at, in->at);
 		const uint32_t pressed = st->pressed_link;
 		if (in->button != (uint16_t)UI_POINTER_LEFT)
@@ -1451,12 +1468,16 @@ static bool mdk_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 			ui_input_release(ic);
 		}
 		st->pressed_link = 0;
-		if (pressed != 0 && !dragged && link == pressed)
+		if (pressed != 0 && !dragged)
 		{
-			st->anchor = at;
-			st->caret = at;
-			ui_ctx_dirty(c);
-			(void)ui_emit_text(ic, (uint16_t)UI_EV_LINK, pressed, target);
+			const uint32_t at = ui_md_hit(c, source, content, in->at, &link, &target);
+			if (link == pressed)
+			{
+				st->anchor = at;
+				st->caret = at;
+				ui_ctx_dirty(c);
+				(void)ui_emit_text(ic, (uint16_t)UI_EV_LINK, pressed, target);
+			}
 		}
 		return true;
 	}
@@ -1508,37 +1529,123 @@ static dd_status mdk_bind(ui_ctx* c, const ui_def* d, void* state, const ui_boun
 /* The links of source laid out in box: each as a node below the control's, numbered as a press names it. */
 static void mdk_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_snapshot_entry* node)
 {
+	typedef struct mdk_snap_link
+	{
+		uint32_t key;
+		dd_string target;
+		ld_rectf bounds;
+		size_t name_off;
+		size_t name_len;
+	} mdk_snap_link;
 	ui_ctx* c = ui_snapshot_base(s);
 	const ui_markdown_state* st = (const ui_markdown_state*)state;
 	const dd_string source = mdk_source(c, d, st);
+	const ld_rectf content = mdk_content(d, st->control.bounds);
+	const bool has_port = c->view != NULL && c->view->bounds.height > 0.0f;
+	const ld_rectf port = has_port ? ui_ctx_scrollport(c) : content;
+	const float clip_top = has_port ? ui_maxf(content.y, port.y) : content.y;
+	const float clip_bottom = content.height > 0.0f
+	                              ? (has_port ? ui_minf(content.y + content.height, port.y + port.height)
+	                                          : content.y + content.height)
+	                              : (has_port ? port.y + port.height : INFINITY);
 	md_walk w;
 	md_item item;
 	node->text = source;
 	node->state |= (uint64_t)UI_STATE_READ_ONLY;
-	md_walk_begin(&w, c, source, mdk_content(d, st->control.bounds));
-	while (md_next(&w, &item))
+	md_walk_begin(&w, c, source, content);
+	for (;;)
 	{
+		const dd_arena_mark mark = dd_arena_save(c->scratch);
+		mdk_snap_link links[16];
+		uint8_t names[1024];
+		uint32_t link_count = 0;
+		size_t name_used = 0;
+		bool overflow = false;
 		uint32_t b;
-		for (b = 0; b < item.count; ++b)
+		if (!md_next(&w, &item))
+		{
+			dd_arena_restore(c->scratch, mark);
+			break;
+		}
+		if (isfinite(clip_bottom) && item.box.y >= clip_bottom)
+		{
+			dd_arena_restore(c->scratch, mark);
+			break;
+		}
+		if (item.box.y + item.box.height <= clip_top)
+		{
+			dd_arena_restore(c->scratch, mark);
+			continue;
+		}
+		for (b = 0; b < item.count && !overflow; ++b)
 		{
 			const md_block* block = &item.blocks[b];
 			size_t i;
 			for (i = 0; i < block->piece_count; ++i)
 			{
 				const md_piece* piece = &block->pieces[i];
-				ui_snapshot_entry entry;
 				if (piece->link == 0)
 				{
 					continue;
 				}
+				if (link_count >= 16u || piece->len > sizeof names - name_used)
+				{
+					overflow = true;
+					break;
+				}
+				if (piece->len != 0)
+				{
+					memcpy(names + name_used, block->text.p + piece->display, piece->len);
+				}
+				links[link_count].key = piece->link;
+				links[link_count].target = piece->target;
+				links[link_count].bounds = block->box;
+				links[link_count].name_off = name_used;
+				links[link_count].name_len = piece->len;
+				name_used += piece->len;
+				link_count += 1u;
+			}
+		}
+		if (!overflow)
+		{
+			uint32_t k;
+			dd_arena_restore(c->scratch, mark);
+			for (k = 0; k < link_count; ++k)
+			{
+				ui_snapshot_entry entry;
 				memset(&entry, 0, sizeof entry);
-				entry.key = piece->link;
+				entry.key = links[k].key;
 				entry.role = (uint32_t)UI_ROLE_LINK;
-				entry.name = ld_string_sub(block->text, piece->display, piece->len);
-				entry.text = piece->target;
+				entry.name = dd_string_make(names + links[k].name_off, links[k].name_len);
+				entry.text = links[k].target;
 				entry.actions = (uint64_t)UI_CAN_PRESS;
-				entry.bounds = block->box;
+				entry.bounds = links[k].bounds;
 				(void)ui_snapshot_add(s, &entry);
+			}
+		}
+		else
+		{
+			for (b = 0; b < item.count; ++b)
+			{
+				const md_block* block = &item.blocks[b];
+				size_t i;
+				for (i = 0; i < block->piece_count; ++i)
+				{
+					const md_piece* piece = &block->pieces[i];
+					ui_snapshot_entry entry;
+					if (piece->link == 0)
+					{
+						continue;
+					}
+					memset(&entry, 0, sizeof entry);
+					entry.key = piece->link;
+					entry.role = (uint32_t)UI_ROLE_LINK;
+					entry.name = ld_string_sub(block->text, piece->display, piece->len);
+					entry.text = piece->target;
+					entry.actions = (uint64_t)UI_CAN_PRESS;
+					entry.bounds = block->box;
+					(void)ui_snapshot_add(s, &entry);
+				}
 			}
 		}
 	}
@@ -1549,6 +1656,7 @@ static bool mdk_link(ui_ctx* c, dd_string source, ld_rectf box, uint32_t n, dd_s
 {
 	md_walk w;
 	md_item item;
+	const dd_arena_mark mark = dd_arena_save(c->scratch);
 	md_walk_begin(&w, c, source, box);
 	while (md_next(&w, &item))
 	{
@@ -1562,15 +1670,18 @@ static bool mdk_link(ui_ctx* c, dd_string source, ld_rectf box, uint32_t n, dd_s
 				if (block->pieces[i].link == n)
 				{
 					*target = block->pieces[i].target;
+					dd_arena_restore(c->scratch, mark);
 					return true;
 				}
 			}
 		}
+		dd_arena_restore(c->scratch, mark);
 		if (w.links >= n)
 		{
 			return false;
 		}
 	}
+	dd_arena_restore(c->scratch, mark);
 	return false;
 }
 
@@ -1604,7 +1715,7 @@ static const ui_kind_ops markdown_ops = {
 	.kind = (uint32_t)UI_MARKDOWN,
 	.state_size = (uint32_t)sizeof(ui_markdown_state),
 	.state_align = (uint32_t)_Alignof(ui_markdown_state),
-	.flags = (uint32_t)(UI_KIND_STATE | UI_KIND_HOVER | UI_KIND_BINDS),
+	.flags = (uint32_t)(UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_HOVER | UI_KIND_BINDS),
 	.role = (uint32_t)UI_ROLE_DOCUMENT,
 	.update = mdk_update,
 	.measure = mdk_measure,

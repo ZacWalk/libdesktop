@@ -24,14 +24,19 @@ bool pf_session_wanted(void)
 	return pf.session_wanted;
 }
 
+static ui_agent* session_get(void)
+{
+	return (ui_agent*)sys_atomic_load_uptr(&pf.session);
+}
+
 bool pf_session_active(void)
 {
-	return pf.session != NULL;
+	return session_get() != NULL;
 }
 
 bool pf_session_offscreen(void)
 {
-	return pf.session != NULL && pf.session_presence != UI_AGENT_PRESENCE_VISIBLE;
+	return session_get() != NULL && pf.session_presence != UI_AGENT_PRESENCE_VISIBLE;
 }
 
 /* ---- What the session asks of the platform ----------------------------------------------------------------------- */
@@ -246,9 +251,9 @@ static void host_quit(void* ctx, int code)
 static bool host_pump(void* ctx, uint32_t timeout_ms)
 {
 	(void)ctx;
-	if (!pf.running || pf.in_pass || pf.busy != 0)
+	if (!pf_is_running() || pf.in_pass || pf.busy != 0)
 	{
-		return pf.running && sys_atomic_load_u32(&pf.quit_flag) == 0;
+		return pf_is_running() && sys_atomic_load_u32(&pf.quit_flag) == 0;
 	}
 	return pf_pump(timeout_ms);
 }
@@ -411,7 +416,7 @@ dd_status pf_session_begin(void)
 		pf_note("agent", "the agent's session could not be made");
 		return status;
 	}
-	pf.session = agent;
+	sys_atomic_store_uptr(&pf.session, (uintptr_t)agent);
 	pf.session_presence = ui_agent_get_options(agent)->presence;
 	/* What -mcp-ui and -mcp-allow said that was not understood is said, not guessed at. */
 	const ui_agent_options* options = ui_agent_get_options(agent);
@@ -424,7 +429,8 @@ dd_status pf_session_begin(void)
 
 dd_status pf_session_serve(void)
 {
-	if (pf.session == NULL)
+	ui_agent* session = session_get();
+	if (session == NULL)
 	{
 		return DD_OK;
 	}
@@ -436,13 +442,13 @@ dd_status pf_session_serve(void)
 		{
 			return status;
 		}
-		const int code = ui_agent_run_tool(pf.session, &pf.command_line);
+		const int code = ui_agent_run_tool(session, &pf.command_line);
 		pf_quit(code);
 		return DD_OK;
 	}
 	pf_agent agent;
 	memset(&agent, 0, sizeof agent);
-	agent.ctx = pf.session;
+	agent.ctx = session;
 	agent.line = ui_agent_line;
 	agent.ended = ui_agent_ended;
 	return pf_agent_start(&agent);
@@ -455,25 +461,26 @@ static void log_line(void* ctx, dd_string line)
 
 void pf_session_tick(void)
 {
-	if (pf.session == NULL)
+	ui_agent* session = session_get();
+	if (session == NULL)
 	{
 		pf.session_next_ns = 0;
 		return;
 	}
-	pf_log_queue_take(log_line, pf.session);
+	pf_log_queue_take(log_line, session);
 	pf_busy_enter();
-	const uint32_t ms = ui_agent_tick(pf.session);
+	const uint32_t ms = ui_agent_tick(session);
 	pf_busy_leave();
 	pf.session_next_ns = ms == UINT32_MAX ? 0 : pf_now_ns() + (uint64_t)ms * UINT64_C(1000000);
 }
 
 void pf_session_end(void)
 {
-	if (pf.session != NULL)
+	ui_agent* session = (ui_agent*)sys_atomic_exchange_uptr(&pf.session, 0);
+	if (session != NULL)
 	{
 		pf_agent_stop();
-		ui_agent_destroy(pf.session, pf_alloc());
-		pf.session = NULL;
+		ui_agent_destroy(session, pf_alloc());
 		dd_arena_free(&pf.session_scratch);
 	}
 	pf.session_next_ns = 0;

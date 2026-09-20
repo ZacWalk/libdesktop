@@ -21,7 +21,9 @@
 // The longest command line CreateProcess takes, in UTF-16 units including the terminator.
 enum
 {
-	SYS_WIN_MAX_COMMAND = 32768
+	SYS_WIN_MAX_COMMAND = 32768,
+	// The most one write of the capture's input asks for, so its stop is looked at between writes.
+	SYS_WIN_FEED_CHUNK = 64 * 1024
 };
 
 static bool sys_win_needs_quotes(const wchar_t* text, const size_t units)
@@ -495,7 +497,8 @@ dd_status sys_process_spawn(const sys_process_options options, dd_arena* scratch
 
 	if (status == DD_OK)
 	{
-		if (CreateProcessW(NULL, command, NULL, NULL, TRUE, (uint32_t)flags, environment,
+		// With no handle listed nothing is inherited: TRUE without a list would hand the child every inheritable handle.
+		if (CreateProcessW(NULL, command, NULL, NULL, listed_count > 0 ? TRUE : FALSE, (uint32_t)flags, environment,
 		                   cwd != NULL ? cwd->text : NULL, &startup.StartupInfo, &process_info))
 		{
 			created = true;
@@ -691,6 +694,31 @@ dd_status sys_pipe_write(const sys_file* pipe, dd_view_u8 data, size_t* done, dd
 		*done = total;
 	}
 	return DD_OK;
+}
+
+void sys_pipe_feed(const sys_file* pipe, dd_view_u8 data, const uint32_t* stop)
+{
+	size_t total = 0;
+	while (pipe->native != 0 && total < data.len && sys_atomic_load_u32(stop) == 0)
+	{
+		const size_t left = data.len - total;
+		const DWORD chunk = left > SYS_WIN_FEED_CHUNK ? SYS_WIN_FEED_CHUNK : (DWORD)left;
+		DWORD put = 0;
+		// A write the reader leaves waiting is failed by sys_pipe_feed_wake's CancelSynchronousIo.
+		if (!WriteFile((HANDLE)pipe->native, data.p + total, chunk, &put, NULL) || put == 0)
+		{
+			return;
+		}
+		total += put;
+	}
+}
+
+void sys_pipe_feed_wake(const sys_thread* writer)
+{
+	if (writer->native != 0)
+	{
+		(void)CancelSynchronousIo((HANDLE)writer->native);
+	}
 }
 
 // The state of an asynchronous read, kept in the sys_read's state words: the overlapped structure the read completes into,

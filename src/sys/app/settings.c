@@ -14,6 +14,7 @@
 #include "settings_internal.h"
 #include "libdesktop/sys/settings.h"
 
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -21,7 +22,9 @@ enum
 {
 	SYS_SETTINGS_KEY_MAX = 1024,
 	SYS_SETTINGS_FILE_LIMIT = 64 * 1024 * 1024,
-	SYS_SETTINGS_DLE = 0x10
+	SYS_SETTINGS_DLE = 0x10,
+	// How long a write waits for another process's write of the same file.
+	SYS_SETTINGS_LOCK_WAIT_MS = 5000
 };
 
 static const char SYS_SETTINGS_LIST_PREFIX[] = "@list/1:";
@@ -71,6 +74,7 @@ dd_status sys_settings_make(dd_slice_u8 block, const sys_settings_config* config
 	s->kind = kind;
 	s->typed = kind == SYS_SETTINGS_OVERLAY;
 	s->lock = &s->lock_word;
+	s->io_lock = &s->io_lock_word;
 	s->alloc = config->alloc;
 	s->entries = (sys_settings_entry*)(void*)(block.p + align8(sizeof(sys_settings)));
 	s->max_entries = config->max_entries;
@@ -184,26 +188,94 @@ static bool arena_take(sys_settings* s, size_t len, dd_ref* out)
 	return true;
 }
 
-// Whether entry_store would store key with len bytes of value, so that a file can be written first and the table changed
-// only once it was.
+// The bytes the entries' keys and values take, which is what the arena holds once compacted.
+static size_t arena_live(const sys_settings* s)
+{
+	size_t live = 0;
+	for (size_t i = 0; i < s->count; ++i)
+	{
+		live += s->entries[i].key.len + s->entries[i].value.len;
+	}
+	return live;
+}
+
+// Whether len more bytes fit the arena, compacted if they must be.
+static bool arena_could_fit(const sys_settings* s, size_t len)
+{
+	return arena_fits(s, len) || (len <= UINT32_MAX && len <= s->arena_cap - arena_live(s));
+}
+
+// Packs the keys and values to the front of the arena, in the order they lie, giving back the space of every value that
+// outgrew its place and the slack of every value that shrank. Rare, so the next range is found by a scan of the table.
+static void arena_compact(sys_settings* s)
+{
+	size_t cursor = 0;
+	for (size_t i = 0; i < s->count; ++i)
+	{
+		sys_settings_entry* e = &s->entries[i];
+		e->value_cap = e->value.len;
+		if (e->value.len == 0)
+		{
+			e->value.off = 0;
+		}
+	}
+	for (;;)
+	{
+		dd_ref* next = NULL;
+		for (size_t i = 0; i < s->count; ++i)
+		{
+			dd_ref* refs[2] = {&s->entries[i].key, &s->entries[i].value};
+			for (size_t j = 0; j < 2; ++j)
+			{
+				// What is already moved lies wholly below cursor; what is not lies at or above it.
+				if (refs[j]->len != 0 && refs[j]->off >= cursor && (next == NULL || refs[j]->off < next->off))
+				{
+					next = refs[j];
+				}
+			}
+		}
+		if (next == NULL)
+		{
+			break;
+		}
+		if (next->off != cursor)
+		{
+			memmove(s->arena + cursor, s->arena + next->off, next->len);
+			next->off = (uint32_t)cursor;
+		}
+		cursor += next->len;
+	}
+	s->arena_used = cursor;
+}
+
+// Takes len bytes of the arena, compacting it first when the free end is too short.
+static bool arena_take_compacting(sys_settings* s, size_t len, dd_ref* out)
+{
+	if (!arena_fits(s, len) && arena_could_fit(s, len))
+	{
+		arena_compact(s);
+	}
+	return arena_take(s, len, out);
+}
+
+// Whether entry_store would store key with len bytes of value, compacting the arena as it would.
 static bool has_room(const sys_settings* s, dd_string key, size_t len)
 {
 	bool found = false;
 	const size_t at = search(s, key, &found);
 	if (found)
 	{
-		return len <= s->entries[at].value_cap || arena_fits(s, len);
+		return len <= s->entries[at].value_cap || arena_could_fit(s, len);
 	}
-	if (s->count >= s->max_entries)
+	if (s->count >= s->max_entries || key.len > UINT32_MAX || len > UINT32_MAX)
 	{
 		return false;
 	}
-	return arena_fits(s, key.len) && key.len <= s->arena_cap - s->arena_used &&
-	       len <= s->arena_cap - s->arena_used - key.len && len <= UINT32_MAX;
+	return arena_could_fit(s, key.len + len);
 }
 
 // Stores a value under key, replacing any value it had: a value that fits its space is written there, else new space is
-// taken. False when the table or the arena is full.
+// taken, from the arena compacted when its free end is too short. False when the table or the arena is full.
 static bool entry_store(sys_settings* s, dd_string key, sys_settings_value kind, dd_view_u8 value)
 {
 	const size_t len = value.len;
@@ -216,7 +288,7 @@ static bool entry_store(sys_settings* s, dd_string key, sys_settings_value kind,
 		if (len > e->value_cap)
 		{
 			dd_ref room;
-			if (!arena_take(s, len, &room))
+			if (!arena_take_compacting(s, len, &room))
 			{
 				return false;
 			}
@@ -228,27 +300,30 @@ static bool entry_store(sys_settings* s, dd_string key, sys_settings_value kind,
 			memcpy(s->arena + e->value.off, value.p, len);
 		}
 		e->value.len = (uint32_t)len;
-		e->kind = kind;
+		e->kind = (uint16_t)kind;
 		return true;
 	}
 
-	if (s->count >= s->max_entries)
+	if (s->count >= s->max_entries || !has_room(s, key, len))
 	{
 		return false;
 	}
 	dd_ref k;
 	dd_ref v;
-	if (!arena_take(s, key.len, &k) || !arena_take(s, len, &v))
+	if (!arena_take_compacting(s, key.len + len, &k))
 	{
 		return false;
 	}
+	k.len = (uint32_t)key.len;
+	v.off = k.off + (uint32_t)key.len;
+	v.len = (uint32_t)len;
 	memcpy(s->arena + k.off, key.p, key.len);
 	if (len != 0)
 	{
 		memcpy(s->arena + v.off, value.p, len);
 	}
 	memmove(&s->entries[at + 1], &s->entries[at], (s->count - at) * sizeof(sys_settings_entry));
-	s->entries[at] = (sys_settings_entry){k, v, (uint32_t)len, kind};
+	s->entries[at] = (sys_settings_entry){k, v, (uint32_t)len, (uint16_t)kind, 0};
 	++s->count;
 	return true;
 }
@@ -758,9 +833,80 @@ static bool text_u64(dd_string text, uint64_t* out)
 	return true;
 }
 
+// The C library writes and reads numbers in the locale's decimal separator, which an application or a library it loads
+// may have set to a comma with setlocale(LC_ALL, ""). The settings files hold a point whatever the locale, so the text
+// is turned between the two here: the locale's separator, which may be more than a byte long, and '.'.
+static dd_string locale_point(void)
+{
+	const struct lconv* conv = localeconv();
+	const char* point = conv != NULL && conv->decimal_point != NULL && conv->decimal_point[0] != 0 ? conv->decimal_point
+	                                                                                               : ".";
+	return dd_string_cstr(point);
+}
+
+// The text in the locale's form as the file's, in place: the separator becomes '.'.
+static size_t f64_to_file(char* text, size_t len, dd_string point)
+{
+	size_t out = 0;
+	for (size_t i = 0; i < len;)
+	{
+		if (point.len != 0 && i + point.len <= len && memcmp(text + i, point.p, point.len) == 0)
+		{
+			text[out++] = '.';
+			i += point.len;
+		}
+		else
+		{
+			text[out++] = text[i++];
+		}
+	}
+	text[out] = 0;
+	return out;
+}
+
+// Reads a number written with '.' whatever the locale: false unless all of text is the number.
+static bool f64_parse(dd_string text, double* v)
+{
+	char local[512];
+	const dd_string point = locale_point();
+	size_t n = 0;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		const char c = (char)text.p[i];
+		const size_t add = c == '.' ? point.len : 1;
+		if (c == 0 || n + add >= sizeof local)
+		{
+			return false;
+		}
+		if (c == '.')
+		{
+			memcpy(local + n, point.p, point.len);
+		}
+		else
+		{
+			local[n] = c;
+		}
+		n += add;
+	}
+	if (n == 0)
+	{
+		return false;
+	}
+	local[n] = 0;
+	char* end = NULL;
+	const double parsed = strtod(local, &end);
+	if (end == local || *end != 0)
+	{
+		return false;
+	}
+	*v = parsed;
+	return true;
+}
+
 // The shortest text that reads back as v, the form the settings files hold. Zero where it does not fit cap.
 static size_t f64_text(double v, char* out, size_t cap)
 {
+	const dd_string point = locale_point();
 	for (int precision = 1; precision <= 17; ++precision)
 	{
 		const int n = snprintf(out, cap, "%.*g", precision, v);
@@ -768,9 +914,10 @@ static size_t f64_text(double v, char* out, size_t cap)
 		{
 			return 0;
 		}
+		// Read back in the same locale it was written in, before the separator is turned.
 		if (precision == 17 || strtod(out, NULL) == v)
 		{
-			return (size_t)n;
+			return f64_to_file(out, (size_t)n, point);
 		}
 	}
 	return 0;
@@ -977,25 +1124,9 @@ static bool file_text(const sys_settings* s, const sys_settings_line* pending, d
 	return true;
 }
 
-// Writes the file the table holds, with pending merged in. The file is written first: the table is changed only when it
-// was. The text is built in scratch from the store's allocator, given back before the call returns.
-static bool save_file(sys_settings* s, const sys_settings_line* pending)
-{
-	dd_arena scratch;
-	dd_view_u8 text = {NULL, 0};
-	bool ok;
-	if (s->alloc == NULL)
-	{
-		return false;
-	}
-	dd_arena_init_growable(&scratch, s->alloc, 64 * 1024);
-	ok = file_text(s, pending, &scratch, &text) && sys_app_write_file_atomic(sys_settings_path(s), text, NULL) == DD_OK;
-	dd_arena_free(&scratch);
-	return ok;
-}
-
-// Reads the lines of a file, each "name=value" under the section it follows. The text is changed in place: a value is
-// unescaped where it lies, which the reading never revisits.
+// Reads the lines of a file, each "name=value" under the section it follows, over what the store holds except a value set
+// since the file was last written. The text is changed in place: a value is unescaped where it lies, which the reading
+// never revisits.
 static bool load_file(sys_settings* s, uint8_t* text, size_t len)
 {
 	size_t at = 0;
@@ -1009,7 +1140,7 @@ static bool load_file(sys_settings* s, uint8_t* text, size_t len)
 			++end;
 		}
 		size_t line_end = end;
-		while (line_end > at && (text[line_end - 1] == '\r' || text[line_end - 1] == ' '))
+		while (line_end > at && text[line_end - 1] == '\r')
 		{
 			--line_end;
 		}
@@ -1044,6 +1175,12 @@ static bool load_file(sys_settings* s, uint8_t* text, size_t len)
 			return false;
 		}
 		const size_t value_len = unescape_in_place(line + equals + 1, n - equals - 1);
+		const sys_settings_entry* own = own_entry(s, key);
+		if (own != NULL && own->dirty != 0)
+		{
+			// Set here since the file was last written: this store's value wins over the file's.
+			continue;
+		}
 		if (!entry_store(s, key, SYS_VALUE_TEXT, (dd_view_u8){line + equals + 1, value_len}))
 		{
 			return false;
@@ -1069,6 +1206,99 @@ static dd_status load_ini(sys_settings* s, dd_error* error)
 	}
 	dd_arena_free(&scratch);
 	return status;
+}
+
+// The sibling every writer of a store's file locks: its path with ".lock" added, which is never replaced or deleted, so
+// each process that writes the file locks the same one. Zeroed (not locked) where it cannot be opened, or another holder
+// keeps it past wait_ms.
+static sys_file lock_file(const sys_settings* s, uint32_t wait_ms)
+{
+	static const char suffix[] = ".lock";
+	uint8_t text[SYS_SETTINGS_PATH_MAX + sizeof suffix];
+	const dd_string path = sys_settings_path(s);
+	const sys_open_mode mode = {SYS_ACCESS_READ | SYS_ACCESS_WRITE, SYS_OPEN_OR_CREATE, SYS_SHARE_ALL, 0, false};
+	sys_file file = {0};
+	memcpy(text, path.p, path.len);
+	memcpy(text + path.len, suffix, sizeof suffix - 1);
+	if (sys_file_open(dd_string_make(text, path.len + sizeof suffix - 1), mode, &file, NULL) != DD_OK)
+	{
+		return file;
+	}
+	if (sys_file_lock(&file, true, wait_ms, NULL) != DD_OK)
+	{
+		sys_file_close(&file);
+	}
+	return file;
+}
+
+// Writes the file: what it holds now, read again under the lock every writer takes, with what is set here over it. So a
+// value another process wrote since this store last read the file is kept, and a value set here wins. A writer that keeps
+// the lock past the wait is not waited for longer: the value is written without it rather than lost. A file that holds
+// more than the store can keep is not written over, which would drop what did not fit. The caller holds io_lock.
+static dd_status flush_file(sys_settings* s, dd_error* error)
+{
+	if (!s->pending)
+	{
+		return DD_OK;
+	}
+	sys_file lock = lock_file(s, SYS_SETTINGS_LOCK_WAIT_MS);
+	dd_arena scratch;
+	dd_slice_u8 bytes = {NULL, 0};
+	dd_view_u8 text = {NULL, 0};
+	bool merged = true;
+	bool built = false;
+	dd_status status;
+	dd_arena_init_growable(&scratch, s->alloc, 64 * 1024);
+	status = sys_app_read_file(sys_settings_path(s), SYS_SETTINGS_FILE_LIMIT, &scratch, &bytes, NULL);
+
+	sys_mutex_lock_exclusive(s->lock);
+	if (status == DD_OK)
+	{
+		merged = load_file(s, bytes.p, bytes.len);
+	}
+	if (merged)
+	{
+		built = file_text(s, NULL, &scratch, &text);
+	}
+	sys_mutex_unlock_exclusive(s->lock);
+
+	if (!merged)
+	{
+		status = dd_fail(error, DD_LIMIT, dd_string_cstr("The settings file holds more than this store can keep."));
+	}
+	else if (!built)
+	{
+		status = dd_fail(error, DD_NO_MEMORY, dd_string_cstr("no scratch for the settings file's text"));
+	}
+	else
+	{
+		status = sys_app_write_file_atomic(sys_settings_path(s), text, error);
+	}
+	if (status == DD_OK)
+	{
+		sys_mutex_lock_exclusive(s->lock);
+		for (size_t i = 0; i < s->count; ++i)
+		{
+			s->entries[i].dirty = 0;
+		}
+		s->pending = false;
+		sys_mutex_unlock_exclusive(s->lock);
+	}
+	dd_arena_free(&scratch);
+	sys_file_close(&lock);
+	return status;
+}
+
+// Deletes the stages a writer that stopped part way left beside the file, under the writers' lock, so no stage of a
+// write in progress is taken. A lock another process holds is not waited for: the next open sweeps.
+static void sweep_stages(const sys_settings* s)
+{
+	sys_file lock = lock_file(s, 0);
+	if (lock.native != 0)
+	{
+		sys_app_sweep_stages(sys_settings_path(s));
+		sys_file_close(&lock);
+	}
 }
 
 // ---- Openers ---------------------------------------------------------------------------------------------------------
@@ -1104,6 +1334,7 @@ dd_status sys_settings_open_ini(dd_slice_u8 block, const sys_settings_config* co
 	{
 		return status;
 	}
+	sweep_stages(s);
 	*out = s;
 	return DD_OK;
 }
@@ -1212,8 +1443,8 @@ static bool entry_u64(const sys_settings* layer, const sys_settings_entry* e, ui
 	return e->kind == SYS_VALUE_TEXT && text_u64(ld_string_make(entry_data(layer, e), e->value.len), v);
 }
 
-// A number a store holds. A store answers from its own value first, and only where it holds none reads beneath it. A
-// native store answers alone.
+// A number a store holds. A store answers from its own value first, and only where it holds none reads beneath it. Each
+// layer is locked shared while it is inspected. A native store answers alone.
 static bool get_number(const sys_settings* s, dd_string section, dd_string name, bool wide, uint64_t* v)
 {
 	uint8_t key_buf[SYS_SETTINGS_KEY_MAX];
@@ -1225,12 +1456,16 @@ static bool get_number(const sys_settings* s, dd_string section, dd_string name,
 
 	for (const sys_settings* layer = s; layer != NULL; layer = layer->beneath)
 	{
+		sys_mutex_lock_shared(layer->lock);
 		if (is_native(layer))
 		{
 			uint8_t bytes[8];
 			size_t len = 0;
 			const sys_settings_type type = wide ? SYS_SETTINGS_TYPE_U64 : SYS_SETTINGS_TYPE_U32;
-			if (sys_settings_native_get(layer, section, name, type, (dd_slice_u8){bytes, sizeof bytes}, &len) != DD_OK)
+			const dd_status st = sys_settings_native_get(layer, section, name, type, (dd_slice_u8){bytes, sizeof bytes},
+			                                             &len);
+			sys_mutex_unlock_shared(layer->lock);
+			if (st != DD_OK)
 			{
 				return false;
 			}
@@ -1240,26 +1475,33 @@ static bool get_number(const sys_settings* s, dd_string section, dd_string name,
 		const sys_settings_entry* e = own_entry(layer, key);
 		if (e == NULL)
 		{
+			sys_mutex_unlock_shared(layer->lock);
 			continue;
 		}
+		bool ok;
 		if (wide)
 		{
-			return entry_u64(layer, e, v);
+			ok = entry_u64(layer, e, v);
 		}
-		uint32_t narrow = 0;
-		if (!entry_u32(layer, e, &narrow))
+		else
 		{
-			return false;
+			uint32_t narrow = 0;
+			ok = entry_u32(layer, e, &narrow);
+			if (ok)
+			{
+				*v = narrow;
+			}
 		}
-		*v = narrow;
-		return true;
+		sys_mutex_unlock_shared(layer->lock);
+		return ok;
 	}
 	return false;
 }
 
 // The value of a kind a store holds for a key. A native store reads by type and answers alone. A file or overlay answers
-// from its own entry; where it holds none it reads beneath. *needed is set to the size the value takes, so a caller can ask
-// again with room. DD_NOT_FOUND when no store holds the value as the kind; DD_TOO_SMALL when storage cannot hold it.
+// from its own entry; where it holds none it reads beneath, locking each layer shared in turn. *needed is set to the size
+// the value takes, so a caller can ask again with room. DD_NOT_FOUND when no store holds the value as the kind;
+// DD_TOO_SMALL when storage cannot hold it.
 static dd_status get_value(const sys_settings* s, dd_string section, dd_string name, sys_settings_type type,
                            sys_settings_value kind, dd_slice_u8 storage, dd_view_u8* value, size_t* needed)
 {
@@ -1272,10 +1514,12 @@ static dd_status get_value(const sys_settings* s, dd_string section, dd_string n
 
 	for (const sys_settings* layer = s; layer != NULL; layer = layer->beneath)
 	{
+		sys_mutex_lock_shared(layer->lock);
 		if (is_native(layer))
 		{
 			size_t len = 0;
 			const dd_status status = sys_settings_native_get(layer, section, name, type, storage, &len);
+			sys_mutex_unlock_shared(layer->lock);
 			if (needed != NULL)
 			{
 				*needed = len;
@@ -1294,10 +1538,12 @@ static dd_status get_value(const sys_settings* s, dd_string section, dd_string n
 		const sys_settings_entry* e = own_entry(layer, key);
 		if (e == NULL)
 		{
+			sys_mutex_unlock_shared(layer->lock);
 			continue;
 		}
 		if (e->kind != (uint32_t)kind)
 		{
+			sys_mutex_unlock_shared(layer->lock);
 			return DD_NOT_FOUND;
 		}
 		if (needed != NULL)
@@ -1306,6 +1552,7 @@ static dd_status get_value(const sys_settings* s, dd_string section, dd_string n
 		}
 		if (e->value.len > storage.len)
 		{
+			sys_mutex_unlock_shared(layer->lock);
 			return DD_TOO_SMALL;
 		}
 		if (e->value.len != 0)
@@ -1313,6 +1560,7 @@ static dd_status get_value(const sys_settings* s, dd_string section, dd_string n
 			memcpy(storage.p, entry_data(layer, e), e->value.len);
 		}
 		*value = (dd_view_u8){storage.p, e->value.len};
+		sys_mutex_unlock_shared(layer->lock);
 		return DD_OK;
 	}
 	return DD_NOT_FOUND;
@@ -1321,9 +1569,7 @@ static dd_status get_value(const sys_settings* s, dd_string section, dd_string n
 bool sys_settings_get_bool(const sys_settings* settings, dd_string section, dd_string name, bool* value)
 {
 	uint64_t v = 0;
-	sys_mutex_lock_exclusive(settings->lock);
 	const bool ok = get_number(settings, section, name, false, &v);
-	sys_mutex_unlock_exclusive(settings->lock);
 	if (ok)
 	{
 		*value = v != 0;
@@ -1334,9 +1580,7 @@ bool sys_settings_get_bool(const sys_settings* settings, dd_string section, dd_s
 bool sys_settings_get_u32(const sys_settings* settings, dd_string section, dd_string name, uint32_t* value)
 {
 	uint64_t v = 0;
-	sys_mutex_lock_exclusive(settings->lock);
 	const bool ok = get_number(settings, section, name, false, &v);
-	sys_mutex_unlock_exclusive(settings->lock);
 	if (ok)
 	{
 		*value = (uint32_t)v;
@@ -1357,10 +1601,7 @@ bool sys_settings_get_i32(const sys_settings* settings, dd_string section, dd_st
 
 bool sys_settings_get_u64(const sys_settings* settings, dd_string section, dd_string name, uint64_t* value)
 {
-	sys_mutex_lock_exclusive(settings->lock);
-	const bool ok = get_number(settings, section, name, true, value);
-	sys_mutex_unlock_exclusive(settings->lock);
-	return ok;
+	return get_number(settings, section, name, true, value);
 }
 
 bool sys_settings_get_i64(const sys_settings* settings, dd_string section, dd_string name, int64_t* value)
@@ -1378,33 +1619,21 @@ bool sys_settings_get_f64(const sys_settings* settings, dd_string section, dd_st
 {
 	uint8_t text[512];
 	dd_view_u8 out = {NULL, 0};
-	sys_mutex_lock_exclusive(settings->lock);
 	const dd_status status = get_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT,
 	                                   (dd_slice_u8){text, sizeof text - 1}, &out, NULL);
-	sys_mutex_unlock_exclusive(settings->lock);
 	if (status != DD_OK || out.len == 0)
 	{
 		return false;
 	}
-	text[out.len] = 0;
-	char* end = NULL;
-	const double v = strtod((const char*)text, &end);
-	if (end == (char*)text || *end != 0)
-	{
-		return false;
-	}
-	*value = v;
-	return true;
+	return f64_parse(dd_string_make(text, out.len), value);
 }
 
 dd_status sys_settings_get_text(const sys_settings* settings, dd_string section, dd_string name, dd_slice_u8 storage,
                                 dd_string* value, size_t* needed)
 {
 	dd_view_u8 out = {NULL, 0};
-	dd_status status;
-	sys_mutex_lock_exclusive(settings->lock);
-	status = get_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, storage, &out, needed);
-	sys_mutex_unlock_exclusive(settings->lock);
+	const dd_status status = get_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, storage, &out,
+	                                   needed);
 	if (status == DD_OK)
 	{
 		*value = dd_string_of_bytes(out);
@@ -1415,44 +1644,90 @@ dd_status sys_settings_get_text(const sys_settings* settings, dd_string section,
 dd_status sys_settings_get_bytes(const sys_settings* settings, dd_string section, dd_string name, dd_slice_u8 storage,
                                  dd_view_u8* value, size_t* needed)
 {
-	dd_status status;
-	sys_mutex_lock_exclusive(settings->lock);
-	if (is_native(settings) || settings->typed)
+	uint8_t key_buf[SYS_SETTINGS_KEY_MAX];
+	dd_string key;
+	if (!make_key(section, name, key_buf, sizeof key_buf, &key))
 	{
-		status = get_value(settings, section, name, SYS_SETTINGS_TYPE_BYTES, SYS_VALUE_BYTES, storage, value, needed);
+		return DD_NOT_FOUND;
 	}
-	else
+
+	for (const sys_settings* layer = settings; layer != NULL; layer = layer->beneath)
 	{
-		// A file keeps bytes as base64 text, which is decoded from the entry without a copy of the text.
-		uint8_t key_buf[SYS_SETTINGS_KEY_MAX];
-		dd_string key;
-		status = DD_NOT_FOUND;
-		if (make_key(section, name, key_buf, sizeof key_buf, &key))
+		sys_mutex_lock_shared(layer->lock);
+		if (is_native(layer))
 		{
-			const sys_settings_entry* e = own_entry(settings, key);
-			if (e != NULL && e->kind == SYS_VALUE_TEXT)
+			size_t len = 0;
+			const dd_status status = sys_settings_native_get(layer, section, name, SYS_SETTINGS_TYPE_BYTES, storage,
+			                                                 &len);
+			sys_mutex_unlock_shared(layer->lock);
+			if (needed != NULL)
 			{
-				const dd_string text = dd_string_make(entry_data(settings, e), e->value.len);
-				const size_t need = base64_decode(text, NULL, 0, true);
-				if (needed != NULL)
-				{
-					*needed = need;
-				}
-				if (need > storage.len)
-				{
-					status = DD_TOO_SMALL;
-				}
-				else
-				{
-					(void)base64_decode(text, storage.p, storage.len, false);
-					*value = dd_view_u8_make(storage.p, need);
-					status = DD_OK;
-				}
+				*needed = len;
 			}
+			if (status == DD_TOO_SMALL)
+			{
+				return DD_TOO_SMALL;
+			}
+			if (status != DD_OK)
+			{
+				return DD_NOT_FOUND;
+			}
+			*value = (dd_view_u8){storage.p, len};
+			return DD_OK;
 		}
+		const sys_settings_entry* e = own_entry(layer, key);
+		if (e == NULL)
+		{
+			sys_mutex_unlock_shared(layer->lock);
+			continue;
+		}
+		if (layer->typed)
+		{
+			if (e->kind != SYS_VALUE_BYTES)
+			{
+				sys_mutex_unlock_shared(layer->lock);
+				return DD_NOT_FOUND;
+			}
+			if (needed != NULL)
+			{
+				*needed = e->value.len;
+			}
+			if (e->value.len > storage.len)
+			{
+				sys_mutex_unlock_shared(layer->lock);
+				return DD_TOO_SMALL;
+			}
+			if (e->value.len != 0)
+			{
+				memcpy(storage.p, entry_data(layer, e), e->value.len);
+			}
+			*value = (dd_view_u8){storage.p, e->value.len};
+			sys_mutex_unlock_shared(layer->lock);
+			return DD_OK;
+		}
+		// An INI layer (top-level or beneath an overlay) keeps bytes as base64 text.
+		if (e->kind != SYS_VALUE_TEXT)
+		{
+			sys_mutex_unlock_shared(layer->lock);
+			return DD_NOT_FOUND;
+		}
+		const dd_string text = dd_string_make(entry_data(layer, e), e->value.len);
+		const size_t need = base64_decode(text, NULL, 0, true);
+		if (needed != NULL)
+		{
+			*needed = need;
+		}
+		if (need > storage.len)
+		{
+			sys_mutex_unlock_shared(layer->lock);
+			return DD_TOO_SMALL;
+		}
+		(void)base64_decode(text, storage.p, storage.len, false);
+		*value = dd_view_u8_make(storage.p, need);
+		sys_mutex_unlock_shared(layer->lock);
+		return DD_OK;
 	}
-	sys_mutex_unlock_exclusive(settings->lock);
-	return status;
+	return DD_NOT_FOUND;
 }
 
 dd_status sys_settings_get_list(const sys_settings* settings, dd_string section, dd_string name, dd_arena* arena,
@@ -1460,24 +1735,19 @@ dd_status sys_settings_get_list(const sys_settings* settings, dd_string section,
 {
 	dd_view_u8 text = {NULL, 0};
 	size_t need = 0;
-	sys_mutex_lock_exclusive(settings->lock);
 	dd_status status = get_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT,
 	                             (dd_slice_u8){NULL, 0}, &text, &need);
-	if (status == DD_TOO_SMALL)
+	for (int attempt = 0; status == DD_TOO_SMALL && attempt < 4; ++attempt)
 	{
 		// The text is copied into the arena first, so the list's strings can refer to it.
 		uint8_t* copy = dd_arena_alloc_uninit(arena, need != 0 ? need : 1, 1);
 		if (copy == NULL)
 		{
-			status = DD_NO_MEMORY;
+			return DD_NO_MEMORY;
 		}
-		else
-		{
-			status = get_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT,
-			                   (dd_slice_u8){copy, need}, &text, &need);
-		}
+		status = get_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, (dd_slice_u8){copy, need},
+		                   &text, &need);
 	}
-	sys_mutex_unlock_exclusive(settings->lock);
 	if (status != DD_OK)
 	{
 		return status;
@@ -1512,9 +1782,12 @@ static bool holds_text(const sys_settings* s, dd_string key, dd_view_u8 value)
 }
 
 // Stores one value under section and name: a native store by type, an overlay typed, and a file as its text, which is
-// written to the file first. A value that does not fit is not stored, and the file is left as it was.
+// written to the file at once unless a batch is open (sys_settings_begin), or now asks for it even then. A value that does
+// not fit is not stored, and the file is left as it was; one stored that could not be written is false, and stays to be
+// written with the next. For file-backed stores, io_lock serialises writers while s->lock is only held to change the
+// table, never across disk I/O.
 static bool set_value(sys_settings* s, dd_string section, dd_string name, sys_settings_type type,
-                      sys_settings_value kind, dd_view_u8 value)
+                      sys_settings_value kind, dd_view_u8 value, bool now)
 {
 	uint8_t key_buf[SYS_SETTINGS_KEY_MAX];
 	dd_string key;
@@ -1523,31 +1796,69 @@ static bool set_value(sys_settings* s, dd_string section, dd_string name, sys_se
 		return false;
 	}
 
-	sys_mutex_lock_exclusive(s->lock);
-	bool ok = false;
 	if (is_native(s))
 	{
-		ok = sys_settings_native_set(s, section, name, type, value);
+		sys_mutex_lock_exclusive(s->io_lock);
+		const bool ok = sys_settings_native_set(s, section, name, type, value);
+		sys_mutex_unlock_exclusive(s->io_lock);
+		return ok;
 	}
-	else if (s->typed)
+	if (s->typed)
 	{
-		ok = has_room(s, key, value.len) && entry_store(s, key, kind, value);
+		sys_mutex_lock_exclusive(s->lock);
+		const bool ok = has_room(s, key, value.len) && entry_store(s, key, kind, value);
+		sys_mutex_unlock_exclusive(s->lock);
+		return ok;
 	}
-	else if (holds_text(s, key, value))
+
+	sys_mutex_lock_exclusive(s->io_lock);
+	bool ok = true;
+	bool changed = false;
+	sys_mutex_lock_exclusive(s->lock);
+	// A value the store already holds is not written again, so the file is not restaged and replaced for nothing.
+	if (!holds_text(s, key, value))
 	{
-		// The file already says it: nothing is written, so the file is not restaged and replaced for nothing.
-		ok = true;
-	}
-	else if (has_room(s, key, value.len))
-	{
-		const sys_settings_line pending = {key, (dd_string){value.p, value.len}};
-		ok = save_file(s, &pending) && entry_store(s, key, SYS_VALUE_TEXT, value);
+		ok = s->alloc != NULL && has_room(s, key, value.len) && entry_store(s, key, SYS_VALUE_TEXT, value);
+		if (ok)
+		{
+			bool found = false;
+			const size_t at = search(s, key, &found);
+			s->entries[at].dirty = 1;
+			s->pending = true;
+			changed = true;
+		}
 	}
 	sys_mutex_unlock_exclusive(s->lock);
+	if (ok && (changed || now) && (s->batch == 0 || now))
+	{
+		ok = flush_file(s, NULL) == DD_OK;
+	}
+	sys_mutex_unlock_exclusive(s->io_lock);
 	return ok;
 }
 
-bool sys_settings_set_u32(sys_settings* settings, dd_string section, dd_string name, uint32_t value)
+void sys_settings_begin(sys_settings* settings)
+{
+	sys_mutex_lock_exclusive(settings->io_lock);
+	++settings->batch;
+	sys_mutex_unlock_exclusive(settings->io_lock);
+}
+
+dd_status sys_settings_commit(sys_settings* settings, dd_error* error)
+{
+	dd_status status = DD_OK;
+	sys_mutex_lock_exclusive(settings->io_lock);
+	LD_CHECK(settings->batch != 0);
+	--settings->batch;
+	if (settings->batch == 0 && !is_native(settings) && !settings->typed)
+	{
+		status = flush_file(settings, error);
+	}
+	sys_mutex_unlock_exclusive(settings->io_lock);
+	return status;
+}
+
+static bool set_u32(sys_settings* settings, dd_string section, dd_string name, uint32_t value, bool now)
 {
 	uint8_t bytes[4];
 	uint8_t text[SYS_U64_TEXT_CAP];
@@ -1555,10 +1866,15 @@ bool sys_settings_set_u32(sys_settings* settings, dd_string section, dd_string n
 	const size_t n = u64_text(value, text);
 	if (is_native(settings) || settings->typed)
 	{
-		return set_value(settings, section, name, SYS_SETTINGS_TYPE_U32, SYS_VALUE_U32,
-		                 dd_view_of(bytes, sizeof bytes));
+		return set_value(settings, section, name, SYS_SETTINGS_TYPE_U32, SYS_VALUE_U32, dd_view_of(bytes, sizeof bytes),
+		                 now);
 	}
-	return set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(text, n));
+	return set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(text, n), now);
+}
+
+bool sys_settings_set_u32(sys_settings* settings, dd_string section, dd_string name, uint32_t value)
+{
+	return set_u32(settings, section, name, value, false);
 }
 
 bool sys_settings_set_bool(sys_settings* settings, dd_string section, dd_string name, bool value)
@@ -1579,10 +1895,10 @@ bool sys_settings_set_u64(sys_settings* settings, dd_string section, dd_string n
 	const size_t n = u64_text(value, text);
 	if (is_native(settings) || settings->typed)
 	{
-		return set_value(settings, section, name, SYS_SETTINGS_TYPE_U64, SYS_VALUE_U64,
-		                 dd_view_of(bytes, sizeof bytes));
+		return set_value(settings, section, name, SYS_SETTINGS_TYPE_U64, SYS_VALUE_U64, dd_view_of(bytes, sizeof bytes),
+		                 false);
 	}
-	return set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(text, n));
+	return set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(text, n), false);
 }
 
 bool sys_settings_set_i64(sys_settings* settings, dd_string section, dd_string name, int64_t value)
@@ -1604,7 +1920,7 @@ bool sys_settings_set_f64(sys_settings* settings, dd_string section, dd_string n
 bool sys_settings_set_text(sys_settings* settings, dd_string section, dd_string name, dd_string value)
 {
 	return set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT,
-	                 dd_view_u8_make(value.p, value.len));
+	                 dd_view_u8_make(value.p, value.len), false);
 }
 
 // Scratch for a value's text: from the store's allocator where it has one, else within buffer alone.
@@ -1627,21 +1943,23 @@ bool sys_settings_set_bytes(sys_settings* settings, dd_string section, dd_string
 	bool ok = false;
 	if (is_native(settings) || settings->typed)
 	{
-		return set_value(settings, section, name, SYS_SETTINGS_TYPE_BYTES, SYS_VALUE_BYTES, value);
+		return set_value(settings, section, name, SYS_SETTINGS_TYPE_BYTES, SYS_VALUE_BYTES, value, false);
 	}
 	// A file keeps bytes as base64 text, encoded in scratch that is given back before the call returns; no bytes are no
 	// text, which needs no scratch.
 	const size_t n = base64_encoded_size(value.len);
 	if (n == 0)
 	{
-		return set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(NULL, 0));
+		return set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(NULL, 0),
+		                 false);
 	}
 	value_scratch(settings, &scratch, dd_slice_of(buffer, sizeof buffer));
 	uint8_t* text = (uint8_t*)dd_arena_alloc_uninit(&scratch, n, 1);
 	if (text != NULL)
 	{
 		base64_encode(value.p, value.len, text);
-		ok = set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(text, n));
+		ok = set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(text, n),
+		               false);
 	}
 	dd_arena_free(&scratch);
 	return ok;
@@ -1661,7 +1979,8 @@ bool sys_settings_set_list(sys_settings* settings, dd_string section, dd_string 
 	if (text != NULL)
 	{
 		(void)list_text(value, text, n, &overflow);
-		ok = set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(text, n));
+		ok = set_value(settings, section, name, SYS_SETTINGS_TYPE_TEXT, SYS_VALUE_TEXT, dd_view_u8_make(text, n),
+		               false);
 	}
 	dd_arena_free(&scratch);
 	return ok;
@@ -1674,12 +1993,13 @@ static const char* guard_name(sys_crash_guard guard)
 	return guard == SYS_GUARD_GPU_RENDER ? "gpu_render_active" : "hw_decode_active";
 }
 
-static bool guard_failed_state[2];
-static bool guard_suppressed_state[2];
+static uint32_t guard_failed_state[2];
+static uint32_t guard_suppressed_state[2];
 
 bool sys_guard_set(sys_settings* settings, sys_crash_guard guard, bool active)
 {
-	return sys_settings_set_bool(settings, dd_string_cstr("crash"), dd_string_cstr(guard_name(guard)), active);
+	// The guard must reach the disk before the work it guards starts, so it is written even inside a batch.
+	return set_u32(settings, dd_string_cstr("crash"), dd_string_cstr(guard_name(guard)), active ? 1u : 0u, true);
 }
 
 bool sys_guard_read(const sys_settings* settings, sys_crash_guard guard)
@@ -1691,20 +2011,20 @@ bool sys_guard_read(const sys_settings* settings, sys_crash_guard guard)
 
 void sys_guard_fail(sys_crash_guard guard)
 {
-	guard_failed_state[guard] = true;
+	sys_atomic_store_u32(&guard_failed_state[guard], 1);
 }
 
 bool sys_guard_failed(sys_crash_guard guard)
 {
-	return guard_failed_state[guard];
+	return sys_atomic_load_u32(&guard_failed_state[guard]) != 0;
 }
 
 void sys_guard_suppress(sys_crash_guard guard, bool suppress)
 {
-	guard_suppressed_state[guard] = suppress;
+	sys_atomic_store_u32(&guard_suppressed_state[guard], suppress ? 1u : 0u);
 }
 
 bool sys_guard_suppressed(sys_crash_guard guard)
 {
-	return guard_suppressed_state[guard];
+	return sys_atomic_load_u32(&guard_suppressed_state[guard]) != 0;
 }

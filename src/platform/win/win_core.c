@@ -23,6 +23,10 @@
 
 win_state win;
 
+/* Guards win.wake across pf_native_wake (any thread) and pf_native_end_run (loop thread). Kept outside win_state so
+   memset(&win, 0, ...) never clears a mutex while another thread may lock it. */
+static sys_mutex win_wake_lock;
+
 /* ---- Helpers ----------------------------------------------------------------------------------------------------- */
 
 ld_rect win_rect(RECT r)
@@ -280,7 +284,10 @@ dd_status pf_native_begin_run(pf_native_begin* begin)
 
 	win.icon_big = (HICON)LoadImageW(win.instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 64, 64, 0);
 	win.icon_small = (HICON)LoadImageW(win.instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, 0);
-	win.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+	HANDLE wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+	sys_mutex_lock_exclusive(&win_wake_lock);
+	win.wake = wake;
+	sys_mutex_unlock_exclusive(&win_wake_lock);
 	win.timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 	if (win.timer == NULL)
 	{
@@ -342,12 +349,15 @@ void pf_native_end_run(void)
 	{
 		CloseHandle(win.timer);
 	}
-	if (win.wake != NULL)
+	sys_mutex_lock_exclusive(&win_wake_lock);
+	HANDLE wake = win.wake;
+	win.wake = NULL;
+	sys_mutex_unlock_exclusive(&win_wake_lock);
+	if (wake != NULL)
 	{
-		CloseHandle(win.wake);
+		CloseHandle(wake);
 	}
 	win.timer = NULL;
-	win.wake = NULL;
 	if (win.icon_big != NULL)
 	{
 		DestroyIcon(win.icon_big);
@@ -363,6 +373,8 @@ void pf_native_end_run(void)
 		OleUninitialize();
 	}
 	win.com_up = false;
+	win.appearance_known = false;
+	memset(&win.last_appearance, 0, sizeof win.last_appearance);
 	win.begun = false;
 }
 
@@ -409,10 +421,12 @@ void pf_native_text_host_free(draw_text_host* host)
 
 void pf_native_wake(void)
 {
+	sys_mutex_lock_exclusive(&win_wake_lock);
 	if (win.wake != NULL)
 	{
 		SetEvent(win.wake);
 	}
+	sys_mutex_unlock_exclusive(&win_wake_lock);
 }
 
 /* Keys are translated by the window procedure, after the window has declined them: a key the window takes types
@@ -437,6 +451,7 @@ static void pump(uint64_t budget_ns)
 		{
 			win.quit_seen = true;
 			win.quit_code = (int)msg.wParam;
+			pf_quit(win.quit_code);
 			break;
 		}
 		dispatch_one(&msg);
@@ -456,14 +471,9 @@ bool pf_native_wait(uint32_t timeout_ms)
 	}
 	if (timeout_ms != 0)
 	{
-		HANDLE handles[3];
+		HANDLE handles[2];
 		DWORD count = 0;
 		handles[count++] = win.wake;
-		const HANDLE drag = win_drag_wait_handle();
-		if (drag != NULL)
-		{
-			handles[count++] = drag;
-		}
 		DWORD wait = timeout_ms == PF_WAIT_FOREVER ? INFINITE : timeout_ms;
 		bool timed = false;
 		if (wait != INFINITE && win.timer != NULL)

@@ -211,6 +211,76 @@ dd_status sys_app_write_file_atomic(dd_string path, dd_view_u8 data, dd_error* e
 	return status;
 }
 
+// Whether name is one of path's stages: the prefix, 8 hex digits, and ".tmp".
+static bool sys_app_is_stage(dd_string name, dd_string prefix)
+{
+	static const char tail[] = ".tmp";
+	if (name.len != prefix.len + 8 + sizeof tail - 1 || memcmp(name.p, prefix.p, prefix.len) != 0 ||
+	    memcmp(name.p + prefix.len + 8, tail, sizeof tail - 1) != 0)
+	{
+		return false;
+	}
+	for (size_t i = 0; i < 8; ++i)
+	{
+		const uint8_t c = name.p[prefix.len + i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+void sys_app_sweep_stages(dd_string path)
+{
+	uint8_t prefix_text[SYS_APP_MAX_PATH + 16];
+	uint8_t names[4096];
+	sys_dir_entry entries[16];
+	ld_string_buf prefix = ld_string_buf_make(dd_slice_of(prefix_text, sizeof prefix_text));
+	const dd_string folder = sys_app_folder_of(path);
+	sys_dir_iter it;
+	memset(&it, 0, sizeof it);
+	ld_string_buf_add(&prefix, dd_string_cstr("."));
+	ld_string_buf_add(&prefix, sys_app_name_of(path));
+	ld_string_buf_add(&prefix, dd_string_cstr(".tmp-"));
+	if (prefix.truncated || path.len > SYS_APP_MAX_PATH ||
+	    sys_dir_open(folder.len != 0 ? folder : dd_string_cstr("."), &it, NULL) != DD_OK)
+	{
+		return;
+	}
+	for (;;)
+	{
+		size_t count = 0;
+		if (sys_dir_next(&it, (sys_dir_entries){entries, sizeof entries / sizeof entries[0]},
+		                 dd_slice_of(names, sizeof names), &count, NULL) != DD_OK ||
+		    count == 0)
+		{
+			break;
+		}
+		for (size_t i = 0; i < count; ++i)
+		{
+			uint8_t stage_text[SYS_APP_MAX_PATH + 1100];
+			ld_string_buf stage = ld_string_buf_make(dd_slice_of(stage_text, sizeof stage_text));
+			if (entries[i].info.kind != SYS_KIND_FILE ||
+			    !sys_app_is_stage(entries[i].name, ld_string_buf_text(&prefix)))
+			{
+				continue;
+			}
+			if (folder.len != 0)
+			{
+				ld_string_buf_add(&stage, folder);
+				ld_string_buf_add(&stage, dd_string_cstr("/"));
+			}
+			ld_string_buf_add(&stage, entries[i].name);
+			if (!stage.truncated)
+			{
+				(void)sys_path_delete(ld_string_buf_text(&stage), NULL);
+			}
+		}
+	}
+	sys_dir_close(&it);
+}
+
 dd_status sys_app_make_folders(dd_string folder, dd_error* error)
 {
 	if (folder.len == 0 || folder.len > SYS_APP_MAX_PATH)
@@ -230,8 +300,26 @@ dd_status sys_app_make_folders(dd_string folder, dd_error* error)
 		{
 			continue;
 		}
-		status = sys_dir_create(dd_string_make(folder.p, i), &words);
-		if (status != DD_OK && status != DD_EXISTS)
+		const dd_string prefix = dd_string_make(folder.p, i);
+		status = sys_dir_create(prefix, &words);
+		if (status == DD_EXISTS)
+		{
+			sys_file_info info;
+			if (sys_path_info(prefix, &info, NULL) == DD_OK && info.kind == SYS_KIND_DIRECTORY)
+			{
+				continue;
+			}
+			// A symlink to an existing directory (such as /var on macOS) opens as a directory.
+			sys_dir_iter it;
+			memset(&it, 0, sizeof it);
+			if (sys_dir_open(prefix, &it, NULL) == DD_OK)
+			{
+				sys_dir_close(&it);
+				continue;
+			}
+			return dd_fail(error, DD_NOT_DIRECTORY, dd_string_cstr("a file is in the way of the folder"));
+		}
+		if (status != DD_OK)
 		{
 			if (error != NULL)
 			{

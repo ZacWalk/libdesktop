@@ -11,6 +11,8 @@
 
 #include "libdesktop/draw/text.h"
 
+#include "text_place.h"
+
 #include <string.h>
 
 enum
@@ -369,15 +371,11 @@ static uint64_t text_content_hash(draw_glyph_view glyphs, draw_line_view lines, 
 	return h;
 }
 
-// Rounds half up, as the placement of glyphs does, without the maths library.
+// Rounds half up, as the placement of glyphs does, held to the place limit; zero for a value that is not finite.
 static int32_t text_round_half_up(const float v)
 {
-	int32_t i = (int32_t)(v + 0.5f);
-	if ((float)i > v + 0.5f)
-	{
-		--i;
-	}
-	return i;
+	int64_t i;
+	return draw_text_place_round(v, &i) ? (int32_t)i : 0;
 }
 
 static int32_t text_ceil(const float v)
@@ -571,7 +569,7 @@ dd_status draw_font_family_installed(draw_text_cache* cache, const dd_string fam
 	uint8_t buffer[TEXT_FAMILY_MAX + 1];
 	size_t len = 0;
 	dd_status status;
-	if (cache == NULL || out == NULL)
+	if (cache == NULL || out == NULL || (family.len != 0 && family.p == NULL))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
@@ -605,7 +603,7 @@ dd_status draw_font_family_resolve(draw_text_cache* cache, const dd_string famil
 	bool found = false;
 	size_t answer_len = 0;
 	dd_status status;
-	if (cache == NULL || len == NULL)
+	if (cache == NULL || len == NULL || (families.len != 0 && families.p == NULL) || (out.len != 0 && out.p == NULL))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
@@ -807,18 +805,24 @@ dd_status draw_text_icon_font(draw_text_cache* cache, const dd_view_u8 bytes, co
 // A copy of count records of size bytes into a, or an empty one; null, with ok false, when a refuses it.
 static void* text_copy_into(dd_arena* a, const void* from, size_t count, size_t size, size_t align, bool* ok)
 {
+	size_t bytes;
 	void* to;
 	if (!*ok || count == 0)
 	{
 		return NULL;
 	}
-	to = dd_arena_array(a, count, size, align);
+	if (!dd_mul_size(count, size, &bytes))
+	{
+		*ok = false;
+		return NULL;
+	}
+	to = dd_arena_alloc_uninit(a, bytes, align);
 	if (to == NULL)
 	{
 		*ok = false;
 		return NULL;
 	}
-	memcpy(to, from, count * size);
+	memcpy(to, from, bytes);
 	return to;
 }
 
@@ -950,22 +954,54 @@ static void text_view_of_memo(const text_memo* e, text_view* view)
 	view->hash = e->layout.hash;
 }
 
+static bool text_single_line(const draw_text_style style)
+{
+	return style != DRAW_TEXT_MULTILINE && style != DRAW_TEXT_MULTILINE_CENTRE;
+}
+
+// Normalises equivalent request keys so callers that pass 0, <= 0, INT32_MAX or DRAW_TEXT_NONE hit one entry.
+static text_request text_canonical(const text_request* raw)
+{
+	text_request r = *raw;
+	if (r.width <= 0)
+	{
+		r.width = INT32_MAX;
+	}
+	if (r.height <= 0 || r.height == INT32_MAX)
+	{
+		r.height = 0;
+	}
+	if (r.style == DRAW_TEXT_NONE)
+	{
+		r.style = DRAW_TEXT_SINGLE_LINE;
+	}
+	if (text_single_line(r.style) && r.width == INT32_MAX)
+	{
+		r.style = DRAW_TEXT_SINGLE_LINE;
+	}
+	return r;
+}
+
 // The view of a layout: the cache's own copy when it has one, else the host's output in scratch, copied in on a miss.
 static dd_status text_layout_for(draw_text_cache* c, const text_request* request, text_view* view)
 {
-	const uint64_t key = text_key_of(request);
+	const text_request canon = text_canonical(request);
+	const uint64_t key = text_key_of(&canon);
 	dd_status status;
-	text_memo* e = text_memo_find(c, c->gen, key, request);
+	text_memo* e = text_memo_find(c, c->gen, key, &canon);
 	if (e != NULL)
 	{
 		text_view_of_memo(e, view);
 		return DD_OK;
 	}
-	e = text_memo_find(c, c->gen ^ 1u, key, request);
+	e = text_memo_find(c, c->gen ^ 1u, key, &canon);
 	if (e != NULL)
 	{
 		// The older generation's entry is read into scratch before any store can retire it.
+		const bool min_known = e->min_known;
+		const int32_t min_width = e->min_width;
 		text_view copy;
+		text_memo* promoted;
 		if (e->layout.glyphs.len > c->glyphs.len || e->layout.lines.len > c->lines.len)
 		{
 			return DD_LIMIT;
@@ -985,15 +1021,20 @@ static dd_status text_layout_for(draw_text_cache* c, const text_request* request
 		copy.extent = e->layout.extent;
 		copy.hash = e->layout.hash;
 		*view = copy;
-		(void)text_memo_store(c, key, request, &copy); // a layout the cache cannot keep is laid out again next time
+		promoted = text_memo_store(c, key, &canon, &copy); // a layout the cache cannot keep is laid out again next time
+		if (promoted != NULL && min_known)
+		{
+			promoted->min_known = true;
+			promoted->min_width = min_width;
+		}
 		return DD_OK;
 	}
-	status = text_host_layout(c, request, view);
+	status = text_host_layout(c, &canon, view);
 	if (status != DD_OK)
 	{
 		return status;
 	}
-	(void)text_memo_store(c, key, request, view); // a layout the cache cannot keep is laid out again next time
+	(void)text_memo_store(c, key, &canon, view); // a layout the cache cannot keep is laid out again next time
 	return DD_OK;
 }
 
@@ -1018,11 +1059,6 @@ static bool text_runs_valid(draw_text_cache* c, const draw_text_run_view runs, c
 		at = r->end;
 	}
 	return at == text.len;
-}
-
-static bool text_single_line(const draw_text_style style)
-{
-	return style != DRAW_TEXT_MULTILINE && style != DRAW_TEXT_MULTILINE_CENTRE;
 }
 
 // A request of text in one font.
@@ -1204,21 +1240,31 @@ static dd_status text_layout_copy(dd_arena* arena, const text_view* view, const 
 	}
 	if (view->glyphs.len != 0)
 	{
-		glyphs = (draw_glyph*)dd_arena_array(arena, view->glyphs.len, sizeof *glyphs, _Alignof(draw_glyph));
+		size_t bytes;
+		if (!dd_mul_size(view->glyphs.len, sizeof *glyphs, &bytes))
+		{
+			return DD_LIMIT;
+		}
+		glyphs = (draw_glyph*)dd_arena_alloc_uninit(arena, bytes, _Alignof(draw_glyph));
 		if (glyphs == NULL)
 		{
 			return DD_NO_MEMORY;
 		}
-		memcpy(glyphs, view->glyphs.p, view->glyphs.len * sizeof *glyphs);
+		memcpy(glyphs, view->glyphs.p, bytes);
 	}
 	if (view->lines.len != 0)
 	{
-		lines = (draw_line*)dd_arena_array(arena, view->lines.len, sizeof *lines, _Alignof(draw_line));
+		size_t bytes;
+		if (!dd_mul_size(view->lines.len, sizeof *lines, &bytes))
+		{
+			return DD_LIMIT;
+		}
+		lines = (draw_line*)dd_arena_alloc_uninit(arena, bytes, _Alignof(draw_line));
 		if (lines == NULL)
 		{
 			return DD_NO_MEMORY;
 		}
-		memcpy(lines, view->lines.p, view->lines.len * sizeof *lines);
+		memcpy(lines, view->lines.p, bytes);
 	}
 	layout->hash = view->hash;
 	layout->extent = view->extent;
@@ -1437,6 +1483,10 @@ void draw_text_layouts_clear(draw_text_layouts* table)
 	table->items.len = 0;
 	table->count = 0;
 	++table->generation;
+	if (table->generation == 0)
+	{
+		table->generation = 1;
+	}
 }
 
 dd_status draw_text_layouts_add(draw_text_layouts* table, dd_arena* arena, const draw_text_layout* layout,
@@ -1446,6 +1496,10 @@ dd_status draw_text_layouts_add(draw_text_layouts* table, dd_arena* arena, const
 	if (table == NULL || arena == NULL || layout == NULL || out == NULL)
 	{
 		return DD_INVALID_ARGUMENT;
+	}
+	if (table->generation == 0)
+	{
+		table->generation = 1;
 	}
 	if (!dd_size_to_u32(table->count, &index) || index == UINT32_MAX)
 	{
@@ -1480,7 +1534,7 @@ dd_status draw_text_layouts_add(draw_text_layouts* table, dd_arena* arena, const
 
 const draw_text_layout* draw_text_layouts_get(const draw_text_layouts* table, const draw_text_layout_ref ref)
 {
-	if (table == NULL || ref.generation != table->generation || ref.index >= table->count)
+	if (table == NULL || ref.generation == 0 || ref.generation != table->generation || ref.index >= table->count)
 	{
 		return NULL;
 	}
@@ -1534,37 +1588,30 @@ dd_status draw_text_glyph_quads(const draw_text_layout* layout, const draw_atlas
                                 const draw_glyph_quad_slice out, size_t* count)
 {
 	size_t n = 0;
-	if (layout == NULL || atlas == NULL || count == NULL)
+	if (layout == NULL || atlas == NULL || count == NULL || (out.len != 0 && out.p == NULL) ||
+	    (highlights.len != 0 && highlights.p == NULL))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
 	*count = 0;
-	for (int32_t pass = 0; pass < 2; ++pass)
+	const bool single_pass = out.len >= layout->glyphs.len;
+	for (int32_t pass = single_pass ? 1 : 0; pass < 2; ++pass)
 	{
 		n = 0;
 		for (size_t k = 0; k < layout->glyphs.len; ++k)
 		{
 			const draw_glyph* g = &layout->glyphs.p[k];
 			draw_atlas_slot slot;
-			int32_t w;
-			int32_t h;
-			if (draw_atlas_find(atlas, g->face, g->glyph, &slot) != DD_OK)
-			{
-				continue;
-			}
-			w = slot.rect.right - slot.rect.left;
-			h = slot.rect.bottom - slot.rect.top;
-			if (w <= 0 || h <= 0)
+			ld_rect box;
+			if (draw_atlas_find(atlas, g->face, g->glyph, &slot) != DD_OK ||
+			    !draw_text_place_glyph(g, &slot, origin, &box))
 			{
 				continue;
 			}
 			if (pass == 1)
 			{
 				draw_glyph_quad q;
-				q.dst.left = origin.x + text_round_half_up(g->x + (float)slot.left);
-				q.dst.top = origin.y + text_round_half_up(g->y) - slot.top;
-				q.dst.right = q.dst.left + w;
-				q.dst.bottom = q.dst.top + h;
+				q.dst = box;
 				q.src = slot.rect;
 				q.colour = text_colour_for(g->cluster, colour, highlights);
 				q.format = slot.format;

@@ -31,6 +31,9 @@ static const uint64_t TXT_DATE_INTERVALS_PER_DAY = UINT64_C(864000000000);
 static const uint64_t TXT_DATE_OFFSET_1970 = UINT64_C(116444736000000000);
 static const uint64_t TXT_DATE_OFFSET_2000 = UINT64_C(125911584000000000);
 
+/* The zone txt_date_parse_xml answers for a date that names none: its time is local, wherever it was written. */
+static const int32_t TXT_DATE_NO_ZONE = INT32_MIN;
+
 /* The most bytes txt_date_to_xmp writes. */
 enum
 {
@@ -62,8 +65,8 @@ bool txt_day_is_empty(txt_day day);
 txt_day txt_date_to_day(txt_date date);
 
 /* The date the fields name, zero when they name none: a year from 1601 to 30827, a month and an hour, minute and second
-   in range, and a day within its month, leap years included. A month or day of 0 reads as 1. Each field is taken in 16
-   bits, so a field 65536 more than a value reads as that value. Reads day. */
+   in range, and a day within its month, leap years included. A month or day of 0 reads as 1. A field outside its range,
+   negative or large, names no date. Reads day. */
 txt_date txt_date_from_day(txt_day day);
 
 /* The whole days since 1601-01-01, truncated to 32 bits. Reads date. */
@@ -93,17 +96,21 @@ uint64_t txt_date_to_int64(txt_date date);
 bool txt_date_is_valid(txt_date date, int64_t utc_now);
 
 /* Reads text as an ISO 8601 date and time, a camera's date (with a month name or a number), or a date alone, ignoring
-   any text after it. On success writes *date and answers true, and the date is zero when the fields name none. On
-   failure leaves *date as it was. Reads text and words. */
+   any text after it. On success writes *date and answers true, and the date is zero when the fields name none, as
+   txt_date_from_day decides: a field such as a day of -5 or a year of 67137 names none. On failure leaves *date as it
+   was. Reads text and words. */
 bool txt_date_parse(txt_date* date, dd_string text, const txt_words* words);
 
 /* As txt_date_parse, but answers true only for a date. When the text reads and its fields name no date, *date is zero
    and the answer is false. Reads text and words. */
 bool txt_date_parse_exif(txt_date* date, dd_string text, const txt_words* words);
 
-/* As txt_date_parse_exif, for the forms XML dates take, with fractions and time zones after the seconds. Reads text and
-   words. */
-bool txt_date_parse_xml(txt_date* date, dd_string text, const txt_words* words);
+/* As txt_date_parse_exif, for the forms XML dates take, with a fraction and a time zone after the seconds. *date is
+   the clock time the text writes, as a camera's local time is, and *zone_minutes the zone's offset east of UTC: "Z"
+   is 0 and "-05:00" is -300, so the UTC time is *date less that many minutes. A text with no zone, or a form with no
+   seconds, gives TXT_DATE_NO_ZONE. On failure leaves *date and *zone_minutes as they were. Reads text and words, writes
+   *date and *zone_minutes. */
+bool txt_date_parse_xml(txt_date* date, int32_t* zone_minutes, dd_string text, const txt_words* words);
 
 /* The date text reads as txt_date_parse reads it, and zero when it reads none. Reads text and words. */
 txt_date txt_date_from_text(dd_string text, const txt_words* words);

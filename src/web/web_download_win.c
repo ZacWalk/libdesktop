@@ -16,8 +16,9 @@
 #include <wincrypt.h>
 #include <wintrust.h>
 
-#include <stdio.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
 #include <string.h>
 
 // The longest signer name an error shows.
@@ -43,6 +44,10 @@ char web_path_separator(void)
 
 dd_status web_platform_updates_folder(const sys_app* app, dd_arena* arena, dd_string* folder, dd_error* error)
 {
+	if (app == NULL)
+	{
+		return web_fail(error, DD_INVALID_ARGUMENT, "no application to name the folder for");
+	}
 	uint8_t* const storage = (uint8_t*)dd_arena_alloc_uninit(arena, DOWNLOAD_STORAGE_BYTES, 1);
 	if (storage == NULL)
 	{
@@ -62,19 +67,27 @@ dd_status web_platform_updates_folder(const sys_app* app, dd_arena* arena, dd_st
 	{
 		put = web_buf_put_string(&b, dd_string_cstr("\\updates"));
 	}
+	if (put == DD_OK)
+	{
+		put = web_buf_finish(&b, folder);
+	}
 	if (put != DD_OK)
 	{
 		return web_fail(error, DD_NO_MEMORY, "no memory for the folder");
 	}
-	*folder = web_buf_string(&b);
 	return DD_OK;
 }
 
 // A UTF-8 text as a NUL-terminated UTF-16 string, made in arena; null where it cannot be.
 static wchar_t* wide_of(const dd_string text, dd_arena* arena)
 {
-	const int32_t chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCSTR)text.p, (int32_t)text.len, NULL,
-	                                          0);
+	if (text.len >= (size_t)INT_MAX)
+	{
+		return NULL;
+	}
+	const int32_t chars = text.len == 0 ? 0
+	                                    : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCSTR)text.p,
+	                                                          (int32_t)text.len, NULL, 0);
 	if (chars < 0 || (chars == 0 && text.len != 0))
 	{
 		return NULL;
@@ -94,67 +107,49 @@ static wchar_t* wide_of(const dd_string text, dd_arena* arena)
 	return wide;
 }
 
-// The UTF-8 of count UTF-16 units, made in arena; empty where it cannot be.
-static dd_string utf8_of(const wchar_t* wide, const int32_t count, dd_arena* arena)
+// The UTF-8 of count UTF-16 units, made in arena; DD_NO_MEMORY on arena refusal, DD_IO on conversion failure.
+static dd_status utf8_of(const wchar_t* wide, const int32_t count, dd_arena* arena, dd_string* out)
 {
+	*out = ld_string_make(NULL, 0);
 	const int32_t bytes = WideCharToMultiByte(CP_UTF8, 0, wide, count, NULL, 0, NULL, NULL);
 	if (bytes <= 0)
 	{
-		return ld_string_make(NULL, 0);
+		return DD_IO;
 	}
-	uint8_t* const out = (uint8_t*)dd_arena_alloc_uninit(arena, (size_t)bytes, 1);
-	if (out == NULL)
+	uint8_t* const storage = (uint8_t*)dd_arena_alloc_uninit(arena, (size_t)bytes, 1);
+	if (storage == NULL)
 	{
-		return ld_string_make(NULL, 0);
+		return DD_NO_MEMORY;
 	}
-	if (WideCharToMultiByte(CP_UTF8, 0, wide, count, (LPSTR)out, bytes, NULL, NULL) != bytes)
+	if (WideCharToMultiByte(CP_UTF8, 0, wide, count, (LPSTR)storage, bytes, NULL, NULL) != bytes)
 	{
-		return ld_string_make(NULL, 0);
+		return DD_IO;
 	}
-	return ld_string_make(out, (size_t)bytes);
+	*out = ld_string_make(storage, (size_t)bytes);
+	return DD_OK;
 }
 
-// The simple display name of the certificate that signed the file at wide, which the file embeds; empty where there is
-// none.
-static dd_string signer_of(const wchar_t* wide, dd_arena* arena)
+// The Subject Common Name (or simple display name if no CN attribute exists) of the verified leaf signer certificate.
+static dd_status cert_subject_name(const PCCERT_CONTEXT cert, dd_arena* arena, dd_string* out)
 {
-	dd_string name = ld_string_make(NULL, 0);
-	HCERTSTORE store = NULL;
-	HCRYPTMSG message = NULL;
-	if (CryptQueryObject(CERT_QUERY_OBJECT_FILE, wide, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-	                     CERT_QUERY_FORMAT_FLAG_BINARY, 0, NULL, NULL, NULL, &store, &message, NULL))
+	*out = ld_string_make(NULL, 0);
+	if (cert == NULL)
 	{
-		DWORD info_size = 0;
-		if (CryptMsgGetParam(message, CMSG_SIGNER_CERT_INFO_PARAM, 0, NULL, &info_size) && info_size != 0)
-		{
-			void* const info = dd_arena_alloc_uninit(arena, info_size, 8);
-			if (info != NULL && CryptMsgGetParam(message, CMSG_SIGNER_CERT_INFO_PARAM, 0, info, &info_size))
-			{
-				const PCCERT_CONTEXT cert = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0,
-				                                                       CERT_FIND_SUBJECT_CERT, info, NULL);
-				if (cert != NULL)
-				{
-					wchar_t simple[1024];
-					const DWORD chars = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, simple,
-					                                       (DWORD)(sizeof simple / sizeof simple[0]));
-					if (chars > 1)
-					{
-						name = utf8_of(simple, (int32_t)(chars - 1), arena);
-					}
-					CertFreeCertificateContext(cert);
-				}
-			}
-		}
+		return DD_OK;
 	}
-	if (store != NULL)
+	wchar_t text[1024];
+	char oid[] = szOID_COMMON_NAME;
+	DWORD chars = CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, oid, text, (DWORD)(sizeof text / sizeof text[0]));
+	if (chars <= 1)
 	{
-		CertCloseStore(store, 0);
+		chars = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, text,
+		                           (DWORD)(sizeof text / sizeof text[0]));
 	}
-	if (message != NULL)
+	if (chars <= 1)
 	{
-		CryptMsgClose(message);
+		return DD_OK;
 	}
-	return name;
+	return utf8_of(text, (int32_t)(chars - 1), arena, out);
 }
 
 // The text without the blanks at either end.
@@ -177,32 +172,34 @@ static dd_string trim_blanks(dd_string text)
 	return text;
 }
 
-// Whether the signer is the publisher: the same name, or one that ends with a space and the name, as a renewed
-// certificate's subject does when it carries a prefix. A name that merely contains the publisher's does not match.
+// Exact match against the expected publisher's subject/CN.
 static bool signer_matches(const dd_string signer, const dd_string expected)
 {
-	if (expected.len == 0)
-	{
-		return false;
-	}
-	if (signer.len == expected.len && memcmp(signer.p, expected.p, expected.len) == 0)
-	{
-		return true;
-	}
-	if (signer.len <= expected.len || signer.p[signer.len - expected.len - 1] != ' ')
-	{
-		return false;
-	}
-	return memcmp(signer.p + signer.len - expected.len, expected.p, expected.len) == 0;
+	return expected.len != 0 && signer.len == expected.len && memcmp(signer.p, expected.p, expected.len) == 0;
 }
 
-// WinVerifyTrust's answer on the file: no window, and the whole chain's revocation checked.
-static LONG verify_trust(const wchar_t* wide)
+dd_status web_download_check_signature(const dd_string path, const sys_file* file, const dd_string expected_signer,
+                                       dd_arena* arena, dd_error* error)
 {
-	WINTRUST_FILE_INFO file;
-	memset(&file, 0, sizeof file);
-	file.cbStruct = sizeof file;
-	file.pcwszFilePath = wide;
+	const dd_string expected = trim_blanks(expected_signer);
+	if (expected.len == 0)
+	{
+		return web_fail(error, DD_INVALID_ARGUMENT, "no publisher to check the signature against");
+	}
+	const wchar_t* const wide = wide_of(path, arena);
+	if (wide == NULL)
+	{
+		return web_fail(error, path.len >= (size_t)INT_MAX ? DD_INVALID_ARGUMENT : DD_NO_MEMORY,
+		                "no memory for the file's name");
+	}
+
+	// The file is read through the handle the caller holds, so what is verified is what that handle keeps from being
+	// written.
+	WINTRUST_FILE_INFO info;
+	memset(&info, 0, sizeof info);
+	info.cbStruct = sizeof info;
+	info.pcwszFilePath = wide;
+	info.hFile = file != NULL ? (HANDLE)file->native : NULL;
 
 	WINTRUST_DATA data;
 	memset(&data, 0, sizeof data);
@@ -210,45 +207,60 @@ static LONG verify_trust(const wchar_t* wide)
 	data.dwUIChoice = WTD_UI_NONE;
 	data.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
 	data.dwUnionChoice = WTD_CHOICE_FILE;
-	data.dwProvFlags = WTD_SAFER_FLAG | WTD_REVOCATION_CHECK_CHAIN;
-	data.pFile = &file;
+	data.dwStateAction = WTD_STATEACTION_VERIFY;
+	data.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN;
+	data.pFile = &info;
 
 	GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-	return WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &policy, &data);
-}
+	const LONG verify = WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &policy, &data);
 
-dd_status web_download_check_signature(const dd_string path, const dd_string expected_signer, dd_arena* arena,
-                                       dd_error* error)
-{
-	if (expected_signer.len == 0)
+	dd_string raw_signer = ld_string_make(NULL, 0);
+	dd_status name_status = DD_OK;
+	// A signature whose revocation cannot be checked is accepted, and a revoked one is not.
+	const bool trust_ok = verify == ERROR_SUCCESS || verify == CRYPT_E_REVOCATION_OFFLINE ||
+	                      verify == CRYPT_E_NO_REVOCATION_CHECK;
+	if (trust_ok && data.hWVTStateData != NULL)
 	{
-		return web_fail(error, DD_INVALID_ARGUMENT, "no publisher to check the signature against");
-	}
-	const wchar_t* const wide = wide_of(path, arena);
-	if (wide == NULL)
-	{
-		return web_fail(error, DD_NO_MEMORY, "no memory for the file's name");
+		CRYPT_PROVIDER_DATA* const prov_data = WTHelperProvDataFromStateData(data.hWVTStateData);
+		CRYPT_PROVIDER_SGNR* const prov_signer = prov_data != NULL
+		                                             ? WTHelperGetProvSignerFromChain(prov_data, 0, FALSE, 0)
+		                                             : NULL;
+		CRYPT_PROVIDER_CERT* const prov_cert = prov_signer != NULL ? WTHelperGetProvCertFromChain(prov_signer, 0)
+		                                                           : NULL;
+		if (prov_cert != NULL && prov_cert->pCert != NULL)
+		{
+			name_status = cert_subject_name(prov_cert->pCert, arena, &raw_signer);
+		}
 	}
 
-	const dd_string signer = trim_blanks(signer_of(wide, arena));
+	data.dwStateAction = WTD_STATEACTION_CLOSE;
+	(void)WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &policy, &data);
+
+	if (!trust_ok)
+	{
+		if (verify == TRUST_E_NOSIGNATURE)
+		{
+			return web_fail(error, DD_IO, "the file carries no Authenticode signature");
+		}
+		char text[96];
+		snprintf(text, sizeof text, "the signature does not verify (%08" PRIx32 ")", (uint32_t)verify);
+		return web_fail(error, DD_IO, text);
+	}
+	if (name_status == DD_NO_MEMORY)
+	{
+		return web_fail(error, DD_NO_MEMORY, "no memory for the signer's name");
+	}
+
+	const dd_string signer = trim_blanks(raw_signer);
 	if (signer.len == 0)
 	{
-		return web_fail(error, DD_IO, "the file carries no Authenticode signature");
+		return web_fail(error, DD_IO, "the verified signature names no signer");
 	}
-	if (!signer_matches(signer, expected_signer))
+	if (!signer_matches(signer, expected))
 	{
 		char text[DOWNLOAD_SIGNER_CHARS + 32];
 		const size_t shown = signer.len < DOWNLOAD_SIGNER_CHARS ? signer.len : DOWNLOAD_SIGNER_CHARS;
 		snprintf(text, sizeof text, "the file is signed by %.*s", (int)shown, (const char*)signer.p);
-		return web_fail(error, DD_IO, text);
-	}
-
-	// A signature whose revocation cannot be checked is accepted, and a revoked one is not.
-	const LONG status = verify_trust(wide);
-	if (status != ERROR_SUCCESS && status != CRYPT_E_REVOCATION_OFFLINE && status != CRYPT_E_NO_REVOCATION_CHECK)
-	{
-		char text[96];
-		snprintf(text, sizeof text, "the signature does not verify (%08" PRIx32 ")", (uint32_t)status);
 		return web_fail(error, DD_IO, text);
 	}
 	return DD_OK;

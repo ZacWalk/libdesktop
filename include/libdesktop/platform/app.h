@@ -171,14 +171,17 @@ typedef struct pf_app
 {
 	void* ctx;
 	/* The command line: the application opens its first window here - pf_window_open - shows its views and starts its
-	   workers. Anything but DD_OK ends the run without a loop, and pf_run returns 1. */
+	   workers. Anything but DD_OK ends the run without a loop - stop is called first, as for any run start was called
+	   for - and pf_run returns 1. */
 	dd_status (*start)(void* ctx, const pf_start* start);
 	/* A game's fixed step, at pf_config.steps_per_second. A step changes the application's state; the views it shows
 	   are told with ui_update, as any change is. */
 	void (*step)(void* ctx);
-	/* The loop has ended - the last window closed, pf_quit was called, or the session ends: called once, before the
-	   platform closes any window still open, so the application can save what it must - pf_window_get's placement. The
-	   application's workers must be stopped by the time it returns. */
+	/* The loop has ended - the last window closed, pf_quit was called, or the session ends - or start failed: called
+	   once for every run start was called for, before the platform closes any window still open, so the application
+	   can save what it must - pf_window_get's placement - and undo what a start that failed made before it failed. The
+	   application's workers must be stopped by the time it returns: nothing it posts or allocates through the platform
+	   may outlive the run. */
 	void (*stop)(void* ctx);
 } pf_app;
 
@@ -191,9 +194,12 @@ int pf_run(const pf_config* config, const pf_app* app);
    pumps beside work of its own. pf_begin makes the platform ready - the system, the text engine, the rasteriser's
    threads, the agent's session where the command line asks for one - and calls start; it fails with start's status or
    the system's, having undone what it made. DD_EXISTS while a run is going, DD_INVALID_ARGUMENT for a configuration
-   with no allocator. pf_pump runs one pass of the loop and answers whether it goes on. pf_end ends the run - stop,
-   every window closed (each view hears it), everything the platform made given back - and returns the exit code, which
-   it answers again when called once the run has ended. One run at a time. */
+   with no allocator or a pf_config.steps_per_second of more than a billion. pf_pump runs one pass of the loop and
+   answers whether it goes on. pf_end ends the run - stop, every window closed (each view hears it), everything the
+   platform made given back - and returns the exit code, which it answers again when called once the run has ended.
+   Called inside the loop - from a callback of a pass, a view's event, start or stop - it only asks the run to end, as
+   pf_quit does with the exit code so far, and returns that code: the run ends at the pf_end that follows the loop's
+   end, pf_run's own. One run at a time. */
 dd_status pf_begin(const pf_config* config, const pf_app* app);
 /* One pass: what the system reported is routed, posted work and due timers are handed to their views, steps run, and
    every window with something to show draws and presents it. When nothing is waiting it waits on the system for at most
@@ -212,7 +218,8 @@ bool pf_is_running(void);
 bool pf_is_ui_thread(void);
 
 /* The allocator the run was given, for what the platform hands over and the application gives back - a posted block, a
-   dialog's answer. Null outside a run. */
+   dialog's answer. Null outside a run. What it answers stays valid after the run ends, until the next pf_begin: a
+   block a refused post leaves with the caller can still be given back through it. */
 const dd_allocator* pf_allocator(void);
 
 /* The text cache every window of the run measures and lays out through, over the system's text engine: for an

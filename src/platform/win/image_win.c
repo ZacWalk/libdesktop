@@ -135,8 +135,9 @@ static size_t normal_name(const win_wide name, const win_wide_slice room, const 
 		if (i < n)
 		{
 			out[len++] = L'\\';
+			++i;
 		}
-		while (i < n && !is_separator(in[i]) && i < n)
+		while (i < n && !is_separator(in[i]))
 		{
 			out[len++] = in[i++];
 		}
@@ -421,7 +422,6 @@ static WICBitmapTransformOptions transform_of(uint16_t value)
 typedef struct frame_chain
 {
 	IWICBitmapFrameDecode* frame;
-	IWICImagingFactory* factory;
 	IWICBitmapScaler* scaler;
 	IWICBitmapFlipRotator* rotator;
 	IWICFormatConverter* converter;
@@ -429,19 +429,13 @@ typedef struct frame_chain
 
 /* The source the frame is read through: scaled to the target, turned upright by WIC where asked and converted to
    BGRA8. False, with the load failed, where WIC cannot make it. */
-static bool chain_build(pf_image_load* ld, frame_chain* c, const uint16_t raw, const ld_size target, const bool scaled)
+static bool chain_build(pf_image_load* ld, IWICImagingFactory* factory, frame_chain* c, const uint16_t raw,
+                        const ld_size target, const bool scaled)
 {
-	c->factory = make_factory();
-	if (c->factory == NULL)
-	{
-		pf_image_load_fail(ld, PF_IMAGE_UNAVAILABLE, dd_string_make(NULL, 0));
-		return false;
-	}
-
 	IWICBitmapSource* source = (IWICBitmapSource*)c->frame;
 	if (scaled)
 	{
-		if (FAILED(IWICImagingFactory_CreateBitmapScaler(c->factory, &c->scaler)) ||
+		if (FAILED(IWICImagingFactory_CreateBitmapScaler(factory, &c->scaler)) ||
 		    FAILED(IWICBitmapScaler_Initialize(c->scaler, source, (UINT)target.width, (UINT)target.height,
 		                                       WICBitmapInterpolationModeFant)))
 		{
@@ -453,7 +447,7 @@ static bool chain_build(pf_image_load* ld, frame_chain* c, const uint16_t raw, c
 
 	if (ld->options->apply_orientation && transform_of(raw) != WICBitmapTransformRotate0)
 	{
-		if (FAILED(IWICImagingFactory_CreateBitmapFlipRotator(c->factory, &c->rotator)) ||
+		if (FAILED(IWICImagingFactory_CreateBitmapFlipRotator(factory, &c->rotator)) ||
 		    FAILED(IWICBitmapFlipRotator_Initialize(c->rotator, source, transform_of(raw))))
 		{
 			pf_image_load_fail(ld, PF_IMAGE_INVALID_DATA, dd_string_make(NULL, 0));
@@ -462,7 +456,7 @@ static bool chain_build(pf_image_load* ld, frame_chain* c, const uint16_t raw, c
 		source = (IWICBitmapSource*)c->rotator;
 	}
 
-	if (FAILED(IWICImagingFactory_CreateFormatConverter(c->factory, &c->converter)) ||
+	if (FAILED(IWICImagingFactory_CreateFormatConverter(factory, &c->converter)) ||
 	    FAILED(IWICFormatConverter_Initialize(c->converter, source, &GUID_WICPixelFormat32bppBGRA,
 	                                          WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom)))
 	{
@@ -516,7 +510,7 @@ static void chain_copy(pf_image_load* ld, IWICFormatConverter* converter, const 
 
 /* The frame decoded to the planned size, turned upright by WIC where asked, converted to BGRA8 and copied into the
    block. */
-static void decode_frame(pf_image_load* ld, IWICBitmapDecoder* decoder)
+static void decode_frame(pf_image_load* ld, IWICImagingFactory* factory, IWICBitmapDecoder* decoder)
 {
 	frame_chain c;
 	memset(&c, 0, sizeof c);
@@ -532,7 +526,7 @@ static void decode_frame(pf_image_load* ld, IWICBitmapDecoder* decoder)
 		if (pf_image_plan(ld, source_width, source_height, raw, &target, &decoded_bytes))
 		{
 			const bool scaled = target.width != (int32_t)source_width || target.height != (int32_t)source_height;
-			if (chain_build(ld, &c, raw, target, scaled))
+			if (chain_build(ld, factory, &c, raw, target, scaled))
 			{
 				chain_copy(ld, c.converter, decoded_bytes);
 			}
@@ -541,7 +535,6 @@ static void decode_frame(pf_image_load* ld, IWICBitmapDecoder* decoder)
 	release_object(c.converter);
 	release_object(c.rotator);
 	release_object(c.scaler);
-	release_object(c.factory);
 	release_object(c.frame);
 }
 
@@ -587,7 +580,7 @@ void pf_image_backend_decode_file(pf_image_load* ld, dd_string path)
 	}
 	else
 	{
-		decode_frame(ld, decoder);
+		decode_frame(ld, factory, decoder);
 	}
 
 	release_object(decoder);
@@ -629,7 +622,7 @@ void pf_image_backend_decode_memory(pf_image_load* ld, dd_view_u8 data)
 			}
 			else
 			{
-				decode_frame(ld, decoder);
+				decode_frame(ld, factory, decoder);
 			}
 			release_object(decoder);
 		}
@@ -708,11 +701,12 @@ dd_status pf_image_backend_probe_file(dd_string path, pf_image_probe* out)
 		IWICImagingFactory* factory = make_factory();
 		if (factory != NULL)
 		{
-			/* A probe may run on any thread, which never takes from the run's allocator: the path's forms are made on
-			   the stack. */
-			uint8_t storage[32 * 1024];
+			/* A probe may run on any thread, which never takes from the run's allocator: use a small stack buffer backed
+			   by the process heap for long paths. */
+			uint8_t storage[2048];
 			dd_arena scratch;
-			dd_arena_init(&scratch, dd_slice_u8_make(storage, sizeof storage));
+			dd_arena_init_growable_over(&scratch, dd_slice_u8_make(storage, sizeof storage), sys_heap_allocator(),
+			                            4096);
 			IWICBitmapDecoder* decoder = NULL;
 			if (FAILED(open_file_decoder(factory, path, true, &scratch, &decoder)))
 			{

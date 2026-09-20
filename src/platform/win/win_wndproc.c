@@ -419,6 +419,7 @@ static void handle_gesture(pf_native* n, LPARAM lparam)
 	HGESTUREINFO gesture = (HGESTUREINFO)lparam;
 	if (!GetGestureInfo(gesture, &info))
 	{
+		CloseGestureInfoHandle(gesture);
 		return;
 	}
 	POINT p;
@@ -517,37 +518,66 @@ static LRESULT nonclient_hit(pf_native* n, LPARAM lparam)
 	return HTCLIENT;
 }
 
-static bool taskbar_autohides(UINT edge, HMONITOR monitor)
+/* The shell's auto-hiding taskbar on an edge, or null. ABM_GETAUTOHIDEBAR is the precise query, but it can fail on a
+   secondary monitor: the shell's global state and its reported edge answer then. */
+static HWND query_autohide_bar(UINT edge)
 {
 	APPBARDATA query;
 	memset(&query, 0, sizeof query);
 	query.cbSize = sizeof query;
 	query.uEdge = edge;
 	query.hWnd = GetForegroundWindow();
-	/* ABM_GETAUTOHIDEBAR is the precise query, but it can fail on a secondary monitor: the shell's global state and its
-	   reported edge answer then. */
 	HWND taskbar = (HWND)SHAppBarMessage(ABM_GETAUTOHIDEBAR, &query);
-	if (!IsWindow(taskbar))
+	if (IsWindow(taskbar))
 	{
-		APPBARDATA state;
-		memset(&state, 0, sizeof state);
-		state.cbSize = sizeof state;
-		if ((SHAppBarMessage(ABM_GETSTATE, &state) & ABS_AUTOHIDE) == 0)
+		return taskbar;
+	}
+	APPBARDATA state;
+	memset(&state, 0, sizeof state);
+	state.cbSize = sizeof state;
+	if ((SHAppBarMessage(ABM_GETSTATE, &state) & ABS_AUTOHIDE) == 0)
+	{
+		return NULL;
+	}
+	state.hWnd = FindWindowW(L"Shell_TrayWnd", NULL);
+	if (!IsWindow(state.hWnd))
+	{
+		return NULL;
+	}
+	SHAppBarMessage(ABM_GETTASKBARPOS, &state);
+	return state.uEdge == edge ? state.hWnd : NULL;
+}
+
+/* The shell is asked across processes, so its answers are kept until the work area or the screens change. */
+static void forget_autohide_bars(void)
+{
+	win.autohide_known = false;
+}
+
+static bool taskbar_autohides(UINT edge, HMONITOR monitor)
+{
+	_Static_assert(ABE_LEFT == 0 && ABE_TOP == 1 && ABE_RIGHT == 2 && ABE_BOTTOM == 3, "the edges index the cache");
+	if (win.autohide_known)
+	{
+		for (UINT e = ABE_LEFT; e <= ABE_BOTTOM; ++e)
 		{
-			return false;
-		}
-		state.hWnd = FindWindowW(L"Shell_TrayWnd", NULL);
-		if (!IsWindow(state.hWnd))
-		{
-			return false;
-		}
-		SHAppBarMessage(ABM_GETTASKBARPOS, &state);
-		if (state.uEdge == edge)
-		{
-			taskbar = state.hWnd;
+			/* A bar gone - Explorer restarted - is asked for again. */
+			if (win.autohide_bar[e] != NULL && !IsWindow(win.autohide_bar[e]))
+			{
+				win.autohide_known = false;
+			}
 		}
 	}
-	if (!IsWindow(taskbar))
+	if (!win.autohide_known)
+	{
+		for (UINT e = ABE_LEFT; e <= ABE_BOTTOM; ++e)
+		{
+			win.autohide_bar[e] = query_autohide_bar(e);
+		}
+		win.autohide_known = true;
+	}
+	HWND taskbar = edge <= ABE_BOTTOM ? win.autohide_bar[edge] : NULL;
+	if (taskbar == NULL)
 	{
 		return false;
 	}
@@ -718,30 +748,47 @@ static void handle_dpi_changed(pf_native* n, WPARAM wparam, LPARAM lparam)
 	}
 	/* The window has its new size now; the loop reads it and the scale together. */
 	report_simple(n, PF_EV_SIZE, false);
-	if (n->in_size_move)
+	if (n->size_move_depth != 0)
 	{
 		pf_core_iterate();
 	}
 }
 
-static void begin_system_loop(pf_native* n)
+static bool in_system_loop(const pf_native* n)
 {
-	if (n->in_size_move)
-	{
-		return;
-	}
-	n->in_size_move = true;
-	SetTimer(n->hwnd, WIN_TIMER_ITERATE, WIN_ITERATE_MS, NULL);
+	return n->size_move_depth != 0 || n->menu_depth != 0;
 }
 
-static void end_system_loop(pf_native* n)
+static void enter_system_loop(pf_native* n, uint32_t* depth)
 {
-	if (!n->in_size_move)
+	const bool was_in = in_system_loop(n);
+	++(*depth);
+	if (!was_in)
 	{
-		return;
+		SetTimer(n->hwnd, WIN_TIMER_ITERATE, WIN_ITERATE_MS, NULL);
 	}
-	n->in_size_move = false;
-	KillTimer(n->hwnd, WIN_TIMER_ITERATE);
+}
+
+static void leave_system_loop(pf_native* n, uint32_t* depth)
+{
+	if (*depth != 0)
+	{
+		--(*depth);
+	}
+	if (!in_system_loop(n))
+	{
+		KillTimer(n->hwnd, WIN_TIMER_ITERATE);
+	}
+}
+
+static void clear_system_loops(pf_native* n)
+{
+	if (in_system_loop(n))
+	{
+		n->size_move_depth = 0;
+		n->menu_depth = 0;
+		KillTimer(n->hwnd, WIN_TIMER_ITERATE);
+	}
 }
 
 /* ---- The window procedure ---------------------------------------------------------------------------------------- */
@@ -997,7 +1044,7 @@ LRESULT win_handle_message(pf_native* n, UINT message, WPARAM wparam, LPARAM lpa
 		win_update_region(n);
 		report_simple(n, PF_EV_SIZE, false);
 		/* The loop draws live while the user drags a frame: the system's size loop owns the thread. */
-		if (n->in_size_move && wparam != SIZE_MINIMIZED)
+		if (n->size_move_depth != 0 && wparam != SIZE_MINIMIZED)
 		{
 			pf_core_iterate();
 		}
@@ -1008,10 +1055,15 @@ LRESULT win_handle_message(pf_native* n, UINT message, WPARAM wparam, LPARAM lpa
 		report_simple(n, PF_EV_SIZE, false);
 		return DefWindowProcW(hwnd, message, wparam, lparam);
 	case WM_ENTERSIZEMOVE:
-	case WM_ENTERMENULOOP: begin_system_loop(n); return DefWindowProcW(hwnd, message, wparam, lparam);
+		enter_system_loop(n, &n->size_move_depth);
+		return DefWindowProcW(hwnd, message, wparam, lparam);
+	case WM_ENTERMENULOOP: enter_system_loop(n, &n->menu_depth); return DefWindowProcW(hwnd, message, wparam, lparam);
 	case WM_EXITSIZEMOVE:
+		leave_system_loop(n, &n->size_move_depth);
+		report_simple(n, PF_EV_SIZE, false);
+		return DefWindowProcW(hwnd, message, wparam, lparam);
 	case WM_EXITMENULOOP:
-		end_system_loop(n);
+		leave_system_loop(n, &n->menu_depth);
 		report_simple(n, PF_EV_SIZE, false);
 		return DefWindowProcW(hwnd, message, wparam, lparam);
 	case WM_TIMER:
@@ -1028,7 +1080,10 @@ LRESULT win_handle_message(pf_native* n, UINT message, WPARAM wparam, LPARAM lpa
 			report_expose(n, (ld_rect){0, 0, 0, 0});
 		}
 		return DefWindowProcW(hwnd, message, wparam, lparam);
-	case WM_DISPLAYCHANGE: InvalidateRect(hwnd, NULL, FALSE); return 0;
+	case WM_DISPLAYCHANGE:
+		forget_autohide_bars();
+		InvalidateRect(hwnd, NULL, FALSE);
+		return 0;
 	case WM_GETMINMAXINFO: handle_min_max_info(n, lparam); return DefWindowProcW(hwnd, message, wparam, lparam);
 
 	/* ---- Painting ---- */
@@ -1121,7 +1176,7 @@ LRESULT win_handle_message(pf_native* n, UINT message, WPARAM wparam, LPARAM lpa
 		}
 		return DefWindowProcW(hwnd, message, wparam, lparam);
 	}
-	case WM_DESTROY: end_system_loop(n); return DefWindowProcW(hwnd, message, wparam, lparam);
+	case WM_DESTROY: clear_system_loops(n); return DefWindowProcW(hwnd, message, wparam, lparam);
 	default: break;
 	}
 	return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -1142,7 +1197,11 @@ LRESULT CALLBACK win_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 	pf_native* n = (pf_native*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 	if (n != NULL)
 	{
-		return win_handle_message(n, message, wparam, lparam);
+		struct pf_window* w = n->window;
+		pf_window_dispatch_enter(w);
+		const LRESULT result = win_handle_message(n, message, wparam, lparam);
+		pf_window_dispatch_leave(w);
+		return result;
 	}
 	return DefWindowProcW(hwnd, message, wparam, lparam);
 }
@@ -1152,15 +1211,14 @@ LRESULT CALLBACK win_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 static void report_appearance(void)
 {
 	/* One report for what changed: the system sends several messages for one theme switch. */
-	static pf_appearance last;
-	static bool known = false;
 	const pf_appearance now = pf_system_appearance();
-	if (known && last.dark == now.dark && last.high_contrast == now.high_contrast && last.accent == now.accent)
+	if (win.appearance_known && win.last_appearance.dark == now.dark &&
+	    win.last_appearance.high_contrast == now.high_contrast && win.last_appearance.accent == now.accent)
 	{
 		return;
 	}
-	known = true;
-	last = now;
+	win.appearance_known = true;
+	win.last_appearance = now;
 	win.dark = now.dark;
 	report_system(PF_SYS_APPEARANCE_CHANGED);
 }
@@ -1176,9 +1234,14 @@ LRESULT CALLBACK win_sink_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lp
 	{
 		return result;
 	}
+	if (win_drag_message(message, wparam, lparam, &result))
+	{
+		return result;
+	}
 	switch (message)
 	{
 	case WM_SETTINGCHANGE:
+		forget_autohide_bars();
 		if (lparam != 0 && wcscmp((const wchar_t*)lparam, L"ImmersiveColorSet") == 0)
 		{
 			report_appearance();
@@ -1195,7 +1258,10 @@ LRESULT CALLBACK win_sink_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lp
 	case WM_SYSCOLORCHANGE:
 	case WM_THEMECHANGED:
 	case WM_DWMCOLORIZATIONCOLORCHANGED: report_appearance(); return 0;
-	case WM_DISPLAYCHANGE: report_system(PF_SYS_SCREENS_CHANGED); return 0;
+	case WM_DISPLAYCHANGE:
+		forget_autohide_bars();
+		report_system(PF_SYS_SCREENS_CHANGED);
+		return 0;
 	case WM_WTSSESSION_CHANGE:
 		if (wparam == WTS_SESSION_LOCK)
 		{

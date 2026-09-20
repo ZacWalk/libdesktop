@@ -30,12 +30,20 @@ static const double draw_decision_margin = 1e-6;
 
 static double draw_clampd(const double v, const double lo, const double hi)
 {
-	return v < lo ? lo : (hi < v ? hi : v);
+	if (!(v > lo))
+	{
+		return lo;
+	}
+	return v >= hi ? hi : v;
 }
 
 static float draw_clampf(const float v, const float lo, const float hi)
 {
-	return v < lo ? lo : (hi < v ? hi : v);
+	if (!(v > lo))
+	{
+		return lo;
+	}
+	return v >= hi ? hi : v;
 }
 
 static int32_t draw_clampi(const int32_t v, const int32_t lo, const int32_t hi)
@@ -43,9 +51,26 @@ static int32_t draw_clampi(const int32_t v, const int32_t lo, const int32_t hi)
 	return v < lo ? lo : (hi < v ? hi : v);
 }
 
+static int32_t draw_clamp_to_i32(const double v, const int32_t lo, const int32_t hi)
+{
+	if (!(v > (double)lo))
+	{
+		return lo;
+	}
+	if (v >= (double)hi)
+	{
+		return hi;
+	}
+	return (int32_t)v;
+}
+
 // A coordinate held to the range every int32 holds, then converted, as the scan converts its bounds.
 static int32_t draw_coord(const double v)
 {
+	if (!isfinite(v))
+	{
+		return v > 0.0 ? 1000000000 : (v < 0.0 ? -1000000000 : 0);
+	}
 	return (int32_t)draw_clampd(v, -1e9, 1e9);
 }
 
@@ -97,7 +122,7 @@ static double draw_sample_offset(const int32_t s)
 void draw_blend_over(uint8_t* p, const draw_color c, const float coverage, const bool opaque)
 {
 	const float sa = c.a * coverage;
-	if (sa <= 0.0f)
+	if (!(sa > 0.0f))
 	{
 		return;
 	}
@@ -139,7 +164,7 @@ void draw_blend_over(uint8_t* p, const draw_color c, const float coverage, const
 static inline void draw_blend_over_bgra(uint8_t* p, const int32_t sb, const int32_t sg, const int32_t sr,
                                         const float sa, const bool opaque)
 {
-	if (sa <= 0.0f)
+	if (!(sa > 0.0f))
 	{
 		return;
 	}
@@ -233,17 +258,14 @@ static void draw_fill_colour_run(const draw_painter* p, const draw_fill_colour* 
 	}
 	else if (f->blend)
 	{
-		for (size_t i = 0; i < count; ++i)
-		{
-			draw_blend_over(at + 4 * i, f->colour, 1.0f, false);
-		}
+		p->k->over_colour(draw_canvas_run(at, count), ld_view_u8_make(NULL, 0), &f->colour);
 	}
 }
 
 void draw_paint_fill_rect(const draw_painter* p, const ld_rect r, const draw_color c)
 {
 	const ld_rect cr = draw_clip_rect(p, r);
-	if (ld_rect_is_empty(cr) || c.a <= 0.0f)
+	if (ld_rect_is_empty(cr) || !(c.a > 0.0f))
 	{
 		return;
 	}
@@ -298,14 +320,15 @@ static void draw_rounded_corner(const draw_painter* p, const int32_t x0, const i
 void draw_paint_fill_rounded_rect(const draw_painter* p, const ld_rect bounds, int32_t radius, const draw_color c)
 {
 	// An inverted rectangle would make the largest radius negative, below the smallest.
-	if (ld_rect_is_empty(bounds))
+	if (ld_rect_is_empty(bounds) || !(c.a > 0.0f))
 	{
 		return;
 	}
 
-	const int32_t width = bounds.right - bounds.left;
-	const int32_t height = bounds.bottom - bounds.top;
-	const int32_t max_radius = draw_mini(width, height) / 2;
+	const int64_t width64 = (int64_t)bounds.right - (int64_t)bounds.left;
+	const int64_t height64 = (int64_t)bounds.bottom - (int64_t)bounds.top;
+	const int64_t max_radius64 = (width64 < height64 ? width64 : height64) / 2;
+	const int32_t max_radius = max_radius64 > INT32_MAX ? INT32_MAX : (int32_t)max_radius64;
 	radius = draw_clampi(radius, 0, max_radius);
 
 	if (radius <= 0)
@@ -320,10 +343,10 @@ void draw_paint_fill_rounded_rect(const draw_painter* p, const ld_rect bounds, i
 		return;
 	}
 
-	const int32_t cxl = bounds.left + radius;
-	const int32_t cxr = bounds.right - radius;
-	const int32_t cyt = bounds.top + radius;
-	const int32_t cyb = bounds.bottom - radius;
+	const int32_t cxl = (int32_t)((int64_t)bounds.left + radius);
+	const int32_t cxr = (int32_t)((int64_t)bounds.right - radius);
+	const int32_t cyt = (int32_t)((int64_t)bounds.top + radius);
+	const int32_t cyb = (int32_t)((int64_t)bounds.bottom - radius);
 	const float rf = (float)radius;
 	const draw_fill_colour whole = draw_fill_colour_make(p->canvas.opaque, c);
 
@@ -385,9 +408,11 @@ void draw_paint_stroke_rounded_rect(const draw_painter* p, const ld_rect bounds,
 	{
 		return;
 	}
-	const int32_t w = bounds.right - bounds.left;
-	const int32_t h = bounds.bottom - bounds.top;
-	radius = draw_clampi(radius, 0, draw_mini(w, h) / 2);
+	const int64_t w64 = (int64_t)bounds.right - (int64_t)bounds.left;
+	const int64_t h64 = (int64_t)bounds.bottom - (int64_t)bounds.top;
+	const int64_t min_side = w64 < h64 ? w64 : h64;
+	const int32_t max_radius = min_side / 2 > INT32_MAX ? INT32_MAX : (int32_t)(min_side / 2);
+	radius = draw_clampi(radius, 0, max_radius);
 	const ld_rect r = draw_clip_rect(p, bounds);
 	if (ld_rect_is_empty(r))
 	{
@@ -397,15 +422,15 @@ void draw_paint_stroke_rounded_rect(const draw_painter* p, const ld_rect bounds,
 	const draw_round_box outer = {(float)bounds.left, (float)bounds.top, (float)bounds.right, (float)bounds.bottom,
 	                              (float)radius};
 	// A width past half the smaller side leaves no inside: the ring is the whole box.
-	const float inset = draw_minf(width, (float)draw_mini(w, h) * 0.5f);
+	const float inset = draw_minf(width, (float)min_side * 0.5f);
 	const draw_round_box inner = {outer.left + inset, outer.top + inset, outer.right - inset, outer.bottom - inset,
 	                              draw_maxf(outer.radius - inset, 0.0f)};
 	const bool hollow = inner.right > inner.left && inner.bottom > inner.top;
 	// The rows and columns the inside covers whole, where the ring has nothing.
-	const int32_t hole_top = (int32_t)ceilf(inner.top + inner.radius);
-	const int32_t hole_bottom = (int32_t)floorf(inner.bottom - inner.radius);
-	const int32_t hole_left = (int32_t)ceilf(inner.left);
-	const int32_t hole_right = (int32_t)floorf(inner.right);
+	const int32_t hole_top = draw_clamp_to_i32((double)ceilf(inner.top + inner.radius), r.top, r.bottom);
+	const int32_t hole_bottom = draw_clamp_to_i32((double)floorf(inner.bottom - inner.radius), r.top, r.bottom);
+	const int32_t hole_left = draw_clamp_to_i32((double)ceilf(inner.left), r.left, r.right);
+	const int32_t hole_right = draw_clamp_to_i32((double)floorf(inner.right), r.left, r.right);
 
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
@@ -451,15 +476,15 @@ void draw_paint_fill_rect_gradient(const draw_painter* p, const ld_rect bounds, 
 	{
 		return;
 	}
-	if (centre.a <= 0.0f && corner.a <= 0.0f)
+	if (!(centre.a > 0.0f) && !(corner.a > 0.0f))
 	{
 		return;
 	}
 
-	const float cx = (float)(bounds.left + bounds.right) * 0.5f;
-	const float cy = (float)(bounds.top + bounds.bottom) * 0.5f;
-	const float hw = draw_maxf((float)(bounds.right - bounds.left) * 0.5f, 0.5f);
-	const float hh = draw_maxf((float)(bounds.bottom - bounds.top) * 0.5f, 0.5f);
+	const float cx = (float)((int64_t)bounds.left + (int64_t)bounds.right) * 0.5f;
+	const float cy = (float)((int64_t)bounds.top + (int64_t)bounds.bottom) * 0.5f;
+	const float hw = draw_maxf((float)((int64_t)bounds.right - (int64_t)bounds.left) * 0.5f, 0.5f);
+	const float hh = draw_maxf((float)((int64_t)bounds.bottom - (int64_t)bounds.top) * 0.5f, 0.5f);
 	const bool opaque = p->canvas.opaque;
 	const bool opaque_fill = opaque && centre.a >= 1.0f && corner.a >= 1.0f;
 
@@ -469,8 +494,8 @@ void draw_paint_fill_rect_gradient(const draw_painter* p, const ld_rect bounds, 
 		const float span = ty * hw;
 
 		// [mid_left, mid_right) is where the vertical term wins and the colour is constant.
-		const int32_t mid_left = draw_clampi((int32_t)ceilf(cx - span - 0.5f), r.left, r.right);
-		const int32_t mid_right = draw_clampi((int32_t)floorf(cx + span - 0.5f) + 1, mid_left, r.right);
+		const int32_t mid_left = draw_clamp_to_i32((double)ceilf(cx - span - 0.5f), r.left, r.right);
+		const int32_t mid_right = draw_clamp_to_i32((double)floorf(cx + span - 0.5f) + 1.0, mid_left, r.right);
 
 		uint8_t* at = draw_pixel(p, r.left, y);
 
@@ -555,16 +580,16 @@ static void draw_border_band(const draw_painter* p, const ld_rect band, const ld
 void draw_paint_fill_border(const draw_painter* p, const ld_rect inside, const ld_rect outside, const draw_color inner,
                             const draw_color outer)
 {
-	if (inner.a <= 0.0f && outer.a <= 0.0f)
+	if (!(inner.a > 0.0f) && !(outer.a > 0.0f))
 	{
 		return;
 	}
 
 	draw_border_terms t;
-	t.wl = (float)(inside.left - outside.left);
-	t.wr = (float)(outside.right - inside.right);
-	t.wt = (float)(inside.top - outside.top);
-	t.wb = (float)(outside.bottom - inside.bottom);
+	t.wl = (float)((int64_t)inside.left - (int64_t)outside.left);
+	t.wr = (float)((int64_t)outside.right - (int64_t)inside.right);
+	t.wt = (float)((int64_t)inside.top - (int64_t)outside.top);
+	t.wb = (float)((int64_t)outside.bottom - (int64_t)inside.bottom);
 
 	const ld_rect left = {outside.left, outside.top, inside.left, outside.bottom};
 	const ld_rect right = {inside.right, outside.top, outside.right, outside.bottom};
@@ -579,26 +604,42 @@ void draw_paint_fill_border(const draw_painter* p, const ld_rect inside, const l
 void draw_paint_fill_shadow(const draw_painter* p, const ld_rect bounds, const int32_t width, const float alpha)
 {
 	const ld_rect r = draw_clip_rect(p, bounds);
-	if (ld_rect_is_empty(r) || width <= 0 || alpha <= 0.0f)
+	if (ld_rect_is_empty(r) || width <= 0 || !(alpha > 0.0f))
 	{
 		return;
 	}
 
 	const float w = (float)width;
-	const float cx = (float)(bounds.left + bounds.right) / 2.0f;
-	const float cy = (float)(bounds.top + bounds.bottom) / 2.0f;
+	const float cx = (float)((int64_t)bounds.left + (int64_t)bounds.right) / 2.0f;
+	const float cy = (float)((int64_t)bounds.top + (int64_t)bounds.bottom) / 2.0f;
 	// Half the enclosed rectangle: nothing for a shadow too small to hold both its bands.
-	const float hx = draw_maxf((float)(bounds.right - bounds.left) / 2.0f - w, 0.0f);
-	const float hy = draw_maxf((float)(bounds.bottom - bounds.top) / 2.0f - w, 0.0f);
+	const float hx = draw_maxf((float)((int64_t)bounds.right - (int64_t)bounds.left) / 2.0f - w, 0.0f);
+	const float hy = draw_maxf((float)((int64_t)bounds.bottom - (int64_t)bounds.top) / 2.0f - w, 0.0f);
 	const draw_color black = {0.0f, 0.0f, 0.0f, alpha};
+	// Columns strictly inside the hollow centre where dx is guaranteed zero, skipped on rows where dy is zero.
+	int32_t hole_left = r.right;
+	int32_t hole_right = r.right;
+	if (hx > 0.0f)
+	{
+		hole_left = draw_clamp_to_i32(ceil((double)cx - (double)hx - 0.5) + 1.0, r.left, r.right);
+		hole_right = draw_clamp_to_i32(floor((double)cx + (double)hx - 0.5), hole_left, r.right);
+	}
 
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
 		const float dy = draw_maxf(fabsf(((float)y + 0.5f) - cy) - hy, 0.0f) / w;
+		const bool holed = dy <= 0.0f && hole_left < hole_right;
 		uint8_t* at = draw_pixel(p, r.left, y);
 
 		for (int32_t x = r.left; x < r.right; ++x, at += 4)
 		{
+			if (holed && x == hole_left)
+			{
+				const int32_t skip = hole_right - hole_left - 1;
+				x += skip;
+				at += (ptrdiff_t)skip * 4;
+				continue;
+			}
 			const float dx = draw_maxf(fabsf(((float)x + 0.5f) - cx) - hx, 0.0f) / w;
 			if (dx + dy <= 0.0f)
 			{
@@ -617,9 +658,17 @@ void draw_paint_fill_shadow(const draw_painter* p, const ld_rect bounds, const i
 void draw_paint_fill_triangle(const draw_painter* p, const ld_pointf a0, const ld_pointf b0, const ld_pointf c0,
                               const draw_color colour)
 {
+	if (!(colour.a > 0.0f))
+	{
+		return;
+	}
 	const draw_polygon_point a = draw_canvas_point(a0);
 	const draw_polygon_point b = draw_canvas_point(b0);
 	const draw_polygon_point c = draw_canvas_point(c0);
+	if (!isfinite(a.x) || !isfinite(a.y) || !isfinite(b.x) || !isfinite(b.y) || !isfinite(c.x) || !isfinite(c.y))
+	{
+		return;
+	}
 
 	// The least and greatest of the three, the first of each tie.
 	double lo_x = a.x;
@@ -659,7 +708,8 @@ void draw_paint_fill_triangle(const draw_painter* p, const ld_pointf a0, const l
 		hi_y = c.y;
 	}
 
-	const ld_rect tri = {(int32_t)floor(lo_x), (int32_t)floor(lo_y), (int32_t)ceil(hi_x), (int32_t)ceil(hi_y)};
+	const ld_rect tri = {draw_coord(floor(lo_x)), draw_coord(floor(lo_y)), draw_coord(ceil(hi_x)),
+	                     draw_coord(ceil(hi_y))};
 	const ld_rect r = draw_clip_rect(p, tri);
 	if (ld_rect_is_empty(r))
 	{
@@ -667,7 +717,7 @@ void draw_paint_fill_triangle(const draw_painter* p, const ld_pointf a0, const l
 	}
 
 	const double area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-	if (fabs(area) < 0.0001)
+	if (!isfinite(area) || fabs(area) < 0.0001)
 	{
 		return;
 	}
@@ -971,18 +1021,22 @@ void draw_paint_line(const draw_painter* p, const ld_pointf a0, const ld_pointf 
                      const draw_color c)
 {
 	const double w = (double)width;
-	if (!(w > 0.0) || c.a <= 0.0f)
+	if (!(w > 0.0) || !isfinite(w) || !(c.a > 0.0f))
 	{
 		return;
 	}
 
 	const draw_polygon_point a = draw_canvas_point(a0);
 	const draw_polygon_point b = draw_canvas_point(b0);
+	if (!isfinite(a.x) || !isfinite(a.y) || !isfinite(b.x) || !isfinite(b.y))
+	{
+		return;
+	}
 	const double radius = w * 0.5;
-	const ld_rect bounds = {(int32_t)floor(draw_mind(a.x, b.x) - radius - 1.0),
-	                        (int32_t)floor(draw_mind(a.y, b.y) - radius - 1.0),
-	                        (int32_t)ceil(draw_maxd(a.x, b.x) + radius + 1.0),
-	                        (int32_t)ceil(draw_maxd(a.y, b.y) + radius + 1.0)};
+	const ld_rect bounds = {draw_coord(floor(draw_mind(a.x, b.x) - radius - 1.0)),
+	                        draw_coord(floor(draw_mind(a.y, b.y) - radius - 1.0)),
+	                        draw_coord(ceil(draw_maxd(a.x, b.x) + radius + 1.0)),
+	                        draw_coord(ceil(draw_maxd(a.y, b.y) + radius + 1.0))};
 	const ld_rect r = draw_clip_rect(p, bounds);
 	if (ld_rect_is_empty(r))
 	{
@@ -1038,7 +1092,7 @@ dd_status draw_paint_polyline(const draw_painter* p, const draw_pointf_view poin
                               const draw_color c)
 {
 	const double w = (double)width;
-	if (points.len < 2 || !(w > 0.0) || c.a <= 0.0f)
+	if (points.len < 2 || !(w > 0.0) || !isfinite(w) || !(c.a > 0.0f))
 	{
 		return DD_OK;
 	}
@@ -1046,13 +1100,15 @@ dd_status draw_paint_polyline(const draw_painter* p, const draw_pointf_view poin
 	const dd_arena_mark mark = dd_arena_save(p->scratch);
 	const size_t n = points.len;
 	const size_t segments = n - 1;
-	draw_polygon_point* pts = draw_arena_array(p->scratch, n, sizeof(draw_polygon_point), _Alignof(draw_polygon_point));
-	draw_stroke_segment* segs = draw_arena_array(p->scratch, segments, sizeof(draw_stroke_segment),
-	                                             _Alignof(draw_stroke_segment));
-	draw_stroke_entry* entries = draw_arena_array(p->scratch, segments, sizeof(draw_stroke_entry),
-	                                              _Alignof(draw_stroke_entry));
-	draw_segment* near = draw_arena_array(p->scratch, segments, sizeof(draw_segment), _Alignof(draw_segment));
-	draw_stroke_run* runs = draw_arena_array(p->scratch, segments, sizeof(draw_stroke_run), _Alignof(draw_stroke_run));
+	draw_polygon_point* pts = draw_arena_array_uninit(p->scratch, n, sizeof(draw_polygon_point),
+	                                                  _Alignof(draw_polygon_point));
+	draw_stroke_segment* segs = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_segment),
+	                                                    _Alignof(draw_stroke_segment));
+	draw_stroke_entry* entries = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_entry),
+	                                                     _Alignof(draw_stroke_entry));
+	draw_segment* near = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_segment), _Alignof(draw_segment));
+	draw_stroke_run* runs = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_run),
+	                                                _Alignof(draw_stroke_run));
 	if (pts == NULL || segs == NULL || entries == NULL || near == NULL || runs == NULL)
 	{
 		dd_arena_restore(p->scratch, mark);
@@ -1060,25 +1116,30 @@ dd_status draw_paint_polyline(const draw_painter* p, const draw_pointf_view poin
 	}
 
 	const double radius = w * 0.5;
+	double min_x = DBL_MAX;
+	double min_y = DBL_MAX;
+	double max_x = -DBL_MAX;
+	double max_y = -DBL_MAX;
 	for (size_t i = 0; i < n; ++i)
 	{
 		pts[i] = draw_canvas_point(points.p[i]);
-	}
-
-	double min_x = pts[0].x;
-	double min_y = pts[0].y;
-	double max_x = min_x;
-	double max_y = min_y;
-	for (size_t i = 0; i < n; ++i)
-	{
+		if (!isfinite(pts[i].x) || !isfinite(pts[i].y))
+		{
+			continue;
+		}
 		min_x = draw_mind(min_x, pts[i].x);
 		min_y = draw_mind(min_y, pts[i].y);
 		max_x = draw_maxd(max_x, pts[i].x);
 		max_y = draw_maxd(max_y, pts[i].y);
 	}
+	if (min_x > max_x)
+	{
+		dd_arena_restore(p->scratch, mark);
+		return DD_OK;
+	}
 
-	const ld_rect bounds = {(int32_t)floor(min_x - radius - 1.0), (int32_t)floor(min_y - radius - 1.0),
-	                        (int32_t)ceil(max_x + radius + 1.0), (int32_t)ceil(max_y + radius + 1.0)};
+	const ld_rect bounds = {draw_coord(floor(min_x - radius - 1.0)), draw_coord(floor(min_y - radius - 1.0)),
+	                        draw_coord(ceil(max_x + radius + 1.0)), draw_coord(ceil(max_y + radius + 1.0))};
 	const ld_rect r = draw_clip_rect(p, bounds);
 	if (ld_rect_is_empty(r))
 	{
@@ -1106,8 +1167,8 @@ dd_status draw_paint_polyline(const draw_painter* p, const draw_pointf_view poin
 
 		draw_stroke_segment* s = &segs[seg_count++];
 		s->index = i;
-		s->top = (int32_t)draw_maxd(top, (double)r.top);
-		s->bottom = (int32_t)draw_mind(bottom, (double)r.bottom);
+		s->top = draw_clamp_to_i32(top, r.top, r.bottom);
+		s->bottom = draw_clamp_to_i32(bottom, r.top, r.bottom);
 		s->geom = draw_segment_make(a, b);
 	}
 
@@ -1216,20 +1277,20 @@ static void draw_ellipse_edge_pixel(const draw_painter* p, const int32_t x, cons
 
 void draw_paint_fill_ellipse(const draw_painter* p, const ld_rect bounds, const draw_color c)
 {
-	if (ld_rect_is_empty(bounds) || c.a <= 0.0f)
+	if (ld_rect_is_empty(bounds) || !(c.a > 0.0f))
 	{
 		return;
 	}
 
-	const double rx = (double)(bounds.right - bounds.left) * 0.5;
-	const double ry = (double)(bounds.bottom - bounds.top) * 0.5;
+	const double rx = (double)((int64_t)bounds.right - (int64_t)bounds.left) * 0.5;
+	const double ry = (double)((int64_t)bounds.bottom - (int64_t)bounds.top) * 0.5;
 	if (rx <= 0.0 || ry <= 0.0)
 	{
 		return;
 	}
 
-	const double cx = (double)(bounds.left + bounds.right) * 0.5;
-	const double cy = (double)(bounds.top + bounds.bottom) * 0.5;
+	const double cx = (double)((int64_t)bounds.left + (int64_t)bounds.right) * 0.5;
+	const double cy = (double)((int64_t)bounds.top + (int64_t)bounds.bottom) * 0.5;
 	const ld_rect r = draw_clip_rect(p, bounds);
 	if (ld_rect_is_empty(r))
 	{
@@ -1248,17 +1309,17 @@ void draw_paint_fill_ellipse(const draw_painter* p, const ld_rect bounds, const 
 			continue;
 		}
 
-		const int32_t first = draw_maxi(r.left, (int32_t)floor(cx - reach) - 2);
-		const int32_t last = draw_mini(r.right, (int32_t)ceil(cx + reach) + 2);
+		const int32_t first = draw_clamp_to_i32(floor(cx - reach) - 2.0, r.left, r.right);
+		const int32_t last = draw_clamp_to_i32(ceil(cx + reach) + 2.0, first, r.right);
 		const double inner = draw_ellipse_half_width(rx, cy, ry, y, false) - draw_decision_margin;
 		int32_t whole_left = last;
 		int32_t whole_right = last;
 
 		if (inner > 0.0)
 		{
-			whole_left = draw_clampi((int32_t)ceil(cx - inner - draw_sample_offset(0)), first, last);
-			whole_right = draw_clampi((int32_t)floor(cx + inner - draw_sample_offset(DRAW_CANVAS_SAMPLES - 1)) + 1,
-			                          whole_left, last);
+			whole_left = draw_clamp_to_i32(ceil(cx - inner - draw_sample_offset(0)), first, last);
+			whole_right = draw_clamp_to_i32(floor(cx + inner - draw_sample_offset(DRAW_CANVAS_SAMPLES - 1)) + 1.0,
+			                                whole_left, last);
 		}
 
 		for (int32_t x = first; x < whole_left; ++x)
@@ -1306,13 +1367,13 @@ static void draw_ellipse_ring_pixel(const draw_painter* p, const int32_t x, cons
 void draw_paint_stroke_ellipse(const draw_painter* p, const ld_rect bounds, const float width, const draw_color c)
 {
 	const double w = (double)width;
-	if (ld_rect_is_empty(bounds) || !(w > 0.0) || c.a <= 0.0f)
+	if (ld_rect_is_empty(bounds) || !(w > 0.0) || !(c.a > 0.0f))
 	{
 		return;
 	}
 
-	const double rx = (double)(bounds.right - bounds.left) * 0.5;
-	const double ry = (double)(bounds.bottom - bounds.top) * 0.5;
+	const double rx = (double)((int64_t)bounds.right - (int64_t)bounds.left) * 0.5;
+	const double ry = (double)((int64_t)bounds.bottom - (int64_t)bounds.top) * 0.5;
 	if (rx <= 0.0 || ry <= 0.0)
 	{
 		return;
@@ -1323,8 +1384,8 @@ void draw_paint_stroke_ellipse(const draw_painter* p, const ld_rect bounds, cons
 		return;
 	}
 
-	const double cx = (double)(bounds.left + bounds.right) * 0.5;
-	const double cy = (double)(bounds.top + bounds.bottom) * 0.5;
+	const double cx = (double)((int64_t)bounds.left + (int64_t)bounds.right) * 0.5;
+	const double cy = (double)((int64_t)bounds.top + (int64_t)bounds.bottom) * 0.5;
 	const ld_rect r = draw_clip_rect(p, bounds);
 	if (ld_rect_is_empty(r))
 	{
@@ -1341,8 +1402,8 @@ void draw_paint_stroke_ellipse(const draw_painter* p, const ld_rect bounds, cons
 			continue;
 		}
 
-		const int32_t first = draw_maxi(r.left, (int32_t)floor(cx - reach) - 2);
-		const int32_t last = draw_mini(r.right, (int32_t)ceil(cx + reach) + 2);
+		const int32_t first = draw_clamp_to_i32(floor(cx - reach) - 2.0, r.left, r.right);
+		const int32_t last = draw_clamp_to_i32(ceil(cx + reach) + 2.0, first, r.right);
 
 		// Pixels whose every sample lies inside the inner ellipse are not in the ring.
 		const double hole = draw_ellipse_half_width(inner_rx, cy, inner_ry, y, false) - draw_decision_margin;
@@ -1351,9 +1412,9 @@ void draw_paint_stroke_ellipse(const draw_painter* p, const ld_rect bounds, cons
 
 		if (hole > 0.0)
 		{
-			hole_left = draw_clampi((int32_t)ceil(cx - hole - draw_sample_offset(0)), first, last);
-			hole_right = draw_clampi((int32_t)floor(cx + hole - draw_sample_offset(DRAW_CANVAS_SAMPLES - 1)) + 1,
-			                         hole_left, last);
+			hole_left = draw_clamp_to_i32(ceil(cx - hole - draw_sample_offset(0)), first, last);
+			hole_right = draw_clamp_to_i32(floor(cx + hole - draw_sample_offset(DRAW_CANVAS_SAMPLES - 1)) + 1.0,
+			                               hole_left, last);
 		}
 
 		for (int32_t x = first; x < hole_left; ++x)
@@ -1372,20 +1433,76 @@ void draw_paint_stroke_ellipse(const draw_painter* p, const ld_rect bounds, cons
 static bool draw_glyph_window(const draw_painter* p, const dd_image_view* page, const ld_rect src, const ld_rect dst,
                               ld_rect* out, int32_t* dx, int32_t* dy)
 {
-	*dx = dst.left - src.left;
-	*dy = dst.top - src.top;
-	const ld_rect src_on_target = {dst.left, dst.top, dst.left + (src.right - src.left),
-	                               dst.top + (src.bottom - src.top)};
-	const ld_rect page_on_target = {*dx, *dy, *dx + page->width, *dy + page->height};
-	const ld_rect window = ld_rect_intersect(ld_rect_intersect(dst, src_on_target), page_on_target);
-	*out = draw_clip_rect(p, window);
-	return !ld_rect_is_empty(*out);
+	const ld_rect canvas = {p->origin.x, p->origin.y, p->origin.x + p->canvas.width, p->origin.y + p->canvas.height};
+	const ld_rect clip = ld_rect_intersect(p->clip, canvas);
+	if (ld_rect_is_empty(clip) || ld_rect_is_empty(src) || ld_rect_is_empty(dst))
+	{
+		*out = (ld_rect){0, 0, 0, 0};
+		return false;
+	}
+	const int64_t dx64 = (int64_t)dst.left - (int64_t)src.left;
+	const int64_t dy64 = (int64_t)dst.top - (int64_t)src.top;
+	const int64_t src_right = (int64_t)dst.left + ((int64_t)src.right - (int64_t)src.left);
+	const int64_t src_bottom = (int64_t)dst.top + ((int64_t)src.bottom - (int64_t)src.top);
+	int64_t left = clip.left;
+	int64_t top = clip.top;
+	int64_t right = clip.right;
+	int64_t bottom = clip.bottom;
+	if ((int64_t)dst.left > left)
+	{
+		left = dst.left;
+	}
+	if ((int64_t)dst.top > top)
+	{
+		top = dst.top;
+	}
+	if ((int64_t)dst.right < right)
+	{
+		right = dst.right;
+	}
+	if ((int64_t)dst.bottom < bottom)
+	{
+		bottom = dst.bottom;
+	}
+	if (src_right < right)
+	{
+		right = src_right;
+	}
+	if (src_bottom < bottom)
+	{
+		bottom = src_bottom;
+	}
+	if (dx64 > left)
+	{
+		left = dx64;
+	}
+	if (dy64 > top)
+	{
+		top = dy64;
+	}
+	if (dx64 + page->width < right)
+	{
+		right = dx64 + page->width;
+	}
+	if (dy64 + page->height < bottom)
+	{
+		bottom = dy64 + page->height;
+	}
+	if (left >= right || top >= bottom)
+	{
+		*out = (ld_rect){0, 0, 0, 0};
+		return false;
+	}
+	*out = (ld_rect){(int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom};
+	*dx = (int32_t)dx64;
+	*dy = (int32_t)dy64;
+	return true;
 }
 
 void draw_paint_glyph_coverage(const draw_painter* p, const dd_image_view* page, const ld_rect src, const ld_rect dst,
                                const draw_color c)
 {
-	if (page == NULL || page->pixels == NULL)
+	if (page == NULL || page->pixels == NULL || !(c.a > 0.0f))
 	{
 		return;
 	}
@@ -1418,18 +1535,11 @@ void draw_paint_glyph_coverage(const draw_painter* p, const dd_image_view* page,
 		return;
 	}
 
+	const size_t count = (size_t)(r.right - r.left);
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
 		const uint8_t* cover = page->pixels + (ptrdiff_t)(y - dy) * stride + (r.left - dx);
-		uint8_t* at = draw_pixel(p, r.left, y);
-		for (int32_t x = r.left; x < r.right; ++x, ++cover, at += 4)
-		{
-			const uint8_t a = *cover;
-			if (a != 0)
-			{
-				draw_blend_over(at, c, (float)a / 255.0f, false);
-			}
-		}
+		p->k->over_colour(draw_canvas_run(draw_pixel(p, r.left, y), count), ld_view_u8_make(cover, count), &c);
 	}
 }
 
@@ -1463,12 +1573,8 @@ void draw_paint_glyph_colour(const draw_painter* p, const dd_image_view* page, c
 			continue;
 		}
 
-		for (size_t i = 0; i < count; ++i)
-		{
-			const uint8_t* sp = row + 4 * i;
-			const float pixel_alpha = ((float)sp[3] / 255.0f) * 1.0f;
-			draw_blend_over_bgra(at + 4 * i, sp[0], sp[1], sp[2], pixel_alpha, false);
-		}
+		p->k->over_image(draw_canvas_run(at, count), ld_view_u32_make((const uint32_t*)(const void*)row, count), 1.0f,
+		                 true);
 	}
 }
 
@@ -1562,7 +1668,8 @@ static void draw_sample8(const draw_image_src* s, const double x, const double y
 
 	if (sampler == DRAW_SAMPLER_POINT)
 	{
-		draw_fetch8(s, (int32_t)floor(x + 0.5), (int32_t)floor(y + 0.5), v);
+		draw_fetch8(s, draw_clamp_to_i32(floor(x + 0.5), 0, s->width - 1),
+		            draw_clamp_to_i32(floor(y + 0.5), 0, s->height - 1), v);
 		for (size_t c = 0; c < 4; ++c)
 		{
 			out[c] = v[c];
@@ -1570,10 +1677,12 @@ static void draw_sample8(const draw_image_src* s, const double x, const double y
 		return;
 	}
 
-	const int32_t x0 = (int32_t)floor(x);
-	const int32_t y0 = (int32_t)floor(y);
-	const double fx = x - (double)x0;
-	const double fy = y - (double)y0;
+	const double fx_floor = floor(x);
+	const double fy_floor = floor(y);
+	const int32_t x0 = draw_clamp_to_i32(fx_floor, -2, s->width);
+	const int32_t y0 = draw_clamp_to_i32(fy_floor, -2, s->height);
+	const double fx = isfinite(x) ? draw_clampd(x - fx_floor, 0.0, 1.0) : 0.0;
+	const double fy = isfinite(y) ? draw_clampd(y - fy_floor, 0.0, 1.0) : 0.0;
 
 	if (sampler == DRAW_SAMPLER_BILINEAR)
 	{
@@ -1581,10 +1690,23 @@ static void draw_sample8(const draw_image_src* s, const double x, const double y
 		uint8_t p10[4];
 		uint8_t p01[4];
 		uint8_t p11[4];
-		draw_fetch8(s, x0, y0, p00);
-		draw_fetch8(s, x0 + 1, y0, p10);
-		draw_fetch8(s, x0, y0 + 1, p01);
-		draw_fetch8(s, x0 + 1, y0 + 1, p11);
+		if (!s->wide && x0 >= 0 && y0 >= 0 && x0 < s->width - 1 && y0 < s->height - 1)
+		{
+			// Inside the picture: its two rows read straight, with nothing to clamp.
+			const uint8_t* upper = s->pixels + (ptrdiff_t)y0 * s->stride + (size_t)x0 * 4;
+			const uint8_t* lower = upper + s->stride;
+			memcpy(p00, upper, 4);
+			memcpy(p10, upper + 4, 4);
+			memcpy(p01, lower, 4);
+			memcpy(p11, lower + 4, 4);
+		}
+		else
+		{
+			draw_fetch8(s, x0, y0, p00);
+			draw_fetch8(s, x0 + 1, y0, p10);
+			draw_fetch8(s, x0, y0 + 1, p01);
+			draw_fetch8(s, x0 + 1, y0 + 1, p11);
+		}
 		const double w00 = (1.0 - fx) * (1.0 - fy);
 		const double w10 = fx * (1.0 - fy);
 		const double w01 = (1.0 - fx) * fy;
@@ -1629,7 +1751,8 @@ static void draw_sample16(const draw_image_src* s, const double x, const double 
 
 	if (sampler == DRAW_SAMPLER_POINT)
 	{
-		draw_fetch16(s, (int32_t)floor(x + 0.5), (int32_t)floor(y + 0.5), v);
+		draw_fetch16(s, draw_clamp_to_i32(floor(x + 0.5), 0, s->width - 1),
+		             draw_clamp_to_i32(floor(y + 0.5), 0, s->height - 1), v);
 		for (size_t c = 0; c < 4; ++c)
 		{
 			channels[c] = v[c];
@@ -1637,10 +1760,12 @@ static void draw_sample16(const draw_image_src* s, const double x, const double 
 	}
 	else
 	{
-		const int32_t x0 = (int32_t)floor(x);
-		const int32_t y0 = (int32_t)floor(y);
-		const double fx = x - (double)x0;
-		const double fy = y - (double)y0;
+		const double fx_floor = floor(x);
+		const double fy_floor = floor(y);
+		const int32_t x0 = draw_clamp_to_i32(fx_floor, -2, s->width);
+		const int32_t y0 = draw_clamp_to_i32(fy_floor, -2, s->height);
+		const double fx = isfinite(x) ? draw_clampd(x - fx_floor, 0.0, 1.0) : 0.0;
+		const double fy = isfinite(y) ? draw_clampd(y - fy_floor, 0.0, 1.0) : 0.0;
 
 		if (sampler == DRAW_SAMPLER_BILINEAR)
 		{
@@ -1691,13 +1816,14 @@ static void draw_build_taps(const double s, const int32_t limit, const int32_t s
 {
 	if (taps == 1)
 	{
-		offsets[0] = draw_clampi((int32_t)floor(s + 0.5), 0, limit - 1) * step;
+		offsets[0] = draw_clamp_to_i32(floor(s + 0.5), 0, limit - 1) * step;
 		weights[0] = 1.0f;
 		return;
 	}
 
-	const int32_t p0 = (int32_t)floor(s);
-	const double f = s - (double)p0;
+	const double p0d = floor(s);
+	const int32_t p0 = draw_clamp_to_i32(p0d, -2, limit);
+	const double f = isfinite(s) ? draw_clampd(s - p0d, 0.0, 1.0) : 0.0;
 
 	if (taps == 2)
 	{
@@ -1757,18 +1883,54 @@ static ld_rect draw_image_crop(const draw_image_src* s, const ld_rect src)
 	return whole;
 }
 
+// Grades a row of packed BGRA pixels in place, leaving alpha intact (or forcing opaque when requested).
+static void draw_grade_row(uint32_t* pixels, const size_t width, const draw_transform* transform,
+                           const bool force_opaque)
+{
+	for (size_t i = 0; i < width; ++i)
+	{
+		const uint32_t v = pixels[i];
+		float blue = (float)(v & 0xffu) / 255.0f;
+		float green = (float)((v >> 8) & 0xffu) / 255.0f;
+		float red = (float)((v >> 16) & 0xffu) / 255.0f;
+		draw_grade_pixel(&red, &green, &blue, transform);
+		const uint32_t sb = (uint32_t)draw_to_byte(blue);
+		const uint32_t sg = (uint32_t)draw_to_byte(green);
+		const uint32_t sr = (uint32_t)draw_to_byte(red);
+		const uint32_t alpha_bits = force_opaque ? 0xff000000u : (v & 0xff000000u);
+		pixels[i] = sb | (sg << 8) | (sr << 16) | alpha_bits;
+	}
+}
+
 // The source rows as they are, from the crop's first pixel that lands at r.
-static void draw_image_copy(const draw_painter* p, const draw_image_src* s, uint8_t* conv, const ld_rect src,
-                            const ld_rect dst, const ld_rect r, const float alpha)
+static dd_status draw_image_copy(const draw_painter* p, const draw_image_src* s, uint8_t* conv, const ld_rect src,
+                                 const ld_rect dst, const ld_rect r, const float alpha, const draw_transform* transform)
 {
 	const size_t width = (size_t)(r.right - r.left);
 	const bool opaque_write = p->canvas.opaque && !s->has_alpha && alpha >= 0.999f;
 	const uint32_t a = draw_to_alpha(alpha);
+	uint32_t* graded = NULL;
+	if (transform != NULL)
+	{
+		graded = draw_arena_array_uninit(p->scratch, width, sizeof(uint32_t), _Alignof(uint32_t));
+		if (graded == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+	}
+	const ptrdiff_t sx = (ptrdiff_t)((int64_t)r.left - (int64_t)dst.left + (int64_t)src.left);
 
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
-		const uint8_t* row = draw_source_row(s, y - dst.top + src.top, conv);
-		const uint8_t* from = row + (ptrdiff_t)(r.left - dst.left + src.left) * 4;
+		const int32_t sy = (int32_t)((int64_t)y - (int64_t)dst.top + (int64_t)src.top);
+		const uint8_t* row = draw_source_row(s, sy, conv);
+		const uint8_t* from = row + sx * 4;
+		if (graded != NULL)
+		{
+			memcpy(graded, from, width * 4);
+			draw_grade_row(graded, width, transform, opaque_write);
+			from = (const uint8_t*)graded;
+		}
 		uint8_t* at = draw_pixel(p, r.left, y);
 
 		if (opaque_write)
@@ -1785,41 +1947,67 @@ static void draw_image_copy(const draw_painter* p, const draw_image_src* s, uint
 		}
 		else
 		{
-			for (size_t i = 0; i < width; ++i)
-			{
-				const uint8_t* sp = from + 4 * i;
-				const float pixel_alpha = (s->has_alpha ? (float)sp[3] / 255.0f : 1.0f) * alpha;
-				draw_blend_over_bgra(at + 4 * i, sp[0], sp[1], sp[2], pixel_alpha, false);
-			}
+			p->k->over_image(draw_canvas_run(at, width), ld_view_u32_make((const uint32_t*)(const void*)from, width),
+			                 alpha, s->has_alpha);
 		}
 	}
+	return DD_OK;
 }
 
 // A picture resampled: each source row filtered across, then the rows filtered down,
 // by the taps of point, bilinear or bicubic. A filtered row is kept while the rows below still read it.
 static dd_status draw_image_resample(const draw_painter* p, const draw_image_src* s, uint8_t* conv, const ld_rect src,
-                                     const ld_rect dst, const ld_rect r, const float alpha, const draw_sampler sampler)
+                                     const ld_rect dst, const ld_rect r, const float alpha, const draw_sampler sampler,
+                                     const draw_transform* transform)
 {
 	const int32_t taps = sampler == DRAW_SAMPLER_POINT ? 1 : (sampler == DRAW_SAMPLER_BILINEAR ? 2 : 4);
 	const int32_t width = r.right - r.left;
 	const size_t count = (size_t)width * (size_t)taps;
+	const bool opaque_write = p->canvas.opaque && !s->has_alpha && alpha >= 0.999f;
 
-	uint32_t* pixels = draw_arena_array_uninit(p->scratch, (size_t)width, sizeof(uint32_t), _Alignof(uint32_t));
-	uint16_t* alphas = draw_arena_array_uninit(p->scratch, (size_t)width, sizeof(uint16_t), _Alignof(uint16_t));
-	float* filtered = draw_arena_array_uninit(p->scratch, (size_t)taps * (size_t)width * 4, sizeof(float),
-	                                          _Alignof(float));
-	if (pixels == NULL || alphas == NULL || filtered == NULL)
+	uint32_t* pixels = NULL;
+	if (!opaque_write || transform != NULL)
 	{
-		return DD_NO_MEMORY;
+		pixels = draw_arena_array_uninit(p->scratch, (size_t)width, sizeof(uint32_t), _Alignof(uint32_t));
+		if (pixels == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+	}
+	uint16_t* alphas = NULL;
+	if (taps > 1 && !opaque_write)
+	{
+		alphas = draw_arena_array_uninit(p->scratch, (size_t)width, sizeof(uint16_t), _Alignof(uint16_t));
+		if (alphas == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+	}
+	float* filtered = NULL;
+	if (taps > 1)
+	{
+		filtered = draw_arena_array_uninit(p->scratch, (size_t)taps * (size_t)width * 4, sizeof(float),
+		                                   _Alignof(float));
+		if (filtered == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
 	}
 
 	// The columns' taps: the same for every band of this image, so a painter with its image's table keeps them. The
 	// table was reserved in the task's arena for the frame, and a painter without one works the taps out in scratch.
-	const double scale_x = (double)(src.right - src.left) / (double)(dst.right - dst.left);
-	const double scale_y = (double)(src.bottom - src.top) / (double)(dst.bottom - dst.top);
-	const int32_t key[8] = {r.left,   width, dst.left, dst.right - dst.left, src.left, src.right - src.left,
+	const int64_t src_w = (int64_t)src.right - (int64_t)src.left;
+	const int64_t src_h = (int64_t)src.bottom - (int64_t)src.top;
+	const int64_t dst_w = (int64_t)dst.right - (int64_t)dst.left;
+	const int64_t dst_h = (int64_t)dst.bottom - (int64_t)dst.top;
+	const double scale_x = (double)src_w / (double)dst_w;
+	const double scale_y = (double)src_h / (double)dst_h;
+	const bool keyable = src_w <= INT32_MAX && dst_w <= INT32_MAX;
+	const int32_t key[8] = {r.left,   width,
+	                        dst.left, keyable ? (int32_t)dst_w : 0,
+	                        src.left, keyable ? (int32_t)src_w : 0,
 	                        s->width, taps};
-	draw_taps* slot = p->table;
+	draw_taps* slot = keyable ? p->table : NULL;
 	int32_t* col_offsets;
 	float* col_weights;
 	if (slot != NULL && slot->cap >= count)
@@ -1841,7 +2029,8 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 	{
 		for (int32_t i = 0; i < width; ++i)
 		{
-			const double sx = ((double)(r.left + i - dst.left) + 0.5) * scale_x + (double)src.left - 0.5;
+			const double sx = ((double)((int64_t)r.left + i - (int64_t)dst.left) + 0.5) * scale_x + (double)src.left -
+			                  0.5;
 			draw_build_taps(sx, s->width, 4, taps, col_offsets + (size_t)i * (size_t)taps,
 			                col_weights + (size_t)i * (size_t)taps);
 		}
@@ -1852,7 +2041,6 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 		}
 	}
 
-	const bool opaque_write = p->canvas.opaque && !s->has_alpha && alpha >= 0.999f;
 	const uint32_t a = draw_to_alpha(alpha);
 	const float scale = s->has_alpha ? alpha * (float)DRAW_ALPHA_ONE / 255.0f : alpha * (float)DRAW_ALPHA_ONE;
 
@@ -1862,7 +2050,7 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 		int32_t previous = -1;
 		for (int32_t y = r.top; y < r.bottom; ++y)
 		{
-			const double sy = ((double)(y - dst.top) + 0.5) * scale_y + (double)src.top - 0.5;
+			const double sy = ((double)((int64_t)y - (int64_t)dst.top) + 0.5) * scale_y + (double)src.top - 0.5;
 			int32_t row_index = 0;
 			float row_weight = 1.0f;
 			draw_build_taps(sy, s->height, 1, 1, &row_index, &row_weight);
@@ -1873,6 +2061,16 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 				if (row_index == previous)
 				{
 					memcpy(at, draw_pixel(p, r.left, y - 1), (size_t)width * 4);
+				}
+				else if (transform != NULL)
+				{
+					const uint8_t* row = draw_source_row(s, row_index, conv);
+					for (int32_t i = 0; i < width; ++i)
+					{
+						memcpy(&pixels[i], row + col_offsets[i], sizeof pixels[i]);
+					}
+					draw_grade_row(pixels, (size_t)width, transform, true);
+					memcpy(at, pixels, (size_t)width * 4);
 				}
 				else
 				{
@@ -1894,6 +2092,10 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 			{
 				memcpy(&pixels[i], row + col_offsets[i], sizeof pixels[i]);
 			}
+			if (transform != NULL)
+			{
+				draw_grade_row(pixels, (size_t)width, transform, false);
+			}
 
 			if (p->canvas.opaque)
 			{
@@ -1905,13 +2107,8 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 				continue;
 			}
 
-			for (int32_t i = 0; i < width; ++i)
-			{
-				const uint32_t v = pixels[i];
-				const float pixel_alpha = (s->has_alpha ? (float)(v >> 24) / 255.0f : 1.0f) * alpha;
-				draw_blend_over_bgra(at + 4 * (size_t)i, (int32_t)(v & 0xff), (int32_t)(v >> 8 & 0xff),
-				                     (int32_t)(v >> 16 & 0xff), pixel_alpha, false);
-			}
+			p->k->over_image(draw_canvas_run(at, (size_t)width), ld_view_u32_make(pixels, (size_t)width), alpha,
+			                 s->has_alpha);
 		}
 		return DD_OK;
 	}
@@ -1924,7 +2121,7 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
-		const double sy = ((double)(y - dst.top) + 0.5) * scale_y + (double)src.top - 0.5;
+		const double sy = ((double)((int64_t)y - (int64_t)dst.top) + 0.5) * scale_y + (double)src.top - 0.5;
 		int32_t row_index[4] = {0, 0, 0, 0};
 		float row_weight[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 		draw_build_taps(sy, s->height, 1, taps, row_index, row_weight);
@@ -2000,13 +2197,27 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 
 		if (opaque_write)
 		{
-			p->k->filter_column(draw_canvas_run(at, (size_t)width), ld_slice_u16_make(NULL, 0), filter_rows,
-			                    filter_weights, 0.0f, false);
+			if (transform != NULL)
+			{
+				p->k->filter_column(ld_slice_u32_make(pixels, (size_t)width), ld_slice_u16_make(NULL, 0), filter_rows,
+				                    filter_weights, 0.0f, false);
+				draw_grade_row(pixels, (size_t)width, transform, true);
+				memcpy(at, pixels, (size_t)width * 4);
+			}
+			else
+			{
+				p->k->filter_column(draw_canvas_run(at, (size_t)width), ld_slice_u16_make(NULL, 0), filter_rows,
+				                    filter_weights, 0.0f, false);
+			}
 			continue;
 		}
 
 		p->k->filter_column(ld_slice_u32_make(pixels, (size_t)width), ld_slice_u16_make(alphas, (size_t)width),
 		                    filter_rows, filter_weights, scale, s->has_alpha);
+		if (transform != NULL)
+		{
+			draw_grade_row(pixels, (size_t)width, transform, false);
+		}
 
 		if (p->canvas.opaque)
 		{
@@ -2015,24 +2226,20 @@ static dd_status draw_image_resample(const draw_painter* p, const draw_image_src
 			continue;
 		}
 
-		for (int32_t i = 0; i < width; ++i)
-		{
-			const uint32_t v = pixels[i];
-			draw_blend_over_bgra(at + 4 * (size_t)i, (int32_t)(v & 0xff), (int32_t)(v >> 8 & 0xff),
-			                     (int32_t)(v >> 16 & 0xff), (float)alphas[i] / (float)DRAW_ALPHA_ONE, false);
-		}
+		p->k->over_pixels(draw_canvas_run(at, (size_t)width), ld_view_u32_make(pixels, (size_t)width),
+		                  ld_view_u16_make(alphas, (size_t)width));
 	}
 
 	return DD_OK;
 }
 
-// A picture into a rect: a crop the size of its destination and inside the picture copies rows;
+// A picture into a rect: a crop the size of its destination whose clipped span lies inside the picture copies rows;
 // anything else is resampled. Scratch holds the working rows and is restored before the call returns.
 static dd_status draw_image_blit(const draw_painter* p, const draw_image_src* s, const ld_rect src, const ld_rect dst,
-                                 const float alpha, const draw_sampler sampler)
+                                 const float alpha, const draw_sampler sampler, const draw_transform* transform)
 {
 	const ld_rect r = draw_clip_rect(p, dst);
-	if (ld_rect_is_empty(r))
+	if (ld_rect_is_empty(r) || !(alpha > 0.0f))
 	{
 		return DD_OK;
 	}
@@ -2051,16 +2258,23 @@ static dd_status draw_image_blit(const draw_painter* p, const draw_image_src* s,
 
 	if (st == DD_OK)
 	{
-		const bool same_size = src.right - src.left == dst.right - dst.left &&
-		                       src.bottom - src.top == dst.bottom - dst.top;
-		const bool inside = src.left >= 0 && src.top >= 0 && src.right <= s->width && src.bottom <= s->height;
+		const int64_t src_w = (int64_t)src.right - (int64_t)src.left;
+		const int64_t src_h = (int64_t)src.bottom - (int64_t)src.top;
+		const int64_t dst_w = (int64_t)dst.right - (int64_t)dst.left;
+		const int64_t dst_h = (int64_t)dst.bottom - (int64_t)dst.top;
+		const bool same_size = src_w == dst_w && src_h == dst_h;
+		const int64_t src_left = (int64_t)r.left - (int64_t)dst.left + (int64_t)src.left;
+		const int64_t src_top = (int64_t)r.top - (int64_t)dst.top + (int64_t)src.top;
+		const int64_t src_right = src_left + ((int64_t)r.right - (int64_t)r.left);
+		const int64_t src_bottom = src_top + ((int64_t)r.bottom - (int64_t)r.top);
+		const bool inside = src_left >= 0 && src_top >= 0 && src_right <= s->width && src_bottom <= s->height;
 		if (same_size && inside)
 		{
-			draw_image_copy(p, s, conv, src, dst, r, alpha);
+			st = draw_image_copy(p, s, conv, src, dst, r, alpha, transform);
 		}
 		else
 		{
-			st = draw_image_resample(p, s, conv, src, dst, r, alpha, sampler);
+			st = draw_image_resample(p, s, conv, src, dst, r, alpha, sampler, transform);
 		}
 	}
 
@@ -2076,12 +2290,12 @@ dd_status draw_paint_image(const draw_painter* p, const dd_image_view* src, cons
 
 	draw_image_src s;
 	const dd_status st = draw_image_source(src, &s);
-	if (st != DD_OK || s.pixels == NULL || ld_rect_is_empty(dst))
+	if (st != DD_OK || s.pixels == NULL || ld_rect_is_empty(dst) || !(alpha > 0.0f))
 	{
 		return st;
 	}
 
-	return draw_image_blit(p, &s, draw_image_crop(&s, src_rect), dst, alpha, sampler);
+	return draw_image_blit(p, &s, draw_image_crop(&s, src_rect), dst, alpha, sampler, NULL);
 }
 
 // Whether a quad is an upright rectangle, which draw_texture draws as a rectangle: the rect it covers, rounded.
@@ -2092,21 +2306,176 @@ static bool draw_quad_upright(const draw_quad* q, ld_rect* out)
 	const draw_polygon_point p1 = draw_canvas_point(q->b);
 	const draw_polygon_point p2 = draw_canvas_point(q->c);
 	const draw_polygon_point p3 = draw_canvas_point(q->d);
+	if (!isfinite(p0.x) || !isfinite(p0.y) || !isfinite(p1.x) || !isfinite(p1.y) || !isfinite(p2.x) ||
+	    !isfinite(p2.y) || !isfinite(p3.x) || !isfinite(p3.y))
+	{
+		return false;
+	}
 
 	if (fabs(p0.y - p1.y) < eps && fabs(p2.y - p3.y) < eps && fabs(p0.x - p3.x) < eps && fabs(p1.x - p2.x) < eps &&
 	    p1.x - p0.x > eps && p3.y - p0.y > eps)
 	{
-		out->left = (int32_t)round(p0.x);
-		out->top = (int32_t)round(p0.y);
-		out->right = (int32_t)round(p1.x);
-		out->bottom = (int32_t)round(p2.y);
-		return true;
+		out->left = draw_coord(round(p0.x));
+		out->top = draw_coord(round(p0.y));
+		out->right = draw_coord(round(p1.x));
+		out->bottom = draw_coord(round(p2.y));
+		return !ld_rect_is_empty(*out);
 	}
 	return false;
 }
 
+// Whether an upright quad lands on whole-pixel edges, so the separable resampler samples the exact same centres.
+static bool draw_quad_upright_aligned(const draw_quad* q, ld_rect* out)
+{
+	const double eps = 1e-4;
+	if (!draw_quad_upright(q, out))
+	{
+		return false;
+	}
+	return fabs((double)q->a.x - (double)out->left) < eps && fabs((double)q->a.y - (double)out->top) < eps &&
+	       fabs((double)q->b.x - (double)out->right) < eps && fabs((double)q->b.y - (double)out->top) < eps &&
+	       fabs((double)q->c.x - (double)out->right) < eps && fabs((double)q->c.y - (double)out->bottom) < eps &&
+	       fabs((double)q->d.x - (double)out->left) < eps && fabs((double)q->d.y - (double)out->bottom) < eps;
+}
+
+// Narrows the columns from *lo to *hi of a row to where a coordinate k * x + c of the pixel x lies from 0 to 1, widened
+// by two pixels so that each edge pixel is still decided by the exact test the quad makes of it. Where the coordinate
+// barely changes along the row, or the bounds are not finite, the columns are left as they are.
+static void draw_quad_span(const double k, const double c, int32_t* lo, int32_t* hi)
+{
+	if (!(fabs(k) >= 1e-12))
+	{
+		return;
+	}
+	double first = -c / k;
+	double last = (1.0 - c) / k;
+	if (first > last)
+	{
+		const double swap = first;
+		first = last;
+		last = swap;
+	}
+	if (!isfinite(first) || !isfinite(last))
+	{
+		return;
+	}
+	const double from = floor(first) - 2.0;
+	const double to = ceil(last) + 2.0;
+	if (from > (double)*lo)
+	{
+		*lo = from < (double)*hi ? (int32_t)from : *hi;
+	}
+	if (to < (double)*hi)
+	{
+		*hi = to > (double)*lo ? (int32_t)to : *lo;
+	}
+}
+
+// What a quad samples for the centre of pixel (x, y): false where the centre lies outside it, else the sample's BGRA
+// bytes, its alpha in the top byte.
+typedef struct draw_quad_map
+{
+	const draw_image_src* s;
+	ld_rect src;
+	draw_polygon_point o;
+	draw_polygon_point ex;
+	draw_polygon_point ey;
+	double inv_det;
+	draw_sampler sampler;
+	const draw_transform* transform;
+	bool wide;
+	bool grade;
+} draw_quad_map;
+
+static bool draw_quad_texel(const draw_quad_map* m, const int32_t x, const int32_t y, uint32_t* out)
+{
+	const double dx = ((double)x + 0.5) - m->o.x;
+	const double dy = ((double)y + 0.5) - m->o.y;
+
+	double u = (dx * m->ey.y - dy * m->ey.x) * m->inv_det;
+	double v = (m->ex.x * dy - m->ex.y * dx) * m->inv_det;
+
+	if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0)
+	{
+		return false;
+	}
+
+	const draw_transform* transform = m->transform;
+	if (transform != NULL && transform->has_perspective)
+	{
+		const double normalized_x = u - 0.5;
+		const double normalized_y = v - 0.5;
+		const double denominator = 1.0 + (double)transform->perspective_horizontal * normalized_x +
+		                           (double)transform->perspective_vertical * normalized_y;
+		if (denominator <= 0.0)
+		{
+			return false;
+		}
+		u = 0.5 + normalized_x / denominator;
+		v = 0.5 + normalized_y / denominator;
+		if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0)
+		{
+			return false;
+		}
+	}
+
+	const double src_fw = (double)((int64_t)m->src.right - (int64_t)m->src.left);
+	const double src_fh = (double)((int64_t)m->src.bottom - (int64_t)m->src.top);
+	const double sx = (double)m->src.left + u * src_fw - 0.5;
+	const double sy = (double)m->src.top + v * src_fh - 0.5;
+
+	int32_t sb = 0;
+	int32_t sg = 0;
+	int32_t sr = 0;
+	int32_t sample_a = 0;
+
+	if (m->wide)
+	{
+		// Graded from the sixteen-bit sample, and rounded to a byte once, at the end.
+		float sampled[4];
+		draw_sample16(m->s, sx, sy, m->sampler, sampled);
+		float red = sampled[0];
+		float green = sampled[1];
+		float blue = sampled[2];
+		if (m->grade)
+		{
+			draw_grade_pixel(&red, &green, &blue, transform);
+		}
+		sr = (int32_t)roundf(draw_clampf(red, 0.0f, 1.0f) * 255.0f);
+		sg = (int32_t)roundf(draw_clampf(green, 0.0f, 1.0f) * 255.0f);
+		sb = (int32_t)roundf(draw_clampf(blue, 0.0f, 1.0f) * 255.0f);
+		sample_a = (int32_t)roundf(draw_clampf(sampled[3], 0.0f, 1.0f) * 255.0f);
+	}
+	else
+	{
+		int32_t sampled[4];
+		draw_sample8(m->s, sx, sy, m->sampler, sampled);
+		sb = sampled[0];
+		sg = sampled[1];
+		sr = sampled[2];
+		sample_a = sampled[3];
+
+		if (m->grade)
+		{
+			float red = (float)sr / 255.0f;
+			float green = (float)sg / 255.0f;
+			float blue = (float)sb / 255.0f;
+			draw_grade_pixel(&red, &green, &blue, transform);
+			sr = (int32_t)roundf(draw_clampf(red, 0.0f, 1.0f) * 255.0f);
+			sg = (int32_t)roundf(draw_clampf(green, 0.0f, 1.0f) * 255.0f);
+			sb = (int32_t)roundf(draw_clampf(blue, 0.0f, 1.0f) * 255.0f);
+		}
+	}
+
+	*out = (uint32_t)(uint8_t)sb | (uint32_t)(uint8_t)sg << 8 | (uint32_t)(uint8_t)sr << 16 |
+	       (uint32_t)(uint8_t)sample_a << 24;
+	return true;
+}
+
 // A picture on a quad. A wide source is sampled at its own precision where a transform grades it;
-// otherwise it is read as its byte copy, as it draws without a transform.
+// otherwise it is read as its byte copy, as it draws without a transform. Each row is walked only across the columns
+// the quad's coordinates can reach there, and on a translucent canvas each run of sampled pixels is blended by the
+// kernels, as a row of an image is.
 static void draw_blit_quad(const draw_painter* p, const draw_image_src* s, const ld_rect src, const draw_quad* q,
                            const float alpha, const draw_sampler sampler, const draw_transform* transform)
 {
@@ -2114,114 +2483,91 @@ static void draw_blit_quad(const draw_painter* p, const draw_image_src* s, const
 	const draw_polygon_point b = draw_canvas_point(q->b);
 	const draw_polygon_point c = draw_canvas_point(q->c);
 	const draw_polygon_point d = draw_canvas_point(q->d);
+	if (!isfinite(o.x) || !isfinite(o.y) || !isfinite(b.x) || !isfinite(b.y) || !isfinite(c.x) || !isfinite(c.y) ||
+	    !isfinite(d.x) || !isfinite(d.y))
+	{
+		return;
+	}
 
 	const double left = draw_mind(draw_mind(o.x, b.x), draw_mind(c.x, d.x));
 	const double top = draw_mind(draw_mind(o.y, b.y), draw_mind(c.y, d.y));
 	const double right = draw_maxd(draw_maxd(o.x, b.x), draw_maxd(c.x, d.x));
 	const double bottom = draw_maxd(draw_maxd(o.y, b.y), draw_maxd(c.y, d.y));
-	const ld_rect bounds = {(int32_t)round(left), (int32_t)round(top), (int32_t)round(right), (int32_t)round(bottom)};
+	const ld_rect bounds = {draw_coord(round(left)), draw_coord(round(top)), draw_coord(round(right)),
+	                        draw_coord(round(bottom))};
 	const ld_rect r = draw_clip_rect(p, bounds);
 	if (ld_rect_is_empty(r))
 	{
 		return;
 	}
 
-	const draw_polygon_point ex = {b.x - o.x, b.y - o.y};
-	const draw_polygon_point ey = {d.x - o.x, d.y - o.y};
-	const double det = ex.x * ey.y - ex.y * ey.x;
-	if (fabs(det) < 1e-9)
+	draw_quad_map m;
+	m.s = s;
+	m.src = src;
+	m.o = o;
+	m.ex.x = b.x - o.x;
+	m.ex.y = b.y - o.y;
+	m.ey.x = d.x - o.x;
+	m.ey.y = d.y - o.y;
+	const double det = m.ex.x * m.ey.y - m.ex.y * m.ey.x;
+	if (!isfinite(det) || fabs(det) < 1e-9)
 	{
 		return;
 	}
-	const double inv_det = 1.0 / det;
+	m.inv_det = 1.0 / det;
+	m.sampler = sampler;
+	m.transform = transform;
+	m.wide = s->wide && transform != NULL;
+	m.grade = transform != NULL && transform->has_color_changes;
 
-	const double src_fw = (double)(src.right - src.left);
-	const double src_fh = (double)(src.bottom - src.top);
-	const bool wide = s->wide && transform != NULL;
 	const bool opaque_write = p->canvas.opaque && !s->has_alpha && alpha >= 0.999f;
-	const bool grade = transform != NULL && transform->has_color_changes;
+	const dd_arena_mark mark = dd_arena_save(p->scratch);
+	// A translucent canvas's row of samples, blended by the kernels; where the scratch refuses it each pixel is blended
+	// alone, to the same bytes.
+	uint32_t* row = p->canvas.opaque ? NULL
+	                                 : draw_arena_array_uninit(p->scratch, (size_t)(r.right - r.left), sizeof(uint32_t),
+	                                                           _Alignof(uint32_t));
 
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
-		uint8_t* at = draw_pixel(p, r.left, y);
+		const double dy = ((double)y + 0.5) - o.y;
+		const double cx = 0.5 - o.x;
+		int32_t x0 = r.left;
+		int32_t x1 = r.right;
+		draw_quad_span(m.ey.y * m.inv_det, (cx * m.ey.y - dy * m.ey.x) * m.inv_det, &x0, &x1);
+		draw_quad_span(-m.ex.y * m.inv_det, (m.ex.x * dy - m.ex.y * cx) * m.inv_det, &x0, &x1);
 
-		for (int32_t x = r.left; x < r.right; ++x, at += 4)
+		int32_t run_start = x0;
+		size_t run = 0;
+		for (int32_t x = x0; x <= x1; ++x)
 		{
-			const double dx = ((double)x + 0.5) - o.x;
-			const double dy = ((double)y + 0.5) - o.y;
-
-			double u = (dx * ey.y - dy * ey.x) * inv_det;
-			double v = (ex.x * dy - ex.y * dx) * inv_det;
-
-			if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0)
+			uint32_t pixel = 0;
+			const bool inside = x < x1 && draw_quad_texel(&m, x, y, &pixel);
+			if (row != NULL)
+			{
+				if (inside)
+				{
+					run_start = run == 0 ? x : run_start;
+					row[run++] = pixel;
+					continue;
+				}
+				if (run != 0)
+				{
+					p->k->over_image(draw_canvas_run(draw_pixel(p, run_start, y), run), ld_view_u32_make(row, run),
+					                 alpha, s->has_alpha);
+					run = 0;
+				}
+				continue;
+			}
+			if (!inside)
 			{
 				continue;
 			}
 
-			if (transform != NULL && transform->has_perspective)
-			{
-				const double normalized_x = u - 0.5;
-				const double normalized_y = v - 0.5;
-				const double denominator = 1.0 + (double)transform->perspective_horizontal * normalized_x +
-				                           (double)transform->perspective_vertical * normalized_y;
-				if (denominator <= 0.0)
-				{
-					continue;
-				}
-				u = 0.5 + normalized_x / denominator;
-				v = 0.5 + normalized_y / denominator;
-				if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0)
-				{
-					continue;
-				}
-			}
-
-			const double sx = (double)src.left + u * src_fw - 0.5;
-			const double sy = (double)src.top + v * src_fh - 0.5;
-
-			int32_t sb = 0;
-			int32_t sg = 0;
-			int32_t sr = 0;
-			int32_t sample_a = 0;
-
-			if (wide)
-			{
-				// Graded from the sixteen-bit sample, and rounded to a byte once, at the end.
-				float sampled[4];
-				draw_sample16(s, sx, sy, sampler, sampled);
-				float red = sampled[0];
-				float green = sampled[1];
-				float blue = sampled[2];
-				if (grade)
-				{
-					draw_grade_pixel(&red, &green, &blue, transform);
-				}
-				sr = (int32_t)roundf(draw_clampf(red, 0.0f, 1.0f) * 255.0f);
-				sg = (int32_t)roundf(draw_clampf(green, 0.0f, 1.0f) * 255.0f);
-				sb = (int32_t)roundf(draw_clampf(blue, 0.0f, 1.0f) * 255.0f);
-				sample_a = (int32_t)roundf(draw_clampf(sampled[3], 0.0f, 1.0f) * 255.0f);
-			}
-			else
-			{
-				int32_t sampled[4];
-				draw_sample8(s, sx, sy, sampler, sampled);
-				sb = sampled[0];
-				sg = sampled[1];
-				sr = sampled[2];
-				sample_a = sampled[3];
-
-				if (grade)
-				{
-					float red = (float)sr / 255.0f;
-					float green = (float)sg / 255.0f;
-					float blue = (float)sb / 255.0f;
-					draw_grade_pixel(&red, &green, &blue, transform);
-					sr = (int32_t)roundf(draw_clampf(red, 0.0f, 1.0f) * 255.0f);
-					sg = (int32_t)roundf(draw_clampf(green, 0.0f, 1.0f) * 255.0f);
-					sb = (int32_t)roundf(draw_clampf(blue, 0.0f, 1.0f) * 255.0f);
-				}
-			}
-
+			uint8_t* at = draw_pixel(p, x, y);
+			const int32_t sb = (int32_t)(pixel & 0xffu);
+			const int32_t sg = (int32_t)(pixel >> 8 & 0xffu);
+			const int32_t sr = (int32_t)(pixel >> 16 & 0xffu);
 			if (opaque_write)
 			{
 				at[0] = (uint8_t)sb;
@@ -2231,11 +2577,12 @@ static void draw_blit_quad(const draw_painter* p, const draw_image_src* s, const
 			}
 			else
 			{
-				const float pixel_alpha = (s->has_alpha ? (float)sample_a / 255.0f : 1.0f) * alpha;
+				const float pixel_alpha = (s->has_alpha ? (float)(pixel >> 24) / 255.0f : 1.0f) * alpha;
 				draw_blend_over_bgra(at, sb, sg, sr, pixel_alpha, p->canvas.opaque);
 			}
 		}
 	}
+	dd_arena_restore(p->scratch, mark);
 }
 
 dd_status draw_paint_image_quad(const draw_painter* p, const dd_image_view* src, const ld_rect src_rect,
@@ -2252,15 +2599,32 @@ dd_status draw_paint_image_quad(const draw_painter* p, const dd_image_view* src,
 	{
 		return DD_INVALID_ARGUMENT;
 	}
+	if (!(alpha > 0.0f))
+	{
+		return DD_OK;
+	}
 
 	const ld_rect crop = draw_image_crop(&s, src_rect);
-	if (transform == NULL)
+	const bool active_transform = transform != NULL && draw_transform_has_changes(transform);
+	if (!active_transform)
 	{
 		// draw_texture draws an upright quad as the rectangle it covers, through the copy path.
 		ld_rect rect = {0, 0, 0, 0};
 		if (draw_quad_upright(quad, &rect))
 		{
-			return draw_paint_image(p, src, crop, rect, 0, alpha, sampler);
+			return draw_image_blit(p, &s, crop, rect, alpha, sampler, NULL);
+		}
+		draw_blit_quad(p, &s, crop, quad, alpha, sampler, NULL);
+		return DD_OK;
+	}
+
+	// Whole-pixel upright graded 8-bit images take the separable SIMD resampler plus row grading.
+	if (!transform->has_perspective && transform->has_color_changes && !s.wide)
+	{
+		ld_rect rect = {0, 0, 0, 0};
+		if (draw_quad_upright_aligned(quad, &rect))
+		{
+			return draw_image_blit(p, &s, crop, rect, alpha, sampler, transform);
 		}
 	}
 
@@ -2281,10 +2645,10 @@ static dd_status draw_polygon_draw(const draw_painter* p, const draw_pointf_view
 		return DD_OK;
 	}
 
-	draw_polygon_point* points = draw_arena_array(p->scratch, n, sizeof(draw_polygon_point),
-	                                              _Alignof(draw_polygon_point));
-	draw_polygon_point* cleaned = draw_arena_array(p->scratch, n, sizeof(draw_polygon_point),
-	                                               _Alignof(draw_polygon_point));
+	draw_polygon_point* points = draw_arena_array_uninit(p->scratch, n, sizeof(draw_polygon_point),
+	                                                     _Alignof(draw_polygon_point));
+	draw_polygon_point* cleaned = draw_arena_array_uninit(p->scratch, n, sizeof(draw_polygon_point),
+	                                                      _Alignof(draw_polygon_point));
 	if (points == NULL || cleaned == NULL)
 	{
 		return DD_NO_MEMORY;
@@ -2308,7 +2672,8 @@ static dd_status draw_polygon_draw(const draw_painter* p, const draw_pointf_view
 	}
 
 	const ld_rect bounds = draw_polygon_bounds(cleaned, m, style);
-	if (!ld_rect_intersects(p->clip, bounds))
+	const ld_rect clipped = draw_clip_rect(p, bounds);
+	if (ld_rect_is_empty(clipped))
 	{
 		return DD_OK;
 	}
@@ -2333,21 +2698,29 @@ static dd_status draw_polygon_draw(const draw_painter* p, const draw_pointf_view
 		}
 	}
 
+	const size_t edge_cap = (border && piece_count > m ? piece_count : m) + 1;
+	const int32_t max_width = p->canvas.width;
+	const int32_t clipped_width = clipped.right - clipped.left;
+	const int32_t scan_width = clipped_width + 2 < max_width ? clipped_width + 2 : max_width;
 	draw_polygon_scan scan;
-	const dd_status scan_status = draw_polygon_scan_alloc(p->scratch, 8 * m + 1, p->canvas.width, &scan);
+	const dd_status scan_status = draw_polygon_scan_alloc(p->scratch, edge_cap, scan_width, &scan);
 	if (scan_status != DD_OK)
 	{
 		return scan_status;
 	}
 
-	size_t* ends = draw_arena_array(p->scratch, piece_count / 4 + 1, sizeof(size_t), _Alignof(size_t));
-	if (ends == NULL)
+	size_t* ends = NULL;
+	if (border && piece_count != 0)
 	{
-		return DD_NO_MEMORY;
-	}
-	for (size_t i = 0; i < piece_count / 4; ++i)
-	{
-		ends[i] = 4 * (i + 1);
+		ends = draw_arena_array_uninit(p->scratch, piece_count / 4, sizeof(size_t), _Alignof(size_t));
+		if (ends == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		for (size_t i = 0; i < piece_count / 4; ++i)
+		{
+			ends[i] = 4 * (i + 1);
+		}
 	}
 
 	const bool smooth = !style->crisp;

@@ -244,6 +244,15 @@ void ui_theme_defaults(bool dark, ui_theme* out)
 
 /* Every colour of a theme is a 32-bit field before the metrics, and every metric a 16-bit one, so
    each is resolved by its offset. */
+_Static_assert(offsetof(ui_theme, ground) < offsetof(ui_theme, metrics),
+               "ui_theme colors must precede ui_theme.metrics");
+_Static_assert((offsetof(ui_theme, metrics) - offsetof(ui_theme, ground)) % sizeof(ui_color) == 0,
+               "ui_theme color range must be a whole multiple of ui_color");
+_Static_assert(offsetof(ui_theme, chrome) + sizeof(ui_color) == offsetof(ui_theme, metrics),
+               "ui_theme.chrome must immediately precede ui_theme.metrics with no padding");
+_Static_assert(sizeof(ui_metrics) % sizeof(uint16_t) == 0 && _Alignof(ui_metrics) == _Alignof(uint16_t),
+               "ui_metrics must consist strictly of packed uint16_t fields");
+
 void ui_theme_resolve(const ui_theme* theme, ui_theme* out)
 {
 	ui_theme d;

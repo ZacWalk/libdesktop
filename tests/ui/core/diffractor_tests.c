@@ -354,7 +354,7 @@ static void test_slots_and_what_shows(dd_test* t)
 	DD_EXPECT(t, it->shown > 0 && it->shown < 1000);
 	DD_EXPECT_EQ_U64(t, 0, it->first);
 	DD_EXPECT_EQ_U64(t, DFX_RECORDS, it->binding.count);
-	DD_EXPECT(t, it->scroll.content.height > it->scroll.viewport.height * 100.0f);
+	DD_EXPECT(t, it->scroll.content.height > (double)it->scroll.viewport.height * 100.0);
 	DD_EXPECT_STR(t, "100,000 items", dd_string_cstr(a->status.count_text));
 	dfx_end(a);
 }
@@ -373,7 +373,7 @@ static void test_scrolling_and_reveal(dd_test* t)
 	a->ranges = 0;
 	DD_EXPECT(t, ui_test_wheel(&a->fx->window, r.x + r.width * 0.5f, r.y + r.height * 0.5f, 0.0f, 600.0f));
 	(void)ui_test_frame(&a->fx->window);
-	DD_EXPECT(t, it->scroll.offset.y > 0.0f);
+	DD_EXPECT(t, it->scroll.offset.y > 0.0);
 	DD_EXPECT(t, it->first > 0);
 	DD_EXPECT(t, a->ranges > 0);
 	/* The last record, far below, is scrolled to. */
@@ -381,8 +381,8 @@ static void test_scrolling_and_reveal(dd_test* t)
 	(void)ui_test_frame(&a->fx->window);
 	DD_EXPECT(t, it->first + it->shown >= DFX_RECORDS - a->items.tiles.columns);
 	DD_EXPECT(t, it->shown < 1000);
-	DD_EXPECT_NEAR(t, (double)(it->scroll.content.height - it->scroll.viewport.height), (double)it->scroll.offset.y,
-	               1.0);
+	DD_EXPECT_NEAR(t, (double)(it->scroll.content.height - (double)it->scroll.viewport.height),
+	               (double)it->scroll.offset.y, 1.0);
 	/* And the first again. */
 	ui_reveal(&a->items.view, DFX_ID_TILES, 1);
 	(void)ui_test_frame(&a->fx->window);
@@ -405,8 +405,8 @@ static void test_minimap(dd_test* t)
 	/* A press low on the minimap scrolls far down. */
 	DD_EXPECT(t, ui_test_click(&with->fx->window, r.x + r.width - 6.0f, r.y + r.height * 0.75f));
 	(void)ui_test_frame(&with->fx->window);
-	DD_EXPECT(t, with->items.tiles.items.scroll.offset.y > with->items.tiles.items.scroll.content.height * 0.5f -
-	                                                           with->items.tiles.items.scroll.viewport.height);
+	DD_EXPECT(t, with->items.tiles.items.scroll.offset.y > with->items.tiles.items.scroll.content.height * 0.5 -
+	                                                           (double)with->items.tiles.items.scroll.viewport.height);
 	dfx_end(with);
 	without = dfx_begin(t, false);
 	if (without == NULL)

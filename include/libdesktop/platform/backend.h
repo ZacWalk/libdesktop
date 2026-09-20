@@ -382,14 +382,19 @@ dd_status pf_frame_raster(const pf_frame* frame, dd_image_slice target, ld_rect 
    next. */
 dd_status pf_frame_resolve(const pf_frame* frame);
 
-/* Shows the frame in the window: a GPU backend draws the list with its device, a CPU one calls pf_frame_raster into its
-   surface and copies the damage to the window. *presented is false where nothing was shown because nothing could be
-   seen - minimised, hidden, locked - in which case the loop keeps the damage owed and offers the frame again once the
-   window can be seen; the backend tells the loop that with PF_EV_EXPOSE. A GPU backend that cannot go on draws on the
-   CPU from then on; DD_UNSUPPORTED is for a backend that cannot present at all. */
+/* Shows the frame in the window: the Windows backend draws the list with its device, the others call pf_frame_raster
+   into a surface or a canvas and copy the damage to the window or upload it to a texture. *presented is false where
+   nothing was shown because nothing could be seen - minimised, hidden, locked - in which case the loop keeps the damage
+   owed and offers the frame again once the window can be seen; the backend tells the loop that with PF_EV_EXPOSE.
+   DD_TIMEOUT, with *presented false, is a swapchain that had no image free: the damage stays owed and the frame is
+   offered again within a few milliseconds. A GPU backend that cannot go on draws on the CPU; DD_UNSUPPORTED is for a
+   backend that cannot present at all. */
 dd_status pf_native_present(pf_native* native, const pf_frame* frame, bool* presented);
 /* Whether the window was drawn on the GPU by its last present. */
 bool pf_native_gpu(const pf_native* native);
+/* The refresh rate of the screen the window is most on, or the primary screen's for a null native; 60 where the system
+   does not say. From any thread for a null native. */
+uint32_t pf_native_display_hz(const pf_native* native);
 
 /* ---- The agent's pipes ------------------------------------------------------------------------------------------- */
 

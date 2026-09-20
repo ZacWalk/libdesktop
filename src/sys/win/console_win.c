@@ -199,7 +199,15 @@ dd_status sys_console_use_utf8(dd_error* error)
 	if (!SetConsoleCP(CP_UTF8))
 	{
 		const uint32_t code = GetLastError();
-		sys_console_restore();
+		if (g_saved_output_cp != 0)
+		{
+			(void)SetConsoleOutputCP((uint32_t)g_saved_output_cp);
+		}
+		if (g_replaced && g_saved_input_cp != 0)
+		{
+			(void)SetConsoleCP((uint32_t)g_saved_input_cp);
+		}
+		g_replaced = false;
 		return sys_win_fail(error, code);
 	}
 	g_replaced = true;

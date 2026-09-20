@@ -32,7 +32,10 @@ text layouts go into the list's own table, so a layout must live as long as the 
 
 - A command is a fixed-size `draw_cmd`: its op, sampler, owner (the 64-bit id of its node, zero for none), first and
   count, and its op's payload. A backend reads the side arrays through `draw_list_points`, `_highlights`,
-  `_polygon_style`, `_quad`, `_transform` and `_layout`, each of which traps for a command of another op.
+  `_polygon_style`, `_quad`, `_transform`, `_panorama_params` and `_layout`, each of which traps for a command of
+  another op. A panorama's camera is a side array too, so it does not size every command.
+- Each array grows in place while it is the arena's newest allocation, so a recording that allocates nothing else
+  between appends copies none. `draw_list_begin` reads nothing of the list but its text table's generation.
 - `draw_list_owner` stamps the commands that follow and opens a span. `draw_list_span_equal` compares two spans command
   by command - side arrays by content, texts by `draw_text_layouts_equal`, owners not at all - so a node's commands are
   compared with the last frame's to find what changed.
@@ -62,24 +65,34 @@ text layouts go into the list's own table, so a layout must live as long as the 
 or BGRX8, treated as opaque, its fourth byte written 255. No pixel outside the `damage` is written.
 
 1. On the calling thread, each text the damage reaches is resolved into the atlas and placed as glyph quads; in a list
-   with layers, whose transforms the damage does not bound, every text is. A glyph the atlas cannot fit is left out,
-   and drawn by the next frame.
+   with layers, whose transforms the damage does not bound, every text is. A glyph the atlas cannot fit in this frame
+   is left out, and drawn once a generation has room for it; a glyph it will never hold - past its largest glyph side,
+   colour with no colour pages, or one the host fails - is remembered, drawn as nothing and not asked for again while
+   the atlas keeps it. A text is first held to the damage by its pens and lines, grown by twice its tallest line, so
+   one clear of the damage is not resolved; a text near it is culled glyph by glyph once its glyphs are resident.
 2. Each layer's content is a group of commands, rendered innermost first into a buffer of the scratch over the part the
    frame needs; the frame is the last group.
 3. A group's rows are cut into bands, each replaying the commands whose reach meets it. The bands are tasks of the
-   frame's `dispatch`, each worker on its own arena of `workers`, when the dispatch is wider than one, there is an
-   arena for each worker, the group covers at least `shared_pixels` (512 by 512 when zero) and there is more than one
-   band; else they run in order on the calling thread, from the first arena or the scratch. `band_rows` sets a band's
-   height; zero takes about a megabyte of the target on one worker, and about four bands a worker, of 16 rows or
-   more, when spread.
+   frame's `dispatch`, each worker on its own arena of `workers`, when the dispatch is wider than one, there are at
+   least two arenas, the group covers at least `shared_pixels` (512 by 512 when zero) and there is more than one band;
+   else they run in order on the calling thread, from the first arena or the scratch. With fewer arenas than the
+   dispatch is wide, the bands are spread over as many lanes as there are arenas, each lane a task taking every
+   lanes-th band on its own arena. `band_rows` sets a band's height; zero takes about a megabyte of the target on one
+   worker, and about four bands a worker, of 16 rows or more, when spread. The commands are binned by the bands they
+   reach, a bin covering more bands where there are more than 4096, so a band looks at its bin's commands alone;
+   `draw_stats.commands_scanned` counts what the bands looked at.
 
 A pixel's value depends only on the commands that reach it, in order, so a frame is the same pixels on any dispatch, in
 any order of its tasks, with any band height and on any kernel level. The scratch and each worker's arena are restored
-before the call returns and keep their chunks, so a steady frame allocates nothing once they have grown.
+before the call returns and keep their chunks. While a frame runs, each growable arena's chunks are counted; one whose
+frame outgrew the room its mark left reserves, once the frame is given back, a region the whole frame fits in
+(`dd_arena_reserve`, an eighth over), so the next frame like it takes nothing from the allocator. A refused reservation
+fails nothing.
 
 ### The kernels
 
-The bands spend their time in twelve row kernels - blends, filters, the NV12 and P010 rows and an interpolation - a
+The bands spend their time in fifteen row kernels - blends, filters, the NV12 and P010 rows, an interpolation, and
+the blends of a colour, an image and filtered pixels over a translucent canvas, as `draw_blend_over` works them - a
 table, `draw_kernels`, in `src/draw/kernels.h`. `draw_kernels_select` takes the best set the build has that the frame's
 `cpu` bits allow - AVX2, then SSE2, then NEON, else the plain set - and zero bits select plain. The bits are
 `DRAW_CPU_SSE2`, `_AVX2` and `_NEON`, from sys's CPU features; a `kernels` level forces one set, falling back to plain
@@ -89,7 +102,8 @@ where it is missing.
   arithmetic - a blend takes each channel in 64ths of a level and rounds once; a filter or colour conversion takes
   each pixel through the same float operations wherever it lies in its row - and a remainder shorter than a step is
   the plain set's (the SSE2 set's under AVX2). `draw.kernels` holds every set to it, and `draw.raster`'s
-  `kernels_do_not_change_a_pixel` whole frames.
+  `kernels_do_not_change_a_pixel` whole frames. The blends over a translucent canvas work each lane in floats, in the
+  order `draw_blend_over` does, and the plain one is held to it pixel by pixel.
 - **No multiply and add fuse**: `cmake/draw.cmake` and `cmake/draw_tests.cmake` build with `-ffp-contract=off` on GCC
   and Clang, so a product and the sum it joins round apart in every set, as MSVC's `/fp:precise` keeps them.
 - **Each SIMD set is a fenced file** ([c.md](../../dd/docs/c.md#the-operating-system-and-fenced-files)) in
@@ -112,6 +126,10 @@ scaled group is resampled by the layer's sampler. A scale that is not positive a
 layer none of whose pixels the frame needs. A clip outside a layer clips its composite; one inside clips its content.
 `draw_layers_plan` gives a backend each layer's placement as the rasteriser places it.
 
+A picture on a quad that is not an upright rectangle is sampled pixel by pixel through its inverse map, each row walked
+only across the columns the quad can reach there; on a translucent canvas each run of samples is blended by the
+kernels.
+
 ## Surfaces and textures
 
 A surface is laid out by `draw_surface_layout`, its rows padded to 16 bytes, in memory the caller owns;
@@ -122,9 +140,13 @@ passes, sized for the result; those that need working memory take a scratch aren
 `draw_textures` is an instance of a fixed number of slots. A texture is a copy of the caller's pixels, one allocation
 from the allocator the table's configuration names, planar chroma rows after the luma, or the caller's pixels borrowed
 until it is removed; a table with no allocator only borrows. A ref is a slot and the generation it held, so a removed
-or cleared texture's ref names nothing. `draw_textures_replace` puts a video's next frame in place and raises the
+or cleared texture's ref names nothing. A borrowed texture's pixels are read only while a frame that names it draws, on
+the table's thread; the caller keeps them unchanged until `draw_textures_remove`, `_clear` or `_destroy` returns, or,
+for pixels a replacement supersedes, until `draw_textures_replace` or `_replace_rect` returns. `draw_textures_replace` puts a video's next frame in place and raises the
 texture's version, so a backend that keeps an upload sends it again. In software a planar texture is converted once a
-frame into packed pixels in the scratch; `draw_yuv_params_of` gives its matrix, range and siting to a shader.
+frame into packed pixels in the scratch; `draw_yuv_params_of` gives its matrix, range and siting to a shader. A
+panorama's reduced levels are made once and kept with its texture, from the table's allocator, given back when the
+texture is removed or replaced; a table with no allocator makes them in each frame's scratch.
 
 ## Text
 
@@ -137,7 +159,10 @@ The cache (`text.h`) is an instance in one block whose budget - fonts, entries a
 glyphs and lines a layout holds - is fixed when it is made. It keeps measured and laid-out text in two generations and
 copies each layout it builds into the caller's arena, so a layout depends on nothing the cache may drop. The atlas
 (`atlas.h`) is an instance in one block, its pages held whole at their largest side: two generations, one page each per
-format, the older retired whole by `draw_atlas_frame_begin` when the newer fills.
+format, the older retired whole by `draw_atlas_frame_begin` when the newer fills. A generation that filled in the frame
+it began, with that frame's glyphs left out, is held for a number of frames that doubles each time it happens again (to
+64), rather than retired and refilled every frame; until a generation has room, a glyph of the older one is drawn from
+where it lies.
 
 | Engine | Where | Particular to it |
 |---|---|---|
@@ -217,7 +242,7 @@ same generators, seeds and calls - kept as a fixed reference
 
 | File | Holds |
 |---|---|
-| `kernels.digest` | `plain.<kernel>`, `opaque.sse2.<kernel>` and `opaque.avx2.<kernel>` for the twelve, `to_alpha` and `make_solid` |
+| `kernels.digest` | `plain.<kernel>`, `opaque.sse2.<kernel>` and `opaque.avx2.<kernel>` for the twelve the earlier implementation had, `to_alpha` and `make_solid` |
 | `surface.digest`, `surface/*.bgra` | `scale_dimensions` and `calc_scale_down_factor`; premultiplied, converted, reduced, resized and tone-mapped pictures |
 | `grade.digest`, `grade/*.bgra` | the identity's tone curve and transform, each setting's transform, darkened and lightened colours; graded pictures |
 | `grade-ucrt.digest`, `grade-glibc.digest` | each setting's tone curve and graded pixels, which pass through the C library's `tanh`, `exp`, `exp2` and `atan2`: the Universal C Runtime's, and glibc's |

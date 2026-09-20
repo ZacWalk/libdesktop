@@ -80,12 +80,36 @@ static void text_buffers_cut_and_terminate(dd_test* t)
 	DD_EXPECT(t, none.len == 0 && none.truncated);
 }
 
+/* A cut never splits a UTF-8 sequence, and nothing shorter slips in after it. */
+static void text_buffers_cut_at_a_code_point(dd_test* t)
+{
+	uint8_t storage[6];
+	ld_string_buf buf = ld_string_buf_make(ld_slice_u8_make(storage, sizeof storage));
+	ld_string_buf_add(&buf, dd_string_cstr("ab"));
+	ld_string_buf_add(&buf, dd_string_cstr("\xE2\x82\xAC\xE2\x82\xAC")); /* two euro signs: one fits whole */
+	DD_EXPECT_STR(t, "ab\xE2\x82\xAC", ld_string_buf_text(&buf));
+	DD_EXPECT(t, buf.truncated && storage[5] == 0);
+	ld_string_buf_add(&buf, dd_string_cstr("c"));
+	DD_EXPECT_EQ_U64(t, 5, buf.len);
+
+	buf = ld_string_buf_make(ld_slice_u8_make(storage, sizeof storage));
+	ld_string_buf_add(&buf, dd_string_cstr("abcd\xC3\xA9"));
+	DD_EXPECT_STR(t, "abcd", ld_string_buf_text(&buf));
+	DD_EXPECT(t, buf.truncated && storage[4] == 0);
+
+	/* Stray continuation bytes are no sequence to keep whole: they are cut where they fall. */
+	buf = ld_string_buf_make(ld_slice_u8_make(storage, sizeof storage));
+	ld_string_buf_add(&buf, dd_string_cstr("a\x80\x80\x80\x80\x80\x80"));
+	DD_EXPECT_EQ_U64(t, 5, buf.len);
+}
+
 static const dd_test_case view_cases[] = {
 	{"typed_views_take_sub_ranges", typed_views_take_sub_ranges},
 	{"float_and_string_views_copy_and_fill", float_and_string_views_copy_and_fill},
 	{"byte_views_sub_and_index", byte_views_sub_and_index},
 	{"object_views_cover_the_object", object_views_cover_the_object},
 	{"text_buffers_cut_and_terminate", text_buffers_cut_and_terminate},
+	{"text_buffers_cut_at_a_code_point", text_buffers_cut_at_a_code_point},
 };
 
 const dd_test_suite base_view_suite = {"base.views", view_cases, sizeof view_cases / sizeof view_cases[0]};

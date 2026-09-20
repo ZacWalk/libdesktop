@@ -14,6 +14,7 @@
 
 #include "libdesktop/web.h"
 #include "libdesktop/sys/atomic.h"
+#include "libdesktop/sys/file.h"
 #include "libdesktop/sys/sync.h"
 #include "libdesktop/sys/thread.h"
 
@@ -28,7 +29,7 @@ enum
 	WEB_DEFAULT_TIMEOUT_MS = 30000,
 	WEB_MAX_SESSION_REQUESTS = 1024,
 	WEB_ERROR_BYTES = 256,
-	WEB_HOST_NATIVE = 4,
+	WEB_HOST_NATIVE = 8,
 	WEB_SLOT_NATIVE = 4,
 	WEB_SESSION_NATIVE = 2
 };
@@ -51,8 +52,6 @@ static inline web_param_list web_params(const web_param* p, const size_t len)
 
 // Writes status and text into error where it is not null, and answers status.
 dd_status web_fail(dd_error* error, dd_status status, const char* text);
-// A sys status as base's: the two are numbered alike.
-dd_status web_status_of(dd_status status);
 // The monotonic clock, in nanoseconds.
 uint64_t web_now_ns(void);
 
@@ -77,8 +76,8 @@ void web_buf_init(web_buf* b, dd_arena* arena);
 dd_status web_buf_put(web_buf* b, dd_view_u8 bytes);
 dd_status web_buf_put_string(web_buf* b, dd_string text);
 dd_status web_buf_put_byte(web_buf* b, uint8_t c);
-// The bytes built so far, followed by a zero that the string does not count, so it may be handed to the system.
-dd_string web_buf_string(web_buf* b);
+// Finishes b by appending a NUL terminator not counted in out->len so the string may be handed to the system.
+dd_status web_buf_finish(web_buf* b, dd_string* out);
 
 // ---- Hosts --------------------------------------------------------------------------------------------------------
 
@@ -93,7 +92,7 @@ struct web_host
 	// Guards idle. Threads sharing the host take an idle handle for a transfer and give it back.
 	sys_mutex lock;
 	uint32_t idle;
-	// WinHTTP: the session and the connection. libcurl: the idle easy handles, idle of them in use.
+	// WinHTTP: the session and the connection. libcurl: idle {easy, multi} handle pairs, idle of them in use.
 	void* native[WEB_HOST_NATIVE];
 	// The bytes of the host's block, which web_host_destroy gives back.
 	size_t self_size;
@@ -119,7 +118,7 @@ bool web_is_data_url(dd_string url);
 // A data: URL decoded into arena: its media type and its bytes, as web_data_url_parse reads them.
 dd_status web_data_url_decode(dd_string url, dd_arena* arena, web_data_url* out);
 // The URL a host's request goes to for target, for a backend that is not given the one it reached.
-dd_string web_host_url(const web_host* host, dd_string target, dd_arena* arena);
+dd_status web_host_url(const web_host* host, dd_string target, dd_arena* arena, dd_string* out);
 // The request's headers, the request's path and query, validated, as the transfers send them.
 dd_status web_request_target(const web_request* request, dd_arena* arena, dd_string* target);
 // The request's headers as CRLF lines, validated against the body. A Content-Length that is the body's is left out,
@@ -133,6 +132,11 @@ dd_status web_host_check(dd_string name, uint16_t port);
 bool web_is_loopback(dd_string name);
 // The milliseconds an operation may take for request: its own, or the default.
 uint32_t web_request_timeout(const web_request* request);
+// The moment a request that started at started_ns gives up as a whole, from its total_timeout_ms; zero where it sets
+// none.
+uint64_t web_total_deadline(uint64_t started_ns, const web_request* request);
+// The earlier of an operation's deadline and a request's total one, where the total one is zero for none.
+uint64_t web_within_total(uint64_t deadline_ns, uint64_t total_ns);
 
 // ---- One synchronous transfer -------------------------------------------------------------------------------------
 
@@ -191,10 +195,14 @@ typedef struct web_async_slot
 	bool invalid;
 	dd_string headers;
 	uint32_t timeout_ms;
-	// The moment the operation in flight gives up, from its timeout: zero where no operation is in flight.
+	// The moment the operation in flight gives up, from its timeout and the total: zero where no operation is in flight.
 	uint64_t deadline_ns;
-	// WinHTTP: callbacks using the request handle, guarded by the session's lock.
+	// The moment the whole request gives up, from total_timeout_ms; zero where it sets none.
+	uint64_t total_deadline_ns;
+	// WinHTTP: callbacks using the request handle, and whether the worker skipped the slot while one ran, guarded by
+	// the session's lock.
 	uint32_t callback_depth;
+	bool wake_needed;
 	size_t max_response_bytes;
 	size_t max_header_bytes;
 	bool no_redirects;
@@ -207,7 +215,9 @@ typedef struct web_async_slot
 	dd_string content_range;
 	uint64_t content_length;
 	bool has_length;
+	bool bad_length;
 	bool transfer_encoded;
+	bool content_encoded;
 	bool has_range;
 	bool names_location;
 	bool headers_sent;
@@ -235,9 +245,15 @@ struct web_async_session
 	// The worker thread's id, stored once it runs; atomic, since a stop reads it from other threads.
 	uintptr_t worker;
 	uint32_t capacity;
+	// Every slot at or past this index is free: slots are taken lowest first, so the worker's passes stop here, and
+	// their cost follows the requests in flight rather than the capacity.
+	uint32_t span;
 	uint32_t active;
+	uint32_t queued;
 	uint32_t sweep_pending;
 	uint32_t generation;
+	// WinHTTP: the monotonic time the worker's wait ends at, guarded by lock.
+	uint64_t wake_at_ns;
 	bool quitting;
 	bool closing;
 	dd_string user_agent;
@@ -299,8 +315,9 @@ char web_path_separator(void);
 dd_status web_cache_root(dd_arena* arena, dd_string* root, dd_error* error);
 // The updates folder of the application, for this platform, written into arena. It is not made here.
 dd_status web_platform_updates_folder(const sys_app* app, dd_arena* arena, dd_string* folder, dd_error* error);
-// Whether the file at path is signed by expected_signer and the signature verifies; otherwise DD_IO, with error saying
-// why.
-dd_status web_download_check_signature(dd_string path, dd_string expected_signer, dd_arena* arena, dd_error* error);
+// Whether the file at path, read through file, which is open on it for reading, is signed by expected_signer and the
+// signature verifies; otherwise DD_IO, with error saying why.
+dd_status web_download_check_signature(dd_string path, const sys_file* file, dd_string expected_signer, dd_arena* arena,
+                                       dd_error* error);
 
 #endif

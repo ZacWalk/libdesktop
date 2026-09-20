@@ -42,10 +42,25 @@ enum
    was asked for with, and payload, copied (at most PF_POST_PAYLOAD bytes). The view hears it as UI_EV_POSTED on its
    window's thread at the next pass, in the order posts were made, with the payload valid for the call, and the
    generation, which it compares with its own to drop the work of a showing since ended. A view that is not shown by
-   then is not told, and the post is dropped. Any thread; it never waits for the loop. DD_INVALID_ARGUMENT for a null
-   view or a payload that is too long, DD_LIMIT when the mailbox holds PF_MAILBOX_MAX posts, DD_NO_MEMORY when it
-   cannot grow, DD_NOT_FOUND when no run is going. */
+   then is not told, and the post is dropped: a payload that owns something - a block, a handle - is posted with
+   pf_post_owned, which is told. Any thread; it never waits for the loop. DD_INVALID_ARGUMENT for a null view or a
+   payload that is too long, DD_LIMIT when the mailbox holds PF_MAILBOX_MAX posts, DD_NO_MEMORY when it cannot grow,
+   DD_NOT_FOUND when no run is going. */
 dd_status pf_post(struct ui_view* view, uint64_t token, uint64_t generation, dd_view_u8 payload);
+
+/* What gives back what a post's payload owns when its view does not hear it: called with the ctx, the token and the
+   copy of the payload the post made, on the loop's thread. */
+typedef void pf_post_discard_fn(void* ctx, uint64_t token, dd_view_u8 payload);
+
+/* pf_post for a payload that owns something - a block, a handle, a reference - which the view takes over when it hears
+   the post. With DD_OK the payload is the platform's, and is handed over exactly once: the view hears UI_EV_POSTED, or
+   discard is called with ctx, the token and the payload's copy - when no window shows the view as the post is handed
+   over, or when the run ends with the post not handed over yet. discard is called on the loop's thread, as a callback
+   of the application's; pf_post and pf_post_owned refuse there while the run ends. With any other status discard is
+   not called and the payload is still the caller's. DD_INVALID_ARGUMENT for a null discard, and pf_post's
+   statuses. */
+dd_status pf_post_owned(struct ui_view* view, uint64_t token, uint64_t generation, dd_view_u8 payload,
+                        pf_post_discard_fn* discard, void* ctx);
 
 /* Hands view a packed block whole: what pf_post does with a payload too large to copy - a folder's listing, a decoded
    picture. The block must come from the run's allocator (pf_allocator). With DD_OK it is the platform's: the view hears

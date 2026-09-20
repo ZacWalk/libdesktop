@@ -1136,6 +1136,7 @@ static void scale_dimensions_by_hand(dd_test* t)
 	const ld_rect fitted = draw_scale_dimensions_to_rect(draw_test_size(640, 480), draw_test_rect(0, 0, 100, 50),
 	                                                     false);
 	DD_EXPECT(t, size_is(draw_scale_dimensions_to_square(draw_test_size(640, 480), 100, false), 100, 75));
+	DD_EXPECT(t, size_is(draw_scale_dimensions_to_square(draw_test_size(640, 480), 0, false), 1, 1));
 	DD_EXPECT(t, size_is(draw_scale_dimensions_to_square(draw_test_size(1, 1), 100, false), 100, 100));
 	DD_EXPECT(t, size_is(draw_scale_dimensions_to_square(draw_test_size(1, 1), 100, true), 1, 1));
 	DD_EXPECT(t, size_is(draw_scale_dimensions_to_size(draw_test_size(3, 7), draw_test_size(0, 5), false), 3, 7));
@@ -1379,14 +1380,97 @@ static void scale_dimensions_as_core(dd_test* t)
 	draw_test_expect_golden_digest(t, "surface.digest", "calc_scale_down_factor", factors);
 }
 
+/* Overlapping self-copies downward, upward and rightward preserve every source pixel. */
+static void draw_overlapping_downward_preserves_every_row(dd_test* t)
+{
+	draw_test_picture surface;
+	if (!draw_test_picture_make(t, DD_PIXEL_BGRA8, 6, 8, &surface))
+	{
+		return;
+	}
+	for (int32_t y = 0; y < 8; ++y)
+	{
+		for (int32_t x = 0; x < 6; ++x)
+		{
+			DD_EXPECT_OK(t, draw_surface_set_pixel(surface.slice, x, y, tagged(x, y)));
+		}
+	}
+	/* Downward overlap: rows 0..4 shifted down to rows 2..6 in place. */
+	DD_EXPECT_OK(t, draw_surface_draw(surface.slice, view_of(&surface), draw_test_point(0, 2),
+	                                  draw_test_rect(0, 0, 6, 5)));
+	for (int32_t y = 0; y < 5; ++y)
+	{
+		for (int32_t x = 0; x < 6; ++x)
+		{
+			DD_EXPECT_EQ_U64(t, tagged(x, y), pixel_at(t, &surface, x, y + 2));
+		}
+	}
+	DD_EXPECT_EQ_U64(t, tagged(0, 0), pixel_at(t, &surface, 0, 0));
+	DD_EXPECT_EQ_U64(t, tagged(5, 7), pixel_at(t, &surface, 5, 7));
+
+	/* Upward overlap: rows 2..6 shifted back up to rows 0..4. */
+	DD_EXPECT_OK(t, draw_surface_draw(surface.slice, view_of(&surface), draw_test_point(0, 0),
+	                                  draw_test_rect(0, 2, 6, 7)));
+	for (int32_t y = 0; y < 5; ++y)
+	{
+		for (int32_t x = 0; x < 6; ++x)
+		{
+			DD_EXPECT_EQ_U64(t, tagged(x, y), pixel_at(t, &surface, x, y));
+		}
+	}
+	draw_test_picture_free(&surface);
+}
+
+/* Tiled quarter-turns across multiple 32x32 tiles and partial remainder tiles place every pixel. */
+static void transform_tiled_larger_surface_matches_every_pixel(dd_test* t)
+{
+	surface_lcg gen = {71};
+	draw_test_picture picture;
+	const size_t bytes = draw_pixel_size(DD_PIXEL_BGRX8);
+	if (!random_picture(t, 41, 37, DD_PIXEL_BGRX8, &gen, &picture))
+	{
+		return;
+	}
+	for (int turn = DRAW_SIMPLE_FLIP_H; turn <= DRAW_SIMPLE_ROT_270; ++turn)
+	{
+		const draw_simple_transform tr = (draw_simple_transform)turn;
+		const bool swaps = draw_simple_transform_swaps(tr);
+		draw_test_picture turned;
+		bool placed = true;
+		if (!draw_test_picture_make(t, DD_PIXEL_BGRX8, swaps ? 37 : 41, swaps ? 41 : 37, &turned))
+		{
+			continue;
+		}
+		DD_EXPECT_OK(t, draw_surface_transform(view_of(&picture), tr, turned.slice));
+		for (int32_t y = 0; y < turned.slice.height; ++y)
+		{
+			for (int32_t x = 0; x < turned.slice.width; ++x)
+			{
+				int32_t sx = 0;
+				int32_t sy = 0;
+				turned_from(tr, 41, 37, x, y, &sx, &sy);
+				placed = placed &&
+				         memcmp(turned.slice.pixels + (ptrdiff_t)y * turned.slice.stride + (size_t)x * bytes,
+				                picture.slice.pixels + (ptrdiff_t)sy * picture.slice.stride + (size_t)sx * bytes,
+				                bytes) == 0;
+			}
+		}
+		DD_EXPECT(t, placed);
+		draw_test_picture_free(&turned);
+	}
+	draw_test_picture_free(&picture);
+}
+
 static const dd_test_case surface_cases[] = {
 	{"layout_pads_rows_to_sixteen_bytes", layout_pads_rows_to_sixteen_bytes},
 	{"make_zeroes_the_callers_memory", make_zeroes_the_callers_memory},
 	{"copy_takes_a_view_at_its_own_stride", copy_takes_a_view_at_its_own_stride},
 	{"copy_a_rectangle_of_a_surface", copy_a_rectangle_of_a_surface},
 	{"draw_only_inside_both_surfaces", draw_only_inside_both_surfaces},
+	{"draw_overlapping_downward_preserves_every_row", draw_overlapping_downward_preserves_every_row},
 	{"reject_draw_locations_that_overflow", reject_draw_locations_that_overflow},
 	{"transform_surfaces_for_every_orientation", transform_surfaces_for_every_orientation},
+	{"transform_tiled_larger_surface_matches_every_pixel", transform_tiled_larger_surface_matches_every_pixel},
 	{"orientation_names_its_turn", orientation_names_its_turn},
 	{"premultiply_and_unpremultiply_alpha", premultiply_and_unpremultiply_alpha},
 	{"swap_red_and_blue_and_keep_the_fourth_byte", swap_red_and_blue_and_keep_the_fourth_byte},

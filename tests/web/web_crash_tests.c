@@ -203,6 +203,24 @@ static void the_run_text_is_written_and_read_back(dd_test* t)
 
 	const web_crash_run none = web_crash_read_run(dd_string_make(NULL, 0));
 	DD_EXPECT(t, none.reports && none.release.len == 0);
+
+	// CRLF lines, sticky "Reports: no", and stopping at the end of the leading header block.
+	const web_crash_run crlf = web_crash_read_run(dd_string_cstr("Release: 2.0\r\nBuild: b9\r\nReports: no\r\n"));
+	DD_EXPECT_STR(t, "2.0", crlf.release);
+	DD_EXPECT_STR(t, "b9", crlf.build);
+	DD_EXPECT(t, !crlf.reports);
+
+	const web_crash_run sticky = web_crash_read_run(dd_string_cstr("Release: 2.0\nReports: no\nReports: yes\n"));
+	DD_EXPECT(t, !sticky.reports);
+
+	const web_crash_run bounded = web_crash_read_run(
+		dd_string_cstr("Release: 2.0\nReports: no\n\nRelease: 9.9\nReports: yes\n"));
+	DD_EXPECT_STR(t, "2.0", bounded.release);
+	DD_EXPECT(t, !bounded.reports);
+
+	const web_crash_run section = web_crash_read_run(dd_string_cstr("Release: 2.0\n-- body\nReports: no\n"));
+	DD_EXPECT_STR(t, "2.0", section.release);
+	DD_EXPECT(t, section.reports);
 }
 
 static void each_report_has_its_fate(dd_test* t)
@@ -359,15 +377,50 @@ static void a_crash_is_posted_with_its_report_log_and_minidump(dd_test* t)
 		DD_EXPECT_STR(t, "/crash", request.target);
 		DD_EXPECT(t, web_t_contains(body, "name=\"subject\"") && web_t_contains(body, "\r\n\r\nTest CRASH report\r\n"));
 		DD_EXPECT(t, web_t_contains(body, "\r\n\r\nWindows 11\r\n"));
-		DD_EXPECT(t, web_t_contains(body, "name=\"diffractor\"") && web_t_contains(body, "\r\n\r\n1.2.3\r\n"));
+		DD_EXPECT(t, web_t_contains(body, "name=\"release\"") && web_t_contains(body, "\r\n\r\n1.2.3\r\n"));
 		DD_EXPECT(t, web_t_contains(body, "\r\n\r\nb7\r\n"));
 		DD_EXPECT(t, web_t_contains(body, "name=\"ff\"; filename=\"crash.zip\""));
 		DD_EXPECT(t,
 		          web_t_contains(body, "Crash: SIGSEGV (SEGV_MAPERR) at 0x1234\nThread: main\nRunning: 120 seconds\n"));
 		DD_EXPECT(t, web_t_contains(body, "Open file .jpg in Viewer (faulting thread)"));
+		DD_EXPECT(t, !web_t_contains(body, "last line of the run"));
 		DD_EXPECT(t, web_t_contains(body, "Test-1.2.3-b7-20260101-000200.crash.txt"));
 		DD_EXPECT(t, web_t_contains(body, "Test-1.2.3-b7-20260101-000200.dmp"));
 		DD_EXPECT(t, web_t_contains(body, "webtest.log") && web_t_contains(body, "previous run's log line"));
+	}
+	web_server_stop(s);
+}
+
+static void the_configured_release_field_is_used(dd_test* t)
+{
+	uint8_t storage[PATH_BYTES];
+	const dd_string folder = web_t_folder(t, "release-field", dd_slice_u8_make(storage, sizeof storage));
+	char name[NAME_BYTES];
+	report_name(name, "webtest", "20260101-000200");
+	if (folder.len == 0 || !write_report(t, folder, name, started_at, crashed_at))
+	{
+		return;
+	}
+
+	web_server_canned answer = {200, "answer", {NULL, 0}, NULL};
+	web_server* s = web_server_start(t);
+	if (s == NULL)
+	{
+		return;
+	}
+	web_server_route(s, "/crash", web_server_canned_route, &answer);
+	const web_crash_policy policy = policy_to_send();
+	web_crash_destination to = destination_at(t, web_server_port(s), dd_string_make(NULL, 0));
+	to.release_field = dd_string_cstr("product_version");
+	size_t sent = 0;
+	DD_EXPECT_OK(t, read_and_send(t, folder, "webtest", &policy, &to, &sent));
+	DD_EXPECT_EQ_U64(t, 1, sent);
+	if (DD_EXPECT_EQ_U64(t, 1, post_count(s)))
+	{
+		const dd_view_u8 body = web_server_post_at(s, 0);
+		DD_EXPECT(t, web_t_contains(body, "name=\"product_version\"\r\n"
+		                                  "Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n1.2.3\r\n"));
+		DD_EXPECT(t, !web_t_contains(body, "name=\"release\""));
 	}
 	web_server_stop(s);
 }
@@ -698,7 +751,7 @@ static void a_stem_that_names_no_lock_sends_nothing(dd_test* t)
 	web_server_route(s, "/crash", web_server_canned_route, &answer);
 	const web_crash_policy policy = policy_to_send();
 	web_crash_destination to = destination_at(t, web_server_port(s), dd_string_make(NULL, 0));
-	to.app_stem = dd_string_cstr("web test");
+	to.app_stem = dd_string_cstr("web/test");
 	size_t sent = 1;
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, read_and_send(t, folder, "webtest", &policy, &to, &sent));
 	DD_EXPECT_EQ_U64(t, 0, sent);
@@ -709,6 +762,28 @@ static void a_stem_that_names_no_lock_sends_nothing(dd_test* t)
 	to.alloc = NULL;
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, read_and_send(t, folder, "webtest", &policy, &to, &sent));
 	DD_EXPECT_EQ_U64(t, 0, web_server_request_count(s));
+
+	// More than WEB_CRASH_MAX_REPORTS is refused without dereferencing past the array.
+	to.alloc = web_t_alloc(t);
+	web_crash_reports too_many;
+	memset(&too_many, 0, sizeof too_many);
+	too_many.len = WEB_CRASH_MAX_REPORTS + 1;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	sent = 1;
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, web_crash_send(&too_many, &policy, &to, &sent, &error));
+	DD_EXPECT_EQ_U64(t, 0, sent);
+	DD_EXPECT_EQ_U64(t, 0, web_server_request_count(s));
+
+	report_name(name, "web test 3.0", "20260101-000200");
+	if (write_report(t, folder, name, started_at, crashed_at))
+	{
+		to.app_stem = dd_string_cstr("web test 3.0");
+		DD_EXPECT_OK(t, read_and_send(t, folder, "web test 3.0", &policy, &to, &sent));
+		DD_EXPECT_EQ_U64(t, 1, sent);
+		DD_EXPECT_EQ_U64(t, 1, post_count(s));
+		DD_EXPECT(t, !exists_in(folder, name));
+	}
 	web_server_stop(s);
 }
 
@@ -767,6 +842,7 @@ static const dd_test_case crash_cases[] = {
 	{"reading_the_reports_survives_the_refusal_of_each_allocation",
      reading_the_reports_survives_the_refusal_of_each_allocation},
 	{"a_crash_is_posted_with_its_report_log_and_minidump", a_crash_is_posted_with_its_report_log_and_minidump},
+	{"the_configured_release_field_is_used", the_configured_release_field_is_used},
 	{"a_minidump_is_left_out_past_the_upload_limit", a_minidump_is_left_out_past_the_upload_limit},
 	{"a_refusal_removes_and_an_unavailable_host_keeps_the_rest",
      a_refusal_removes_and_an_unavailable_host_keeps_the_rest},

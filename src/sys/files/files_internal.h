@@ -57,7 +57,7 @@ typedef struct sys_native_entry
 
 typedef struct sys_native_entries
 {
-	const sys_native_entry* p;
+	sys_native_entry* p; // in the arena it was listed into, which its caller may compact in place
 	size_t len;
 } sys_native_entries;
 

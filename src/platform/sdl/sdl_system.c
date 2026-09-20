@@ -37,7 +37,7 @@ static void video_probe_end(bool probed)
 {
 	if (probed)
 	{
-		SDL_Quit();
+		SDL_QuitSubSystem(SDL_INIT_VIDEO);
 	}
 }
 
@@ -463,11 +463,35 @@ dd_status pf_monitors(pf_monitor_slice out, size_t* count)
 	return listed > out.len ? DD_TOO_SMALL : DD_OK;
 }
 
-uint32_t pf_display_hz(void)
+/* The primary screen's rate as the main thread last read it, for the other threads, which may not ask SDL; 0 before
+   it has been. Atomic. */
+static uint32_t primary_hz;
+
+void sdl_primary_hz_refresh(void)
 {
+	(void)pf_native_display_hz(NULL);
+}
+
+uint32_t pf_native_display_hz(const pf_native* native)
+{
+	/* The display the window is on, or the primary where there is no window or SDL cannot say. */
+	if (native != NULL && native->handle != NULL)
+	{
+		const SDL_DisplayID id = SDL_GetDisplayForWindow(native->handle);
+		if (id != 0)
+		{
+			return refresh_of(id);
+		}
+	}
+	if (!SDL_IsMainThread())
+	{
+		const uint32_t known = sys_atomic_load_u32(&primary_hz);
+		return known != 0 ? known : 60;
+	}
 	const bool probed = video_probe_begin();
 	const uint32_t hz = SDL_WasInit(SDL_INIT_VIDEO) != 0 ? refresh_of(SDL_GetPrimaryDisplay()) : 60;
 	video_probe_end(probed);
+	sys_atomic_store_u32(&primary_hz, hz);
 	return hz;
 }
 

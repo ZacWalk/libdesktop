@@ -74,7 +74,7 @@ static uint32_t id_of(const ui_view* view, uint32_t row)
 }
 
 /* Whether a modal dialog keeps view from input: one is open above it. */
-static bool blocked(const ui_window* w, const ui_view* view)
+bool ui_core_view_blocked(const ui_window* w, const ui_view* view)
 {
 	uint32_t modal = 0;
 	uint32_t i;
@@ -102,7 +102,7 @@ static bool blocked(const ui_window* w, const ui_view* view)
 static bool disabled(const ui_window* w, const target* t)
 {
 	const ui_control* c = control_of(t);
-	if (blocked(w, t->view))
+	if (ui_core_view_blocked(w, t->view))
 	{
 		return true;
 	}
@@ -162,6 +162,13 @@ bool ui_core_give(ui_window* w, ui_view* view, uint32_t row, uint32_t element, u
 	mark = dd_arena_save(w->config.scratch);
 	taken = ops->input(&ic, d, state, in);
 	dd_arena_restore(w->config.scratch, mark);
+	/* What the pointer only passes over changes nothing a reader of the window is told of. */
+	if (taken && view->window == w && !(in->kind == UI_IN_POINTER_MOVE && w->capture == NULL) &&
+	    in->kind != UI_IN_POINTER_LEAVE && in->kind != UI_IN_DRAG_ENTER && in->kind != UI_IN_DRAG_OVER &&
+	    in->kind != UI_IN_DRAG_LEAVE)
+	{
+		ui_core_access(w, view, (uint32_t)UI_ACCESS_VALUE, d->id);
+	}
 	return taken;
 }
 
@@ -219,6 +226,10 @@ bool ui_core_focusable(const ui_window* w, const ui_view* view, uint32_t row, ui
 	{
 		return true;
 	}
+	if (d->kind == (uint16_t)UI_LABEL && (c->flags & UI_SELECTABLE) != 0)
+	{
+		return (c->flags & UI_NO_FOCUS) == 0;
+	}
 	if (d->kind == (uint16_t)UI_CANVAS)
 	{
 		/* A canvas takes the keyboard where its wants ask for keys or text. */
@@ -233,6 +244,18 @@ bool ui_core_focusable(const ui_window* w, const ui_view* view, uint32_t row, ui
 
 /* ---- Hit testing ---------------------------------------------------------------------------------------------- */
 
+typedef struct hit_entry
+{
+	uint32_t row;
+	uint32_t element;
+	size_t base;
+} hit_entry;
+
+enum
+{
+	HIT_CHAIN_MAX = UI_MAX_DEPTH + 4
+};
+
 typedef struct hit_walk
 {
 	ld_pointf at;
@@ -240,39 +263,44 @@ typedef struct hit_walk
 	uint32_t element;
 	size_t base;
 	bool found;
+	hit_entry cur[HIT_CHAIN_MAX];
+	uint32_t cur_depth;
+	hit_entry chain[HIT_CHAIN_MAX];
+	uint32_t chain_len;
 } hit_walk;
 
-static void hit_rows(const ui_view* view, uint32_t first, uint32_t end, size_t base, uint32_t element, hit_walk* h)
+static uint32_t hit_rows(const ui_view* view, uint32_t first, uint32_t child_count, size_t base, uint32_t element,
+                         hit_walk* h)
 {
 	const ui_def* defs = view->def;
 	uint32_t count = view->count;
 	const uint8_t* block = (const uint8_t*)view;
 	uint32_t row = first;
-	while (row < end && row < count)
+	uint32_t done = 0;
+	while (done < child_count && row < count)
 	{
 		const ui_def* d = &defs[row];
-		uint32_t next = ui_def_next(ui_def_list_make(defs, count), row);
 		const ui_control* c = d->state != 0 ? (const ui_control*)(const void*)(block + base + d->state) : NULL;
+		const uint64_t input_flags = UI_FOCUSABLE | UI_CAPTION | UI_TOOLTIP | UI_DRAG | UI_DROP;
+		bool paint_only;
+		bool pushed = false;
+		uint32_t next;
 		if (c != NULL && ((c->flags & UI_HIDDEN) != 0 || (c->live & UI_SHOWN) == 0))
 		{
-			row = next;
+			row = ui_def_next(ui_def_list_make(defs, count), row);
+			done += 1;
 			continue;
 		}
-		if (c != NULL && d->kind == UI_LIST && (d->flags & UI_SCROLL_SPLIT_RAIL) != 0)
+		if (h->cur_depth < (uint32_t)HIT_CHAIN_MAX)
 		{
-			const ui_list_state* list = (const ui_list_state*)(const void*)c;
-			const ld_rectf rail = list->split_rail;
-			if (inside(rail, h->at) &&
-			    (h->at.y < rail.y + rail.height * 0.5f || !ui_scroller_overflows(&list->items.scroll, UI_AXIS_Y)))
-			{
-				row = next;
-				continue;
-			}
+			h->cur[h->cur_depth].row = row;
+			h->cur[h->cur_depth].element = element;
+			h->cur[h->cur_depth].base = base;
+			h->cur_depth += 1;
+			pushed = true;
 		}
-		const uint32_t input_flags = UI_FOCUSABLE | UI_CAPTION | UI_TOOLTIP | UI_DRAG | UI_DROP;
-		const bool paint_only = c != NULL && d->kind == UI_CANVAS &&
-		                        (c->flags & (UI_DECORATIVE | input_flags)) == UI_DECORATIVE &&
-		                        ((const ui_canvas_state*)(const void*)c)->wants == 0;
+		paint_only = c != NULL && d->kind == UI_CANVAS && (c->flags & (UI_DECORATIVE | input_flags)) == UI_DECORATIVE &&
+		             ((const ui_canvas_state*)(const void*)c)->wants == 0;
 		if (c != NULL && !paint_only && inside(c->bounds, h->at) &&
 		    (d->kind != (uint16_t)UI_SPLIT ||
 		     inside(ui_core_split_resize_bar(view, d, (const ui_split_state*)(const void*)c, block + base), h->at)))
@@ -281,44 +309,65 @@ static void hit_rows(const ui_view* view, uint32_t first, uint32_t end, size_t b
 			h->element = element;
 			h->base = base;
 			h->found = true;
+			h->chain_len = h->cur_depth;
+			if (h->chain_len != 0)
+			{
+				memcpy(h->chain, h->cur, (size_t)h->chain_len * sizeof h->chain[0]);
+			}
 		}
-		if (c != NULL && view->window != NULL && ui_core_scroll_split_rail(d) &&
-		    h->at.x >= c->bounds.x + c->bounds.width - (float)view->window->theme.metrics.scroll_bar)
+		if (d->children == 0)
 		{
-			row = next;
-			continue;
+			next = row + 1;
 		}
-		if (d->children == 0 || ui_core_choices(d) ||
-		    (c != NULL && (d->kind == (uint16_t)UI_SCROLL || (d->flags & UI_CLIP) != 0) && !inside(c->bounds, h->at)))
+		else if ((d->kind == UI_SPLIT && h->found && h->row == row && h->element == element) ||
+		         (c != NULL && view->window != NULL && ui_core_scroll_split_rail(d) &&
+		          h->at.x >= c->bounds.x + c->bounds.width - (float)view->window->theme.metrics.scroll_bar) ||
+		         ui_core_choices(d) ||
+		         (c != NULL && (d->kind == (uint16_t)UI_SCROLL || (d->flags & UI_CLIP) != 0) &&
+		          !inside(c->bounds, h->at)))
 		{
-			row = next;
-			continue;
+			next = ui_def_next(ui_def_list_make(defs, count), row);
 		}
-		if (d->kind == (uint16_t)UI_REPEAT)
+		else if (d->kind == (uint16_t)UI_REPEAT)
 		{
 			const ui_repeat_state* rs = (const ui_repeat_state*)(const void*)c;
 			uint32_t n = rs != NULL ? rs->count : 0;
 			uint32_t capacity = ui_core_repeat_capacity(d);
 			uint32_t e;
+			const ld_rectf* united = ui_core_repeat_united(view->window, view, row, base);
 			n = n < capacity ? n : capacity;
-			for (e = 0; e < n; ++e)
+			if (n == 0 || (united != NULL && !inside(*united, h->at)))
 			{
-				hit_rows(view, row + 1, next, base + (size_t)e * d->stride, e + 1, h);
+				next = ui_def_next(ui_def_list_make(defs, count), row);
+			}
+			else
+			{
+				next = row + 1;
+				for (e = 0; e < n; ++e)
+				{
+					next = hit_rows(view, row + 1, d->children, base + (size_t)e * d->stride, e + 1, h);
+				}
 			}
 		}
 		else
 		{
-			hit_rows(view, row + 1, next, base, element, h);
+			next = hit_rows(view, row + 1, d->children, base, element, h);
+		}
+		if (pushed)
+		{
+			h->cur_depth -= 1;
 		}
 		row = next;
+		done += 1;
 	}
+	return row;
 }
 
 static bool hit_const(const ui_view* view, ld_pointf at, hit_walk* h)
 {
 	memset(h, 0, sizeof *h);
 	h->at = at;
-	hit_rows(view, 0, view->count, 0, 0, h);
+	(void)hit_rows(view, 0, UINT32_MAX, 0, 0, h);
 	return h->found;
 }
 
@@ -336,10 +385,41 @@ bool ui_core_hit(ui_window* w, ui_view* view, ld_pointf at, uint32_t* row, uint3
 	return true;
 }
 
-static bool hit(ui_window* w, ui_view* view, ld_pointf at, target* t)
+static bool hit_chain(ui_view* view, ld_pointf at, hit_walk* h, target* t)
 {
+	if (!hit_const(view, at, h))
+	{
+		return false;
+	}
 	t->view = view;
-	return ui_core_hit(w, view, at, &t->row, &t->element, &t->base);
+	t->row = h->row;
+	t->element = h->element;
+	t->base = (uint8_t*)view + h->base;
+	return true;
+}
+
+/* Offers an input up the ancestor chain recorded by hit_const, deepest first, without parent_of scans. */
+static bool give_up_chain(ui_window* w, ui_view* view, const hit_walk* h, const ui_input* in, uint16_t via,
+                          target* taker)
+{
+	uint32_t i = h->chain_len;
+	while (i-- > 0)
+	{
+		target at;
+		at.view = view;
+		at.row = h->chain[i].row;
+		at.element = h->chain[i].element;
+		at.base = (uint8_t*)view + h->chain[i].base;
+		if (!disabled(w, &at) && give(w, &at, in, via))
+		{
+			if (taker != NULL)
+			{
+				*taker = at;
+			}
+			return true;
+		}
+	}
+	return false;
 }
 
 /* The view of a surface at a point of its pixels, and the point in the view's dips. */
@@ -556,11 +636,24 @@ static void release(ui_window* w)
 	w->capture_popup = 0;
 }
 
+void ui_core_release_capture_in(ui_window* w, ui_view* view, uint32_t row, uint32_t end)
+{
+	target held;
+	if (w != NULL && w->capture == view && w->capture_row >= row && w->capture_row < end && capture_target(w, &held))
+	{
+		ui_input lost;
+		memset(&lost, 0, sizeof lost);
+		lost.kind = (uint16_t)UI_IN_CAPTURE_LOST;
+		release(w);
+		(void)give(w, &held, &lost, (uint16_t)UI_VIA_NONE);
+	}
+}
+
 /* ---- The keyboard's control ----------------------------------------------------------------------------------- */
 
 bool ui_core_focused(const ui_window* w, ui_view* view, uint32_t* row, uint32_t* element, uint8_t** base)
 {
-	uint32_t r = view->reserved;
+	uint32_t r = view->focus_row;
 	uint32_t repeat;
 	uint32_t e = 0;
 	ui_view* v = view;
@@ -601,7 +694,9 @@ static void view_focus_event(ui_window* w, ui_view* view, uint32_t id, int64_t v
 	(void)ui_core_call(w, view, &e, NULL);
 }
 
-/* The control at t loses the keyboard: it hears UI_IN_FOCUS 0, and commits. */
+/* The control at t loses the keyboard: it hears UI_IN_FOCUS 0, and commits. As it commits its kind may ask the view
+   whether its text is valid; where the view cannot be asked now - its callback runs - it hears this once the callback
+   returns. */
 static void lose(ui_window* w, const target* t)
 {
 	ui_control* c = control_of(t);
@@ -612,10 +707,61 @@ static void lose(ui_window* w, const target* t)
 		c->live |= (uint16_t)UI_DIRTY;
 	}
 	ui_core_dirty(w, t->view);
+	if (!ui_core_may_ask(w, t->view) && w->blur_count < UI_BLURS)
+	{
+		ui_blur_rt* b = &w->blurs[w->blur_count];
+		w->blur_count += 1;
+		b->view = t->view;
+		b->generation = t->view->generation;
+		b->row = t->row;
+		b->element = t->element;
+		return;
+	}
 	memset(&in, 0, sizeof in);
 	in.kind = (uint16_t)UI_IN_FOCUS;
 	in.value = 0;
 	(void)give(w, t, &in, (uint16_t)UI_VIA_NONE);
+}
+
+void ui_core_run_blurs(ui_window* w)
+{
+	ui_blur_rt blurs[UI_BLURS];
+	uint32_t n = w->blur_count;
+	uint32_t i;
+	memcpy(blurs, w->blurs, (size_t)n * sizeof blurs[0]);
+	w->blur_count = 0;
+	ui_core_begin(w);
+	for (i = 0; i < n; ++i)
+	{
+		ui_view* view = NULL;
+		uint32_t v;
+		target t;
+		ui_control* c;
+		ui_input in;
+		for (v = 0; v < w->view_cap && view == NULL; ++v)
+		{
+			view = w->views[v] == blurs[i].view ? blurs[i].view : NULL;
+		}
+		/* A view closed since may be the application's again: it is compared, never read, until found shown. */
+		if (view == NULL || view->generation != blurs[i].generation || blurs[i].row >= view->count)
+		{
+			continue;
+		}
+		t.view = view;
+		t.row = blurs[i].row;
+		t.element = blurs[i].element;
+		t.base = ui_core_base_of(view, t.row, t.element);
+		c = control_of(&t);
+		if (c == NULL || (c->live & UI_FOCUSED) != 0)
+		{
+			continue;
+		}
+		memset(&in, 0, sizeof in);
+		in.kind = (uint16_t)UI_IN_FOCUS;
+		in.value = 0;
+		(void)give(w, &t, &in, (uint16_t)UI_VIA_NONE);
+	}
+	ui_core_end(w);
 }
 
 static void ime_off(ui_window* w)
@@ -682,7 +828,7 @@ static void focus_control(ui_window* w, ui_view* view, uint32_t row, uint32_t el
 		old_view->flags &= ~(uint32_t)UI_VIEW_FOCUS;
 		view_focus_event(w, old_view, 0, 0);
 	}
-	view->reserved = row + 1;
+	view->focus_row = row + 1;
 	view->focus = id_of(view, row);
 	set_repeat_focus(view, row, element);
 	c->live |= (uint16_t)(UI_FOCUSED | UI_DIRTY);
@@ -736,7 +882,7 @@ void ui_core_blur(ui_window* w, ui_view* view)
 		}
 		set_repeat_focus(view, t.row, 0);
 	}
-	view->reserved = 0;
+	view->focus_row = 0;
 	view->focus = 0;
 	if (w->focus == view)
 	{
@@ -751,37 +897,44 @@ void ui_core_blur(ui_window* w, ui_view* view)
 
 typedef bool focus_visit_fn(void* ctx, ui_view* view, uint32_t row, uint32_t element, uint8_t* base);
 
-static bool walk_rows(ui_window* w, ui_view* view, uint32_t first, uint32_t end, uint8_t* base, uint32_t element,
-                      bool focusable, focus_visit_fn* fn, void* ctx);
+static uint32_t walk_rows(ui_window* w, ui_view* view, uint32_t first, uint32_t end, uint32_t child_count,
+                          uint8_t* base, uint32_t element, bool focusable, focus_visit_fn* fn, void* ctx,
+                          bool* stopped);
 
 /* Visits each control of rows [first, end) that can take the keyboard, in Tab order, until fn says stop. */
 static bool focus_rows(ui_window* w, ui_view* view, uint32_t first, uint32_t end, uint8_t* base, uint32_t element,
                        focus_visit_fn* fn, void* ctx)
 {
-	return walk_rows(w, view, first, end, base, element, true, fn, ctx);
+	bool stopped = false;
+	(void)walk_rows(w, view, first, end, UINT32_MAX, base, element, true, fn, ctx, &stopped);
+	return stopped;
 }
 
 /* Visits each control of rows [first, end) that shows and is enabled, whether it takes the keyboard or not. */
 static bool shown_rows(ui_window* w, ui_view* view, uint32_t first, uint32_t end, uint8_t* base, uint32_t element,
                        focus_visit_fn* fn, void* ctx)
 {
-	return walk_rows(w, view, first, end, base, element, false, fn, ctx);
+	bool stopped = false;
+	(void)walk_rows(w, view, first, end, UINT32_MAX, base, element, false, fn, ctx, &stopped);
+	return stopped;
 }
 
-static bool walk_rows(ui_window* w, ui_view* view, uint32_t first, uint32_t end, uint8_t* base, uint32_t element,
-                      bool focusable, focus_visit_fn* fn, void* ctx)
+static uint32_t walk_rows(ui_window* w, ui_view* view, uint32_t first, uint32_t end, uint32_t child_count,
+                          uint8_t* base, uint32_t element, bool focusable, focus_visit_fn* fn, void* ctx, bool* stopped)
 {
 	const ui_def* defs = view->def;
 	uint32_t count = view->count;
 	uint32_t row = first;
-	while (row < end && row < count)
+	uint32_t done = 0;
+	while (done < child_count && row < end && row < count && !*stopped)
 	{
 		const ui_def* d = &defs[row];
-		uint32_t next = ui_def_next(ui_def_list_make(defs, count), row);
 		const ui_control* c = ui_core_control(base, d);
+		uint32_t next;
 		if (c != NULL && ((c->flags & UI_HIDDEN) != 0 || (c->live & UI_SHOWN) == 0))
 		{
-			row = next;
+			row = ui_def_next(ui_def_list_make(defs, count), row);
+			done += 1;
 			continue;
 		}
 		if (c != NULL &&
@@ -789,35 +942,46 @@ static bool walk_rows(ui_window* w, ui_view* view, uint32_t first, uint32_t end,
 		               : (c->flags & UI_DISABLED) == 0 && (c->live & UI_LIVE_DISABLED_UP) == 0) &&
 		    fn(ctx, view, row, element, base))
 		{
-			return true;
+			*stopped = true;
+			return row + 1;
 		}
-		if (d->children == 0 || ui_core_choices(d))
+		if (d->children == 0)
 		{
-			row = next;
-			continue;
+			next = row + 1;
 		}
-		if (d->kind == (uint16_t)UI_REPEAT)
+		else if (ui_core_choices(d))
+		{
+			next = ui_def_next(ui_def_list_make(defs, count), row);
+		}
+		else if (d->kind == (uint16_t)UI_REPEAT)
 		{
 			const ui_repeat_state* rs = (const ui_repeat_state*)(const void*)c;
 			uint32_t n = rs != NULL ? rs->count : 0;
 			uint32_t capacity = ui_core_repeat_capacity(d);
 			uint32_t e;
 			n = n < capacity ? n : capacity;
-			for (e = 0; e < n; ++e)
+			if (n == 0)
 			{
-				if (walk_rows(w, view, row + 1, next, ui_core_repeat_base(base, d, e), e + 1, focusable, fn, ctx))
+				next = ui_def_next(ui_def_list_make(defs, count), row);
+			}
+			else
+			{
+				next = row + 1;
+				for (e = 0; e < n && !*stopped; ++e)
 				{
-					return true;
+					next = walk_rows(w, view, row + 1, end, d->children, ui_core_repeat_base(base, d, e), e + 1,
+					                 focusable, fn, ctx, stopped);
 				}
 			}
 		}
-		else if (walk_rows(w, view, row + 1, next, base, element, focusable, fn, ctx))
+		else
 		{
-			return true;
+			next = walk_rows(w, view, row + 1, end, d->children, base, element, focusable, fn, ctx, stopped);
 		}
 		row = next;
+		done += 1;
 	}
-	return false;
+	return row;
 }
 
 typedef struct tab_walk
@@ -1249,7 +1413,7 @@ static bool notify_view_pointer(ui_window* w, ui_view* view, const ui_input* in,
 {
 	ui_event e;
 	if (view == NULL || view->window != w || view->fn == NULL || view->fn == ui_core_popup_fn || view->count == 0 ||
-	    (view->def[0].flags & (uint32_t)UI_POINTER) == 0)
+	    (view->def[0].flags & (uint64_t)UI_POINTER) == 0)
 	{
 		return false;
 	}
@@ -1282,10 +1446,12 @@ static bool pointer(ui_window* w, const ui_input* given)
 	ui_input local = *in;
 	ld_pointf dips = {0.0f, 0.0f};
 	ui_view* view;
+	hit_walk hw;
 	target t;
 	bool have = false;
 	bool took = false;
 	memset(&t, 0, sizeof t);
+	memset(&hw, 0, sizeof hw);
 	w->pointer_surface = in->surface;
 	w->pointer = in->at;
 	if (in->kind == (uint16_t)UI_IN_POINTER_LEAVE)
@@ -1308,9 +1474,9 @@ static bool pointer(ui_window* w, const ui_input* given)
 	}
 	w->cursor_asked = UI_CURSOR_ARROW;
 	view = view_at(w, in->surface, in->at, &dips);
-	if (view != NULL && !blocked(w, view))
+	if (view != NULL && !ui_core_view_blocked(w, view))
 	{
-		have = hit(w, view, dips, &t);
+		have = hit_chain(view, dips, &hw, &t);
 	}
 	if (in->kind == (uint16_t)UI_IN_POINTER_DOWN)
 	{
@@ -1385,7 +1551,7 @@ static bool pointer(ui_window* w, const ui_input* given)
 		}
 		return false;
 	}
-	if (blocked(w, view))
+	if (ui_core_view_blocked(w, view))
 	{
 		return true;
 	}
@@ -1409,7 +1575,7 @@ static bool pointer(ui_window* w, const ui_input* given)
 			w->pointer_view = view;
 		}
 		w->tooltip_said = 0;
-		took = have && give_up(w, &t, &local, via, NULL);
+		took = have && give_up_chain(w, view, &hw, &local, via, NULL);
 		if (!(have && canvas_wants_bit(&t, (uint32_t)UI_CANVAS_HOVER)) &&
 		    notify_view_pointer(w, view, &local, dips, via))
 		{
@@ -1441,18 +1607,17 @@ static bool pointer(ui_window* w, const ui_input* given)
 		if (have)
 		{
 			/* The keyboard goes to the nearest control that takes it, before the press. */
-			target at = t;
-			uint32_t guard;
-			for (guard = 0; guard < UI_MAX_DEPTH + 8; ++guard)
+			uint32_t ci = hw.chain_len;
+			while (ci-- > 0)
 			{
-				if (ui_core_focusable(w, at.view, at.row, at.base))
+				uint8_t* cbase = (uint8_t*)view + hw.chain[ci].base;
+				if (ui_core_focusable(w, view, hw.chain[ci].row, cbase))
 				{
-					focus_to = at;
+					focus_to.view = view;
+					focus_to.row = hw.chain[ci].row;
+					focus_to.element = hw.chain[ci].element;
+					focus_to.base = cbase;
 					focus_found = true;
-					break;
-				}
-				if (!parent_of(&at, &at))
-				{
 					break;
 				}
 			}
@@ -1469,13 +1634,13 @@ static bool pointer(ui_window* w, const ui_input* given)
 				ui_window_set_focus(w, view);
 			}
 		}
-		took = have && give_up(w, &t, &local, via, NULL);
+		took = have && give_up_chain(w, view, &hw, &local, via, NULL);
 		w->press_taken = took ? 1u : 0u;
 		apply_cursor(w);
 		return took;
 	}
 	case UI_IN_POINTER_UP:
-		took = have && give_up(w, &t, &local, via, NULL);
+		took = have && give_up_chain(w, view, &hw, &local, via, NULL);
 		if (!took && in->button == UI_POINTER_RIGHT && w->press_taken == 0)
 		{
 			context_event(w, view, &t, have, dips, via);
@@ -1493,10 +1658,11 @@ static bool wheel(ui_window* w, const ui_input* in)
 	ui_input local = *in;
 	ld_pointf dips;
 	ui_view* view = view_at(w, in->surface, in->at, &dips);
+	hit_walk hw;
 	target t;
 	float s;
 	ui_core_tooltip_hide(w);
-	if (view == NULL || blocked(w, view) || !hit(w, view, dips, &t))
+	if (view == NULL || ui_core_view_blocked(w, view) || !hit_chain(view, dips, &hw, &t))
 	{
 		return false;
 	}
@@ -1506,7 +1672,7 @@ static bool wheel(ui_window* w, const ui_input* in)
 	{
 		local.delta = ui_pointf(in->delta.x / s, in->delta.y / s);
 	}
-	if (give_up(w, &t, &local, via, NULL))
+	if (give_up_chain(w, view, &hw, &local, via, NULL))
 	{
 		return true;
 	}
@@ -1552,7 +1718,7 @@ static bool press_target(ui_window* w, const target* t, uint32_t kind, double nu
 
 typedef struct flag_walk
 {
-	uint32_t flag;
+	uint64_t flag;
 	bool found;
 	target t;
 } flag_walk;
@@ -1574,7 +1740,7 @@ static bool flag_visit(void* ctx, ui_view* view, uint32_t row, uint32_t element,
 }
 
 /* Enter presses the view's UI_PRIMARY button, Escape its UI_CANCEL. */
-static bool default_button(ui_window* w, uint32_t flag, uint16_t via)
+static bool default_button(ui_window* w, uint64_t flag, uint16_t via)
 {
 	flag_walk f;
 	ui_view* view = w->focus;
@@ -1597,7 +1763,7 @@ static bool offer_bars(ui_window* w, const ui_input* in, uint16_t via, bool in_m
 	{
 		ui_view* view = i < w->slot_count ? w->slots[i].view : NULL;
 		uint32_t row;
-		if (view == NULL || w->slots[i].shown == 0 || blocked(w, view))
+		if (view == NULL || w->slots[i].shown == 0 || ui_core_view_blocked(w, view))
 		{
 			continue;
 		}
@@ -1762,7 +1928,7 @@ static bool mnemonic(ui_window* w, uint16_t key, uint16_t via)
 {
 	ui_view* focus = w->focus;
 	uint32_t i;
-	if (focus != NULL && !blocked(w, focus) && mnemonic_in(w, focus, key, via))
+	if (focus != NULL && !ui_core_view_blocked(w, focus) && mnemonic_in(w, focus, key, via))
 	{
 		return true;
 	}
@@ -1773,7 +1939,7 @@ static bool mnemonic(ui_window* w, uint16_t key, uint16_t via)
 	for (i = 0; i < w->slot_count; ++i)
 	{
 		ui_view* v = w->slots[i].view;
-		if (v == NULL || v == focus || w->slots[i].shown == 0 || blocked(w, v))
+		if (v == NULL || v == focus || w->slots[i].shown == 0 || ui_core_view_blocked(w, v))
 		{
 			continue;
 		}
@@ -1835,7 +2001,7 @@ static bool command_key(ui_window* w, const ui_input* in, uint16_t via)
 	   the dialog - and the keyboard does not move to a view behind it. */
 	if (ui_core_modal(w))
 	{
-		if (command != (uint32_t)UI_CMD_NEXT_VIEW && w->focus != NULL && !blocked(w, w->focus))
+		if (command != (uint32_t)UI_CMD_NEXT_VIEW && w->focus != NULL && !ui_core_view_blocked(w, w->focus))
 		{
 			ui_core_command(w, w->focus, 0, command, 0, via, false);
 		}
@@ -1855,7 +2021,8 @@ static bool key_event(ui_window* w, const ui_input* in, uint16_t via)
 	e.via = via;
 	e.id = focused_target(w, &t) ? id_of(t.view, t.row) : 0;
 	e.in.input = *in;
-	if (w->focus != NULL && !(modal && blocked(w, w->focus)) && ui_core_call(w, w->focus, &e, NULL) != UI_DEFAULT)
+	if (w->focus != NULL && !(modal && ui_core_view_blocked(w, w->focus)) &&
+	    ui_core_call(w, w->focus, &e, NULL) != UI_DEFAULT)
 	{
 		return true;
 	}
@@ -2008,21 +2175,22 @@ static bool text_input(ui_window* w, const ui_input* in)
 
 /* ---- Drags from outside --------------------------------------------------------------------------------------- */
 
-static bool drop_target(ui_window* w, const target* t, target* out)
+static bool drop_target_chain(ui_window* w, ui_view* view, const hit_walk* h, target* out)
 {
-	target at = *t;
-	uint32_t guard;
-	for (guard = 0; guard < UI_MAX_DEPTH + 8; ++guard)
+	uint32_t i = h->chain_len;
+	while (i-- > 0)
 	{
-		const ui_control* c = control_of(&at);
+		target at;
+		const ui_control* c;
+		at.view = view;
+		at.row = h->chain[i].row;
+		at.element = h->chain[i].element;
+		at.base = (uint8_t*)view + h->chain[i].base;
+		c = control_of(&at);
 		if (c != NULL && (c->flags & UI_DROP) != 0 && !disabled(w, &at))
 		{
 			*out = at;
 			return true;
-		}
-		if (!parent_of(&at, &at))
-		{
-			return false;
 		}
 	}
 	return false;
@@ -2070,9 +2238,9 @@ static bool drag_in(ui_window* w, const ui_input* in)
 	ui_input local = *in;
 	ld_pointf dips = {0.0f, 0.0f};
 	ui_view* view = view_at(w, in->surface, in->at, &dips);
-	target t;
+	hit_walk hw;
 	target dt;
-	bool have = view != NULL && !blocked(w, view) && hit(w, view, dips, &t);
+	bool have = view != NULL && !ui_core_view_blocked(w, view) && hit_const(view, dips, &hw);
 	bool drop = in->kind == (uint16_t)UI_IN_DROP;
 	uint32_t allowed;
 	uint32_t agreed;
@@ -2107,7 +2275,7 @@ static bool drag_in(ui_window* w, const ui_input* in)
 		target taker;
 		/* A control that takes it may say what it would do, or did (ui_input_drop_effect). */
 		w->drag_effect = agreed;
-		if (give_up(w, &t, &local, via, &taker))
+		if (give_up_chain(w, view, &hw, &local, via, &taker))
 		{
 			if (w->drag_over != taker.view || w->drag_row != taker.row)
 			{
@@ -2122,7 +2290,7 @@ static bool drag_in(ui_window* w, const ui_input* in)
 			return true;
 		}
 	}
-	if (!drop_target(w, &t, &dt))
+	if (!drop_target_chain(w, view, &hw, &dt))
 	{
 		drag_out_of_target(w, in, via);
 		w->drag_effect = 0;
@@ -2185,7 +2353,10 @@ bool ui_window_input(ui_window* w, const ui_input* in)
 	case UI_IN_TEXT:
 	case UI_IN_COMPOSE: took = text_input(w, in); break;
 	case UI_IN_FOCUS:
-		if (in->surface == 0)
+	{
+		/* A native dialog takes focus from its owner but shares the owner's UI clock and active state. */
+		const ui_popup_rt* popup = in->surface != 0 ? ui_core_popup(w, in->surface) : NULL;
+		if (in->surface == 0 || (popup != NULL && popup->kind == UI_POPUP_DIALOG && popup->closing == 0))
 		{
 			uint32_t i;
 			if (in->value != 0)
@@ -2217,6 +2388,7 @@ bool ui_window_input(ui_window* w, const ui_input* in)
 		}
 		took = true;
 		break;
+	}
 	case UI_IN_CAPTURE_LOST:
 	{
 		target held;
@@ -2317,9 +2489,9 @@ ui_hit ui_window_hit(const ui_window* w, ld_point pixel)
 	default: return UI_HIT_CLIENT;
 	}
 	/* What it lies in: a caption, where nothing it holds takes the pointer. */
-	for (r = h.row + 1; r-- > 0 && !caption;)
+	for (r = h.chain_len; r-- > 0 && !caption;)
 	{
-		if (ui_def_next(ui_def_list_make(view->def, view->count), r) > h.row && (view->def[r].flags & UI_CAPTION) != 0)
+		if ((view->def[h.chain[r].row].flags & UI_CAPTION) != 0)
 		{
 			caption = true;
 		}
@@ -2327,23 +2499,31 @@ ui_hit ui_window_hit(const ui_window* w, ld_point pixel)
 	return caption ? UI_HIT_CAPTION : UI_HIT_CLIENT;
 }
 
-static bool dialog_background(const target* hit_target)
+static bool dialog_background(ui_view* view, const hit_walk* h)
 {
-	target at = *hit_target;
+	uint32_t i = h->chain_len;
 	bool caption = false;
-	do
+	while (i-- > 0)
 	{
-		const ui_def* d = &at.view->def[at.row];
-		const ui_kind_ops* ops = ops_of(d);
-		const ui_control* c = control_of(&at);
-		const uint32_t interactive = UI_FOCUSABLE | UI_SELECTABLE | UI_DROP | UI_DRAG | UI_POINTER;
+		target at;
+		const ui_def* d;
+		const ui_kind_ops* ops;
+		const ui_control* c;
+		const uint64_t interactive = UI_FOCUSABLE | UI_SELECTABLE | UI_DROP | UI_DRAG | UI_POINTER;
+		at.view = view;
+		at.row = h->chain[i].row;
+		at.element = h->chain[i].element;
+		at.base = (uint8_t*)view + h->chain[i].base;
+		d = &view->def[at.row];
+		ops = ops_of(d);
+		c = control_of(&at);
 		if (ops == NULL || ops->input != NULL || (d->flags & interactive) != 0 ||
 		    (c != NULL && ((c->flags & UI_DISABLED) != 0 || (c->live & UI_LIVE_DISABLED_UP) != 0)))
 		{
 			return false;
 		}
 		caption |= (d->flags & UI_CAPTION) != 0;
-	} while (parent_of(&at, &at));
+	}
 	return caption;
 }
 
@@ -2357,7 +2537,7 @@ ui_dialog_hit ui_window_dialog_hit(const ui_window* w, uint32_t surface, ld_poin
 	}
 	ld_pointf dips;
 	ui_view* view = view_at(w, surface, ui_pointf((float)pixel.x, (float)pixel.y), &dips);
-	if (view == NULL || blocked(w, view))
+	if (view == NULL || ui_core_view_blocked(w, view))
 	{
 		return UI_DIALOG_HIT_INACTIVE;
 	}
@@ -2366,8 +2546,7 @@ ui_dialog_hit ui_window_dialog_hit(const ui_window* w, uint32_t surface, ld_poin
 	{
 		return UI_DIALOG_HIT_CLIENT;
 	}
-	const target t = {.view = view, .row = h.row, .element = h.element, .base = (uint8_t*)view + h.base};
-	return dialog_background(&t) ? UI_DIALOG_HIT_BACKGROUND : UI_DIALOG_HIT_CLIENT;
+	return dialog_background(view, &h) ? UI_DIALOG_HIT_BACKGROUND : UI_DIALOG_HIT_CLIENT;
 }
 
 /* ---- The kinds' helpers --------------------------------------------------------------------------------------- */
@@ -2430,6 +2609,11 @@ bool ui_capture_hand_over(ui_window* w, ui_view* view, uint32_t from_row, uint32
 	t.base = ui_core_base_of(view, to_row, 0);
 	capture(w, &t, w->capture_popup);
 	return true;
+}
+
+bool ui_ctx_cursor_is(const ui_ctx* c, ui_cursor cursor)
+{
+	return ui_ctx_hot(c) && c->window->cursor == (uint32_t)cursor;
 }
 
 void ui_input_cursor(ui_input_ctx* c, ui_cursor cursor)

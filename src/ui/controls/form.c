@@ -12,7 +12,7 @@
 // its zero after it and is UTF-8, a choice it offers, and the view's own answer to UI_Q_VALIDATE. A refused value is
 // shown refused and never written. The agent lists the fields and sets them through the same checks.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include "libdesktop/text/number.h"
 
@@ -248,45 +248,101 @@ static bool form_load_number(const ui_form_field* field, const uint8_t* p, form_
 	return true;
 }
 
+/* Exact integer bounds for a signed field, intersecting its type limits with [min, max] when min < max. */
+static bool form_i64_bounds(const ui_form_field* field, int64_t* lo_out, int64_t* hi_out)
+{
+	int64_t lo = field->type == (uint16_t)UI_TYPE_I32 ? (int64_t)INT32_MIN : INT64_MIN;
+	int64_t hi = field->type == (uint16_t)UI_TYPE_I32 ? (int64_t)INT32_MAX : INT64_MAX;
+	if (field->min < field->max)
+	{
+		const double dlo = ceil(field->min);
+		const double dhi = floor(field->max);
+		if (dlo > dhi || dlo >= 9223372036854775808.0 || dhi < -9223372036854775808.0)
+		{
+			return false;
+		}
+		{
+			const int64_t flo = dlo <= -9223372036854775808.0 ? INT64_MIN : (int64_t)dlo;
+			const int64_t fhi = dhi >= 9223372036854775808.0 ? INT64_MAX : (int64_t)dhi;
+			if (flo > lo)
+			{
+				lo = flo;
+			}
+			if (fhi < hi)
+			{
+				hi = fhi;
+			}
+		}
+	}
+	if (lo > hi)
+	{
+		return false;
+	}
+	*lo_out = lo;
+	*hi_out = hi;
+	return true;
+}
+
+/* Exact integer bounds for an unsigned field, intersecting its type limits with [min, max] when min < max. */
+static bool form_u64_bounds(const ui_form_field* field, uint64_t* lo_out, uint64_t* hi_out)
+{
+	uint64_t lo = 0;
+	uint64_t hi = UINT64_MAX;
+	switch (field->type)
+	{
+	case UI_TYPE_U8: hi = UINT8_MAX; break;
+	case UI_TYPE_U16: hi = UINT16_MAX; break;
+	case UI_TYPE_U32: hi = UINT32_MAX; break;
+	default: break;
+	}
+	if (field->min < field->max)
+	{
+		const double dlo = ceil(field->min);
+		const double dhi = floor(field->max);
+		if (dlo > dhi || dhi < 0.0 || dlo >= 18446744073709551616.0)
+		{
+			return false;
+		}
+		{
+			const uint64_t flo = dlo <= 0.0 ? 0u : (uint64_t)dlo;
+			const uint64_t fhi = dhi >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)dhi;
+			if (flo > lo)
+			{
+				lo = flo;
+			}
+			if (fhi < hi)
+			{
+				hi = fhi;
+			}
+		}
+	}
+	if (lo > hi)
+	{
+		return false;
+	}
+	*lo_out = lo;
+	*hi_out = hi;
+	return true;
+}
+
 /* Whether a number lies in what its type holds and in the field's range. */
 static bool form_number_fits(const ui_form_field* field, const form_number* n)
 {
-	double lo;
-	double hi;
-	form_range(field, &lo, &hi);
-	switch (field->type)
+	if (form_signed(field->type))
 	{
-	case UI_TYPE_U8:
-		if (n->u > UINT8_MAX)
-		{
-			return false;
-		}
-		break;
-	case UI_TYPE_U16:
-		if (n->u > UINT16_MAX)
-		{
-			return false;
-		}
-		break;
-	case UI_TYPE_U32:
-		if (n->u > UINT32_MAX)
-		{
-			return false;
-		}
-		break;
-	case UI_TYPE_I32:
-		if (n->i < INT32_MIN || n->i > INT32_MAX)
-		{
-			return false;
-		}
-		break;
-	case UI_TYPE_F32:
-		if (!(fabs(n->d) <= (double)FLT_MAX))
-		{
-			return false;
-		}
-		break;
-	default: break;
+		int64_t lo_i = 0;
+		int64_t hi_i = 0;
+		return form_i64_bounds(field, &lo_i, &hi_i) && n->i >= lo_i && n->i <= hi_i;
+	}
+	if (form_unsigned(field->type))
+	{
+		uint64_t lo_u = 0;
+		uint64_t hi_u = 0;
+		return form_u64_bounds(field, &lo_u, &hi_u) && n->u >= lo_u && n->u <= hi_u;
+	}
+	if (field->type == (uint16_t)UI_TYPE_F32 && !(fabs(n->d) <= (double)FLT_MAX))
+	{
+		return false;
 	}
 	if (form_float(field->type) && !isfinite(n->d))
 	{
@@ -296,15 +352,12 @@ static bool form_number_fits(const ui_form_field* field, const form_number* n)
 	{
 		return true;
 	}
-	if (form_signed(field->type))
 	{
-		return (double)n->i >= lo && (double)n->i <= hi;
+		double lo;
+		double hi;
+		form_range(field, &lo, &hi);
+		return n->d >= lo && n->d <= hi;
 	}
-	if (form_unsigned(field->type))
-	{
-		return (double)n->u >= lo && (double)n->u <= hi;
-	}
-	return n->d >= lo && n->d <= hi;
 }
 
 /* Writes a number that fits into the field's bytes. */
@@ -581,71 +634,6 @@ static uint32_t form_choice_of(const ui_form_field* field, const uint8_t* p)
 
 /* ---- Colours and texts ---------------------------------------------------------------------------------------- */
 
-static int32_t form_hex_digit(uint8_t ch)
-{
-	if (ch >= '0' && ch <= '9')
-	{
-		return ch - '0';
-	}
-	if (ch >= 'a' && ch <= 'f')
-	{
-		return ch - 'a' + 10;
-	}
-	if (ch >= 'A' && ch <= 'F')
-	{
-		return ch - 'A' + 10;
-	}
-	return -1;
-}
-
-/* A colour as #RRGGBB, opaque, or #RRGGBBAA, the # optional, as a ui_color. */
-static bool form_parse_color(dd_string text, ui_color* out)
-{
-	uint32_t bytes[4] = {0, 0, 0, 255};
-	size_t at = 0;
-	size_t i;
-	text = form_trim(text);
-	if (text.len != 0 && text.p[0] == '#')
-	{
-		at = 1;
-	}
-	if (text.len - at != 6 && text.len - at != 8)
-	{
-		return false;
-	}
-	for (i = 0; at + i * 2 < text.len; ++i)
-	{
-		const int32_t hi = form_hex_digit(text.p[at + i * 2]);
-		const int32_t lo = form_hex_digit(text.p[at + i * 2 + 1]);
-		if (hi < 0 || lo < 0)
-		{
-			return false;
-		}
-		bytes[i] = (uint32_t)(hi * 16 + lo);
-	}
-	*out = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24);
-	return true;
-}
-
-static dd_string form_format_color(ui_color color, dd_slice_u8 storage)
-{
-	static const char digits[] = "0123456789ABCDEF";
-	const uint32_t bytes[4] = {color & 0xFFu, (color >> 8) & 0xFFu, (color >> 16) & 0xFFu, color >> 24};
-	const size_t count = bytes[3] == 255u ? 3 : 4;
-	size_t i;
-	if (storage.len < 1 + count * 2)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	storage.p[0] = '#';
-	for (i = 0; i < count; ++i)
-	{
-		storage.p[1 + i * 2] = (uint8_t)digits[bytes[i] >> 4];
-		storage.p[2 + i * 2] = (uint8_t)digits[bytes[i] & 0x0Fu];
-	}
-	return dd_string_make(storage.p, 1 + count * 2);
-}
-
 /* A text field's text: its bytes up to the first zero. */
 static dd_string form_load_text(const ui_form_field* field, const uint8_t* p)
 {
@@ -690,7 +678,7 @@ static dd_string form_value_text(const ui_ctx* c, const ui_form_state* f, uint32
 	{
 		uint32_t color;
 		memcpy(&color, p, sizeof color);
-		return form_format_color(color, storage);
+		return ui_ctrl_hex_color_format(color, false, storage);
 	}
 	case FORM_NUMBER:
 	case FORM_SLIDER:
@@ -876,7 +864,7 @@ static bool form_write_text(ui_ctx* c, ui_form_state* f, uint32_t index, dd_stri
 	case FORM_COLOR:
 	{
 		ui_color color = 0;
-		if (field->size != 4 || !form_parse_color(text, &color) || !form_view_accepts(c, index, text))
+		if (field->size != 4 || !ui_ctrl_hex_color_parse(text, &color) || !form_view_accepts(c, index, text))
 		{
 			return false;
 		}
@@ -926,13 +914,13 @@ static form_number form_number_of(uint16_t type, double value)
 	n.d = value;
 	if (form_signed(type))
 	{
-		n.i = value >= 9223372036854775807.0 ? INT64_MAX
+		n.i = value >= 9223372036854775808.0 ? INT64_MAX
 		                                     : (value <= -9223372036854775808.0 ? INT64_MIN : (int64_t)value);
 		n.d = (double)n.i;
 	}
 	else if (form_unsigned(type))
 	{
-		n.u = value >= 18446744073709551615.0 ? UINT64_MAX : (value <= 0.0 ? 0u : (uint64_t)value);
+		n.u = value >= 18446744073709551616.0 ? UINT64_MAX : (value <= 0.0 ? 0u : (uint64_t)value);
 		n.d = (double)n.u;
 	}
 	return n;
@@ -979,7 +967,8 @@ static bool form_write_value(ui_ctx* c, ui_form_state* f, uint32_t index, double
 			return false;
 		}
 		color = (uint32_t)value;
-		if (!form_view_accepts(c, index, form_format_color(color, dd_slice_u8_make(storage, sizeof storage))))
+		if (!form_view_accepts(c, index,
+		                       ui_ctrl_hex_color_format(color, false, dd_slice_u8_make(storage, sizeof storage))))
 		{
 			return false;
 		}
@@ -1049,7 +1038,13 @@ static bool form_multiline(const ui_form_field* field)
 	return field->type == (uint16_t)UI_TYPE_CHARS && (field->flags & (uint16_t)UI_FORM_MULTILINE) != 0;
 }
 
-static form_layout form_lay_out(ui_ctx* c, const ui_form_state* f)
+/* The body font, + 1: what the widest label was measured in; 0 is none. */
+static uint32_t form_font_tag(ui_ctx* c)
+{
+	return (uint32_t)ui_font(c, UI_FACE_BODY) + 1u;
+}
+
+static form_layout form_lay_out_ex(ui_ctx* c, ui_form_state* f, bool need_natural)
 {
 	const ui_metrics* m = &c->theme->metrics;
 	uint8_t storage[FORM_NAME];
@@ -1057,6 +1052,9 @@ static form_layout form_lay_out(ui_ctx* c, const ui_form_state* f)
 	float widest = 0.0f;
 	float checks = 0.0f;
 	float content = 0.0f;
+	const uint32_t tag = form_font_tag(c);
+	const bool have_cached = !need_natural && f->label_width <= 0.0f && tag != 0 && f->widest_font == tag;
+	const bool measure_widest = need_natural || (f->label_width <= 0.0f && !have_cached);
 	uint32_t i;
 	memset(&fl, 0, sizeof fl);
 	fl.bounds = ui_ctx_control(c)->bounds;
@@ -1065,27 +1063,40 @@ static form_layout form_lay_out(ui_ctx* c, const ui_form_state* f)
 	fl.heading = ui_maxf((float)m->section, ui_text_line_height(c, UI_FACE_TITLE) + (float)m->gap);
 	fl.tall = ui_maxf(fl.row,
 	                  ui_text_line_height(c, UI_FACE_BODY) * (float)FORM_MULTILINE_ROWS + 2.0f * (float)m->pad_y);
+	if (have_cached)
+	{
+		widest = f->widest;
+	}
 	for (i = 0; i < f->form.field_count && f->form.fields != NULL; ++i)
 	{
 		const ui_form_field* field = &f->form.fields[i];
-		const ui_mnemonic label = form_label(c, field, dd_slice_u8_make(storage, sizeof storage));
-		const float width = ui_text_size(c, UI_FACE_BODY, label.text, INFINITY, false).width;
-		if (form_kind_of(field) == FORM_CHECK)
+		const bool is_check = form_kind_of(field) == FORM_CHECK;
+		if ((is_check && need_natural) || (!is_check && measure_widest))
 		{
-			checks = ui_maxf(checks, (float)m->check + (float)m->gap + width);
-		}
-		else
-		{
-			widest = ui_maxf(widest, width);
+			const ui_mnemonic label = form_label(c, field, dd_slice_u8_make(storage, sizeof storage));
+			const float width = ui_text_size(c, UI_FACE_BODY, label.text, INFINITY, false).width;
+			if (is_check)
+			{
+				checks = ui_maxf(checks, (float)m->check + (float)m->gap + width);
+			}
+			else
+			{
+				widest = ui_maxf(widest, width);
+			}
 		}
 		content += (field->group != 0 ? fl.heading : 0.0f) + (form_multiline(field) ? fl.tall : fl.row);
 		content += i + 1 < f->form.field_count ? fl.gap : 0.0f;
+	}
+	if (measure_widest)
+	{
+		f->widest = widest;
+		f->widest_font = tag;
 	}
 	fl.content = content + 2.0f * form_pad;
 	fl.label_width = f->label_width > 0.0f ? f->label_width : (widest > 0.0f ? widest + fl.gap * 2.0f : 0.0f);
 	fl.natural = fl.label_width + ui_maxf(form_min_control, checks) + 2.0f * form_pad;
 	fl.x = fl.bounds.x + form_pad;
-	fl.top = fl.bounds.y + form_pad - f->scroll.offset.y;
+	fl.top = fl.bounds.y + form_pad - (float)f->scroll.offset.y;
 	fl.width = ui_maxf(0.0f, fl.bounds.width - 2.0f * form_pad);
 	if (fl.content > fl.bounds.height + 0.5f)
 	{
@@ -1099,6 +1110,11 @@ static form_layout form_lay_out(ui_ctx* c, const ui_form_state* f)
 	fl.control_x = fl.x + fl.label_width;
 	fl.control_width = ui_maxf(0.0f, fl.width - fl.label_width);
 	return fl;
+}
+
+static form_layout form_lay_out(ui_ctx* c, ui_form_state* f)
+{
+	return form_lay_out_ex(c, f, false);
 }
 
 /* The row of a field whose top is at *y, which moves on past it. */
@@ -1419,27 +1435,35 @@ static bool form_write_choice(ui_ctx* c, ui_form_state* f, uint32_t index, uint3
 	return form_store_integer(field, f->form.data.p + field->at, field->choices[row].value);
 }
 
-/* The struct's value of field index as the line's whole text, in the definition's buffer. */
-static void form_load_edit(ui_ctx* c, ui_form_state* f, dd_slice_u8 buffer, uint32_t index)
+/* The struct's value of field index as the line's whole text, in the definition's buffer. False when the edit buffer
+   cannot hold a text field's value without silently truncating it. */
+static bool form_load_edit(ui_ctx* c, ui_form_state* f, dd_slice_u8 buffer, uint32_t index)
 {
 	uint8_t storage[FORM_TEXT];
+	const ui_form_field* field = form_field(f, index);
 	const dd_string text = form_value_text(c, f, index, dd_slice_u8_make(storage, sizeof storage));
-	size_t n;
 	if (buffer.len == 0)
 	{
-		return;
+		return false;
 	}
-	n = text.len < buffer.len - 1 ? text.len : buffer.len - 1;
-	while (n > 0 && n < text.len && (text.p[n] & 0xC0u) == 0x80u)
+	if (field != NULL && form_kind_of(field) == FORM_TEXT_FIELD && text.len >= buffer.len)
 	{
-		n -= 1;
+		return false;
 	}
-	if (n != 0)
 	{
-		memmove(buffer.p, text.p, n);
+		size_t n = text.len < buffer.len - 1 ? text.len : buffer.len - 1;
+		while (n > 0 && n < text.len && (text.p[n] & 0xC0u) == 0x80u)
+		{
+			n -= 1;
+		}
+		if (n != 0)
+		{
+			memmove(buffer.p, text.p, n);
+		}
+		buffer.p[n] = 0;
+		ui_line_reset(&f->edit, buffer);
 	}
-	buffer.p[n] = 0;
-	ui_line_reset(&f->edit, buffer);
+	return true;
 }
 
 /* Whether the line's text says what the struct holds already: the same text, number or colour. */
@@ -1469,7 +1493,7 @@ static bool form_edit_current(ui_ctx* c, const ui_form_state* f, dd_slice_u8 buf
 		ui_color a = 0;
 		uint32_t b;
 		memcpy(&b, f->form.data.p + field->at, sizeof b);
-		return form_parse_color(typed, &a) && a == b;
+		return ui_ctrl_hex_color_parse(typed, &a) && a == b;
 	}
 	case FORM_CHECK:
 	case FORM_CHOICE:
@@ -1478,15 +1502,35 @@ static bool form_edit_current(ui_ctx* c, const ui_form_state* f, dd_slice_u8 buf
 	return false;
 }
 
-static void form_begin_edit(ui_ctx* c, ui_form_state* f, dd_slice_u8 buffer, uint32_t index, bool select_all)
+static bool form_begin_edit(ui_ctx* c, ui_form_state* f, dd_slice_u8 buffer, uint32_t index, bool select_all)
 {
-	form_load_edit(c, f, buffer, index);
+	if (!form_load_edit(c, f, buffer, index))
+	{
+		return false;
+	}
 	f->editing = index + 1;
 	f->invalid = 0;
 	if (select_all)
 	{
 		f->edit.anchor = 0;
 		f->edit.caret = f->edit.len;
+	}
+	return true;
+}
+
+static void form_place_ime(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_state* f)
+{
+	if (f->editing != 0)
+	{
+		const uint32_t index = f->editing - 1;
+		const ui_form_field* field = form_field(f, index);
+		if (field != NULL)
+		{
+			const form_layout fl = form_lay_out(c, f);
+			const form_row r = form_row_of(&fl, f, index);
+			ui_line_ime(ic, &f->edit, ui_def_buffer(c, d), form_text_box(c, field, &r), UI_FACE_BODY,
+			            form_line_flags(field));
+		}
 	}
 }
 
@@ -1580,13 +1624,14 @@ static void form_reveal_field(ui_ctx* c, ui_form_state* f, uint32_t index)
 	const form_layout fl = form_lay_out(c, f);
 	const form_row r = form_row_of(&fl, f, index);
 	const ld_rectf top = ld_rectf_is_empty(r.heading) ? r.row : r.heading;
-	const float y = top.y - fl.bounds.y + f->scroll.offset.y - form_pad;
+	const float y = top.y - fl.bounds.y + (float)f->scroll.offset.y - form_pad;
 	(void)ui_scroller_reveal(&f->scroll,
 	                         ui_rectf(0.0f, y, r.row.width, r.row.y + r.row.height - top.y + 2.0f * form_pad));
 }
 
 /* The keyboard to field index; typing begins at once in a field typed into, its text selected. */
-static void form_focus_field(ui_ctx* c, const ui_def* d, ui_form_state* f, uint32_t index, bool by_keyboard)
+static void form_focus_field(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_state* f, uint32_t index,
+                             bool by_keyboard)
 {
 	const ui_form_field* field = form_field(f, index);
 	if (field == NULL)
@@ -1600,9 +1645,10 @@ static void form_focus_field(ui_ctx* c, const ui_def* d, ui_form_state* f, uint3
 	f->focus = index + 1;
 	if (by_keyboard && form_typed(form_kind_of(field)) && (field->flags & (uint16_t)UI_FORM_DISABLED) == 0)
 	{
-		form_begin_edit(c, f, ui_def_buffer(c, d), index, true);
+		(void)form_begin_edit(c, f, ui_def_buffer(c, d), index, true);
 	}
 	form_reveal_field(c, f, index);
+	form_place_ime(ic, c, d, f);
 	ui_ctx_dirty(c);
 }
 
@@ -1659,21 +1705,135 @@ static void form_written(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_s
 {
 	if (f->editing == index + 1)
 	{
-		form_load_edit(c, f, ui_def_buffer(c, d), index);
-		f->invalid = 0;
+		if (!form_load_edit(c, f, ui_def_buffer(c, d), index))
+		{
+			form_end_edit(c, f);
+		}
+		else
+		{
+			f->invalid = 0;
+		}
 	}
 	ui_ctx_dirty(c);
 	(void)ui_emit(ic, (uint16_t)UI_EV_CHANGE, (uint64_t)index);
 }
 
-/* A number's step up (1) or down (-1): its step, or one. */
+/* A number's step up (1) or down (-1): its step, or one, exact for integer types. */
 static bool form_step_number(ui_ctx* c, ui_form_state* f, uint32_t index, int32_t direction)
 {
 	const ui_form_field* field = form_field(f, index);
 	const double step = field != NULL && field->step > 0.0 ? field->step : 1.0;
-	const double before = form_value_number(f, index);
-	return field != NULL && form_write_value(c, f, index, before + step * (double)direction) &&
-	       form_value_number(f, index) != before;
+	if (field == NULL || !form_writable(field) || !form_inside(field, f->form.data))
+	{
+		return false;
+	}
+	if ((form_signed(field->type) || form_unsigned(field->type)) && step >= 1.0 && step < 18446744073709551616.0 &&
+	    floor(step) == step)
+	{
+		uint8_t* p = f->form.data.p + field->at;
+		uint8_t storage[FORM_TEXT];
+		form_number cur;
+		form_number next;
+		const uint64_t delta = (uint64_t)step;
+		if (!form_load_number(field, p, &cur))
+		{
+			return false;
+		}
+		memset(&next, 0, sizeof next);
+		if (form_signed(field->type))
+		{
+			int64_t lo = 0;
+			int64_t hi = 0;
+			int64_t v = cur.i;
+			if (!form_i64_bounds(field, &lo, &hi))
+			{
+				return false;
+			}
+			if (direction > 0)
+			{
+				if (cur.i >= hi)
+				{
+					v = hi;
+				}
+				else
+				{
+					const uint64_t room = (uint64_t)hi - (uint64_t)cur.i;
+					v = delta >= room ? hi : (int64_t)((uint64_t)cur.i + delta);
+				}
+				if (v < lo)
+				{
+					v = lo;
+				}
+			}
+			else
+			{
+				if (cur.i <= lo)
+				{
+					v = lo;
+				}
+				else
+				{
+					const uint64_t room = (uint64_t)cur.i - (uint64_t)lo;
+					v = delta >= room ? lo : (int64_t)((uint64_t)cur.i - delta);
+				}
+				if (v > hi)
+				{
+					v = hi;
+				}
+			}
+			if (v == cur.i)
+			{
+				return false;
+			}
+			next.i = v;
+			next.d = (double)v;
+		}
+		else
+		{
+			uint64_t lo = 0;
+			uint64_t hi = 0;
+			uint64_t v = cur.u;
+			if (!form_u64_bounds(field, &lo, &hi))
+			{
+				return false;
+			}
+			if (direction > 0)
+			{
+				v = cur.u >= hi ? hi : (delta >= hi - cur.u ? hi : cur.u + delta);
+				if (v < lo)
+				{
+					v = lo;
+				}
+			}
+			else
+			{
+				v = cur.u <= lo ? lo : (delta >= cur.u - lo ? lo : cur.u - delta);
+				if (v > hi)
+				{
+					v = hi;
+				}
+			}
+			if (v == cur.u)
+			{
+				return false;
+			}
+			next.u = v;
+			next.d = (double)v;
+		}
+		if (!form_number_fits(field, &next) ||
+		    !form_view_accepts(c, index,
+		                       form_format_number(field->type, &next, dd_slice_u8_make(storage, sizeof storage))))
+		{
+			return false;
+		}
+		form_store_number(field, p, &next);
+		return true;
+	}
+	{
+		const double before = form_value_number(f, index);
+		return form_write_value(c, f, index, before + step * (double)direction) &&
+		       form_value_number(f, index) != before;
+	}
 }
 
 /* A slider's value under x. */
@@ -1794,9 +1954,9 @@ static bool form_press(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_sta
 	case FORM_NUMBER:
 	case FORM_TEXT_FIELD:
 	case FORM_COLOR:
-		if (f->editing != index + 1)
+		if (f->editing != index + 1 && !form_begin_edit(c, f, buffer, index, false))
 		{
-			form_begin_edit(c, f, buffer, index, false);
+			break;
 		}
 		(void)ui_line_input(ic, &f->edit, buffer, ui_def_extra(c, d), form_text_box(c, field, &r), UI_FACE_BODY,
 		                    form_line_flags(field), in);
@@ -1866,6 +2026,10 @@ static bool form_release(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_s
 	}
 	if (f->dragging != 0)
 	{
+		if (in->button != (uint16_t)UI_POINTER_LEFT)
+		{
+			return true;
+		}
 		f->dragging = 0;
 		ui_input_release(ic);
 		ui_ctx_dirty(c);
@@ -1873,8 +2037,14 @@ static bool form_release(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_s
 	}
 	if (f->editing != 0 && f->edit.selecting != 0)
 	{
-		const ui_form_field* field = form_field(f, f->editing - 1);
-		const form_row r = form_row_of(&fl, f, f->editing - 1);
+		const ui_form_field* field;
+		form_row r;
+		if (in->button != (uint16_t)UI_POINTER_LEFT)
+		{
+			return true;
+		}
+		field = form_field(f, f->editing - 1);
+		r = form_row_of(&fl, f, f->editing - 1);
 		if (field != NULL)
 		{
 			(void)ui_line_input(ic, &f->edit, ui_def_buffer(c, d), ui_def_extra(c, d), form_text_box(c, field, &r),
@@ -1995,18 +2165,35 @@ static bool form_key_field(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form
 	{
 		double lo;
 		double hi;
-		double value = form_value_number(f, index);
-		const double step = field->step > 0.0 ? field->step : 1.0;
-		form_range(field, &lo, &hi);
-		switch (key)
+		double value;
+		if (key == (uint16_t)UI_KEY_LEFT || key == (uint16_t)UI_KEY_DOWN)
 		{
-		case UI_KEY_LEFT:
-		case UI_KEY_DOWN: value -= step; break;
-		case UI_KEY_RIGHT:
-		case UI_KEY_UP: value += step; break;
-		case UI_KEY_HOME: value = lo; break;
-		case UI_KEY_END: value = hi; break;
-		default: return false;
+			if (form_step_number(c, f, index, -1))
+			{
+				form_written(ic, c, d, f, index);
+			}
+			return true;
+		}
+		if (key == (uint16_t)UI_KEY_RIGHT || key == (uint16_t)UI_KEY_UP)
+		{
+			if (form_step_number(c, f, index, 1))
+			{
+				form_written(ic, c, d, f, index);
+			}
+			return true;
+		}
+		form_range(field, &lo, &hi);
+		if (key == (uint16_t)UI_KEY_HOME)
+		{
+			value = lo;
+		}
+		else if (key == (uint16_t)UI_KEY_END)
+		{
+			value = hi;
+		}
+		else
+		{
+			return false;
 		}
 		if (form_value_number(f, index) != value && form_write_value(c, f, index, value))
 		{
@@ -2033,9 +2220,13 @@ static bool form_key_field(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form
 	{
 		return false;
 	}
-	form_begin_edit(c, f, ui_def_buffer(c, d), index, false);
+	if (!form_begin_edit(c, f, ui_def_buffer(c, d), index, false))
+	{
+		return false;
+	}
 	if (key == (uint16_t)FORM_KEY_F2)
 	{
+		form_place_ime(ic, c, d, f);
 		ui_ctx_dirty(c);
 		return true;
 	}
@@ -2053,7 +2244,7 @@ static bool form_key(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_state
 		{
 			return false;
 		}
-		form_focus_field(c, d, f, index, true);
+		form_focus_field(ic, c, d, f, index, true);
 		return true;
 	}
 	if (f->open != 0 && ui_popup_is_open(c) && ui_key_plain(in))
@@ -2082,7 +2273,7 @@ static bool form_key(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_state
 			ui_ctx_dirty(c);
 			return false;
 		}
-		form_focus_field(c, d, f, next, true);
+		form_focus_field(ic, c, d, f, next, true);
 		return true;
 	}
 	if (f->editing != 0)
@@ -2109,10 +2300,14 @@ static bool form_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		}
 		return false;
 	case UI_IN_CAPTURE_LOST:
+	{
+		const form_layout fl = form_lay_out(c, f);
 		f->dragging = 0;
 		f->edit.selecting = 0;
+		(void)ui_scroller_input(ic, &f->scroll, fl.bounds, in);
 		ui_ctx_dirty(c);
 		return true;
+	}
 	case UI_IN_WHEEL:
 	{
 		const form_layout fl = form_lay_out(c, f);
@@ -2131,11 +2326,11 @@ static bool form_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		if (f->editing == 0)
 		{
 			/* Typing into a field not yet typing replaces its text. */
-			if (field == NULL || !form_typed(form_kind_of(field)) || !form_writable(field))
+			if (field == NULL || !form_typed(form_kind_of(field)) || !form_writable(field) ||
+			    !form_begin_edit(c, f, ui_def_buffer(c, d), f->focus - 1, true))
 			{
 				return false;
 			}
-			form_begin_edit(c, f, ui_def_buffer(c, d), f->focus - 1, true);
 		}
 		return form_key_typing(ic, c, d, f, in);
 	}
@@ -2151,6 +2346,10 @@ static bool form_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 			const uint32_t first = form_next_field(f, UINT32_MAX, 1);
 			f->focus = first != UINT32_MAX ? first + 1 : 0u;
 			ui_ctx_dirty(c);
+		}
+		else if (f->editing != 0)
+		{
+			form_place_ime(ic, c, d, f);
 		}
 		return false;
 	default: return false;
@@ -2240,7 +2439,7 @@ static uint32_t form_role(form_kind kind)
 static void form_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_snapshot_entry* node)
 {
 	ui_ctx* c = ui_snapshot_base(sc);
-	const ui_form_state* f = state;
+	ui_form_state* f = state;
 	const form_layout fl = form_lay_out(c, f);
 	const bool focused = ui_ctx_focused(c);
 	float y = fl.top;
@@ -2371,7 +2570,7 @@ static dd_status form_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 	case UI_DO_FOCUS:
 	case UI_DO_SCROLL:
 		ui_input_focus(ic);
-		form_focus_field(c, d, f, index, action->kind == (uint32_t)UI_DO_FOCUS);
+		form_focus_field(ic, c, d, f, index, action->kind == (uint32_t)UI_DO_FOCUS);
 		return DD_OK;
 	case UI_DO_TOGGLE:
 	{
@@ -2474,8 +2673,14 @@ static void form_reread(ui_ctx* c, const ui_def* d, ui_form_state* f)
 	const dd_slice_u8 buffer = ui_def_buffer(c, d);
 	if (f->editing != 0 && f->editing <= f->form.field_count && !form_edit_current(c, f, buffer))
 	{
-		form_load_edit(c, f, buffer, f->editing - 1);
-		f->invalid = 0;
+		if (!form_load_edit(c, f, buffer, f->editing - 1))
+		{
+			form_end_edit(c, f);
+		}
+		else
+		{
+			f->invalid = 0;
+		}
 	}
 }
 
@@ -2489,6 +2694,7 @@ static void form_init(ui_ctx* c, const ui_def* d, void* state)
 	f->hot = 0;
 	f->dragging = 0;
 	f->open = 0;
+	f->widest_font = 0;
 	if (f->focus > f->form.field_count)
 	{
 		f->focus = 0;
@@ -2497,14 +2703,16 @@ static void form_init(ui_ctx* c, const ui_def* d, void* state)
 
 static void form_update(ui_ctx* c, const ui_def* d, void* state)
 {
-	form_reread(c, d, (ui_form_state*)state);
+	ui_form_state* f = state;
+	f->widest_font = 0;
+	form_reread(c, d, f);
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
 }
 
 static void form_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
 {
-	const form_layout fl = form_lay_out(ui_layout_base(l), (const ui_form_state*)state);
+	const form_layout fl = form_lay_out_ex(ui_layout_base(l), (ui_form_state*)state, true);
 	(void)d;
 	*out = ui_sizef(ui_minf(fl.natural, avail.width), ui_minf(fl.content, avail.height));
 }
@@ -2534,6 +2742,7 @@ static dd_status form_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 		f->hot = 0;
 		f->dragging = 0;
 		f->open = 0;
+		f->widest_font = 0;
 		ui_ctx_relayout(c);
 		return DD_OK;
 	case UI_BOUND_FORM:
@@ -2551,6 +2760,7 @@ static dd_status form_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 		f->form = bound->as.form;
 		f->dragging = 0;
 		f->invalid = 0;
+		f->widest_font = 0;
 		if (f->focus > f->form.field_count)
 		{
 			f->focus = 0;

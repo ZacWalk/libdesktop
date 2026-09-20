@@ -19,6 +19,11 @@
 
 pf_state pf;
 
+/* The allocator the application is handed, pf_allocator's: outside the run's state, which each run's end clears, so
+   that a worker giving a block back as the run ends never finds it cleared under it. The next run's begin replaces
+   it. */
+static dd_allocator kept_alloc;
+
 uint64_t pf_now_ns(void)
 {
 	return sys_monotonic_ns();
@@ -36,7 +41,7 @@ const dd_allocator* pf_alloc(void)
 
 const dd_allocator* pf_allocator(void)
 {
-	return pf.running ? &pf.alloc : NULL;
+	return pf_is_running() ? &kept_alloc : NULL;
 }
 
 const dd_allocator* pf_core_alloc(void)
@@ -60,7 +65,7 @@ void pf_busy_leave(void)
 {
 	LD_CHECK(pf.busy > 0);
 	--pf.busy;
-	if (pf.busy == 0 && pf.deferred_count != 0)
+	if (pf.busy == 0 && (pf.deferred_count != 0 || pf.deferred_system != 0))
 	{
 		pf_events_flush();
 	}
@@ -90,6 +95,7 @@ static void unblock_all(void)
 		if (pf.windows[i] != NULL)
 		{
 			pf.windows[i]->blocked = false;
+			pf.windows[i]->native_dirty = true;
 		}
 	}
 }
@@ -138,7 +144,7 @@ void pf_system_report(pf_system_event event)
 
 dd_status pf_system_listen(pf_system_fn* fn, void* ctx)
 {
-	if (!pf.running)
+	if (!pf_is_running())
 	{
 		return DD_NOT_FOUND;
 	}
@@ -150,30 +156,42 @@ dd_status pf_system_listen(pf_system_fn* fn, void* ctx)
 
 /* ---- Steps ------------------------------------------------------------------------------------------------------- */
 
+/* The time between steps at a rate, rounded to the nearest nanosecond: 0 for a rate of 0. False for a rate that is
+   negative, not a number or more than a billion a second. pf_config's rate and pf_step_rate's agree through it. */
+static bool step_interval(double steps_per_second, uint64_t* step_ns)
+{
+	if (!(steps_per_second >= 0.0) || steps_per_second > 1e9)
+	{
+		return false;
+	}
+	if (steps_per_second == 0.0)
+	{
+		*step_ns = 0;
+		return true;
+	}
+	const uint64_t ns = (uint64_t)(1e9 / steps_per_second + 0.5);
+	*step_ns = ns != 0 ? ns : 1;
+	return true;
+}
+
 dd_status pf_step_rate(double steps_per_second)
 {
-	if (!pf.running)
+	if (!pf_is_running())
 	{
 		return DD_NOT_FOUND;
 	}
 	LD_CHECK(pf_is_ui_thread());
-	if (!(steps_per_second >= 0.0) || steps_per_second > 1e9)
+	uint64_t step_ns = 0;
+	if (!step_interval(steps_per_second, &step_ns))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
 	pf.step_rescheduled = true;
-	if (steps_per_second == 0.0)
-	{
-		pf.step_ns = 0;
-		return DD_OK;
-	}
-	uint64_t step_ns = (uint64_t)(1e9 / steps_per_second + 0.5);
-	if (step_ns == 0)
-	{
-		step_ns = 1;
-	}
 	pf.step_ns = step_ns;
-	pf.next_step_ns = pf_now_ns() + step_ns;
+	if (step_ns != 0)
+	{
+		pf.next_step_ns = pf_now_ns() + step_ns;
+	}
 	return DD_OK;
 }
 
@@ -248,11 +266,12 @@ static void pass_run(void)
 
 uint32_t pf_core_wait_ms(void)
 {
-	if (!pf.running)
+	if (!pf_is_running())
 	{
 		return 0;
 	}
-	if (sys_atomic_load_u32(&pf.quit_flag) != 0 || pf.deferred_count != 0 || pf_mailbox_pending() || pf_agent_pending())
+	if (sys_atomic_load_u32(&pf.quit_flag) != 0 || pf.deferred_count != 0 || pf.deferred_system != 0 ||
+	    pf_mailbox_pending() || pf_agent_pending())
 	{
 		return 0;
 	}
@@ -297,7 +316,7 @@ uint32_t pf_core_wait_ms(void)
 
 void pf_core_iterate(void)
 {
-	if (!pf.running || pf.in_pass || pf.busy != 0)
+	if (!pf_is_running() || pf.in_pass || pf.busy != 0)
 	{
 		return;
 	}
@@ -306,7 +325,7 @@ void pf_core_iterate(void)
 
 bool pf_pump(uint32_t timeout_ms)
 {
-	LD_CHECK(pf.running && pf_is_ui_thread());
+	LD_CHECK(pf_is_running() && pf_is_ui_thread());
 	if (pf.in_pass || pf.busy != 0)
 	{
 		return sys_atomic_load_u32(&pf.quit_flag) == 0;
@@ -332,9 +351,9 @@ bool pf_pump(uint32_t timeout_ms)
 
 void pf_quit(int code)
 {
-	pf.exit_code = code;
+	sys_atomic_store_u32(&pf.exit_code, (uint32_t)(int32_t)code);
 	sys_atomic_store_u32(&pf.quit_flag, 1);
-	if (pf.running)
+	if (pf_is_running())
 	{
 		pf_native_wake();
 	}
@@ -342,12 +361,12 @@ void pf_quit(int code)
 
 bool pf_is_running(void)
 {
-	return pf.running;
+	return sys_atomic_load_u32(&pf.running) != 0;
 }
 
 bool pf_is_ui_thread(void)
 {
-	return pf.running && pf.thread == sys_thread_id();
+	return pf_is_running() && pf.thread == sys_thread_id();
 }
 
 /* ---- Begin and end ----------------------------------------------------------------------------------------------- */
@@ -458,12 +477,12 @@ static void teardown(void)
 	pf_log_end();
 	dd_arena_free(&pf.pass);
 	dd_arena_free(&pf.arena);
-	pf.running = false;
+	sys_atomic_store_u32(&pf.running, 0);
 	/* The exit code outlives the run: where SDL's callbacks end it, pf_run's own pf_end asks for it after. pf_begin
 	   clears it. */
-	const int code = pf.exit_code;
+	const uint32_t code = sys_atomic_load_u32(&pf.exit_code);
 	memset(&pf, 0, sizeof pf);
-	pf.exit_code = code;
+	sys_atomic_store_u32(&pf.exit_code, code);
 }
 
 /* A begin that failed before the system was begun: what it made is given back, and nothing is left. */
@@ -480,7 +499,7 @@ static void abandon(void)
 static dd_status keep_config(const pf_config* config)
 {
 	pf.config = *config;
-	pf.config.alloc = &pf.alloc;
+	pf.config.alloc = &kept_alloc;
 	pf.config.name = keep_string(config->name);
 	pf.config.app_id = keep_string(config->app_id);
 	pf.config.data_folder = keep_string(config->data_folder);
@@ -556,16 +575,19 @@ static dd_status select_renderer(void)
 dd_status pf_begin(const pf_config* config, const pf_app* app)
 {
 	LD_CHECK(config != NULL && app != NULL);
-	if (pf.running)
+	if (pf_is_running())
 	{
 		return DD_EXISTS;
 	}
-	if (config->alloc == NULL || config->alloc->alloc == NULL || config->alloc->free == NULL)
+	uint64_t step_ns = 0;
+	if (config->alloc == NULL || config->alloc->alloc == NULL || config->alloc->free == NULL ||
+	    !step_interval((double)config->steps_per_second, &step_ns))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
 	memset(&pf, 0, sizeof pf);
 	pf.alloc = *config->alloc;
+	kept_alloc = *config->alloc;
 	pf.thread = sys_thread_id();
 	pf.app = *app;
 	dd_arena_init_growable(&pf.arena, &pf.alloc, PF_RUN_CHUNK);
@@ -630,7 +652,7 @@ dd_status pf_begin(const pf_config* config, const pf_app* app)
 		(void)setlocale(LC_CTYPE, "");
 	}
 #endif
-	pf.running = true;
+	sys_atomic_store_u32(&pf.running, 1);
 	pf.encode_png = begin.encode_png;
 	pf.titlebar_insets = begin.titlebar_insets;
 	pf.global_menu = begin.global_menu;
@@ -687,10 +709,10 @@ dd_status pf_begin(const pf_config* config, const pf_app* app)
 		teardown();
 		return status;
 	}
-	if (config->steps_per_second != 0)
+	if (step_ns != 0)
 	{
-		pf.step_ns = UINT64_C(1000000000) / config->steps_per_second;
-		pf.next_step_ns = pf_now_ns() + pf.step_ns;
+		pf.step_ns = step_ns;
+		pf.next_step_ns = pf_now_ns() + step_ns;
 	}
 
 	if (app->start != NULL)
@@ -705,6 +727,8 @@ dd_status pf_begin(const pf_config* config, const pf_app* app)
 		pf_busy_leave();
 		if (status != DD_OK)
 		{
+			/* Stop is called for every run start was called for: it undoes what start made before it failed. */
+			app_stop();
 			teardown();
 			return status;
 		}
@@ -727,14 +751,22 @@ dd_status pf_begin(const pf_config* config, const pf_app* app)
 
 int pf_end(void)
 {
-	if (!pf.running)
+	if (!pf_is_running())
 	{
-		return pf.exit_code;
+		return (int)(int32_t)sys_atomic_load_u32(&pf.exit_code);
 	}
 	LD_CHECK(pf_is_ui_thread());
+	/* Inside the loop - a callback of a pass, start or stop - the run is not ended under the code that is running: it
+	   is asked to end, and ends at the pf_end that follows the loop's. */
+	if (pf.in_pass || pf.busy != 0)
+	{
+		sys_atomic_store_u32(&pf.quit_flag, 1);
+		pf_native_wake();
+		return (int)(int32_t)sys_atomic_load_u32(&pf.exit_code);
+	}
 	/* The windows are still open while the application stops, so it can read what it must save of them. */
 	app_stop();
-	const int code = pf.exit_code;
+	const int code = (int)(int32_t)sys_atomic_load_u32(&pf.exit_code);
 	teardown();
 	return code;
 }

@@ -17,13 +17,11 @@ ASCII is left out: they map it by rule, and the table is checked to agree with t
 left out too, since they answer them unchanged. The output is runs of code points that move by one delta, so the
 table stays small: a run covers consecutive code points, or every other one as Latin Extended-A does.
 
-The table holds Unicode's mappings on every platform. An earlier implementation took its mappings above ASCII from the C
-runtime (towlower_l and towupper_l under a UTF-8 locale), and a runtime can keep a letter unchanged where Unicode maps
-it: the Windows UCRT keeps 212 lowercase and 229 uppercase code points so, because its case data predates the Cherokee
-lowercase letters (Unicode 8.0), the Georgian Mtavruli letters (11.0) and later additions. The code points each host
-keeps are listed in src/text/txt_case_kept_<backend>.c, one file per host, and tests/text/text_case_tests.c holds every
-code point to that earlier implementation's answers on the host it runs on, kept in
-tests/data/golden/text_case_<backend>.txt.
+The table holds Unicode's mappings, and txt_to_lower and txt_to_upper answer by it alone on every platform, so text
+compares, sorts and hashes alike wherever it is run. An earlier implementation took its mappings above ASCII from the C
+runtime, which differs by host (the Windows UCRT keeps 212 lowercase and 229 uppercase code points unchanged);
+tests/text/text_case_tests.c holds every code point to tests/data/golden/text_case.txt, that implementation's answers on
+macOS, whose runtime kept none.
 """
 
 import sys

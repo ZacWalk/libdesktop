@@ -99,7 +99,8 @@ static void platform_descendant_still_writing(dd_test* t)
 	memset(&error, 0, sizeof error);
 	words[0] = dd_string_cstr("/bin/sh");
 	words[1] = dd_string_cstr("-c");
-	words[2] = dd_string_cstr("yes flood & echo done");
+	// Queue the marker before the descendant can fill the pipe and block the shell.
+	words[2] = dd_string_cstr("echo done; yes flood &");
 	options.argv.p = words;
 	options.argv.len = 3;
 	before = sys_monotonic_ns();

@@ -150,11 +150,21 @@ class Sweep:
         listed = [n for n in self.snapshot() if self.pressable(n)]
         print(f"  {len(listed)} controls to press", flush=True)
         for n in listed:
-            what = f"{n.get('role')} \"{n.get('name', '')}\" [view {n.get('view')} id {n.get('id')}]"
-            answer = self.call("press", {"view": str(n.get("view")), "id": n.get("id")})
-            self.pressed.append({"state": self.state["name"], "control": what, "error": bool(answer.get("isError"))})
-            if answer.get("isError"):
-                self.find("tool", f"pressing {what} failed", text_of(answer))
+            key = n.get("key")
+            key_part = f" key {key}" if key else ""
+            what = f"{n.get('role')} \"{n.get('name', '')}\" [view {n.get('view')} id {n.get('id')}{key_part}]"
+            args = {"view": str(n.get("view")), "id": n.get("id")}
+            if key:
+                args["key"] = key
+            answer = self.call("press", args)
+            detail = text_of(answer)
+            is_refused = bool(answer.get("isError")) and (
+                "is refused" in detail or "needs the " in detail
+            )
+            self.pressed.append({"state": self.state["name"], "control": what,
+                                 "error": bool(answer.get("isError")) and not is_refused})
+            if answer.get("isError") and not is_refused:
+                self.find("tool", f"pressing {what} failed", detail)
             if not self.check_after(f"pressing {what}"):
                 self.enter(self.state)
                 continue

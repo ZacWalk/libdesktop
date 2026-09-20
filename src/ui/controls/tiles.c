@@ -42,13 +42,25 @@ static bool title_headings(const ui_def* d)
 	return d != NULL && (d->flags & UI_TILE_TITLE_HEADINGS) != 0;
 }
 
-static float adaptive_map_width(ui_ctx* c, const ui_tiles_state* s, float width)
+static float adaptive_map_width(ui_ctx* c, ui_tiles_state* s, float width)
 {
 	const ui_binding* b = &s->items.binding;
 	const ui_template* t = b->template_count != 0 ? b->templates : NULL;
 	const float tile = t != NULL && t->width > 0 ? (float)t->width : (float)c->theme->metrics.tile;
 	const float columns = floorf(width / (ui_maxf(16.0f, tile * zoom_of(s)) + 4.0f));
-	const float label = ceilf(ui_text_size(c, UI_FACE_BODY, (dd_string)DD_STR("88888"), width * 0.2f, false).width);
+	const uint32_t font = ui_font(c, UI_FACE_BODY);
+	float label;
+	if (s->map_font != 0 && s->map_font == font)
+	{
+		label = s->map_label;
+	}
+	else
+	{
+		const float measured = ceilf(ui_text_size(c, UI_FACE_BODY, (dd_string)DD_STR("88888"), INFINITY, false).width);
+		label = ui_clampf(measured, 1.0f, 48.0f);
+		s->map_font = font;
+		s->map_label = label;
+	}
 	return ui_maxf(ui_minf(48.0f, ui_maxf(label, floorf(width / 20.0f))), ui_minf(96.0f, 2.0f * columns));
 }
 
@@ -81,10 +93,14 @@ static dd_string detail_label(ui_ctx* c, const ui_field* field)
 	return field->label != 0 ? ui_ctx_string(c, field->label) : field->text;
 }
 
+static bool detail_fit_alloc_needed(const ui_section* sec)
+{
+	return sec->details != NULL && (sec->details->flags & UI_TILES_DETAILS_WEIGHTED) == 0 && sec->count != 0;
+}
+
 static bool detail_fit_needed(const ui_section* sec)
 {
-	return sec->details != NULL && (sec->details->flags & UI_TILES_DETAILS_WEIGHTED) == 0 &&
-	       (sec->flags & UI_SECTION_COLLAPSED) == 0 && sec->count != 0;
+	return detail_fit_alloc_needed(sec) && (sec->flags & UI_SECTION_COLLAPSED) == 0;
 }
 
 static void cancel_details(ui_ctx* c, ui_tiles_state* s)
@@ -133,6 +149,17 @@ static double tile_aspect(const ui_field* field, const uint8_t* record)
 	}
 	memcpy(wh, record + field->at, sizeof wh);
 	return wh[0] != 0 && wh[1] != 0 ? (double)wh[0] / (double)wh[1] : 0.0;
+}
+
+static double row_aspect(const ui_field* aspect_f, bool has_aspect, const ui_binding* b, uint32_t position)
+{
+	return has_aspect ? tile_aspect(aspect_f, ui_items_record(b, position)) : 0.0;
+}
+
+/* A tile's width in a row of height cy: its picture's shape, or the nominal width without one. */
+static double tile_width(double aspect, double cy, double nominal)
+{
+	return aspect > 0.0 ? ui_maxd(20.0, aspect * cy) : nominal;
 }
 
 /* Builds or reuses the justified-rows layout for width and stores its pointers in g. Answers whether the cached layout
@@ -255,18 +282,11 @@ static bool rows_at(ui_ctx* c, ui_tiles_state* s, float width, float gap, ui_ite
 	fits = fit_count != 0 ? (float*)(mem + sections_bytes + cells_bytes + rows_bytes) : NULL;
 
 	{
-		enum
-		{
-			MAX_COLS = 100
-		};
 		static const double crop_tolerance = 0.05;
 		const double avail_cx = ui_maxd(0.0, (double)width - 2.0 * (double)gap);
 		const double default_cols = ui_maxd(1.0, avail_cx / cy);
 		const double nominal_default = ui_maxd(20.0, avail_cx / default_cols);
 		const double cy_min = cy * 0.77;
-		double dst_widths[MAX_COLS];
-		double nominal_widths[MAX_COLS];
-		double aspects[MAX_COLS];
 		double y = (double)gap;
 		uint32_t row_count = 0;
 		uint32_t sec_idx;
@@ -315,7 +335,7 @@ static bool rows_at(ui_ctx* c, ui_tiles_state* s, float width, float gap, ui_ite
 				if (sec->details != NULL && sec_len != 0)
 				{
 					y += (double)detail_band_height(c, sec->details);
-					if (detail_fit_needed(sec))
+					if (detail_fit_needed(sec) && fits != NULL && fit_at + sec->details->count <= fit_count)
 					{
 						row_sections[sec_idx].detail_fit = fit_at;
 						if (!cached || !s->details_fit_valid || !fit_current)
@@ -327,7 +347,7 @@ static bool rows_at(ui_ctx* c, ui_tiles_state* s, float width, float gap, ui_ite
 				}
 				for (; n < sec_end; ++n)
 				{
-					row_cells[n] = (ui_items_cell){gap, (float)avail_cx};
+					row_cells[n] = (ui_items_cell){gap, (float)avail_cx, 0.0f};
 					rows[row_count++] = (ui_items_row){.first = n,
 					                                   .count = 1,
 					                                   .section = sec_tag,
@@ -342,22 +362,13 @@ static bool rows_at(ui_ctx* c, ui_tiles_state* s, float width, float gap, ui_ite
 				uint32_t col_count = 0;
 				const uint32_t line_start = n;
 
-				while (n < sec_end && col_count < MAX_COLS)
+				/* A row takes as many tiles as fit, however many that is. */
+				while (n < sec_end)
 				{
-					double cx = nominal_default;
-					double aspect = 0.0;
-					if (has_aspect)
-					{
-						aspect = tile_aspect(aspect_f, ui_items_record(b, n));
-						if (aspect > 0.0)
-						{
-							cx = ui_maxd(20.0, aspect * cy);
-						}
-					}
+					const double aspect = has_aspect ? tile_aspect(aspect_f, ui_items_record(b, n)) : 0.0;
+					const double cx = aspect > 0.0 ? ui_maxd(20.0, aspect * cy) : nominal_default;
 					if (col_count < 1u || x + cx / 1.5 <= avail_cx)
 					{
-						nominal_widths[col_count] = cx;
-						aspects[col_count] = aspect;
 						col_count += 1u;
 						n += 1u;
 						x += cx;
@@ -379,6 +390,8 @@ static bool rows_at(ui_ctx* c, ui_tiles_state* s, float width, float gap, ui_ite
 					double cy_max;
 					double cy_line;
 					double total_width = 0.0;
+					double shrink = 1.0;
+					bool shrunk = false;
 					double x_gap = (double)gap;
 					double xx = (double)gap;
 					float row_y;
@@ -387,13 +400,14 @@ static bool rows_at(ui_ctx* c, ui_tiles_state* s, float width, float gap, ui_ite
 
 					for (nn = 0; nn < col_count; ++nn)
 					{
-						if (aspects[nn] > 0.0)
+						const double aspect = row_aspect(aspect_f, has_aspect, b, line_start + nn);
+						if (aspect > 0.0)
 						{
-							elastic_aspect += aspects[nn];
+							elastic_aspect += aspect;
 						}
 						else
 						{
-							fixed_cx += nominal_widths[nn];
+							fixed_cx += nominal_default;
 						}
 					}
 
@@ -409,19 +423,15 @@ static bool rows_at(ui_ctx* c, ui_tiles_state* s, float width, float gap, ui_ite
 
 					for (nn = 0; nn < col_count; ++nn)
 					{
-						const double cx = aspects[nn] > 0.0 ? ui_maxd(20.0, aspects[nn] * cy_line) : nominal_widths[nn];
-						dst_widths[nn] = cx;
-						total_width += cx;
+						total_width += tile_width(row_aspect(aspect_f, has_aspect, b, line_start + nn), cy_line,
+						                          nominal_default);
 					}
 
 					if (total_width > avail_cx - gaps_cx && total_width > 0.0)
 					{
 						const double avail_tiles = ui_maxd(0.0, avail_cx - gaps_cx);
-						const double shrink = avail_tiles / total_width;
-						for (nn = 0; nn < col_count; ++nn)
-						{
-							dst_widths[nn] *= shrink;
-						}
+						shrink = avail_tiles / total_width;
+						shrunk = true;
 					}
 					else if (!is_end_break && col_count > 1u)
 					{
@@ -433,11 +443,20 @@ static bool rows_at(ui_ctx* c, ui_tiles_state* s, float width, float gap, ui_ite
 					row_h = ui_maxf(1.0f, (float)floor(cy_line + 0.5));
 					for (nn = 0; nn < col_count; ++nn)
 					{
-						const float x0 = (float)floor(xx + 0.5);
-						const float x1 = (float)floor(xx + dst_widths[nn] + 0.5);
+						const double aspect = row_aspect(aspect_f, has_aspect, b, line_start + nn);
+						double dst = tile_width(aspect, cy_line, nominal_default);
+						float x0;
+						float x1;
+						if (shrunk)
+						{
+							dst *= shrink;
+						}
+						x0 = (float)floor(xx + 0.5);
+						x1 = (float)floor(xx + dst + 0.5);
 						row_cells[line_start + nn].x = x0;
 						row_cells[line_start + nn].width = ui_maxf(1.0f, x1 - x0);
-						xx += dst_widths[nn] + x_gap;
+						row_cells[line_start + nn].aspect = (float)aspect;
+						xx += dst + x_gap;
 					}
 					rows[row_count].first = line_start;
 					rows[row_count].count = col_count;
@@ -546,7 +565,14 @@ static void strip_geo(ui_tiles_state* s, float gap, ui_items_geo* g)
 	/* Preserve a usable target for both adjacent records even with a tall rail or a narrow viewport. */
 	const float room = count > 1 ? (g->width - 2.0f * g->gap_x) / 3.0f : g->width;
 	g->cell_width = ui_maxf(1.0f, ui_minf(g->cell_height * aspect, room));
-	g->inset = (g->width - g->cell_width) * 0.5f;
+	/* Give painting, hit testing and the visible range the same whole-cell viewport. */
+	const float pitch = g->cell_width + g->gap_x;
+	const float side = ui_maxf(0.0f, (g->width - g->cell_width) * 0.5f);
+	const float margin = g->cell_width < room ? fmodf(side, pitch) : 0.0f;
+	g->area.x += margin;
+	g->area.width -= 2.0f * margin;
+	g->width = g->area.width;
+	g->inset = side - margin;
 }
 
 static void tiles_geo(ui_ctx* c, const ui_def* d, ui_tiles_state* s, ui_items_geo* g)
@@ -581,11 +607,19 @@ static void tiles_geo(ui_ctx* c, const ui_def* d, ui_tiles_state* s, ui_items_ge
 	{
 		const float full = g->area.width;
 		const bool can_inset = scroll_bar && overflow_bar > 0.0f && full > overflow_bar;
-		/* The layout last made with the bar's room taken still holds while nothing it was made for has changed: tried
-		   first, so a list taller than its room is not laid out twice for every call. */
-		const bool was_barred = can_inset && s->rows_valid != 0 && s->rows_barred != 0 && s->rows_full_width == full &&
+		/* Try the barred width first whenever the previous layout used it for this viewport, even across a rebuild,
+		   so a list taller than its room is not laid out twice. */
+		const bool was_barred = can_inset && s->rows_barred != 0 && s->rows_full_width == full &&
 		                        s->rows_area_height == g->area.height;
-		if (!(was_barred && rows_at(c, s, full - overflow_bar, gap, g)))
+		if (was_barred)
+		{
+			(void)rows_at(c, s, full - overflow_bar, gap, g);
+			if (ui_items_extent(g) <= g->area.height)
+			{
+				(void)rows_at(c, s, full, gap, g);
+			}
+		}
+		else
 		{
 			(void)rows_at(c, s, full, gap, g);
 			if (can_inset && ui_items_extent(g) > g->area.height)
@@ -609,7 +643,7 @@ static void tiles_geo(ui_ctx* c, const ui_def* d, ui_tiles_state* s, ui_items_ge
 	{
 		g->area.width = g->width;
 	}
-	g->offset = s->items.scroll.offset;
+	g->offset = ui_scroller_offset(&s->items.scroll);
 }
 
 static ld_rectf map_rect(const ui_items_call* k)
@@ -724,7 +758,8 @@ static bool detail_geometry(const ui_items_call* k, uint32_t i, detail_columns* 
 			}
 		}
 		float left = room - fill;
-		const float* fit = g->detail_fits + rows->detail_fit;
+		const float* fit = g->detail_fits != NULL && rows->detail_fit != SIZE_MAX ? g->detail_fits + rows->detail_fit
+		                                                                          : NULL;
 		for (uint32_t col = 0; col < spec->count; ++col)
 		{
 			const ui_tiles_detail_column* desc = &spec->columns[col];
@@ -732,7 +767,8 @@ static bool detail_geometry(const ui_items_call* k, uint32_t i, detail_columns* 
 			{
 				const float wanted = s->details_resizing && s->details_pressed == desc->key
 				                         ? s->details_preview
-				                         : (desc->width != 0 ? (float)desc->width : ceilf(fit[col]));
+				                         : (desc->width != 0 ? (float)desc->width
+				                                             : (fit != NULL ? ceilf(fit[col]) : 0.0f));
 				out->widths[col] = ui_minf(left, ui_maxf((float)desc->min_width, wanted));
 				left -= out->widths[col];
 			}
@@ -1073,6 +1109,17 @@ static void paint_heading_actions(ui_paint* p, const ui_items_call* k, const ui_
 
 /* ---- The minimap ---------------------------------------------------------------------------------------------- */
 
+ui_color ui_tiles_title_color(const ui_theme* theme, const ui_binding* b, const uint8_t* record, ui_color fallback)
+{
+	const ui_field* field = ui_binding_field(b, UI_USE_COLOR, 0);
+	const ui_color tint = field != NULL && record != NULL ? (ui_color)ui_field_u64(field, record) : 0;
+	if (tint == 0)
+	{
+		return fallback;
+	}
+	return theme->dark ? tint : draw_color32_darken(tint, 0.55f);
+}
+
 /* How the content maps onto the minimap: across at its width, down at the same scale - the content's true proportion -
    held to the room, so that a short list's map ends early. */
 typedef struct map_scale
@@ -1088,7 +1135,7 @@ static map_scale map_of(const ui_items_call* k)
 {
 	map_scale m;
 	m.map = map_rect(k);
-	m.content = k->items->scroll.content.height;
+	m.content = (float)k->items->scroll.content.height;
 	m.x = k->geo.width > 0.0f ? m.map.width / k->geo.width : 0.0f;
 	m.height = ui_minf(m.map.height, m.content * m.x);
 	m.y = m.content > 0.0f ? m.height / m.content : 0.0f;
@@ -1293,6 +1340,48 @@ static void map_tooltip_changed(ui_ctx* c, const ui_def* d, ui_tiles_state* s)
 	}
 }
 
+static void map_selection(map_walk* w, ui_items_call* k)
+{
+	const ui_items* items = k->items;
+	const ui_binding* b = &items->binding;
+	uint32_t left = items->selected;
+	if (!k->gallery_selection || left == 0)
+	{
+		return;
+	}
+	const uint32_t count = ui_binding_count(b);
+	/* The usual single selection needs only its cached position, even on a very dense map. */
+	const bool single = left == 1 && items->focus_at < count && ui_items_selected(items, b, items->focus_at);
+	float last_y = -1.0f;
+	for (uint32_t i = single ? items->focus_at : 0; i < count && left != 0; ++i)
+	{
+		if (!ui_items_selected(items, b, i))
+		{
+			continue;
+		}
+		--left;
+		ld_rectf cell;
+		if (ui_items_rect(&k->geo, i, &cell))
+		{
+			ld_rectf mark = map_block(&w->m, cell);
+			if (mark.height < 2.0f)
+			{
+				/* When rows share a pixel, one stripe represents all selections at that height. */
+				mark.x = w->m.map.x;
+				mark.width = w->m.map.width;
+				mark.y = floorf(mark.y);
+				if (mark.y == last_y)
+				{
+					continue;
+				}
+				last_y = mark.y;
+				mark.height = ui_minf(2.0f, w->m.map.y + w->m.height - mark.y);
+			}
+			ui_paint_rect(w->p, mark, k->c->theme->accent);
+		}
+	}
+}
+
 static void paint_map(ui_paint* p, ui_items_call* k)
 {
 	const ui_theme* t = k->c->theme;
@@ -1320,6 +1409,11 @@ static void paint_map(ui_paint* p, ui_items_call* k)
 			const ui_items_row_section* sec = &g->row_sections[i];
 			const bool closed = b->section_count != 0 && (b->sections[i].flags & UI_SECTION_COLLAPSED) != 0;
 			const float rows_top = sec->top + g->heading;
+			const uint32_t first = b->section_count != 0 ? b->sections[i].first : 0;
+			const uint32_t count = b->section_count != 0 ? b->sections[i].count : ui_binding_count(b);
+			const ui_color tint = count != 0 ? ui_tiles_title_color(t, b, ui_items_record(b, first), 0) : 0;
+			w.ink = ui_items_fade(tint != 0 ? tint : t->text_muted, 0.55f);
+			w.band = tint != 0 ? ui_items_fade(tint, 0.30f) : ui_items_fade(t->text, 0.12f);
 			if (!closed && sec->row_count != 0)
 			{
 				const float avg_pitch = (sec->bottom - rows_top) / (float)sec->row_count;
@@ -1342,8 +1436,14 @@ static void paint_map(ui_paint* p, ui_items_call* k)
 							for (col = 0; col < row->count; ++col)
 							{
 								const ui_items_cell* cell = &g->row_cells[row->first + col];
+								const ui_color ink =
+									tint != 0
+										? ui_items_fade(ui_tiles_title_color(t, b, ui_items_record(b, row->first + col),
+								                                             tint),
+								                        0.55f)
+										: w.ink;
 								ui_paint_rect(p, map_block(&w.m, ui_rectf(cell->x, row->y, cell->width, row->height)),
-								              w.ink);
+								              ink);
 							}
 						}
 						else
@@ -1404,11 +1504,13 @@ static void paint_map(ui_paint* p, ui_items_call* k)
 		}
 	}
 	{
+		map_selection(&w, k);
 		const ld_rectf view = ui_rectf(w.m.map.x, w.m.map.y + g->offset.y * w.m.y, w.m.map.width,
 		                               ui_maxf(2.0f, g->area.height * w.m.y));
 		const ui_tiles_state* s = (const ui_tiles_state*)k->self;
 		const ld_rectf shown = ui_rectf(view.x, view.y, view.width,
 		                                ui_minf(view.height, w.m.map.y + w.m.height - view.y));
+		ui_paint_part(p, ui_items_part(UI_ITEMS_PART_MAP_VIEW, 0), w.m.map);
 		ui_paint_rect(p, shown, ui_items_fade(t->text, s->minimap_drag != 0 ? 0.28f : 0.14f));
 		ui_paint_border(p, shown, 1.0f, 0.0f, ui_items_fade(t->text, s->minimap_drag != 0 ? 0.6f : 0.42f));
 	}
@@ -1424,9 +1526,9 @@ static void map_scroll(ui_items_call* k, float y)
 		return;
 	}
 	target = (y - m.map.y) / m.y - k->geo.area.height * 0.5f;
-	if (ui_scroller_by(&k->items->scroll, ui_pointf(0.0f, target - k->items->scroll.offset.y)))
+	if (ui_scroller_by(&k->items->scroll, ui_pointf(0.0f, target - (float)k->items->scroll.offset.y)))
 	{
-		k->geo.offset = k->items->scroll.offset;
+		k->geo.offset = ui_scroller_offset(&k->items->scroll);
 		ui_ctx_dirty(k->c);
 		ui_items_range(k);
 	}
@@ -1494,7 +1596,7 @@ static void tiles_arrange(ui_layout* l, const ui_def* d, void* state, ld_rectf b
 	extent = ui_items_extent(&k.geo);
 	ui_scroller_set(&s->items.scroll, ui_sizef(k.geo.width, extent), ui_sizef(k.geo.area.width, k.geo.area.height),
 	                UI_AXIS_Y);
-	k.geo.offset = s->items.scroll.offset;
+	k.geo.offset = ui_scroller_offset(&s->items.scroll);
 	s->tile = ui_sizef(k.geo.cell_width, k.geo.cell_height);
 	s->columns = k.geo.columns;
 	s->items.stale = 0;
@@ -1589,8 +1691,9 @@ static bool tiles_visit(void* ctx, const ui_items_spot* spot)
 				const ld_rectf box = caption_rect(k->c, rect);
 				const ui_theme* theme = k->c->theme;
 				ui_paint_rect(w->p, box, look.selected ? look.ground : theme->tooltip);
-				ui_items_paint_line(w->p, box, UI_FACE_SMALL, title, look.selected ? look.text : theme->tooltip_text,
-				                    UI_JUSTIFY_CENTRE);
+				const ui_color ink = look.selected ? look.text
+				                                   : ui_tiles_title_color(theme, b, record, theme->tooltip_text);
+				ui_items_paint_line(w->p, box, UI_FACE_SMALL, title, ink, UI_JUSTIFY_CENTRE);
 			}
 		}
 		if (captions)
@@ -1750,7 +1853,7 @@ static void tiles_zoom(ui_items_call* k, ui_tiles_state* s, float factor)
 	tiles_geo(k->c, k->d, s, &k->geo);
 	ui_scroller_set(&s->items.scroll, ui_sizef(k->geo.width, ui_items_extent(&k->geo)),
 	                ui_sizef(k->geo.area.width, k->geo.area.height), UI_AXIS_Y);
-	k->geo.offset = s->items.scroll.offset;
+	k->geo.offset = ui_scroller_offset(&s->items.scroll);
 	if (s->items.focus != 0)
 	{
 		ui_items_reveal(k, s->items.focus);
@@ -1834,7 +1937,7 @@ static bool tiles_action_keys(ui_items_call* k, ui_tiles_state* s, const ui_inpu
 	return false;
 }
 
-static bool tiles_heading_input(ui_items_call* k, ui_tiles_state* s, const ui_input* in)
+static bool tiles_heading_input(ui_items_call* k, ui_tiles_state* s, const ui_input* in, const ui_items_spot* hit)
 {
 	const uint16_t kind = in->kind;
 	ui_input_ctx* ic = k->input;
@@ -1852,7 +1955,7 @@ static bool tiles_heading_input(ui_items_call* k, ui_tiles_state* s, const ui_in
 	ui_section_action pin = {0};
 	if (kind != UI_IN_POINTER_LEAVE && kind != UI_IN_CAPTURE_LOST && ld_rectf_contains(k->geo.area, in->at))
 	{
-		const ui_items_spot spot = ui_items_hit(&k->geo, ui_items_to_content(&k->geo, in->at));
+		const ui_items_spot spot = hit != NULL ? *hit : ui_items_hit(&k->geo, ui_items_to_content(&k->geo, in->at));
 		a = heading_action_at(k, spot, in->at, &bounds);
 		if (spot.kind == UI_ITEMS_SPOT_RECORD && s->selection_pin != 0 && s->selection_pin_icon != 0 &&
 		    ui_items_key(&s->items.binding, spot.position) == s->selection_pin)
@@ -1899,6 +2002,10 @@ static bool tiles_heading_input(ui_items_call* k, ui_tiles_state* s, const ui_in
 	}
 	if (s->action_pressed != 0 && (kind == UI_IN_POINTER_UP || kind == UI_IN_CAPTURE_LOST))
 	{
+		if (kind == UI_IN_POINTER_UP && in->button != UI_POINTER_LEFT)
+		{
+			return true;
+		}
 		const uint64_t pressed = s->action_pressed;
 		s->action_pressed = 0;
 		if (ui_input_captured(ic))
@@ -1906,7 +2013,7 @@ static bool tiles_heading_input(ui_items_call* k, ui_tiles_state* s, const ui_in
 			ui_input_release(ic);
 		}
 		ui_ctx_dirty(k->c);
-		if (kind == UI_IN_POINTER_UP && in->button == UI_POINTER_LEFT && hot == pressed)
+		if (kind == UI_IN_POINTER_UP && hot == pressed)
 		{
 			(void)ui_emit(ic, UI_EV_PRESS, pressed);
 		}
@@ -1966,6 +2073,10 @@ static bool tiles_details_input(ui_items_call* k, ui_tiles_state* s, const ui_in
 			                               s->details_min_width, s->details_max_width);
 			ui_input_cursor(ic, UI_CURSOR_SIZE_H);
 			ui_ctx_dirty(k->c);
+		}
+		if (kind == UI_IN_POINTER_UP && in->button != UI_POINTER_LEFT)
+		{
+			return true;
 		}
 		if (kind == UI_IN_POINTER_UP || kind == UI_IN_CAPTURE_LOST || key_cancel)
 		{
@@ -2048,25 +2159,33 @@ static bool tiles_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 	ui_ctx* c = ui_input_base(ic);
 	ui_tiles_state* s = (ui_tiles_state*)state;
 	ui_items_call k;
+	ui_items_spot cached_spot;
+	bool has_spot = false;
+	memset(&cached_spot, 0, sizeof cached_spot);
 	tiles_call(c, ic, d, s, &k);
 	if (tiles_details_input(&k, s, in))
 	{
 		return true;
+	}
+	if ((in->kind == UI_IN_POINTER_MOVE || in->kind == UI_IN_POINTER_DOWN || in->kind == UI_IN_POINTER_UP) &&
+	    ld_rectf_contains(k.geo.area, in->at))
+	{
+		cached_spot = ui_items_hit(&k.geo, ui_items_to_content(&k.geo, in->at));
+		has_spot = true;
 	}
 	if ((d->flags & UI_POINTER) != 0 && (in->kind == UI_IN_POINTER_MOVE || in->kind == UI_IN_POINTER_LEAVE ||
 	                                     in->kind == UI_IN_POINTER_DOWN || in->kind == UI_IN_WHEEL))
 	{
 		ui_event e = {.type = UI_EV_POINTER, .in.input = *in};
 		e.in.input.item_fraction = 0.0f;
-		if (in->kind == UI_IN_POINTER_MOVE && !ui_input_captured(ic) && ld_rectf_contains(k.geo.area, in->at) &&
+		if (in->kind == UI_IN_POINTER_MOVE && !ui_input_captured(ic) && has_spot &&
 		    (s->minimap == 0 || !ld_rectf_contains(map_rect(&k), in->at)))
 		{
 			const ld_pointf at = ui_items_to_content(&k.geo, in->at);
-			const ui_items_spot spot = ui_items_hit(&k.geo, at);
-			if (spot.kind == UI_ITEMS_SPOT_RECORD && spot.rect.width > 0.0f)
+			if (cached_spot.kind == UI_ITEMS_SPOT_RECORD && cached_spot.rect.width > 0.0f)
 			{
-				e.item = ui_items_key(&s->items.binding, spot.position);
-				e.in.input.item_fraction = ui_clampf((at.x - spot.rect.x) / spot.rect.width, 0.0f, 1.0f);
+				e.item = ui_items_key(&s->items.binding, cached_spot.position);
+				e.in.input.item_fraction = ui_clampf((at.x - cached_spot.rect.x) / cached_spot.rect.width, 0.0f, 1.0f);
 			}
 		}
 		(void)ui_emit_event(ic, &e);
@@ -2087,6 +2206,10 @@ static bool tiles_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 			if (in->kind == UI_IN_POINTER_MOVE)
 			{
 				map_scroll(&k, in->at.y);
+				return true;
+			}
+			if (in->kind == UI_IN_POINTER_UP && in->button != UI_POINTER_LEFT)
+			{
 				return true;
 			}
 			if (in->kind == UI_IN_POINTER_UP || in->kind == UI_IN_CAPTURE_LOST)
@@ -2123,15 +2246,14 @@ static bool tiles_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 		tiles_zoom(&k, s, in->delta.x);
 		return true;
 	}
-	if (s->items.renaming == 0 &&
-	    ((in->kind == UI_IN_KEY_DOWN && tiles_action_keys(&k, s, in)) || tiles_heading_input(&k, s, in)))
+	if (s->items.renaming == 0 && ((in->kind == UI_IN_KEY_DOWN && tiles_action_keys(&k, s, in)) ||
+	                               tiles_heading_input(&k, s, in, has_spot ? &cached_spot : NULL)))
 	{
 		return true;
 	}
-	if (in->kind == UI_IN_POINTER_DOWN && in->button == UI_POINTER_LEFT && s->items.renaming == 0 &&
-	    ld_rectf_contains(k.geo.area, in->at))
+	if (in->kind == UI_IN_POINTER_DOWN && in->button == UI_POINTER_LEFT && s->items.renaming == 0 && has_spot)
 	{
-		const ui_items_spot spot = ui_items_hit(&k.geo, ui_items_to_content(&k.geo, in->at));
+		const ui_items_spot spot = cached_spot;
 		const bool first_on_checkbox = s->checkbox_click != 0;
 		s->checkbox_click = 0;
 		if (k.gallery_selection && spot.kind == UI_ITEMS_SPOT_RECORD &&
@@ -2182,8 +2304,13 @@ static bool tiles_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32
 
 static bool tiles_tick(ui_ctx* c, const ui_def* d, void* state, double now)
 {
+	ui_tiles_state* s = (ui_tiles_state*)state;
 	ui_items_call k;
-	tiles_call(c, NULL, d, (ui_tiles_state*)state, &k);
+	if (!(s->gallery_selection && s->items.drag == UI_DRAG_BAND) && s->items.rename_at <= 0.0)
+	{
+		return false;
+	}
+	tiles_call(c, NULL, d, s, &k);
 	return ui_items_tick(&k, now);
 }
 
@@ -2201,7 +2328,7 @@ static dd_status tiles_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bo
 		for (uint32_t i = 0; i < b->section_count; ++i)
 		{
 			const ui_section* sec = &b->sections[i];
-			if (detail_fit_needed(sec) && !dd_add_size(fit_count, sec->details->count, &fit_count))
+			if (detail_fit_alloc_needed(sec) && !dd_add_size(fit_count, sec->details->count, &fit_count))
 			{
 				return DD_LIMIT;
 			}
@@ -2220,22 +2347,90 @@ static dd_status tiles_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bo
 	return DD_OK;
 }
 
+/* One record of a details section changed: its cells measured and the section's columns widened to hold them, in
+   place - not every record of the section measured again. False where the fits are not laid out to widen. */
+static bool detail_refit(ui_ctx* c, ui_tiles_state* s, uint32_t sec_idx, uint32_t pos)
+{
+	const ui_binding* b = &s->items.binding;
+	const ui_section* sec = &b->sections[sec_idx];
+	const ui_template* t = &b->templates[sec->detail_template - 1u];
+	const size_t sections_bytes = (size_t)s->row_section_count * sizeof(ui_items_row_section);
+	const size_t cells_bytes = (size_t)s->row_record_count * sizeof(ui_items_cell);
+	const size_t rows_bytes = (size_t)s->row_record_count * sizeof(ui_items_row);
+	const ui_items_row_section* sections = (const ui_items_row_section*)s->rows_mem;
+	float* fits;
+	size_t at;
+	if (!s->details_fit_valid || s->details_fit_count == 0 || sec_idx >= s->row_section_count)
+	{
+		return false;
+	}
+	at = sections[sec_idx].detail_fit;
+	if (at == SIZE_MAX || at + sec->details->count > s->details_fit_count)
+	{
+		return false;
+	}
+	fits = (float*)((uint8_t*)s->rows_mem + sections_bytes + cells_bytes + rows_bytes) + at;
+	ui_template_fit_columns(c, t, b, ui_items_record(b, pos), sec->details, fits);
+	return true;
+}
+
 static void tiles_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 {
 	ui_tiles_state* s = (ui_tiles_state*)state;
+	bool layout_dirty = key == 0;
 	if (key == 0 && s->gallery_selection)
 	{
 		ui_items_sync_selection(&s->items);
 	}
 	if (key == 0)
 	{
+		ui_items_forget(&s->items);
 		s->details_fit_valid = false;
 		if (d->style == UI_TILES_STRIP)
 		{
 			ui_ctx_relayout(c);
 		}
 	}
-	s->rows_valid = 0;
+	else if (s->rows_valid != 0 && s->rows_mem != NULL && (d->style & UI_TILES_JUSTIFIED) != 0)
+	{
+		const ui_binding* b = &s->items.binding;
+		const uint32_t pos = ui_items_find(&s->items, key);
+		if (pos == UINT32_MAX || pos >= s->row_record_count)
+		{
+			layout_dirty = true;
+		}
+		else
+		{
+			const uint32_t sec_idx = ui_binding_section(b, pos);
+			const ui_section* sec = sec_idx < b->section_count ? &b->sections[sec_idx] : NULL;
+			if (sec != NULL && sec->detail_template != 0)
+			{
+				if (detail_fit_needed(sec) && !detail_refit(c, s, sec_idx, pos))
+				{
+					s->details_fit_valid = false;
+					layout_dirty = true;
+				}
+			}
+			else
+			{
+				const ui_field* aspect_f = ui_binding_field(b, UI_USE_ASPECT, 0);
+				if (aspect_f != NULL && aspect_f->type == UI_TYPE_WH32)
+				{
+					const size_t sections_bytes = (size_t)s->row_section_count * sizeof(ui_items_row_section);
+					const ui_items_cell* cells = (const ui_items_cell*)((const uint8_t*)s->rows_mem + sections_bytes);
+					const float cur = (float)tile_aspect(aspect_f, ui_items_record(b, pos));
+					if (cur != cells[pos].aspect)
+					{
+						layout_dirty = true;
+					}
+				}
+			}
+		}
+	}
+	if (layout_dirty)
+	{
+		s->rows_valid = 0;
+	}
 	if ((d->style & UI_TILES_MINIMAP_TOOLTIP) != 0)
 	{
 		map_tooltip_changed(c, d, s);
@@ -2248,6 +2443,15 @@ static void tiles_close(ui_ctx* c, const ui_def* d, void* state)
 	(void)c;
 	(void)d;
 	rows_free((ui_tiles_state*)state);
+	ui_items_close(&((ui_tiles_state*)state)->items);
+}
+
+/* The application wrote the selection's bits: counted again and drawn, the layout and its fits kept. */
+static void tiles_selection(ui_ctx* c, const ui_def* d, void* state)
+{
+	(void)d;
+	ui_items_sync_selection(&((ui_tiles_state*)state)->items);
+	ui_ctx_dirty(c);
 }
 
 static void tiles_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
@@ -2409,6 +2613,7 @@ const ui_kind_ops* ui_ops_tiles(void)
 		.snapshot = tiles_snapshot,
 		.act = tiles_act,
 		.close = tiles_close,
+		.selection = tiles_selection,
 	};
 	return &ops;
 }

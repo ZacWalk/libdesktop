@@ -313,6 +313,32 @@ static void process_capture_timeout(dd_test* t)
 	DD_EXPECT(t, sys_monotonic_ns() - start < UINT64_C(20000000000));
 }
 
+// Input nobody reads - the child ended and its grandchild holds the input open - does not hold the capture: it ends with
+// the child, long before the grandchild lets the input go.
+static void process_capture_unread_input(dd_test* t)
+{
+	static const char* const words[] = {"hold"};
+	const size_t size = 8u << 20;
+	uint8_t* input = (uint8_t*)dd_alloc(t->alloc, size);
+	proc_command command;
+	uint64_t start;
+	const dd_block* result;
+	if (!DD_EXPECT(t, input != NULL))
+	{
+		return;
+	}
+	memset(input, 'i', size);
+	start = sys_monotonic_ns();
+	result = proc_capture(t, proc_options(t, &command, words, 1), dd_view_u8_make(input, size), 20000);
+	DD_EXPECT(t, sys_monotonic_ns() - start < UINT64_C(4000000000));
+	if (result != NULL)
+	{
+		DD_EXPECT_EQ_U64(t, 0, sys_capture_exit_code(result));
+		dd_block_free(result, t->alloc);
+	}
+	dd_free(t->alloc, input, size);
+}
+
 static void process_pipes(dd_test* t)
 {
 	static const char* const words[] = {"echo"};
@@ -720,6 +746,7 @@ static const dd_test_case process_cases[] = {
 	{"capture", process_capture},
 	{"capture_large", process_capture_large},
 	{"capture_timeout", process_capture_timeout},
+	{"capture_unread_input", process_capture_unread_input},
 	{"pipes", process_pipes},
 	{"argument_quoting", process_argument_quoting},
 	{"environment", process_environment},

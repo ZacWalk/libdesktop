@@ -45,8 +45,11 @@ static void counts_and_truncation_count_lead_bytes(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 3, txt_utf8_truncate(text, 2));
 	DD_EXPECT_EQ_U64(t, 4, txt_utf8_truncate(text, 3));
 	DD_EXPECT_EQ_U64(t, 4, txt_utf8_truncate(text, 99));
-	DD_EXPECT_EQ_U64(t, 0, txt_utf8_count((dd_string)DD_STR("\x80\x80")));
-	DD_EXPECT_EQ_U64(t, 2, txt_utf8_truncate((dd_string)DD_STR("\x80\x80"), 0));
+	/* Each stray byte is a code point of its own. */
+	DD_EXPECT_EQ_U64(t, 2, txt_utf8_count((dd_string)DD_STR("\x80\x80")));
+	DD_EXPECT_EQ_U64(t, 0, txt_utf8_truncate((dd_string)DD_STR("\x80\x80"), 0));
+	DD_EXPECT_EQ_U64(t, 1, txt_utf8_truncate((dd_string)DD_STR("\x80\x80"), 1));
+	DD_EXPECT_EQ_U64(t, 3, txt_utf8_count((dd_string)DD_STR("\xC3\xA9\x80\x41")));
 	DD_EXPECT_EQ_U64(t, 0, txt_utf8_count(dd_string_make(NULL, 0)));
 }
 
@@ -100,25 +103,61 @@ static void validity_follows_the_rules_of_well_formed_text(dd_test* t)
 	DD_EXPECT(t, !txt_utf8_valid((dd_string)DD_STR("\xF5\x80\x80\x80")));
 }
 
+/* A byte that opens no well-formed sequence is U+FFFD and one byte long, whatever follows it. */
 static void malformed_text_decodes_by_its_rules(dd_test* t)
 {
-	DD_EXPECT_EQ_U64(t, '?', txt_utf8_decode((dd_string)DD_STR("\x80"), 0));
-	DD_EXPECT_EQ_U64(t, '?', txt_utf8_decode((dd_string)DD_STR("\xF8\x88\x80\x80\x80"), 0));
-	DD_EXPECT_EQ_U64(t, 0, txt_utf8_decode((dd_string)DD_STR("\xE2\x82"), 0));
-	DD_EXPECT_EQ_U64(t, 2, txt_utf8_step((dd_string)DD_STR("\xE2\x82"), 0));
-	DD_EXPECT_EQ_U64(t, 0xD800, txt_utf8_decode((dd_string)DD_STR("\xED\xA0\x80"), 0));
-	DD_EXPECT_EQ_U64(t, 0x110000, txt_utf8_decode((dd_string)DD_STR("\xF4\x90\x80\x80"), 0));
-	DD_EXPECT_EQ_U64(t, 0x2042, txt_utf8_decode((dd_string)DD_STR("\xE2\x41\x42"), 0));
-	DD_EXPECT_EQ_U64(t, 3, txt_utf8_step((dd_string)DD_STR("\xE2\x41\x42"), 0));
+	static const dd_string malformed[] = {
+		DD_STR("\x80"),
+		DD_STR("\xF8\x88\x80\x80\x80"),
+		DD_STR("\xE2\x82"),
+		DD_STR("\xED\xA0\x80"),
+		DD_STR("\xF4\x90\x80\x80"),
+		DD_STR("\xE2\x41\x42"),
+		DD_STR("\xC0\xAF"),
+		DD_STR("\xC0\x80"),
+		DD_STR("\xE0\x9F\xBF"),
+		DD_STR("\xF0\x8F\xBF\xBF"),
+		DD_STR("\xF5\x80\x80\x80"),
+		DD_STR("\xC3\x41"),
+	};
+	for (size_t i = 0; i < sizeof malformed / sizeof malformed[0]; ++i)
+	{
+		size_t pos = 0;
+		DD_EXPECT_EQ_U64(t, 0xFFFD, txt_utf8_decode(malformed[i], 0));
+		DD_EXPECT_EQ_U64(t, 1, txt_utf8_step(malformed[i], 0));
+		DD_EXPECT_EQ_U64(t, 0xFFFD, txt_utf8_pop(malformed[i], &pos));
+		DD_EXPECT_EQ_U64(t, 1, pos);
+		DD_EXPECT_EQ_U64(t, 1, txt_utf8_next(malformed[i], 0));
+	}
+	/* The byte after a bad lead is read for itself: C3 41 is U+FFFD then 'A'. */
+	DD_EXPECT_EQ_U64(t, 'A', txt_utf8_decode((dd_string)DD_STR("\xC3\x41"), 1));
+	DD_EXPECT_EQ_U64(t, 0x10FFFF, txt_utf8_decode((dd_string)DD_STR("\xF4\x8F\xBF\xBF"), 0));
 
 	const dd_string ab = DD_STR("ab");
 	size_t pos = 2;
 	DD_EXPECT_EQ_U64(t, 0, txt_utf8_pop(ab, &pos));
 	DD_EXPECT_EQ_U64(t, 2, pos);
-	DD_EXPECT_EQ_U64(t, 3, txt_utf8_next((dd_string)DD_STR("a\x80\x80"), 1));
-	DD_EXPECT_EQ_U64(t, 1, txt_utf8_prev((dd_string)DD_STR("ab\x80"), 3));
+	DD_EXPECT_EQ_U64(t, 2, txt_utf8_next((dd_string)DD_STR("a\x80\x80"), 1));
+	DD_EXPECT_EQ_U64(t, 2, txt_utf8_prev((dd_string)DD_STR("ab\x80"), 3));
 	DD_EXPECT_EQ_U64(t, 0, txt_utf8_prev(ab, 0));
 	DD_EXPECT_EQ_U64(t, 2, txt_utf8_next(ab, 2));
+}
+
+/* Inside a well-formed sequence, floor, prev and next move to its ends; a stray continuation byte is a boundary. */
+static void positions_inside_a_sequence_snap_to_its_ends(dd_test* t)
+{
+	const dd_string text = DD_STR("a\xC3\xA9\xF0\x9F\x98\x80\x80");
+	DD_EXPECT_EQ_U64(t, 1, txt_utf8_floor(text, 2));
+	DD_EXPECT_EQ_U64(t, 3, txt_utf8_next(text, 2));
+	DD_EXPECT_EQ_U64(t, 1, txt_utf8_prev(text, 2));
+	DD_EXPECT_EQ_U64(t, 3, txt_utf8_floor(text, 5));
+	DD_EXPECT_EQ_U64(t, 3, txt_utf8_floor(text, 6));
+	DD_EXPECT_EQ_U64(t, 7, txt_utf8_next(text, 4));
+	DD_EXPECT_EQ_U64(t, 7, txt_utf8_floor(text, 7));
+	DD_EXPECT_EQ_U64(t, 8, txt_utf8_next(text, 7));
+	DD_EXPECT_EQ_U64(t, 7, txt_utf8_prev(text, 8));
+	DD_EXPECT_EQ_U64(t, 3, txt_utf8_prev(text, 7));
+	DD_EXPECT_EQ_U64(t, 8, txt_utf8_floor(text, 8));
 }
 
 static void encoding_writes_each_width_at_its_boundaries(dd_test* t)
@@ -133,12 +172,15 @@ static void encoding_writes_each_width_at_its_boundaries(dd_test* t)
 		{0x80, DD_STR("\xC2\x80")},
 		{0x7FF, DD_STR("\xDF\xBF")},
 		{0x800, DD_STR("\xE0\xA0\x80")},
-		{0xD800, DD_STR("\xED\xA0\x80")},
+		{0xD7FF, DD_STR("\xED\x9F\xBF")},
+		{0xD800, DD_STR("\xEF\xBF\xBD")},
+		{0xDFFF, DD_STR("\xEF\xBF\xBD")},
+		{0xE000, DD_STR("\xEE\x80\x80")},
 		{0xFFFF, DD_STR("\xEF\xBF\xBF")},
 		{0x10000, DD_STR("\xF0\x90\x80\x80")},
 		{0x10FFFF, DD_STR("\xF4\x8F\xBF\xBF")},
-		{0x110000, DD_STR("\xF4\x90\x80\x80")},
-		{0x1FFFFF, DD_STR("\xF7\xBF\xBF\xBF")},
+		{0x110000, DD_STR("\xEF\xBF\xBD")},
+		{0x1FFFFF, DD_STR("\xEF\xBF\xBD")},
 	};
 	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
 	{
@@ -148,6 +190,7 @@ static void encoding_writes_each_width_at_its_boundaries(dd_test* t)
 	}
 }
 
+/* Every scalar value round trips; a surrogate or a value past U+10FFFF comes back as U+FFFD. */
 static void every_code_point_up_to_0x1fffff_round_trips(dd_test* t)
 {
 	txt_diff diff = {0, {0}};
@@ -158,7 +201,9 @@ static void every_code_point_up_to_0x1fffff_round_trips(dd_test* t)
 		const dd_string text = dd_string_make(out, width);
 		size_t pos = 0;
 		const uint32_t back = txt_utf8_pop(text, &pos);
-		if (width == 0 || back != cp || pos != width || txt_utf8_count(text) != 1)
+		const bool scalar = cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF);
+		if (width == 0 || back != (scalar ? cp : 0xFFFD) || pos != width || txt_utf8_count(text) != 1 ||
+		    !txt_utf8_valid(text))
 		{
 			char what[64];
 			(void)snprintf(what, sizeof what, "U+%" PRIX32 " encodes to %zu bytes", cp, width);
@@ -171,9 +216,9 @@ static void every_code_point_up_to_0x1fffff_round_trips(dd_test* t)
 static void encoding_refuses_a_short_buffer(dd_test* t)
 {
 	uint8_t out[4] = {0};
-	DD_EXPECT_EQ_U64(t, 4, txt_utf8_encode(0x110000, dd_slice_u8_make(out, sizeof out)));
-	DD_EXPECT_EQ_U64(t, 0xF4, out[0]);
-	DD_EXPECT_EQ_U64(t, 0x80, out[2]);
+	DD_EXPECT_EQ_U64(t, 3, txt_utf8_encode(0x110000, dd_slice_u8_make(out, sizeof out)));
+	DD_EXPECT_EQ_U64(t, 0xEF, out[0]);
+	DD_EXPECT_EQ_U64(t, 0xBD, out[2]);
 
 	uint8_t short_out[2] = {0xAA, 0xBB};
 	DD_EXPECT_EQ_U64(t, 0, txt_utf8_encode(0x20AC, dd_slice_u8_make(short_out, 2)));
@@ -214,21 +259,20 @@ static void malformed_utf16_and_surrogates_are_replaced(dd_test* t)
 	DD_EXPECT_OK(t, txt_utf16_to_utf8((dd_view_u16){lone_trail, 1}, dd_slice_u8_make(out, sizeof out), &bytes));
 	DD_EXPECT_STR(t, "\xEF\xBF\xBD", dd_string_make(out, bytes));
 
-	const dd_string invalid = DD_STR("\xED\xA0\x80");
-	uint16_t wide[4];
-	size_t units = 0;
-	DD_EXPECT_EQ_U64(t, 1, txt_utf8_to_utf16_size(invalid));
-	DD_EXPECT_OK(t, txt_utf8_to_utf16(invalid, (dd_slice_u16){wide, 4}, &units));
-	DD_EXPECT_EQ_U64(t, 1, units);
-	DD_EXPECT_EQ_U64(t, 0xFFFD, wide[0]);
-
-	/* U+1F600 written by a Java tool as two encoded surrogates (CESU-8) keeps its meaning. */
-	const dd_string cesu = DD_STR("\xED\xA0\xBD\xED\xB8\x80");
-	DD_EXPECT_EQ_U64(t, 2, txt_utf8_to_utf16_size(cesu));
-	DD_EXPECT_OK(t, txt_utf8_to_utf16(cesu, (dd_slice_u16){wide, 4}, &units));
-	DD_EXPECT_EQ_U64(t, 2, units);
-	DD_EXPECT_EQ_U64(t, 0xD83D, wide[0]);
-	DD_EXPECT_EQ_U64(t, 0xDE00, wide[1]);
+	/* A surrogate written in UTF-8 is three bytes that open no well-formed sequence, so three U+FFFD, never a lone
+	   surrogate unit; a value past U+10FFFF and a sequence cut short likewise never write a stray unit or a NUL. */
+	static const dd_string invalid[] = {DD_STR("\xED\xA0\x80"), DD_STR("\xF4\x90\x80"), DD_STR("\xE2\x82\xE2")};
+	for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)
+	{
+		uint16_t wide[4] = {0};
+		size_t units = 0;
+		DD_EXPECT_EQ_U64(t, 3, txt_utf8_to_utf16_size(invalid[i]));
+		DD_EXPECT_OK(t, txt_utf8_to_utf16(invalid[i], (dd_slice_u16){wide, 4}, &units));
+		DD_EXPECT_EQ_U64(t, 3, units);
+		DD_EXPECT_EQ_U64(t, 0xFFFD, wide[0]);
+		DD_EXPECT_EQ_U64(t, 0xFFFD, wide[1]);
+		DD_EXPECT_EQ_U64(t, 0xFFFD, wide[2]);
+	}
 }
 
 static bool utf_detect(const dd_string bytes)
@@ -359,12 +403,11 @@ static void utf_bytes16_record(txt_digest* d, txt_line* line, const utf_text* te
 }
 
 /* The golden file's records, section by section, each on the first 2000 texts of its generator:
-     count <text> <code points>, then truncate <text> <max> <bytes> for every max to one past the length
      valid <text> <0|1>
-     pop <text> <pos> <code point, hex> <position after> <prev> <next>   at every position to the length
-     utf16 <text> <units>
      utf8 <units> <text>   units of the special values or any value
-     bytes16 <bytes> <detected 0|1> <units>   every text of up to four bytes from 00 41 80 FE FF, then random text */
+     bytes16 <bytes> <detected 0|1> <units>   every text of up to four bytes from 00 41 80 FE FF, then random text
+   Stepping, counting and conversion to UTF-16 are held to utf_reference instead, on the corpora of
+   decoding_agrees_with_the_reference_on_the_corpora. */
 static void utf_generate(txt_digest* d)
 {
 	static txt_line line;
@@ -372,72 +415,13 @@ static void utf_generate(txt_digest* d)
 	                                   0xDBFF, 0xDC00, 0xDE00, 0xDFFF, 0xE000, 0xFFFD, 0xFFFF};
 	static const uint8_t set[] = {0x00, 0x41, 0x80, 0xFE, 0xFF};
 
-	txt_digest_section(d, "count");
-	txt_rng rng = {5};
-	for (int n = 0; n < 2000; ++n)
-	{
-		const utf_text text = utf_random_bytes(&rng, 10);
-		const dd_string s = utf_text_string(&text);
-		utf_text_record(&line, "count", &text);
-		txt_line_u64(&line, txt_utf8_count(s));
-		txt_digest_record(d, &line);
-		for (size_t max = 0; max <= text.len + 1; ++max)
-		{
-			utf_text_record(&line, "truncate", &text);
-			txt_line_u64(&line, max);
-			txt_line_u64(&line, txt_utf8_truncate(s, max));
-			txt_digest_record(d, &line);
-		}
-	}
-
+	txt_rng rng = {9};
 	txt_digest_section(d, "valid");
-	rng.state = 9;
 	for (int n = 0; n < 2000; ++n)
 	{
 		const utf_text text = utf_random_bytes(&rng, 8);
 		utf_text_record(&line, "valid", &text);
 		txt_line_u64(&line, txt_utf8_valid(utf_text_string(&text)) ? 1 : 0);
-		txt_digest_record(d, &line);
-	}
-
-	txt_digest_section(d, "pop");
-	rng.state = 21;
-	for (int n = 0; n < 2000; ++n)
-	{
-		const utf_text text = utf_random_bytes(&rng, 9);
-		const dd_string s = utf_text_string(&text);
-		for (size_t pos = 0; pos <= text.len; ++pos)
-		{
-			size_t after = pos;
-			const uint32_t cp = txt_utf8_pop(s, &after);
-			if (txt_utf8_step(s, pos) != after || txt_utf8_decode(s, pos) != cp)
-			{
-				txt_digest_note(d, "a step or decode apart from the pop at the same position");
-			}
-			utf_text_record(&line, "pop", &text);
-			txt_line_u64(&line, pos);
-			txt_line_x64(&line, cp);
-			txt_line_u64(&line, after);
-			txt_line_u64(&line, txt_utf8_prev(s, pos));
-			txt_line_u64(&line, txt_utf8_next(s, pos));
-			txt_digest_record(d, &line);
-		}
-	}
-
-	txt_digest_section(d, "utf16");
-	rng.state = 41;
-	for (int n = 0; n < 2000; ++n)
-	{
-		const utf_text text = utf_random_bytes(&rng, 9);
-		const dd_string s = utf_text_string(&text);
-		uint16_t units[16];
-		size_t written = 0;
-		if (txt_utf8_to_utf16(s, (dd_slice_u16){units, 16}, &written) != DD_OK || txt_utf8_to_utf16_size(s) != written)
-		{
-			txt_digest_note(d, "text that would not convert to UTF-16 in the size it names");
-		}
-		utf_text_record(&line, "utf16", &text);
-		txt_line_units(&line, (dd_view_u16){units, written});
 		txt_digest_record(d, &line);
 	}
 
@@ -490,6 +474,139 @@ static void utf_generate(txt_digest* d)
 	}
 }
 
+/* The reference decoder, written from the definition rather than the table of leads: a sequence is read by the length
+   its lead's high bits give, every byte after the lead must be a continuation, and the value must need that length and
+   be a scalar value. Anything else is U+FFFD and one byte long. */
+static size_t utf_reference_at(const utf_text* text, size_t pos, uint32_t* cp)
+{
+	static const uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
+	const uint8_t lead = text->bytes[pos];
+	const size_t len = lead < 0x80 ? 1 : (lead >> 5) == 6 ? 2 : (lead >> 4) == 14 ? 3 : (lead >> 3) == 30 ? 4 : 0;
+	*cp = 0xFFFD;
+	if (len == 0 || len > text->len - pos)
+	{
+		return 1;
+	}
+	uint32_t value = len == 1 ? lead : (uint32_t)lead & (0x7Fu >> len);
+	for (size_t i = 1; i < len; ++i)
+	{
+		if ((text->bytes[pos + i] >> 6) != 2)
+		{
+			return 1;
+		}
+		value = (value << 6) | (uint32_t)(text->bytes[pos + i] & 0x3F);
+	}
+	if (value < least[len] || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF))
+	{
+		return 1;
+	}
+	*cp = value;
+	return len;
+}
+
+/* Every text the generators draw, decoded by the reference: the code point at and the boundaries around each position,
+   the count, the truncations and the UTF-16 units. */
+static void utf_check_against_reference(txt_diff* diff, const utf_text* text)
+{
+	const dd_string s = utf_text_string(text);
+	bool boundary[17] = {false};
+	uint32_t cps[17] = {0};
+	size_t ends[17] = {0};
+	uint16_t units[40];
+	size_t unit_count = 0;
+	size_t count = 0;
+	for (size_t pos = 0; pos < text->len;)
+	{
+		boundary[pos] = true;
+		const size_t len = utf_reference_at(text, pos, &cps[pos]);
+		ends[pos] = pos + len;
+		if (cps[pos] > 0xFFFF)
+		{
+			units[unit_count++] = (uint16_t)(0xD800 + ((cps[pos] - 0x10000) >> 10));
+			units[unit_count++] = (uint16_t)(0xDC00 + (cps[pos] & 0x3FF));
+		}
+		else
+		{
+			units[unit_count++] = (uint16_t)cps[pos];
+		}
+		++count;
+		pos += len;
+	}
+	boundary[text->len] = true;
+	bool ok = txt_utf8_count(s) == count && txt_utf8_to_utf16_size(s) == unit_count;
+	uint16_t got[40];
+	size_t got_count = 0;
+	ok = ok && txt_utf8_to_utf16(s, (dd_slice_u16){got, 40}, &got_count) == DD_OK && got_count == unit_count &&
+	     memcmp(got, units, unit_count * sizeof units[0]) == 0;
+	size_t counted = 0;
+	for (size_t pos = 0; pos <= text->len; ++pos)
+	{
+		size_t floor = pos;
+		while (!boundary[floor])
+		{
+			--floor;
+		}
+		size_t next = pos;
+		do
+		{
+			next = next < text->len ? next + 1 : next;
+		} while (!boundary[next]);
+		size_t prev = pos;
+		while (prev > 0 && !boundary[--prev])
+		{
+		}
+		ok = ok && txt_utf8_floor(s, pos) == floor && txt_utf8_next(s, pos) == next && txt_utf8_prev(s, pos) == prev;
+		ok = ok && txt_utf8_truncate(s, counted) == (boundary[pos] ? pos : next);
+		if (pos < text->len && boundary[pos])
+		{
+			size_t after = pos;
+			ok = ok && txt_utf8_pop(s, &after) == cps[pos] && after == ends[pos];
+			ok = ok && txt_utf8_decode(s, pos) == cps[pos] && txt_utf8_step(s, pos) == ends[pos];
+			++counted;
+		}
+	}
+	ok = ok && txt_utf8_truncate(s, counted + 1) == text->len;
+	if (!ok)
+	{
+		char what[216];
+		(void)snprintf(what, sizeof what, "the text %s", txt_hex_of(dd_string_bytes(s)).text);
+		txt_diff_note(diff, what);
+	}
+}
+
+/* The corpora the golden files' generators draw - random text of every kind, and every text of up to three bytes from
+   the bytes the rules treat apart - decoded as the reference decodes them. */
+static void decoding_agrees_with_the_reference_on_the_corpora(dd_test* t)
+{
+	txt_diff diff = {0, {0}};
+	static const uint64_t seeds[] = {5, 21, 41};
+	for (size_t k = 0; k < sizeof seeds / sizeof seeds[0]; ++k)
+	{
+		txt_rng rng = {seeds[k]};
+		for (int n = 0; n < 20000; ++n)
+		{
+			const utf_text text = utf_random_bytes(&rng, 10);
+			utf_check_against_reference(&diff, &text);
+		}
+	}
+	const size_t kinds = sizeof utf_golden_bytes;
+	for (size_t len = 0, combos = 1; len <= 3; ++len, combos *= kinds)
+	{
+		for (size_t code = 0; code < combos; ++code)
+		{
+			utf_text text;
+			size_t rest = code;
+			text.len = len;
+			for (size_t i = 0; i < len; ++i, rest /= kinds)
+			{
+				text.bytes[i] = utf_golden_bytes[rest % kinds];
+			}
+			utf_check_against_reference(&diff, &text);
+		}
+	}
+	txt_diff_none(t, &diff);
+}
+
 static void the_corpora_match_the_golden_digest(dd_test* t)
 {
 	(void)txt_digest_check(t, "text_utf", utf_generate);
@@ -501,6 +618,7 @@ static const dd_test_case utf_cases[] = {
 	{"every_text_of_up_to_two_bytes_is_valid_by_rfc_3629", every_text_of_up_to_two_bytes_is_valid_by_rfc_3629},
 	{"validity_follows_the_rules_of_well_formed_text", validity_follows_the_rules_of_well_formed_text},
 	{"malformed_text_decodes_by_its_rules", malformed_text_decodes_by_its_rules},
+	{"positions_inside_a_sequence_snap_to_its_ends", positions_inside_a_sequence_snap_to_its_ends},
 	{"encoding_writes_each_width_at_its_boundaries", encoding_writes_each_width_at_its_boundaries},
 	{"every_code_point_up_to_0x1fffff_round_trips", every_code_point_up_to_0x1fffff_round_trips},
 	{"encoding_refuses_a_short_buffer", encoding_refuses_a_short_buffer},
@@ -509,6 +627,7 @@ static const dd_test_case utf_cases[] = {
 	{"utf16_is_detected_either_way_round", utf16_is_detected_either_way_round},
 	{"utf16_bytes_decode_with_the_mark_dropped", utf16_bytes_decode_with_the_mark_dropped},
 	{"short_buffers_are_refused_with_the_size_they_need", short_buffers_are_refused_with_the_size_they_need},
+	{"decoding_agrees_with_the_reference_on_the_corpora", decoding_agrees_with_the_reference_on_the_corpora},
 	{"the_corpora_match_the_golden_digest", the_corpora_match_the_golden_digest},
 };
 

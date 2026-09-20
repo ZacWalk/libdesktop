@@ -48,8 +48,6 @@ typedef struct stdio_state
 	int cancel_read; /* the helper polls it: a byte written to cancel_write ends it */
 	int cancel_write;
 	int saved_output; /* the real standard output, put back at release */
-	/* The descriptor of /dev/null, for a standard error the process had none of: closed at release; -1 for none. */
-	int error_fd;
 	bool helper_started;
 	sys_thread helper;
 } stdio_state;
@@ -187,7 +185,6 @@ dd_status pf_native_stdio_claim(sys_file* in, sys_file* out)
 	memset(s, 0, sizeof *s);
 	s->input = s->pipe_read = s->pipe_write = s->cancel_read = s->cancel_write = -1;
 	s->saved_output = -1;
-	s->error_fd = -1;
 
 	/* Without an input - a tool called once, which only writes - nothing is read, and a process with none is no worse
 	   for it. */
@@ -237,19 +234,12 @@ dd_status pf_native_stdio_claim(sys_file* in, sys_file* out)
 	if (!is_open(STDERR_FILENO))
 	{
 		const int none = open("/dev/null", O_WRONLY | O_CLOEXEC);
-		if (none >= 0)
+		/* Leave /dev/null on STDERR_FILENO rather than closing fd 2 at release, so later open() calls cannot claim
+		   STDERR_FILENO. */
+		if (none >= 0 && none != STDERR_FILENO)
 		{
-			s->error_fd = none;
-			/* open gave the lowest descriptor there was: standard error's own where it had nothing below it to give. */
-			if (none != STDERR_FILENO)
-			{
-				const int placed = dup2(none, STDERR_FILENO);
-				if (placed >= 0)
-				{
-					(void)close(none);
-					s->error_fd = placed;
-				}
-			}
+			(void)dup2(none, STDERR_FILENO);
+			(void)close(none);
 		}
 	}
 	(void)fflush(stdout);
@@ -292,9 +282,7 @@ void pf_native_stdio_release(void)
 		(void)dup2(s->saved_output, STDOUT_FILENO);
 		close_fd(&s->saved_output);
 	}
-	close_fd(&s->error_fd);
 	memset(s, 0, sizeof *s);
 	s->input = s->pipe_read = s->pipe_write = s->cancel_read = s->cancel_write = -1;
 	s->saved_output = -1;
-	s->error_fd = -1;
 }

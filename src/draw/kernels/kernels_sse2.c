@@ -88,7 +88,7 @@ static __m128i sse2_solid_lanes(const draw_solid* c)
 	return _mm_setr_epi16(c->b6, c->g6, c->r6, 0, c->b6, c->g6, c->r6, 0);
 }
 
-static void sse2_blend_solid_n(uint32_t* dst, size_t count, const draw_solid* c, uint32_t a)
+static void sse2_blend_solid_n(uint32_t* restrict dst, size_t count, const draw_solid* restrict c, uint32_t a)
 {
 	const __m128i s6 = sse2_solid_lanes(c);
 	const __m128i av = _mm_set1_epi16((int16_t)a);
@@ -97,11 +97,15 @@ static void sse2_blend_solid_n(uint32_t* dst, size_t count, const draw_solid* c,
 	{
 		sse2_store(dst + i, sse2_blend_quad(sse2_load(dst + i), s6, s6, av, av));
 	}
-	draw_kernels_plain()->blend_solid(ld_slice_u32_make(dst + i, count - i), c, a);
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_solid(ld_slice_u32_make(dst + i, count - i), c, a);
+	}
 }
 
 // A row of bytes under coverage: four pixels a step, the plain set for the rest.
-static void sse2_mask_row(uint8_t* dst, const uint8_t* coverage, size_t count, const draw_solid* c)
+static void sse2_mask_row(uint8_t* restrict dst, const uint8_t* restrict coverage, size_t count,
+                          const draw_solid* restrict c)
 {
 	const __m128i s6 = sse2_solid_lanes(c);
 	const __m128i alpha = _mm_set1_epi16((int16_t)c->alpha);
@@ -148,13 +152,14 @@ static void sse2_mask_row(uint8_t* dst, const uint8_t* coverage, size_t count, c
 	}
 }
 
-static void sse2_blend_mask_n(uint32_t* dst, const uint8_t* coverage, size_t count, const draw_solid* c)
+static void sse2_blend_mask_n(uint32_t* restrict dst, const uint8_t* restrict coverage, size_t count,
+                              const draw_solid* restrict c)
 {
 	sse2_mask_row((uint8_t*)dst, coverage, count, c);
 }
 
-static void sse2_blend_mask_rect_n(uint8_t* dst, ptrdiff_t dst_stride, const uint8_t* coverage,
-                                   ptrdiff_t coverage_stride, size_t count, size_t rows, const draw_solid* c)
+static void sse2_blend_mask_rect_n(uint8_t* restrict dst, ptrdiff_t dst_stride, const uint8_t* restrict coverage,
+                                   ptrdiff_t coverage_stride, size_t count, size_t rows, const draw_solid* restrict c)
 {
 	for (size_t y = 0; y < rows; ++y)
 	{
@@ -162,7 +167,8 @@ static void sse2_blend_mask_rect_n(uint8_t* dst, ptrdiff_t dst_stride, const uin
 	}
 }
 
-static void sse2_blend_alpha_n(uint32_t* dst, const uint16_t* alpha, size_t count, const draw_solid* c)
+static void sse2_blend_alpha_n(uint32_t* restrict dst, const uint16_t* restrict alpha, size_t count,
+                               const draw_solid* restrict c)
 {
 	const __m128i s6 = sse2_solid_lanes(c);
 	const __m128i whole = _mm_set1_epi32((int32_t)c->pixel);
@@ -184,10 +190,15 @@ static void sse2_blend_alpha_n(uint32_t* dst, const uint16_t* alpha, size_t coun
 		                                sse2_keep_untouched(d, s.lo, s.hi, sse2_blend_quad(d, s6, s6, s.lo, s.hi))));
 	}
 
-	draw_kernels_plain()->blend_alpha(ld_slice_u32_make(dst + i, count - i), ld_view_u16_make(alpha + i, count - i), c);
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_alpha(ld_slice_u32_make(dst + i, count - i), ld_view_u16_make(alpha + i, count - i),
+		                                  c);
+	}
 }
 
-static void sse2_blend_pixels_n(uint32_t* dst, const uint32_t* src, const uint16_t* alpha, size_t count)
+static void sse2_blend_pixels_n(uint32_t* restrict dst, const uint32_t* restrict src, const uint16_t* restrict alpha,
+                                size_t count)
 {
 	const __m128i zero = _mm_setzero_si128();
 	const __m128i opaque = _mm_set1_epi32((int32_t)0xff000000u);
@@ -213,11 +224,15 @@ static void sse2_blend_pixels_n(uint32_t* dst, const uint32_t* src, const uint16
 		sse2_store(dst + i, sse2_select(full, _mm_or_si128(s, opaque), blended));
 	}
 
-	draw_kernels_plain()->blend_pixels(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i),
-	                                   ld_view_u16_make(alpha + i, count - i));
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_pixels(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i),
+		                                   ld_view_u16_make(alpha + i, count - i));
+	}
 }
 
-static void sse2_blend_image_n(uint32_t* dst, const uint32_t* src, size_t count, uint32_t a, bool has_alpha)
+static void sse2_blend_image_n(uint32_t* restrict dst, const uint32_t* restrict src, size_t count, uint32_t a,
+                               bool has_alpha)
 {
 	const __m128i zero = _mm_setzero_si128();
 	const __m128i opaque = _mm_set1_epi32((int32_t)0xff000000u);
@@ -226,6 +241,10 @@ static void sse2_blend_image_n(uint32_t* dst, const uint32_t* src, size_t count,
 
 	if (!has_alpha && a >= (uint32_t)DRAW_ALPHA_ONE)
 	{
+		for (; i + 4 <= count; i += 4)
+		{
+			sse2_store(dst + i, _mm_or_si128(sse2_load(src + i), opaque));
+		}
 		for (; i < count; ++i)
 		{
 			dst[i] = src[i] | 0xff000000u;
@@ -260,8 +279,11 @@ static void sse2_blend_image_n(uint32_t* dst, const uint32_t* src, size_t count,
 		sse2_store(dst + i, result);
 	}
 
-	draw_kernels_plain()->blend_image(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i), a,
-	                                  has_alpha);
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_image(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i),
+		                                  a, has_alpha);
+	}
 }
 
 // One pixel's four bytes as four floats.
@@ -271,8 +293,8 @@ static __m128 sse2_load_pixel(const uint8_t* p)
 	return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(sse2_load32(p), zero), zero));
 }
 
-static void sse2_filter_row_taps(float* out, const uint8_t* row, const int32_t* offsets, const float* weights,
-                                 int32_t taps, size_t count)
+static void sse2_filter_row_taps(float* restrict out, const uint8_t* restrict row, const int32_t* restrict offsets,
+                                 const float* restrict weights, int32_t taps, size_t count)
 {
 	for (size_t i = 0; i < count; ++i)
 	{
@@ -286,8 +308,9 @@ static void sse2_filter_row_taps(float* out, const uint8_t* row, const int32_t* 
 	}
 }
 
-static void sse2_filter_row_n(float* out, const uint8_t* row, size_t row_len, const int32_t* offsets,
-                              const float* weights, int32_t taps, size_t count)
+static void sse2_filter_row_n(float* restrict out, const uint8_t* restrict row, size_t row_len,
+                              const int32_t* restrict offsets, const float* restrict weights, int32_t taps,
+                              size_t count)
 {
 	if (taps == 2 || taps == 4)
 	{
@@ -299,8 +322,8 @@ static void sse2_filter_row_n(float* out, const uint8_t* row, size_t row_len, co
 	                                 ld_view_f32_make(weights, count * (size_t)taps), taps);
 }
 
-static void sse2_filter_column_n(uint32_t* out, uint16_t* alpha, const float* const* rows, const float* weights,
-                                 int32_t taps, size_t count, float scale, bool has_alpha)
+static void sse2_filter_column_n(uint32_t* restrict out, uint16_t* restrict alpha, const float* const* restrict rows,
+                                 const float* restrict weights, int32_t taps, size_t count, float scale, bool has_alpha)
 {
 	const __m128 zero = _mm_setzero_ps();
 	const __m128 top = _mm_set1_ps(255.0f);
@@ -362,8 +385,8 @@ static __m128i sse2_convert_yuv4(const __m128 y, const __m128 chroma, const floa
 	return sse2_pack_bgr(b, g, r);
 }
 
-static void sse2_nv12_row_n(uint32_t* dst, const uint8_t* luma, const uint8_t* chroma, size_t count, const float* m,
-                            float norm)
+static void sse2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma, const uint8_t* restrict chroma,
+                            size_t count, const float* restrict m, float norm)
 {
 	const __m128i zero = _mm_setzero_si128();
 	const __m128 n = _mm_set1_ps(norm);
@@ -382,13 +405,16 @@ static void sse2_nv12_row_n(uint32_t* dst, const uint8_t* luma, const uint8_t* c
 	}
 
 	const size_t done = quads * 4;
-	draw_kernels_plain()->nv12_row(ld_slice_u32_make(dst + done, count - done),
-	                               ld_view_u8_make(luma + done, count - done),
-	                               ld_view_u8_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+	if (done < count)
+	{
+		draw_kernels_plain()->nv12_row(ld_slice_u32_make(dst + done, count - done),
+		                               ld_view_u8_make(luma + done, count - done),
+		                               ld_view_u8_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+	}
 }
 
-static void sse2_p010_row_n(uint32_t* dst, const uint16_t* luma, const uint16_t* chroma, size_t count, const float* m,
-                            float norm)
+static void sse2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict luma, const uint16_t* restrict chroma,
+                            size_t count, const float* restrict m, float norm)
 {
 	const __m128i zero = _mm_setzero_si128();
 	const __m128 n = _mm_set1_ps(norm);
@@ -405,9 +431,12 @@ static void sse2_p010_row_n(uint32_t* dst, const uint16_t* luma, const uint16_t*
 	}
 
 	const size_t done = quads * 4;
-	draw_kernels_plain()->p010_row(ld_slice_u32_make(dst + done, count - done),
-	                               ld_view_u16_make(luma + done, count - done),
-	                               ld_view_u16_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+	if (done < count)
+	{
+		draw_kernels_plain()->p010_row(ld_slice_u32_make(dst + done, count - done),
+		                               ld_view_u16_make(luma + done, count - done),
+		                               ld_view_u16_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+	}
 }
 
 // The weighted sum of two pixels' channels, in sixteen bits: each word takes a's weight and b's, rounded, then a shift.
@@ -418,8 +447,8 @@ static __m128i sse2_interpolate_words(const __m128i a, const __m128i b, const __
 	return _mm_srli_epi16(sum, 8);
 }
 
-static void sse2_interpolate_n(uint32_t* destination, const uint32_t* first, const uint32_t* second, size_t count,
-                               uint32_t fraction)
+static void sse2_interpolate_n(uint32_t* restrict destination, const uint32_t* first, const uint32_t* second,
+                               size_t count, uint32_t fraction)
 {
 	LD_CHECK(fraction <= 256);
 	const __m128i zero = _mm_setzero_si128();
@@ -438,9 +467,12 @@ static void sse2_interpolate_n(uint32_t* destination, const uint32_t* first, con
 		sse2_store(destination + i, _mm_packus_epi16(lo, hi));
 	}
 
-	draw_kernels_plain()->interpolate(ld_slice_u32_make(destination + i, count - i),
-	                                  ld_view_u32_make(first + i, count - i), ld_view_u32_make(second + i, count - i),
-	                                  fraction);
+	if (i < count)
+	{
+		draw_kernels_plain()->interpolate(ld_slice_u32_make(destination + i, count - i),
+		                                  ld_view_u32_make(first + i, count - i),
+		                                  ld_view_u32_make(second + i, count - i), fraction);
+	}
 }
 
 // x / 255 for every sum a blend makes, which is at most 65152: exact on that range.
@@ -449,7 +481,7 @@ static __m128i sse2_divide_by_255(const __m128i value)
 	return _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(value, _mm_set1_epi16(1)), _mm_srli_epi16(value, 8)), 8);
 }
 
-static void sse2_blend_constant_n(uint32_t* pixels, size_t count, uint32_t foreground)
+static void sse2_blend_constant_n(uint32_t* restrict pixels, size_t count, uint32_t foreground)
 {
 	const uint32_t alpha = foreground >> 24;
 	if (alpha == 0)
@@ -483,7 +515,150 @@ static void sse2_blend_constant_n(uint32_t* pixels, size_t count, uint32_t foreg
 		sse2_store(pixels + i, _mm_or_si128(_mm_packus_epi16(lo, hi), opaque));
 	}
 
-	draw_kernels_plain()->blend_constant(ld_slice_u32_make(pixels + i, count - i), foreground);
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_constant(ld_slice_u32_make(pixels + i, count - i), foreground);
+	}
+}
+
+// ---- Over a translucent canvas: four pixels' channels a vector each, in float ----------------------------------------
+
+// Four lanes of draw_to_byte: v times 255, and a half, held to 0 to 255 - max takes a NaN to 0 - and truncated.
+static __m128i sse2_to_byte(const __m128 v)
+{
+	const __m128 x = _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(255.0f)), _mm_set1_ps(0.5f));
+	return _mm_cvttps_epi32(_mm_min_ps(_mm_max_ps(x, _mm_setzero_ps()), _mm_set1_ps(255.0f)));
+}
+
+static __m128 sse2_channel(const __m128i pixels, const int shift)
+{
+	return _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(pixels, shift), _mm_set1_epi32(0xff)));
+}
+
+// Four pixels of the plain set's plain_over: each lane the same float operations in the same order.
+static __m128i sse2_over4(const __m128i d, const __m128 sb, const __m128 sg, const __m128 sr, const __m128 sa,
+                          const __m128i whole, const bool bytes)
+{
+	const __m128 k255 = _mm_set1_ps(255.0f);
+	const __m128 da = _mm_div_ps(_mm_cvtepi32_ps(_mm_srli_epi32(d, 24)), k255);
+	const __m128 inv = _mm_mul_ps(da, _mm_sub_ps(_mm_set1_ps(1.0f), sa));
+	const __m128 out_a = _mm_add_ps(sa, inv);
+	__m128 db = sse2_channel(d, 0);
+	__m128 dg = sse2_channel(d, 8);
+	__m128 dr = sse2_channel(d, 16);
+	if (!bytes)
+	{
+		db = _mm_div_ps(db, k255);
+		dg = _mm_div_ps(dg, k255);
+		dr = _mm_div_ps(dr, k255);
+	}
+	__m128 b = _mm_div_ps(_mm_add_ps(_mm_mul_ps(sb, sa), _mm_mul_ps(db, inv)), out_a);
+	__m128 g = _mm_div_ps(_mm_add_ps(_mm_mul_ps(sg, sa), _mm_mul_ps(dg, inv)), out_a);
+	__m128 r = _mm_div_ps(_mm_add_ps(_mm_mul_ps(sr, sa), _mm_mul_ps(dr, inv)), out_a);
+	if (bytes)
+	{
+		b = _mm_div_ps(b, k255);
+		g = _mm_div_ps(g, k255);
+		r = _mm_div_ps(r, k255);
+	}
+	__m128i blended = _mm_or_si128(_mm_or_si128(sse2_to_byte(b), _mm_slli_epi32(sse2_to_byte(g), 8)),
+	                               _mm_or_si128(_mm_slli_epi32(sse2_to_byte(r), 16),
+	                                            _mm_slli_epi32(sse2_to_byte(out_a), 24)));
+	blended = _mm_andnot_si128(_mm_castps_si128(_mm_cmple_ps(out_a, _mm_set1_ps(0.0001f))), blended);
+	const __m128i full = _mm_castps_si128(_mm_cmpge_ps(sa, _mm_set1_ps(1.0f)));
+	const __m128i some = _mm_castps_si128(_mm_cmpgt_ps(sa, _mm_setzero_ps()));
+	return sse2_select(some, sse2_select(full, whole, blended), d);
+}
+
+static bool sse2_none_over(const __m128 sa)
+{
+	return _mm_movemask_ps(_mm_cmpgt_ps(sa, _mm_setzero_ps())) == 0;
+}
+
+static void sse2_over_colour_n(uint32_t* restrict dst, const uint8_t* restrict coverage, size_t count,
+                               const draw_color* restrict c)
+{
+	const uint32_t whole_pixel = (uint32_t)draw_to_byte(c->b) | (uint32_t)draw_to_byte(c->g) << 8 |
+	                             (uint32_t)draw_to_byte(c->r) << 16 | 0xff000000u;
+	const __m128i whole = _mm_set1_epi32((int32_t)whole_pixel);
+	const __m128 cb = _mm_set1_ps(c->b);
+	const __m128 cg = _mm_set1_ps(c->g);
+	const __m128 cr = _mm_set1_ps(c->r);
+	const __m128 ca = _mm_set1_ps(c->a);
+	const __m128i zero = _mm_setzero_si128();
+	size_t i = 0;
+	for (; i + 4 <= count; i += 4)
+	{
+		__m128 sa = ca;
+		if (coverage != NULL)
+		{
+			const __m128i m = _mm_unpacklo_epi16(_mm_unpacklo_epi8(sse2_load32(coverage + i), zero), zero);
+			sa = _mm_mul_ps(ca, _mm_div_ps(_mm_cvtepi32_ps(m), _mm_set1_ps(255.0f)));
+		}
+		if (sse2_none_over(sa))
+		{
+			continue;
+		}
+		sse2_store(dst + i, sse2_over4(sse2_load(dst + i), cb, cg, cr, sa, whole, false));
+	}
+	if (i < count)
+	{
+		draw_kernels_plain()->over_colour(ld_slice_u32_make(dst + i, count - i),
+		                                  coverage != NULL ? ld_view_u8_make(coverage + i, count - i)
+		                                                   : ld_view_u8_make(NULL, 0),
+		                                  c);
+	}
+}
+
+static void sse2_over_image_n(uint32_t* restrict dst, const uint32_t* restrict src, size_t count, float a,
+                              bool has_alpha)
+{
+	const __m128 av = _mm_set1_ps(a);
+	const __m128i opaque = _mm_set1_epi32((int32_t)0xff000000u);
+	size_t i = 0;
+	for (; i + 4 <= count; i += 4)
+	{
+		const __m128i s = sse2_load(src + i);
+		const __m128 sa = has_alpha
+		                      ? _mm_mul_ps(_mm_div_ps(_mm_cvtepi32_ps(_mm_srli_epi32(s, 24)), _mm_set1_ps(255.0f)), av)
+		                      : av;
+		if (sse2_none_over(sa))
+		{
+			continue;
+		}
+		sse2_store(dst + i, sse2_over4(sse2_load(dst + i), sse2_channel(s, 0), sse2_channel(s, 8), sse2_channel(s, 16),
+		                               sa, _mm_or_si128(s, opaque), true));
+	}
+	if (i < count)
+	{
+		draw_kernels_plain()->over_image(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i), a,
+		                                 has_alpha);
+	}
+}
+
+static void sse2_over_pixels_n(uint32_t* restrict dst, const uint32_t* restrict src, const uint16_t* restrict alpha,
+                               size_t count)
+{
+	const __m128i opaque = _mm_set1_epi32((int32_t)0xff000000u);
+	size_t i = 0;
+	for (; i + 4 <= count; i += 4)
+	{
+		const __m128i a4 = _mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i*)(const void*)(alpha + i)),
+		                                      _mm_setzero_si128());
+		const __m128 sa = _mm_div_ps(_mm_cvtepi32_ps(a4), _mm_set1_ps((float)DRAW_ALPHA_ONE));
+		if (sse2_none_over(sa))
+		{
+			continue;
+		}
+		const __m128i s = sse2_load(src + i);
+		sse2_store(dst + i, sse2_over4(sse2_load(dst + i), sse2_channel(s, 0), sse2_channel(s, 8), sse2_channel(s, 16),
+		                               sa, _mm_or_si128(s, opaque), true));
+	}
+	if (i < count)
+	{
+		draw_kernels_plain()->over_pixels(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i),
+		                                  ld_view_u16_make(alpha + i, count - i));
+	}
 }
 
 // The table's kernels: each takes its rows as slices and views, checks they hold what it reads and writes, and runs the
@@ -527,7 +702,7 @@ static void sse2_blend_image(dd_slice_u32 dst, dd_view_u32 src, uint32_t a, bool
 
 static void sse2_filter_row(dd_slice_f32 out, dd_view_u8 row, dd_view_i32 offsets, dd_view_f32 weights, int32_t taps)
 {
-	draw_kernels_check_filter_row(out.len, offsets.len, weights.len, taps);
+	draw_kernels_check_filter_row(out.len, offsets, weights.len, row.len, taps);
 	sse2_filter_row_n(out.p, row.p, row.len, offsets.p, weights.p, taps, out.len / 4);
 }
 
@@ -561,6 +736,24 @@ static void sse2_blend_constant(dd_slice_u32 pixels, uint32_t foreground)
 	sse2_blend_constant_n(pixels.p, pixels.len, foreground);
 }
 
+static void sse2_over_colour(dd_slice_u32 dst, dd_view_u8 coverage, const draw_color* c)
+{
+	LD_CHECK(coverage.p == NULL || coverage.len >= dst.len);
+	sse2_over_colour_n(dst.p, coverage.p, dst.len, c);
+}
+
+static void sse2_over_image(dd_slice_u32 dst, dd_view_u32 src, float a, bool has_alpha)
+{
+	LD_CHECK(src.len >= dst.len);
+	sse2_over_image_n(dst.p, src.p, dst.len, a, has_alpha);
+}
+
+static void sse2_over_pixels(dd_slice_u32 dst, dd_view_u32 src, dd_view_u16 alpha)
+{
+	LD_CHECK(src.len >= dst.len && alpha.len >= dst.len);
+	sse2_over_pixels_n(dst.p, src.p, alpha.p, dst.len);
+}
+
 static const draw_kernels sse2_kernels = {
 	.name = "SSE2",
 	.blend_solid = sse2_blend_solid,
@@ -575,6 +768,9 @@ static const draw_kernels sse2_kernels = {
 	.p010_row = sse2_p010_row,
 	.interpolate = sse2_interpolate,
 	.blend_constant = sse2_blend_constant,
+	.over_colour = sse2_over_colour,
+	.over_image = sse2_over_image,
+	.over_pixels = sse2_over_pixels,
 };
 
 const draw_kernels* draw_kernels_sse2(void)

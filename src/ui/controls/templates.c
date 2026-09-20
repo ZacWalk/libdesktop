@@ -114,7 +114,7 @@ static const ui_field* row_field(const ui_binding* b, uint16_t field)
 
 static bool is_box(uint16_t kind)
 {
-	return kind == UI_ROW || kind == UI_COLUMN || kind == UI_GRID || kind == UI_DOCK;
+	return kind == UI_ROW || kind == UI_COLUMN;
 }
 
 static bool allowed(uint16_t kind)
@@ -123,8 +123,6 @@ static bool allowed(uint16_t kind)
 	{
 	case UI_ROW:
 	case UI_COLUMN:
-	case UI_GRID:
-	case UI_DOCK:
 	case UI_LABEL:
 	case UI_ICON:
 	case UI_PICTURE:
@@ -344,6 +342,10 @@ static void ask_widths(tpl_layout* L, bool fitting)
 				else
 				{
 					w = ui_text_size(L->c, ui_text_style_face(d->style), text, INFINITY, false).width;
+					if (d->style == UI_TEXT_BADGE && text.len != 0)
+					{
+						w += 8.0f;
+					}
 				}
 				break;
 			}
@@ -818,9 +820,10 @@ static void paint_picture(ui_paint* p, const tpl_layout* L, const tpl_row* r, ld
 	}
 	if (aspect > 0.0f)
 	{
+		const float clamped = ui_clampf(aspect, 0.01f, 100.0f);
 		ld_size shape_size;
 		shape_size.width = 1000;
-		shape_size.height = (int32_t)(1000.0f / aspect);
+		shape_size.height = (int32_t)(1000.0f / clamped);
 		if (shape_size.height < 1)
 		{
 			shape_size.height = 1;
@@ -848,6 +851,11 @@ static void paint_row(ui_paint* p, const tpl_layout* L, uint32_t i, uint8_t stat
 		const ui_face face = ui_text_style_face(d->style);
 		const uint32_t justify = d->align & UI_JUSTIFY_MASK;
 		ui_color color = ui_text_style_color(t, d->style);
+		if (L->c->defs[L->c->row].kind == UI_TILES && r->field != NULL &&
+		    (r->field->use == UI_USE_TITLE || r->field == ui_binding_field(L->b, UI_USE_COLUMN, 0)))
+		{
+			color = ui_tiles_title_color(t, L->b, L->record, color);
+		}
 		if (d->style == UI_TEXT_BADGE && text.len != 0)
 		{
 			const float w = ui_minf(inner.width, ui_text_size(L->c, face, text, INFINITY, false).width + 8.0f);
@@ -855,8 +863,19 @@ static void paint_row(ui_paint* p, const tpl_layout* L, uint32_t i, uint8_t stat
 			const float share = justify == UI_JUSTIFY_END ? 1.0f : (justify == UI_JUSTIFY_CENTRE ? 0.5f : 0.0f);
 			const float x = inner.x + (inner.width - w) * share;
 			const ld_rectf badge = ui_rectf(x, inner.y + (inner.height - h) * 0.5f, w, h);
-			ui_paint_round(p, badge, h * 0.5f, t->badge);
-			ui_items_paint_line(p, badge, face, text, t->badge_text, UI_JUSTIFY_CENTRE);
+			const ui_field* color_field = ui_binding_field(L->b, UI_USE_COLOR, 0);
+			const ui_color tint = color_field != NULL ? (uint32_t)ui_field_u64(color_field, L->record) : 0;
+			const ui_color fill = tint != 0 ? ui_items_fade(tint, 0.22f) : t->badge;
+			const ui_color ink = tint != 0
+			                         ? draw_color_to_color32(draw_color_lerp(draw_color_from_color32(tint),
+			                                                                 draw_color_from_color32(t->text), 0.25f))
+			                         : t->badge_text;
+			ui_paint_round(p, badge, h * 0.5f, fill);
+			if (tint != 0)
+			{
+				ui_paint_border(p, badge, 1.0f, h * 0.5f, ui_items_fade(tint, 0.45f));
+			}
+			ui_items_paint_line(p, badge, face, text, ink, UI_JUSTIFY_CENTRE);
 			break;
 		}
 		color = state_color(L, color, state);

@@ -220,8 +220,8 @@ dd_status draw_surface_tone_map(const draw_tone_map* map, dd_image_view src, dd_
 /* ---- Sizes -------------------------------------------------------------------------------------------------- */
 
 /* dims fitted within a square of side limit, within a size, or within a rectangle, which centres it. With
-   dont_scale_up a size that already fits is returned as it is. A scaled side is at least one, and an empty limit
-   leaves dims as they are. */
+   dont_scale_up a size that already fits is returned as it is. A scaled side is at least one; an empty size or
+   rectangle limit leaves dims as they are, while a non-positive square limit scales to 1x1. */
 ld_size draw_scale_dimensions_to_square(ld_size dims, int32_t limit, bool dont_scale_up);
 ld_size draw_scale_dimensions_to_size(ld_size dims, ld_size limit, bool dont_scale_up);
 ld_rect draw_scale_dimensions_to_rect(ld_size dims, ld_rect limit, bool dont_scale_up);

@@ -11,7 +11,7 @@
 // UI_FRAMEBUFFER shows pixels bound to it, the application's - an emulator's screen, low-ban's panes - uploaded
 // through the host when their generation moves, fitted, by whole multiples where an emulator wants them.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include <math.h>
 
@@ -95,6 +95,10 @@ static draw_sampler video_sampler(ld_rect dst, ld_sizef shown, bool smooth)
 static bool video_pointer(ui_input_ctx* ic, const ui_input* in)
 {
 	ui_ctx* c = ui_input_base(ic);
+	if (ui_ctx_disabled(c) && in->kind != UI_IN_CAPTURE_LOST)
+	{
+		return false;
+	}
 	switch (in->kind)
 	{
 	case UI_IN_POINTER_DOWN:
@@ -102,7 +106,7 @@ static bool video_pointer(ui_input_ctx* ic, const ui_input* in)
 		{
 			return false;
 		}
-		if ((ui_ctx_control(c)->flags & (uint32_t)UI_FOCUSABLE) != 0)
+		if ((ui_ctx_control(c)->flags & UI_FOCUSABLE) != 0)
 		{
 			ui_input_focus(ic);
 		}
@@ -114,7 +118,7 @@ static bool video_pointer(ui_input_ctx* ic, const ui_input* in)
 		ui_input_capture(ic);
 		return true;
 	case UI_IN_POINTER_UP:
-		if (!ui_input_captured(ic))
+		if (in->button != (uint16_t)UI_POINTER_LEFT || !ui_input_captured(ic))
 		{
 			return false;
 		}
@@ -124,6 +128,7 @@ static bool video_pointer(ui_input_ctx* ic, const ui_input* in)
 			(void)ui_emit(ic, (uint16_t)UI_EV_PRESS, 0);
 		}
 		return true;
+	case UI_IN_CAPTURE_LOST: return true;
 	case UI_IN_KEY_DOWN:
 		if (!ui_key_plain(in) || (in->key != (uint16_t)UI_KEY_ENTER && in->key != (uint16_t)UI_KEY_SPACE) ||
 		    (in->mods & (uint16_t)UI_MOD_REPEAT) != 0)
@@ -154,11 +159,19 @@ static void video_settle(ui_video_state* v)
 	v->pending = (uint8_t)(pending ? 1 : 0);
 }
 
+static void video_keep(ui_video_state* v)
+{
+	v->laid_size = v->size;
+	v->laid_aspect = v->aspect;
+	v->laid_fit = v->fit;
+}
+
 static void video_init(ui_ctx* c, const ui_def* d, void* state)
 {
 	(void)c;
 	(void)d;
 	video_settle((ui_video_state*)state);
+	video_keep((ui_video_state*)state);
 }
 
 /* A frame was shown - a new texture, or the same one's pixels replaced in place - or its size or fit changed. */
@@ -166,10 +179,13 @@ static void video_update(ui_ctx* c, const ui_def* d, void* state)
 {
 	ui_video_state* v = state;
 	const bool was_pending = v->pending != 0;
+	const bool reshaped = v->size.width != v->laid_size.width || v->size.height != v->laid_size.height ||
+	                      v->aspect != v->laid_aspect || v->fit != v->laid_fit;
 	(void)d;
 	v->frames += 1;
 	video_settle(v);
-	if (was_pending != (v->pending != 0))
+	video_keep(v);
+	if (was_pending != (v->pending != 0) || reshaped)
 	{
 		ui_ctx_relayout(c);
 	}
@@ -268,11 +284,6 @@ const ui_kind_ops* ui_ops_video(void)
 
 /* ---- UI_FRAMEBUFFER ------------------------------------------------------------------------------------------- */
 
-static bool framebuffer_has_pixels(const ui_framebuffer_state* f)
-{
-	return f->pixels.image.pixels != NULL && f->pixels.image.width > 0 && f->pixels.image.height > 0;
-}
-
 /* The key the host holds its texture by: the state's place, unique while the view shows. */
 static uint64_t framebuffer_key(const ui_framebuffer_state* f)
 {
@@ -282,20 +293,7 @@ static uint64_t framebuffer_key(const ui_framebuffer_state* f)
 /* The pixels as a texture of the host's, uploaded again when their generation moves or they changed in place. */
 static void framebuffer_upload(ui_ctx* c, ui_framebuffer_state* f)
 {
-	draw_texture_ref ref;
-	if (!framebuffer_has_pixels(f) || (f->texture.generation != 0 && f->uploaded == f->pixels.generation) ||
-	    c->host == NULL || c->host->texture_put == NULL)
-	{
-		return;
-	}
-	memset(&ref, 0, sizeof ref);
-	if (c->host->texture_put(c->host->ctx, c->window, framebuffer_key(f), &f->pixels.image, &ref) != DD_OK)
-	{
-		return;
-	}
-	f->texture = ref;
-	f->uploaded = f->pixels.generation;
-	f->uploads += 1;
+	ui_ctrl_pixels_upload(c, framebuffer_key(f), &f->pixels, &f->texture, &f->uploaded, &f->uploads, &f->upload_due);
 }
 
 static void framebuffer_drop(ui_ctx* c, ui_framebuffer_state* f)
@@ -306,11 +304,12 @@ static void framebuffer_drop(ui_ctx* c, ui_framebuffer_state* f)
 	}
 	memset(&f->texture, 0, sizeof f->texture);
 	f->uploaded = 0;
+	f->upload_due = 0;
 }
 
 static ld_sizef framebuffer_shown(const ui_framebuffer_state* f)
 {
-	if (!framebuffer_has_pixels(f))
+	if (!ui_ctrl_pixels_has(&f->pixels))
 	{
 		return ui_sizef(0.0f, 0.0f);
 	}
@@ -325,6 +324,7 @@ static void framebuffer_init(ui_ctx* c, const ui_def* d, void* state)
 	/* A view shown anew has nothing of the host's: its pixels are uploaded at its first frame. */
 	memset(&f->texture, 0, sizeof f->texture);
 	f->uploaded = 0;
+	f->upload_due = 0;
 }
 
 static void framebuffer_update(ui_ctx* c, const ui_def* d, void* state)
@@ -384,13 +384,12 @@ static dd_status framebuffer_bind(ui_ctx* c, const ui_def* d, void* state, const
 		ui_ctx_dirty(c);
 		return DD_OK;
 	case UI_BOUND_PIXELS:
-		if (bound->as.pixels.image.pixels == NULL || bound->as.pixels.image.width <= 0 ||
-		    bound->as.pixels.image.height <= 0 || dd_pixel_is_planar(bound->as.pixels.image.format))
+		if (!ui_ctrl_pixels_valid(&bound->as.pixels))
 		{
 			return DD_INVALID_ARGUMENT;
 		}
 		f->pixels = bound->as.pixels;
-		f->uploaded = f->pixels.generation + 1u;
+		f->upload_due = 1;
 		ui_ctx_relayout(c);
 		ui_ctx_dirty(c);
 		return DD_OK;
@@ -411,9 +410,9 @@ static void framebuffer_changed(ui_ctx* c, const ui_def* d, void* state, uint64_
 	ui_framebuffer_state* f = state;
 	(void)d;
 	(void)key;
-	if (framebuffer_has_pixels(f))
+	if (ui_ctrl_pixels_has(&f->pixels))
 	{
-		f->uploaded = f->pixels.generation + 1u;
+		f->upload_due = 1;
 	}
 	ui_ctx_dirty(c);
 }

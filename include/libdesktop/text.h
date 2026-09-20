@@ -7,7 +7,7 @@
 
 // Purpose: text, the umbrella of the text and data no window needs: UTF-8 and UTF-16, case, comparison, wildcards,
 // fuzzy matching, dates, base64, JSON read and written, numbers and strings, the text buffer, the syntax highlighters,
-// Markdown, wrapped lines and table layout. It sits on base alone and makes no system call. Each header compiles alone
+// Markdown and table layout. It sits on base alone and makes no system call. Each header compiles alone
 // as C and as C++.
 
 #ifndef LIBDESKTOP_TEXT_H
@@ -29,6 +29,5 @@
 #include "libdesktop/text/buffer.h"
 #include "libdesktop/text/measure.h"
 #include "libdesktop/text/table.h"
-#include "libdesktop/text/lines.h"
 
 #endif

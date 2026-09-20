@@ -24,22 +24,20 @@ dd_status sys_path_key(const dd_string path, dd_arena* arena, dd_string* key)
 		return DD_INVALID_ARGUMENT;
 	}
 
-	// Invalid UTF-8 is refused rather than replaced: a replacement could name a different file.
-	const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)path.p, (int)path.len, NULL, 0);
-	if (units <= 0)
+	// Text that is not WTF-8 is refused rather than replaced: a replacement could name a different file.
+	size_t counted = 0;
+	if (sys_win_wtf8_widen(path.p, path.len, NULL, &counted) != DD_OK || counted == 0 || counted > INT32_MAX)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
+	const int units = (int)counted;
 	wchar_t* wide = (wchar_t*)dd_arena_array(arena, (size_t)units, sizeof(wchar_t), 2);
 	wchar_t* folded = (wchar_t*)dd_arena_array(arena, (size_t)units, sizeof(wchar_t), 2);
 	if (wide == NULL || folded == NULL)
 	{
 		return DD_NO_MEMORY;
 	}
-	if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)path.p, (int)path.len, wide, units) != units)
-	{
-		return DD_INVALID_ARGUMENT;
-	}
+	(void)sys_win_wtf8_widen(path.p, path.len, wide, &counted);
 	for (int i = 0; i < units; ++i)
 	{
 		if (wide[i] == L'/')
@@ -53,20 +51,13 @@ dd_status sys_path_key(const dd_string path, dd_arena* arena, dd_string* key)
 		return DD_IO;
 	}
 
-	const int bytes = WideCharToMultiByte(CP_UTF8, 0, folded, units, NULL, 0, NULL, NULL);
-	if (bytes <= 0)
-	{
-		return DD_IO;
-	}
-	uint8_t* text = dd_arena_alloc_uninit(arena, (size_t)bytes, 1);
+	const size_t bytes = sys_win_wtf8_size(folded, (size_t)units);
+	uint8_t* text = dd_arena_alloc_uninit(arena, bytes, 1);
 	if (text == NULL)
 	{
 		return DD_NO_MEMORY;
 	}
-	if (WideCharToMultiByte(CP_UTF8, 0, folded, units, (LPSTR)text, bytes, NULL, NULL) != bytes)
-	{
-		return DD_IO;
-	}
-	*key = (dd_string){text, (size_t)bytes};
+	sys_win_wtf8_write(folded, (size_t)units, text);
+	*key = (dd_string){text, bytes};
 	return DD_OK;
 }

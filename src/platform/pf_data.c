@@ -9,12 +9,15 @@
 // packer and read through accessors that check every ref against the block.
 
 #include "libdesktop/platform/data.h"
+#include "libdesktop/platform/dialogs.h"
 
 #include <string.h>
 
 _Static_assert(sizeof(pf_text_block) == 24, "a text block's record is its header and one ref");
 _Static_assert(sizeof(pf_bytes_block) == 24, "a bytes block's record is its header and one ref");
 _Static_assert(sizeof(pf_paths_block) == 40, "a paths block's record is its header, a span and four words");
+_Static_assert(sizeof(pf_system_prompt) == 32, "a system prompt record is its id, title ref and two spans");
+_Static_assert(sizeof(pf_system_prompts_block) == 24, "a system prompts block is its header and one span");
 
 /* ---- Reading ----------------------------------------------------------------------------------------------------- */
 
@@ -82,6 +85,104 @@ dd_string pf_paths_at(const pf_paths_block* block, size_t index)
 	dd_ref r;
 	memcpy(&r, &items[index], sizeof r);
 	return dd_block_string(&block->header, r);
+}
+
+const pf_system_prompts_block* pf_system_prompts_check(dd_view_u8 bytes)
+{
+	const dd_block* b = dd_block_check(bytes, PF_PROMPTS_MAGIC, PF_PROMPTS_VERSION);
+	return b != NULL && b->size >= sizeof(pf_system_prompts_block) ? (const pf_system_prompts_block*)(const void*)b
+	                                                               : NULL;
+}
+
+static const pf_system_prompt* prompts_items(const pf_system_prompts_block* block, size_t* count)
+{
+	*count = 0;
+	if (block == NULL || block->header.magic != PF_PROMPTS_MAGIC)
+	{
+		return NULL;
+	}
+	return (const pf_system_prompt*)dd_block_array(&block->header, block->prompts, sizeof(pf_system_prompt),
+	                                               _Alignof(pf_system_prompt), count);
+}
+
+static bool prompt_at(const pf_system_prompts_block* block, size_t index, pf_system_prompt* out)
+{
+	size_t count = 0;
+	const pf_system_prompt* items = prompts_items(block, &count);
+	if (items == NULL || index >= count)
+	{
+		return false;
+	}
+	memcpy(out, &items[index], sizeof *out);
+	return true;
+}
+
+static dd_string prompt_span_at(const pf_system_prompts_block* block, dd_span span, size_t index)
+{
+	size_t count = 0;
+	const dd_ref* refs = (const dd_ref*)dd_block_array(&block->header, span, sizeof(dd_ref), _Alignof(dd_ref), &count);
+	if (refs == NULL || index >= count)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	dd_ref r;
+	memcpy(&r, &refs[index], sizeof r);
+	return dd_block_string(&block->header, r);
+}
+
+size_t pf_system_prompts_count(const pf_system_prompts_block* block)
+{
+	size_t count = 0;
+	(void)prompts_items(block, &count);
+	return count;
+}
+
+uint64_t pf_system_prompt_id(const pf_system_prompts_block* block, size_t index)
+{
+	pf_system_prompt p;
+	return prompt_at(block, index, &p) ? p.id : 0;
+}
+
+dd_string pf_system_prompt_title(const pf_system_prompts_block* block, size_t index)
+{
+	pf_system_prompt p;
+	return prompt_at(block, index, &p) ? dd_block_string(&block->header, p.title) : dd_string_make(NULL, 0);
+}
+
+size_t pf_system_prompt_text_count(const pf_system_prompts_block* block, size_t index)
+{
+	pf_system_prompt p;
+	if (!prompt_at(block, index, &p))
+	{
+		return 0;
+	}
+	size_t count = 0;
+	(void)dd_block_array(&block->header, p.texts, sizeof(dd_ref), _Alignof(dd_ref), &count);
+	return count;
+}
+
+dd_string pf_system_prompt_text(const pf_system_prompts_block* block, size_t index, size_t text_index)
+{
+	pf_system_prompt p;
+	return prompt_at(block, index, &p) ? prompt_span_at(block, p.texts, text_index) : dd_string_make(NULL, 0);
+}
+
+size_t pf_system_prompt_button_count(const pf_system_prompts_block* block, size_t index)
+{
+	pf_system_prompt p;
+	if (!prompt_at(block, index, &p))
+	{
+		return 0;
+	}
+	size_t count = 0;
+	(void)dd_block_array(&block->header, p.buttons, sizeof(dd_ref), _Alignof(dd_ref), &count);
+	return count;
+}
+
+dd_string pf_system_prompt_button(const pf_system_prompts_block* block, size_t index, size_t button_index)
+{
+	pf_system_prompt p;
+	return prompt_at(block, index, &p) ? prompt_span_at(block, p.buttons, button_index) : dd_string_make(NULL, 0);
 }
 
 /* ---- Making ------------------------------------------------------------------------------------------------------ */

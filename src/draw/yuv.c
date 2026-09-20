@@ -93,21 +93,39 @@ static uint8_t draw_yuv_byte(const float m[4], float y, float u, float v)
 
 dd_status draw_yuv_bgrx(const dd_image_view* view, dd_arena* scratch, dd_image_view* out)
 {
-	if (view->width <= 0 || view->height <= 0 || view->pixels == NULL || view->stride < 0)
+	if (view == NULL || scratch == NULL || out == NULL || view->width <= 0 || view->height <= 0 ||
+	    view->pixels == NULL || view->stride < 0)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	// A chroma plane the view does not name follows the luma at its stride.
-	const uint8_t* const chroma = view->chroma != NULL ? view->chroma
-	                                                   : view->pixels + (size_t)view->height * (size_t)view->stride;
-	const ptrdiff_t chroma_stride = view->chroma != NULL ? view->chroma_stride : view->stride;
-	if (chroma_stride < 0)
+	if (view->format != DD_PIXEL_NV12 && view->format != DD_PIXEL_P010)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
 	const size_t w = (size_t)view->width;
 	const size_t h = (size_t)view->height;
 	const bool wide = view->format == DD_PIXEL_P010;
+	const size_t sample = wide ? 2 : 1;
+	const size_t pairs = (w + 1) / 2;
+	const size_t chroma_rows = (h + 1) / 2;
+	size_t luma_row;
+	size_t chroma_row;
+	size_t luma_span;
+	size_t chroma_span;
+	if (!dd_mul_size(w, sample, &luma_row) || !dd_mul_size(pairs * 2, sample, &chroma_row) ||
+	    (size_t)view->stride < luma_row || !dd_mul_size(h, (size_t)view->stride, &luma_span) ||
+	    luma_span > (size_t)PTRDIFF_MAX)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	// A chroma plane the view does not name follows the luma at its stride.
+	const uint8_t* const chroma = view->chroma != NULL ? view->chroma : view->pixels + luma_span;
+	const ptrdiff_t chroma_stride = view->chroma != NULL ? view->chroma_stride : view->stride;
+	if (chroma_stride < 0 || (size_t)chroma_stride < chroma_row ||
+	    !dd_mul_size(chroma_rows, (size_t)chroma_stride, &chroma_span) || chroma_span > (size_t)PTRDIFF_MAX)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 	size_t count;
 	size_t bytes;
 	if (!dd_mul_size(w, h, &count) || !dd_mul_size(count, 4, &bytes) || w > (size_t)PTRDIFF_MAX / 4)

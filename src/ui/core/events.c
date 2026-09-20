@@ -5,9 +5,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: what a view hears, under the callback's rules: a callback runs from the loop and never inside another, so
-// what comes while one runs waits for it to return; queries answered into the window's reply; and commands, run by the
-// control with the keyboard where they are ui's own, then heard by the view and its window.
+// Purpose: what a view hears, under the callback's rules: a callback runs from the loop and never inside another but to
+// answer a query, so what comes while one runs waits for it to return - a close or a commit that needs a query waiting
+// too, its text kept out of line and opened and closed never dropped; queries answered into the window's reply by a
+// view whose own callback is not running; and commands, run by the control with the keyboard where they are ui's own,
+// then heard by the view and its window.
 
 #include "core.h"
 
@@ -327,30 +329,103 @@ static bool borrows(const ui_event* e)
 	}
 }
 
+static bool is_life(uint16_t type)
+{
+	return type == (uint16_t)UI_EV_OPENED || type == (uint16_t)UI_EV_CLOSED;
+}
+
+/* Takes an event out of the queue. */
+static void remove_deferred(ui_window* w, uint32_t i)
+{
+	if (!is_life(w->deferred[i].event.type))
+	{
+		w->deferred_notices -= 1;
+	}
+	w->deferred_count -= 1;
+	if (i < w->deferred_count)
+	{
+		memmove(w->deferred + i, w->deferred + i + 1, (size_t)(w->deferred_count - i) * sizeof w->deferred[0]);
+	}
+}
+
+/* Keeps a deferred event's text in the window's room for it: a coalesced event's text written last is written over;
+   where the room is short the text is cut at a character's boundary, and counted. */
+static void keep_text(ui_window* w, ui_deferred* d, dd_string s)
+{
+	size_t room;
+	size_t n = s.len;
+	if (d->has_text != 0 && d->text_at + d->text_len == w->deferred_text_used)
+	{
+		w->deferred_text_used = d->text_at;
+	}
+	room = (size_t)(w->deferred_text_cap - w->deferred_text_used);
+	if (n > room)
+	{
+		n = room;
+		while (n > 0 && (s.p[n] & 0xC0u) == 0x80u)
+		{
+			n -= 1;
+		}
+		w->deferred_dropped += 1;
+	}
+	d->has_text = 1;
+	d->text_at = w->deferred_text_used;
+	d->text_len = (uint32_t)n;
+	if (n != 0)
+	{
+		memcpy(w->deferred_text + w->deferred_text_used, s.p, n);
+	}
+	w->deferred_text_used += (uint32_t)n;
+}
+
 static void defer_event(ui_window* w, ui_view* view, const ui_event* e, bool text)
 {
 	ui_deferred* d;
-	if (w->deferred_count >= UI_DEFERRED)
+	uint32_t i;
+	bool life = is_life(e->type);
+	if (w->deferred_count == 0 && w->draining_deferred == 0)
 	{
+		w->deferred_text_used = 0;
+	}
+	if (e->type == (uint16_t)UI_EV_CLOSED && view != NULL)
+	{
+		/* What waits for a view now closed would be dropped as it came: its opened event and its notices go now, and
+		   it hears only that it closed. */
+		for (i = w->deferred_count; i-- > 0;)
+		{
+			if (w->deferred[i].view == view && w->deferred[i].event.type != (uint16_t)UI_EV_CLOSED)
+			{
+				remove_deferred(w, i);
+			}
+		}
+	}
+	if (!life && (w->deferred_notices >= UI_DEFERRED || w->deferred_count >= w->deferred_cap))
+	{
+		w->deferred_dropped += 1;
 		return;
+	}
+	if (life && w->deferred_count >= w->deferred_cap)
+	{
+		/* A life event is never dropped: the oldest notice makes room for it. */
+		for (i = 0; i < w->deferred_count && is_life(w->deferred[i].event.type); ++i)
+		{
+		}
+		LD_CHECK(i < w->deferred_count);
+		remove_deferred(w, i);
+		w->deferred_dropped += 1;
 	}
 	d = &w->deferred[w->deferred_count];
 	w->deferred_count += 1;
+	w->deferred_notices += life ? 0u : 1u;
 	memset(d, 0, sizeof *d);
 	d->view = view;
 	d->fn = view != NULL ? view->fn : NULL;
 	d->app = view != NULL ? view->app : NULL;
 	d->generation = view != NULL ? view->generation : 0;
 	d->event = *e;
-	d->reserved = text ? 1u : 0u;
 	if (text)
 	{
-		size_t n = e->in.text.len < UI_DEFERRED_TEXT ? e->in.text.len : UI_DEFERRED_TEXT;
-		if (n != 0)
-		{
-			memcpy(d->text, e->in.text.p, n);
-		}
-		d->text_len = (uint32_t)n;
+		keep_text(w, d, e->in.text);
 	}
 }
 
@@ -373,20 +448,17 @@ void ui_core_post(ui_window* w, ui_view* view, const ui_event* e)
 	for (i = 0; i < w->deferred_count; ++i)
 	{
 		ui_deferred* d = &w->deferred[i];
-		if (d->view == view && d->event.type == e->type && d->event.id == e->id && d->event.type != UI_EV_CLOSED &&
-		    d->event.type != UI_EV_OPENED)
+		if (d->view == view && d->event.type == e->type && d->event.id == e->id && !is_life(d->event.type))
 		{
 			d->event = *e;
-			d->reserved = text ? 1u : 0u;
-			d->text_len = 0;
 			if (text)
 			{
-				size_t n = e->in.text.len < UI_DEFERRED_TEXT ? e->in.text.len : UI_DEFERRED_TEXT;
-				if (n != 0)
-				{
-					memcpy(d->text, e->in.text.p, n);
-				}
-				d->text_len = (uint32_t)n;
+				keep_text(w, d, e->in.text);
+			}
+			else
+			{
+				d->has_text = 0;
+				d->text_len = 0;
 			}
 			return;
 		}
@@ -426,14 +498,25 @@ static uint32_t invoke(ui_window* w, ui_view* view, ui_view_fn* fn, void* app, c
 {
 	uint32_t answer;
 	ui_reply* r = reply != NULL ? reply : notice_reply(w, e->type);
+	bool query = is_query(e->type);
+	/* Once its closed event returns, the view's block is the application's again: nothing touches it after. */
+	bool closed = e->type == (uint16_t)UI_EV_CLOSED;
 	if (is_core_fn(fn))
 	{
 		return fn(app, view, e, r);
 	}
 	w->call_depth += 1;
-	view->depth += 1;
+	w->query_depth += query ? 1u : 0u;
+	if (!closed)
+	{
+		view->depth += 1;
+	}
 	answer = fn(app, view, e, r);
-	view->depth -= 1;
+	if (!closed)
+	{
+		view->depth -= 1;
+	}
+	w->query_depth -= query ? 1u : 0u;
 	w->call_depth -= 1;
 	if (w->call_depth == 0 && w->op_depth == 0)
 	{
@@ -442,20 +525,42 @@ static uint32_t invoke(ui_window* w, ui_view* view, ui_view_fn* fn, void* app, c
 	return answer;
 }
 
+bool ui_core_may_ask(const ui_window* w, const ui_view* view)
+{
+	if (w->call_depth == 0)
+	{
+		return true;
+	}
+	if (view == NULL)
+	{
+		return w->query_depth == 0 && w->window_depth == 0;
+	}
+	return is_core_fn(view->fn) || (w->query_depth == 0 && view->depth == 0);
+}
+
 uint32_t ui_core_call(ui_window* w, ui_view* view, const ui_event* e, ui_reply* reply)
 {
 	if (view == NULL || view->fn == NULL)
 	{
 		return UI_DEFAULT;
 	}
+	if (view->window != w && e->type != (uint16_t)UI_EV_CLOSED)
+	{
+		/* A view taken out of w, or moved to another window: what w had for it is no longer its. */
+		return UI_DEFAULT;
+	}
 	if (w->call_depth > 0 && !is_core_fn(view->fn))
 	{
-		/* A callback is running: what is asked cannot wait and is not asked; what is told waits for it to return. */
-		if (is_query(e->type) || borrows(e))
+		/* A callback is running: a query is asked where it may be, and is otherwise not asked; what is told waits for it
+		   to return. */
+		if (is_query(e->type))
 		{
-			return UI_DEFAULT;
+			return ui_core_may_ask(w, view) ? invoke(w, view, view->fn, view->app, e, reply) : UI_DEFAULT;
 		}
-		defer_event(w, view, e, carries_text(view, e));
+		if (!borrows(e))
+		{
+			defer_event(w, view, e, carries_text(view, e));
+		}
 		return UI_DEFAULT;
 	}
 	return invoke(w, view, view->fn, view->app, e, reply);
@@ -465,22 +570,26 @@ uint32_t ui_core_call_window(ui_window* w, const ui_event* e, ui_reply* reply)
 {
 	uint32_t answer;
 	ui_reply* r;
+	bool query = is_query(e->type);
 	if (w->config.fn == NULL)
 	{
 		return UI_DEFAULT;
 	}
-	if (w->call_depth > 0)
+	if (w->call_depth > 0 && !(query && ui_core_may_ask(w, NULL)))
 	{
-		if (is_query(e->type) || borrows(e))
+		if (!query && !borrows(e))
 		{
-			return UI_DEFAULT;
+			defer_event(w, NULL, e, carries_text(NULL, e));
 		}
-		defer_event(w, NULL, e, carries_text(NULL, e));
 		return UI_DEFAULT;
 	}
 	r = reply != NULL ? reply : notice_reply(w, e->type);
 	w->call_depth += 1;
+	w->window_depth += 1;
+	w->query_depth += query ? 1u : 0u;
 	answer = w->config.fn(w->config.app, w, e, r);
+	w->query_depth -= query ? 1u : 0u;
+	w->window_depth -= 1;
 	w->call_depth -= 1;
 	if (w->call_depth == 0 && w->op_depth == 0)
 	{
@@ -503,16 +612,54 @@ static bool still_shown(const ui_window* w, const ui_view* view, uint64_t genera
 	return false;
 }
 
+bool ui_core_has_deferred(const ui_window* w)
+{
+	return w->deferred_count != 0 || w->blur_count != 0 || w->close_pending != 0;
+}
+
+/* A close asked for while a callback ran, which could not ask every view whether it may: asked now. */
+static void run_close(ui_window* w)
+{
+	const ui_host* h = w->config.host;
+	w->close_pending = 0;
+	if (ui_window_may_close(w) && h->window_command != NULL)
+	{
+		h->window_command(h->ctx, w, (uint32_t)UI_CMD_CLOSE);
+	}
+}
+
 void ui_core_run_deferred(ui_window* w)
 {
-	uint32_t at = 0;
-	while (at < w->deferred_count && w->call_depth == 0)
+	uint32_t delivered = 0;
+	if (w->draining_deferred != 0)
 	{
-		ui_deferred d = w->deferred[at];
-		at += 1;
-		if (d.reserved != 0)
+		return;
+	}
+	w->draining_deferred = 1;
+	while (w->call_depth == 0 && delivered < 1024u)
+	{
+		ui_deferred d;
+		delivered += 1;
+		if (w->blur_count != 0)
 		{
-			d.event.in.text = dd_string_make(d.text, d.text_len);
+			/* A control's commit comes before what its loss of the keyboard led to. */
+			ui_core_run_blurs(w);
+			continue;
+		}
+		if (w->deferred_count == 0)
+		{
+			if (w->close_pending == 0)
+			{
+				break;
+			}
+			run_close(w);
+			continue;
+		}
+		d = w->deferred[0];
+		remove_deferred(w, 0);
+		if (d.has_text != 0)
+		{
+			d.event.in.text = dd_string_make(w->deferred_text + d.text_at, d.text_len);
 		}
 		if (d.view == NULL)
 		{
@@ -530,19 +677,12 @@ void ui_core_run_deferred(ui_window* w)
 		{
 			(void)ui_core_call(w, d.view, &d.event, NULL);
 		}
-		if (at == w->deferred_count)
+		if (w->deferred_count == 0)
 		{
-			w->deferred_count = 0;
-			at = 0;
+			w->deferred_text_used = 0;
 		}
 	}
-	if (at != 0)
-	{
-		/* What a callback deferred while these ran is kept for its return. */
-		uint32_t left = w->deferred_count - at;
-		memmove(w->deferred, w->deferred + at, (size_t)left * sizeof w->deferred[0]);
-		w->deferred_count = left;
-	}
+	w->draining_deferred = 0;
 }
 
 /* ---- What a control means ------------------------------------------------------------------------------------- */
@@ -695,6 +835,10 @@ static void next_view(ui_window* w)
 /* Whether the agent's session grants the tier command needs: its table's, reading where it has none. */
 static bool agent_may(const ui_window* w, uint32_t command)
 {
+	if (command == (uint32_t)UI_CMD_CLOSE)
+	{
+		return false;
+	}
 	const ui_command* c = ui_app_command(w->config.tables, command);
 	uint32_t tier = c != NULL ? (uint32_t)c->tier : (uint32_t)UI_AGENT_TIER_READ;
 	if (tier >= (uint32_t)UI_AGENT_TIER_REFUSED)
@@ -745,7 +889,12 @@ void ui_core_command(ui_window* w, ui_view* view, uint32_t from_id, uint32_t com
 			}
 			return;
 		case UI_CMD_CLOSE:
-			if (ui_window_may_close(w) && h->window_command != NULL)
+			if (w->call_depth > 0)
+			{
+				/* A callback runs, whose view cannot be asked whether the window may close: asked once it returns. */
+				w->close_pending = 1;
+			}
+			else if (ui_window_may_close(w) && h->window_command != NULL)
 			{
 				h->window_command(h->ctx, w, command);
 			}
@@ -799,8 +948,15 @@ dd_status ui_command_run(ui_window* w, uint32_t id, uint64_t item, uint16_t via)
 uint32_t ui_query(ui_ctx* c, const ui_event* q, const ui_reply** answer)
 {
 	ui_event e = *q;
-	ui_reply* reply = ui_core_reply(c->window, q->type);
+	ui_reply* reply;
 	uint32_t code;
+	if (!ui_core_may_ask(c->window, c->view))
+	{
+		/* The reply may hold the answer being given: it is left alone, and this one answered by default. */
+		*answer = empty_reply(&c->window->notice, q->type);
+		return UI_DEFAULT;
+	}
+	reply = ui_core_reply(c->window, q->type);
 	if (e.id == 0 && c->row < c->count)
 	{
 		e.id = c->defs[c->row].id;
@@ -814,15 +970,23 @@ uint32_t ui_query(ui_ctx* c, const ui_event* q, const ui_reply** answer)
 	return code;
 }
 
-bool ui_query_code_link(ui_ctx* c, txt_location at, uint32_t style, txt_selection* span)
+bool ui_query_code_link(ui_ctx* c, txt_location at, uint32_t style, txt_selection* span, bool* passive)
 {
 	const ui_event q = {.type = UI_Q_CODE_LINK, .in.code_link = {.at = at, .style = style}};
 	const ui_reply* answer = NULL;
+	if (passive != NULL)
+	{
+		*passive = false;
+	}
 	if (ui_query(c, &q, &answer) != UI_ANSWERED || (answer->has & UI_HAS_CODE_LINK) == 0)
 	{
 		return false;
 	}
 	*span = answer->code_link;
+	if (passive != NULL && (answer->has & UI_HAS_BOOL) != 0 && !answer->yes)
+	{
+		*passive = true;
+	}
 	return true;
 }
 

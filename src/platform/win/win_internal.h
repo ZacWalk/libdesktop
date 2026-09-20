@@ -31,6 +31,8 @@
 enum
 {
 	WIN_WM_WAKE = WM_APP + 1,
+	/* Posted to the sink by pf_drag_start: DoDragDrop runs when the loop dispatches it, outside any pass. */
+	WIN_WM_DRAG = WM_APP + 2,
 	/* The timer a system loop - a move, a size, a menu - leaves the loop with: it runs a pass of the platform's. */
 	WIN_TIMER_ITERATE = 0x7001,
 	WIN_ITERATE_MS = 16,
@@ -68,11 +70,12 @@ struct pf_native
 	bool fixed_size;
 	bool accepts_drops;
 	bool first_nccalc;
-	bool composition;  /* DWM composes the desktop */
-	bool in_size_move; /* the system's loop for a move or a size is running */
-	bool tracking;     /* the pointer's leave is being tracked */
-	bool nc_tracking;  /* and the non-client leave */
-	bool caption_hot;  /* the pointer is over the drawn caption's maximise button */
+	bool composition;         /* DWM composes the desktop */
+	uint32_t size_move_depth; /* WM_ENTERSIZEMOVE nesting */
+	uint32_t menu_depth;      /* WM_ENTERMENULOOP nesting */
+	bool tracking;            /* the pointer's leave is being tracked */
+	bool nc_tracking;         /* and the non-client leave */
+	bool caption_hot;         /* the pointer is over the drawn caption's maximise button */
 	bool mouse_inside;
 	bool capturing; /* the loop asked for the pointer and has not let it go */
 	bool focused;
@@ -105,7 +108,9 @@ struct pf_native
 	struct win_gpu* gpu;
 	pf_native* gpu_next; /* the next live swapchain, for tearing down the entire device after a loss */
 	bool gpu_ready;      /* the window is drawn on the GPU */
-	bool gpu_refused;    /* a window-specific GPU failure: the CPU draws it from now on */
+	bool gpu_refused;    /* a window-specific GPU failure: the CPU draws it until the size or the device changes */
+	ld_size gpu_refused_size;
+	uint32_t gpu_refused_device; /* win_gpu_generation when it was refused */
 	bool presented_once;
 	bool accessibility_wanted;
 	void* uia; /* the services' UI Automation provider's, null until one is attached */
@@ -140,8 +145,14 @@ typedef struct win_state
 	bool cursor_owned[16];
 	bool cursors_made;
 	bool dark;
+	bool appearance_known;
+	pf_appearance last_appearance;
 	bool session_ending_sent;
 	UINT message_taskbar_created;
+	/* The shell's auto-hiding taskbar on each edge (ABE_LEFT ... ABE_BOTTOM), or null, as asked once and asked again
+	   after the work area or the screens change: a maximised drawn caption needs it in every WM_NCCALCSIZE. */
+	bool autohide_known;
+	HWND autohide_bar[4];
 	bool gpu_allowed;
 	/* The families Windows gives the platform's windows where the application names none. */
 	pf_fonts fonts;
@@ -224,6 +235,10 @@ ld_size win_client_size(const pf_native* n);
 void win_set_cursor_now(pf_native* n);
 void win_apply_ime(pf_native* n);
 
+/* Guards a window against being reaped while its window procedure is active on the stack (pf_window.c). */
+void pf_window_dispatch_enter(struct pf_window* w);
+void pf_window_dispatch_leave(struct pf_window* w);
+
 /* ---- win_wndproc.c ----------------------------------------------------------------------------------------------- */
 
 LRESULT win_handle_message(pf_native* n, UINT message, WPARAM wparam, LPARAM lparam);
@@ -251,8 +266,13 @@ void win_gpu_prepare_present(uint64_t now_ns);
 bool win_gpu_loss_pending(void);
 /* The window's client area changed size. */
 void win_gpu_resized(pf_native* n);
-/* Draws the frame's damage on the GPU and presents it. DD_UNSUPPORTED where the window cannot be drawn on it. */
+/* Draws the frame's damage on the GPU and presents it. DD_UNSUPPORTED where the window cannot be drawn on it - no
+   device, or a side past the device's largest texture. */
 dd_status win_gpu_present(pf_native* n, const pf_frame* frame, bool* presented);
+/* Lets go of the window's textures for pictures the table no longer holds, whether or not a frame is presented. */
+void win_gpu_sweep(pf_native* n, const draw_textures* textures);
+/* Counts the devices made in the run: a window refused the GPU tries it again on a new one. */
+uint32_t win_gpu_generation(void);
 /* Ends the device for the run: nothing may use it afterwards. */
 void win_gpu_end(void);
 /* The ID3D11Device the windows are drawn on, for what must share it - hardware video decoding makes its decoder on it,
@@ -288,8 +308,10 @@ void win_dialogs_set_hook(win_dialog_hook_fn fn, void* context, uint32_t delay_m
 void win_dialogs_set_stand_in(bool on, dd_view_string paths, uint32_t filter);
 /* The IDropTarget* a window was registered with, for a test that drives it as OLE does. */
 void* win_drag_test_target(HWND hwnd);
-/* Cancels future test drags on their worker without entering the native drag loop. */
+/* Cancels future test drags at once, without entering the native drag loop. */
 void win_drag_test_stand_in(bool on);
+/* The IDataObject* a drag out of this data offers, for a test that asks it as a target does; the caller releases it. */
+void* win_drag_test_object(const pf_clip_data* data);
 
 /* ---- win_stdio.c ------------------------------------------------------------------------------------------------- */
 
@@ -322,6 +344,10 @@ enum
 UINT win_clip_format_id(win_clip_kind kind);
 bool win_clip_has(win_clip_kind kind, const pf_clip_data* data);
 HGLOBAL win_clip_make(win_clip_kind kind, const pf_clip_data* data, dd_arena* scratch);
+/* A picture format the clipboard renders when asked, built as WM_RENDERFORMAT builds it - from the platform's own copy
+   of the pixels - for a test that never touches the clipboard. The HGLOBAL is the caller's; NULL where the kind is not
+   one rendered late. */
+void* win_clipboard_test_render(const pf_clip_data* data, win_clip_kind kind);
 /* The paths in a CF_HDROP's memory, copied into arena. DD_IO for memory that is not a file list. */
 dd_status win_hdrop_read(HGLOBAL memory, dd_arena* arena, dd_view_string* out);
 /* A failure the application's log says, under the context's name, with the system's error code (clipboard_win.c). */
@@ -336,8 +362,9 @@ void win_shell_detach(HWND sink);
 /* A message the sink window got that the core did not take: answered true, with *result, where a service took it. */
 bool win_clipboard_message(UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result);
 bool win_shell_message(UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result);
-/* The loop waits on the drag's thread handle (NULL when idle) and reports a finished job on its next pass. */
-HANDLE win_drag_wait_handle(void);
+/* The sink's messages for a drag out: the posted start, and the timer that runs passes under DoDragDrop. A finished job is
+   reported on the loop's next pass. */
+bool win_drag_message(UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result);
 void win_drag_pass(void);
 void win_drag_end(void);
 /* The loop's pass: a file dialog's answer, once its thread has one, is posted to the view that asked. */

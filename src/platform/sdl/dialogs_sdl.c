@@ -13,8 +13,9 @@
 // view that asked. An answer the mailbox refuses for now is offered again on the passes after; one refused for good,
 // or DIALOG_TRIES times, is dropped, and the log says so. SDL takes no suggested name or initial filter: the dialog
 // opens in the folder, with the name selected where SDL can select it, and a save's default extension is added to a
-// name that has none. A test puts a stand-in in place of the dialogs, which answers into the same storage at once. It
-// is fenced: it calls the system.
+// name that has none. A dialog still showing as the run ends is let go: its answer, if SDL ever gives one, is the
+// answer to a dialog that is no longer asked, and is dropped, and the next run shows its own. A test puts a stand-in
+// in place of the dialogs, which answers into the same storage at once. It is fenced: it calls the system.
 
 #include "services_sdl.h"
 
@@ -25,6 +26,7 @@ enum
 {
 	DIALOG_IDLE = 0,
 	DIALOG_SHOWING,
+	DIALOG_ANSWERING, /* the callback is writing its answer */
 	DIALOG_ANSWERED,
 	DIALOG_TEXT_BYTES = 16384, /* the filters' names and patterns, the title and the location */
 	DIALOG_FILTERS = 32,
@@ -38,7 +40,11 @@ enum
 static struct
 {
 	uint32_t state;
+	uint32_t
+		serial; /* the dialog asked last, which its callback is given: one let go answers with an older one. Atomic */
 	SDL_PropertiesID props;
+	uint64_t props_gen; /* the run generation props belongs to; stale ids from before SDL_Quit are never destroyed */
+	uint64_t run_gen;
 	struct ui_view* view;
 	uint64_t token;
 	uint64_t generation;
@@ -52,6 +58,7 @@ static struct
 	dd_string paths[DIALOG_PATHS];
 	size_t count;
 	uint32_t filter;
+	bool in_show; /* true only on the loop thread while SDL_ShowFileDialogWithProperties is on the stack */
 	bool refused; /* SDL refused the dialog inside its show call, on the loop's thread */
 } dialog;
 
@@ -248,14 +255,36 @@ static dd_string with_extension(dd_arena* arena, const dd_string path, const dd_
    over. */
 static void SDLCALL dialog_answer(void* userdata, const char* const* filelist, int filter)
 {
-	(void)userdata;
-	if (sys_atomic_load_u32(&dialog.state) != DIALOG_SHOWING)
+	const uint32_t serial = (uint32_t)(uintptr_t)userdata;
+	if (sys_atomic_load_u32(&dialog.serial) != serial)
 	{
 		return;
 	}
-	if (filelist == NULL && pf_is_ui_thread())
+	if (filelist == NULL && pf_is_ui_thread() && dialog.in_show)
 	{
 		dialog.refused = true;
+		return;
+	}
+	/* The storage is the callback's once it has claimed it; a dialog let go meanwhile is not answered. A claim held
+	   for a moment by a dialog let go, which then finds another serial, is waited out. */
+	for (;;)
+	{
+		uint32_t showing = DIALOG_SHOWING;
+		if (sys_atomic_compare_exchange_u32(&dialog.state, &showing, DIALOG_ANSWERING))
+		{
+			break;
+		}
+		if (showing != DIALOG_ANSWERING || sys_atomic_load_u32(&dialog.serial) != serial)
+		{
+			return;
+		}
+		sys_thread_yield();
+	}
+	/* Let go between the check and the claim: the run that let it go may already have looked for a dialog showing,
+	   so the claim is given back as no dialog at all. Nothing else can have begun while it was held. */
+	if (sys_atomic_load_u32(&dialog.serial) != serial)
+	{
+		sys_atomic_store_u32(&dialog.state, DIALOG_IDLE);
 		return;
 	}
 	dd_arena answer;
@@ -306,7 +335,7 @@ void sdl_dialogs_pass(void)
 	{
 		return;
 	}
-	if (dialog.props != 0)
+	if (dialog.props != 0 && dialog.props_gen == dialog.run_gen)
 	{
 		SDL_DestroyProperties(dialog.props);
 	}
@@ -317,18 +346,36 @@ void sdl_dialogs_pass(void)
 
 void sdl_dialogs_end(void)
 {
-	/* An answer the run ends before handing over is dropped, and the log says so. A dialog still showing may answer
-	   later still: its storage is static, and the next run's first pass drops the answer, whose view has gone. */
+	/* A dialog still showing is let go: its callback, if SDL calls it, finds another serial and does nothing, so the
+	   next run's dialogs are not refused for it. One being answered now is waited for, and dropped as any answer the
+	   run ends before handing over is, with a line in the log. */
+	(void)sys_atomic_add_u32(&dialog.serial, 1);
+	for (;;)
+	{
+		uint32_t state = DIALOG_SHOWING;
+		if (sys_atomic_compare_exchange_u32(&dialog.state, &state, DIALOG_IDLE))
+		{
+			log_dialog("The run ended with a file dialog showing, so its answer will be dropped");
+			dialog.props = 0;
+			break;
+		}
+		if (state != DIALOG_ANSWERING)
+		{
+			break;
+		}
+		sys_thread_yield();
+	}
 	if (sys_atomic_load_u32(&dialog.state) == DIALOG_ANSWERED)
 	{
 		log_dialog("The run ended before a file dialog's answer was handed over, so it is dropped");
-		if (dialog.props != 0)
+		if (dialog.props != 0 && dialog.props_gen == dialog.run_gen)
 		{
 			SDL_DestroyProperties(dialog.props);
 		}
 		dialog.props = 0;
 		sys_atomic_store_u32(&dialog.state, DIALOG_IDLE);
 	}
+	++dialog.run_gen;
 	dialog.view = NULL;
 }
 
@@ -341,6 +388,7 @@ static dd_status request_build(const pf_file_dialog* d, SDL_Window* window)
 	{
 		return DD_IO;
 	}
+	dialog.props_gen = dialog.run_gen;
 
 	const size_t n = d->filters.len < DIALOG_FILTERS ? d->filters.len : DIALOG_FILTERS;
 	for (size_t i = 0; i < n; ++i)
@@ -434,13 +482,19 @@ dd_status pf_file_dialog_show(const pf_file_dialog* d)
 	const SDL_FileDialogType type = d->kind == PF_DIALOG_OPEN   ? SDL_FILEDIALOG_OPENFILE
 	                                : d->kind == PF_DIALOG_SAVE ? SDL_FILEDIALOG_SAVEFILE
 	                                                            : SDL_FILEDIALOG_OPENFOLDER;
+	const uint32_t serial = sys_atomic_add_u32(&dialog.serial, 1) + 1u;
 	sys_atomic_store_u32(&dialog.state, DIALOG_SHOWING);
-	SDL_ShowFileDialogWithProperties(type, dialog_answer, NULL, dialog.props);
+	dialog.in_show = true;
+	SDL_ShowFileDialogWithProperties(type, dialog_answer, (void*)(uintptr_t)serial, dialog.props);
+	dialog.in_show = false;
 	if (dialog.refused)
 	{
 		dialog.refused = false;
 		sys_atomic_store_u32(&dialog.state, DIALOG_IDLE);
-		SDL_DestroyProperties(dialog.props);
+		if (dialog.props != 0 && dialog.props_gen == dialog.run_gen)
+		{
+			SDL_DestroyProperties(dialog.props);
+		}
 		dialog.props = 0;
 		return DD_UNSUPPORTED;
 	}
@@ -505,10 +559,14 @@ bool pf_system_prompt_shown(uint64_t id)
 
 dd_status pf_system_prompts(const dd_allocator* alloc, const pf_system_prompts_block** out)
 {
-	(void)alloc;
-	if (out != NULL)
+	if (out == NULL)
 	{
-		*out = NULL;
+		return DD_INVALID_ARGUMENT;
+	}
+	*out = NULL;
+	if (alloc == NULL)
+	{
+		return DD_INVALID_ARGUMENT;
 	}
 	return DD_OK;
 }

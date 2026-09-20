@@ -192,6 +192,45 @@ static void the_integer_readers_follow_their_rules(dd_test* t)
 	DD_EXPECT_EQ_U64(t, number_bits(-2500.0), number_bits(txt_to_double(number_cstr("\t-2.5e3"))));
 }
 
+static void number_expect_int64(dd_test* t, const char* text, const bool ok, const int64_t value)
+{
+	int64_t out = 77;
+	DD_EXPECT(t, txt_parse_int64(number_cstr(text), &out) == ok);
+	DD_EXPECT_EQ_I64(t, ok ? value : 77, out);
+}
+
+static void number_expect_uint64(dd_test* t, const char* text, const bool ok, const uint64_t value)
+{
+	uint64_t out = 77;
+	DD_EXPECT(t, txt_parse_uint64(number_cstr(text), &out) == ok);
+	DD_EXPECT_EQ_U64(t, ok ? value : 77, out);
+}
+
+static void the_strict_readers_take_only_a_whole_integer(dd_test* t)
+{
+	number_expect_int64(t, "0", true, 0);
+	number_expect_int64(t, "-12", true, -12);
+	number_expect_int64(t, "+12", true, 12);
+	number_expect_int64(t, "007", true, 7);
+	number_expect_int64(t, "9223372036854775807", true, INT64_MAX);
+	number_expect_int64(t, "-9223372036854775808", true, INT64_MIN);
+	number_expect_int64(t, "9223372036854775808", false, 0);
+	number_expect_int64(t, "-9223372036854775809", false, 0);
+	number_expect_int64(t, "", false, 0);
+	number_expect_int64(t, "-", false, 0);
+	number_expect_int64(t, "+-1", false, 0);
+	number_expect_int64(t, "1-2", false, 0);
+	number_expect_int64(t, "2024-05-06", false, 0);
+	number_expect_int64(t, "1.5e3", false, 0);
+	number_expect_int64(t, " 1", false, 0);
+	number_expect_int64(t, "1 ", false, 0);
+	number_expect_uint64(t, "18446744073709551615", true, UINT64_MAX);
+	number_expect_uint64(t, "+5", true, 5);
+	number_expect_uint64(t, "18446744073709551616", false, 0);
+	number_expect_uint64(t, "-0", false, 0);
+	number_expect_uint64(t, "a1b2", false, 0);
+}
+
 static void number_expect_parse(dd_test* t, const char* text, const bool ok, const double value)
 {
 	const double untouched = 12345.5;
@@ -227,6 +266,9 @@ static void a_whole_text_parses_to_the_nearest_double(dd_test* t)
 	number_expect_parse(t, "12abc", false, 0.0);
 	number_expect_parse(t, "", false, 0.0);
 	number_expect_parse(t, "1_000", false, 0.0);
+	number_expect_parse(t, "123456789012345e-22", true, 123456789012345e-22);
+	number_expect_parse(t, "123456789012345e22", true, 123456789012345e22);
+	number_expect_parse(t, "3.14159265358979", true, 3.14159265358979);
 	double out = 0.0;
 	DD_EXPECT(t, txt_number_parse_double(number_cstr("nan(123)"), &out) && isnan(out));
 	DD_EXPECT(t, txt_number_parse_double(number_cstr("NaN"), &out) && isnan(out));
@@ -341,7 +383,10 @@ static void integer_quotients_round_halves_up(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 4, txt_number_round64_u(7, 2));
 	DD_EXPECT_EQ_U64(t, 0, txt_number_round64_u(1, 3));
 	DD_EXPECT_EQ_U64(t, 2, txt_number_round64_u(5, 3));
-	DD_EXPECT_EQ_U64(t, 0, txt_number_round64_u(UINT64_MAX, 10));
+	DD_EXPECT_EQ_U64(t, UINT64_C(1844674407370955162), txt_number_round64_u(UINT64_MAX, 10));
+	DD_EXPECT_EQ_U64(t, UINT64_C(1) << 63, txt_number_round64_u(UINT64_MAX, 2));
+	DD_EXPECT_EQ_U64(t, 1, txt_number_round64_u(UINT64_MAX, UINT64_MAX));
+	DD_EXPECT_EQ_U64(t, UINT64_MAX, txt_number_round64_u(UINT64_MAX, 1));
 	DD_EXPECT_EQ_U64(t, UINT64_C(9223372036854775806), txt_number_round64_u(UINT64_MAX - 4, 2));
 
 	DD_EXPECT_EQ_I64(t, 0, txt_number_round64_i(0, 5));
@@ -569,6 +614,7 @@ static const dd_test_case number_cases[] = {
 	{"booleans_are_written_with_the_words_given", booleans_are_written_with_the_words_given},
 	{"a_double_is_written_in_fixed_form_within_its_bound", a_double_is_written_in_fixed_form_within_its_bound},
 	{"the_integer_readers_follow_their_rules", the_integer_readers_follow_their_rules},
+	{"the_strict_readers_take_only_a_whole_integer", the_strict_readers_take_only_a_whole_integer},
 	{"a_whole_text_parses_to_the_nearest_double", a_whole_text_parses_to_the_nearest_double},
 	{"a_size_is_counted_in_the_unit_it_fills_a_fifth_of", a_size_is_counted_in_the_unit_it_fills_a_fifth_of},
 	{"doubles_round_halves_away_from_zero", doubles_round_halves_away_from_zero},

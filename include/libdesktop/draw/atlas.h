@@ -54,8 +54,11 @@ dd_status draw_atlas_create(const draw_text_host* host, const draw_atlas_config*
 void draw_atlas_destroy(draw_atlas* atlas, const dd_allocator* alloc);
 
 /* Called once per presented frame, before the frame's glyphs are resolved. The only call that retires a generation:
-   when the newer one is full, the older is dropped whole and the newer takes its place. Nothing else changes which
-   pixels a slot names, so the slots a frame resolves stay valid until the next call. */
+   when the newer one is full, the older is dropped whole and the newer takes its place. A generation that filled in the
+   frame it began, with glyphs that frame wanted left out, holds more than one generation can: it is kept, not retired,
+   for a number of calls that doubles each time this happens again (to 64), so the frame's glyphs are not copied forward
+   and dropped every frame. Nothing else changes which pixels a slot names, so the slots a frame resolves stay valid
+   until the next call. */
 void draw_atlas_frame_begin(draw_atlas* atlas);
 
 /* Drops every glyph of both generations and starts both generations' pages again: for a change every glyph was
@@ -74,12 +77,16 @@ typedef struct draw_atlas_slot
 } draw_atlas_slot;
 
 /* The slot of a glyph already resolved in either generation. Reads only, so any thread may call it while no resolve
-   runs. DD_NOT_FOUND where the glyph is not in the atlas; DD_INVALID_ARGUMENT for face zero. */
+   runs. DD_NOT_FOUND where the glyph is not in the atlas; DD_INVALID_ARGUMENT for face zero. A glyph the atlas refused
+   for good (see resolve) is found, with an empty rect: it draws nothing. */
 dd_status draw_atlas_find(const draw_atlas* atlas, draw_face face, uint32_t glyph, draw_atlas_slot* out);
 
 /* The slot of a glyph, rasterising it through the host and packing it into the current generation when it is in
-   neither (a glyph of the previous generation is copied across). One thread: only resolve writes the atlas. DD_LIMIT
-   when the glyph cannot be packed in this frame: it is then not drawn until the next frame. */
+   neither (a glyph of the previous generation is copied across, or, when the current generation has no room, answered
+   from the previous one). One thread: only resolve writes the atlas. DD_LIMIT when the glyph cannot be packed in this
+   frame: it is then not drawn until a generation has room for it. A glyph the atlas will never hold - larger than
+   max_glyph_side, colour where it keeps none, or one the host fails for any reason but DD_NO_MEMORY - is remembered as
+   refused: resolve answers the same status again without asking the host, and its slot's rect is empty. */
 dd_status draw_atlas_resolve(draw_atlas* atlas, draw_face face, uint32_t glyph, draw_atlas_slot* out);
 
 /* A page's pixels: GRAY8 for coverage, BGRA8 for colour, its width and height the page's side. The view is valid until

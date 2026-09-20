@@ -31,7 +31,10 @@ enum
 	SYS_INSTANCE_POSIX_POLL_MS = 100,
 	SYS_INSTANCE_POSIX_TRANSFER_MS = 2000,
 	SYS_INSTANCE_POSIX_RETRY_MS = 10,
-	SYS_INSTANCE_POSIX_BACKLOG = 16
+	SYS_INSTANCE_POSIX_BACKLOG = 16,
+	// How long a receiver waits for an instance that holds the lock but no longer listens to let go of it.
+	SYS_INSTANCE_POSIX_HANDOVER_MS = 1000,
+	SYS_INSTANCE_POSIX_HANDOVER_STEP_MS = 20
 };
 
 static const uint64_t SYS_INSTANCE_POSIX_NS_PER_MS = UINT64_C(1000000);
@@ -403,20 +406,94 @@ static void serve_connection(sys_instance_receiver* r, int connection)
 	dd_arena_free(&arena);
 }
 
-// The receiver's loop: it waits for a connection on the listener a tenth of a second at a time, so a stop is seen at once.
+#if UINTPTR_MAX == UINT64_MAX
+static uintptr_t pack_wake_pipe(int read_fd, int write_fd)
+{
+	return (uintptr_t)(uint32_t)(read_fd + 1) | ((uintptr_t)(uint32_t)(write_fd + 1) << 32);
+}
+
+static int wake_pipe_read(uintptr_t packed)
+{
+	return packed != 0 ? (int)(uint32_t)(packed & UINT32_MAX) - 1 : -1;
+}
+
+static int wake_pipe_write(uintptr_t packed)
+{
+	return packed != 0 ? (int)(uint32_t)(packed >> 32) - 1 : -1;
+}
+
+static bool set_nonblock(int fd)
+{
+	const int flags = fcntl(fd, F_GETFL);
+	return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+#endif
+
+static void close_wake_pipe(sys_instance_receiver* receiver, const bool writer_open)
+{
+#if UINTPTR_MAX == UINT64_MAX
+	const int read_fd = wake_pipe_read(receiver->listener);
+	const int write_fd = wake_pipe_write(receiver->listener);
+	if (read_fd >= 0)
+	{
+		(void)close(read_fd);
+	}
+	if (writer_open && write_fd >= 0)
+	{
+		(void)close(write_fd);
+	}
+#else
+	(void)writer_open;
+#endif
+	receiver->listener = 0;
+}
+
+// The receiver blocks on the listener and wakes when closing the stop pipe's writer produces POLLHUP.
 static void receive_main(sys_loop* loop, void* ctx)
 {
 	sys_instance_receiver* r = (sys_instance_receiver*)ctx;
 	const int listener = (int)r->lock.second - 1;
+#if UINTPTR_MAX == UINT64_MAX
+	const int wake_read = wake_pipe_read(r->listener);
+#else
+	const int wake_read = -1;
+#endif
 	while (!sys_loop_stopping(loop))
 	{
-		const int ready = wait_for(listener, POLLIN, deadline_in(SYS_INSTANCE_POSIX_POLL_MS));
+		struct pollfd watches[2];
+		nfds_t count = 1;
+		int timeout = SYS_INSTANCE_POSIX_POLL_MS;
+		watches[0].fd = listener;
+		watches[0].events = POLLIN;
+		watches[0].revents = 0;
+		if (wake_read >= 0)
+		{
+			watches[1].fd = wake_read;
+			// Darwin registers a read watch only when requested, even when the wake is EOF.
+			watches[1].events = POLLIN;
+			watches[1].revents = 0;
+			count = 2;
+			timeout = -1;
+		}
+		const int ready = poll(watches, count, timeout);
 		if (ready < 0)
 		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
 			sys_sleep_ms(SYS_INSTANCE_POSIX_RETRY_MS);
 			continue;
 		}
-		if (ready != 1)
+		if (ready == 0)
+		{
+			continue;
+		}
+		if (wake_read >= 0 && (watches[1].revents & (POLLIN | POLLHUP)) != 0)
+		{
+			break;
+		}
+		if ((watches[0].revents & POLLIN) == 0)
 		{
 			continue;
 		}
@@ -442,7 +519,26 @@ dd_status sys_instance_receive(dd_string name, sys_instance_handler handler, voi
 	}
 	bool already = false;
 	sys_instance_lock lock = {0, 0};
-	dd_status status = sys_instance_lock_acquire(name, &lock, &already, error);
+	uint8_t socket_text[SYS_APP_POSIX_PATH_MAX];
+	dd_string socket = {NULL, 0};
+	dd_status status = instance_socket(name, (dd_slice_u8){socket_text, sizeof socket_text}, &socket, error);
+	if (status == DD_OK)
+	{
+		status = sys_instance_lock_acquire(name, &lock, &already, error);
+	}
+	// An instance that holds the lock but has removed its socket is shutting down (or just starting): it is given a
+	// moment to let go, so a launch in that window becomes the receiver rather than running alone.
+	for (uint32_t waited = 0; status == DD_OK && already && waited < SYS_INSTANCE_POSIX_HANDOVER_MS;
+	     waited += SYS_INSTANCE_POSIX_HANDOVER_STEP_MS)
+	{
+		struct stat info;
+		if (lstat((const char*)socket.p, &info) == 0)
+		{
+			break;
+		}
+		sys_sleep_ms(SYS_INSTANCE_POSIX_HANDOVER_STEP_MS);
+		status = sys_instance_lock_acquire(name, &lock, &already, error);
+	}
 	if (status != DD_OK)
 	{
 		return status;
@@ -453,14 +549,6 @@ dd_status sys_instance_receive(dd_string name, sys_instance_handler handler, voi
 	}
 
 	// The lock is held, so nothing else listens at the socket's path: a socket there is one a dead instance left.
-	uint8_t socket_text[SYS_APP_POSIX_PATH_MAX];
-	dd_string socket = {NULL, 0};
-	status = instance_socket(name, (dd_slice_u8){socket_text, sizeof socket_text}, &socket, error);
-	if (status != DD_OK)
-	{
-		sys_instance_unlock(&lock);
-		return status;
-	}
 	remove_socket(socket);
 
 	struct sockaddr_un address;
@@ -495,10 +583,32 @@ dd_status sys_instance_receive(dd_string name, sys_instance_handler handler, voi
 	receiver->alloc = alloc;
 	receiver->name_len = name.len;
 	memcpy(receiver->name, name.p, name.len);
+#if UINTPTR_MAX == UINT64_MAX
+	int wake_fds[2];
+	if (app_posix_pipe(wake_fds) != 0)
+	{
+		const int code = errno;
+		remove_socket(socket);
+		sys_instance_unlock(&receiver->lock);
+		*receiver = (sys_instance_receiver){0};
+		return app_posix_fail(code, error);
+	}
+	if (!set_nonblock(wake_fds[0]) || !set_nonblock(wake_fds[1]))
+	{
+		const int code = errno;
+		(void)close(wake_fds[0]);
+		(void)close(wake_fds[1]);
+		remove_socket(socket);
+		sys_instance_unlock(&receiver->lock);
+		*receiver = (sys_instance_receiver){0};
+		return app_posix_fail(code, error);
+	}
+	receiver->listener = pack_wake_pipe(wake_fds[0], wake_fds[1]);
+#endif
 	status = sys_loop_start(&receiver->loop, receive_main, receiver, error);
 	if (status != DD_OK)
 	{
-		(void)close(listener);
+		close_wake_pipe(receiver, true);
 		remove_socket(socket);
 		sys_instance_unlock(&receiver->lock);
 		*receiver = (sys_instance_receiver){0};
@@ -515,22 +625,37 @@ void sys_instance_receiver_stop(sys_instance_receiver* receiver)
 		return;
 	}
 
-	// The loop notices the stop within a tenth of a second, and is joined before the listener is closed under it.
+	// The socket goes first, while the lock is still held: a launch from here on finds the lock without a socket and waits
+	// for the handover instead of connecting to a listener that is about to close.
+	uint8_t socket_text[SYS_APP_POSIX_PATH_MAX];
+
+	dd_string socket = {NULL, 0};
+
+	const dd_string name = ld_string_make(receiver->name, receiver->name_len);
+
+	if (instance_socket(name, (dd_slice_u8){socket_text, sizeof socket_text}, &socket, NULL) == DD_OK)
+
+	{
+
+		remove_socket(socket);
+	}
+
 	sys_loop_request_stop(&receiver->loop);
+#if UINTPTR_MAX == UINT64_MAX
+	const int wake_write = wake_pipe_write(receiver->listener);
+	if (wake_write >= 0)
+	{
+		(void)close(wake_write);
+	}
+#endif
 	sys_loop_stop(&receiver->loop);
+	close_wake_pipe(receiver, false);
 	if (receiver->lock.second != 0)
 	{
 		(void)close((int)receiver->lock.second - 1);
 	}
 	receiver->lock.second = 0;
 
-	uint8_t socket_text[SYS_APP_POSIX_PATH_MAX];
-	dd_string socket = {NULL, 0};
-	const dd_string name = ld_string_make(receiver->name, receiver->name_len);
-	if (instance_socket(name, (dd_slice_u8){socket_text, sizeof socket_text}, &socket, NULL) == DD_OK)
-	{
-		remove_socket(socket);
-	}
 	sys_instance_unlock(&receiver->lock);
 	receiver->started = false;
 }

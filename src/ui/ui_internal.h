@@ -39,12 +39,28 @@ static inline float ui_maxf(float a, float b)
 
 static inline float ui_clampf(float v, float lo, float hi)
 {
-	return v < lo ? lo : (v > hi ? hi : v);
+	if (!(v > lo))
+	{
+		return lo;
+	}
+	if (v >= hi)
+	{
+		return hi;
+	}
+	return v;
 }
 
 static inline double ui_clampd(double v, double lo, double hi)
 {
-	return v < lo ? lo : (v > hi ? hi : v);
+	if (!(v > lo))
+	{
+		return lo;
+	}
+	if (v >= hi)
+	{
+		return hi;
+	}
+	return v;
 }
 
 static inline ld_rectf ui_rectf(float x, float y, float width, float height)
@@ -103,6 +119,7 @@ typedef struct ui_ctx
 	size_t base_size;      /* the bytes from base to the block's end */
 	void* state;           /* the control's state; null for a kind without */
 	const ui_theme* theme; /* the window's, every zero resolved */
+	ui_color backdrop;     /* painted by the nearest enclosing panel, bar or surface */
 	const ui_host* host;
 	const ui_app_def* tables;
 	dd_arena* scratch; /* working memory, which the core restores when the operation returns */
@@ -287,6 +304,10 @@ typedef struct ui_kind_ops
 	/* The view is closing: let go of what it asked the host for - a texture, a popup. */
 	void (*close)(ui_ctx* c, const ui_def* d, void* state);
 
+	/* The application changed which records are selected (ui_changed_selection): read the state bytes' selection
+	   again, and nothing else. Null: ui_changed with key 0 stands for it. */
+	void (*selection)(ui_ctx* c, const ui_def* d, void* state);
+
 	/* Its own popup's content (ui_popup_custom), in the popup's dips from its top-left: drawn with the helpers into the
 	   popup's layer, and the pointer's input there - its keys stay with the control's input. The context is the
 	   control's own; size is the popup's. */
@@ -387,6 +408,7 @@ dd_slice_u8 ui_def_extra(const ui_ctx* c, const ui_def* d);
 
 /* The text in the control's buffer: its bytes up to the first zero, or all of them. */
 dd_string ui_def_text(const ui_ctx* c, const ui_def* d);
+bool ui_is_tooltip_detail(const ui_def* d);
 
 /* What a row shows as its text: its bound text where it has one, else its buffer's, else its label (ui_def_label). */
 dd_string ui_def_shown_text(const ui_ctx* c, const ui_def* d, dd_string bound);
@@ -399,6 +421,7 @@ void* ui_def_state(const ui_ctx* c, uint32_t row);
 ui_control* ui_ctx_control(const ui_ctx* c);
 bool ui_ctx_focused(const ui_ctx* c);
 bool ui_ctx_hot(const ui_ctx* c);
+bool ui_ctx_cursor_is(const ui_ctx* c, ui_cursor cursor);
 bool ui_ctx_pressed(const ui_ctx* c);
 bool ui_ctx_disabled(const ui_ctx* c);
 
@@ -502,6 +525,7 @@ ld_rect ui_paint_bounds(const ui_paint* p);
    a soft shadow of width round a rectangle. A zero colour draws nothing. */
 void ui_paint_rect(ui_paint* p, ld_rectf r, ui_color color);
 void ui_paint_round(ui_paint* p, ld_rectf r, float radius, ui_color color);
+void ui_core_paint_rail(ui_paint* p, ld_rectf bar, ld_rectf grip_area, bool horizontal, bool hot);
 void ui_paint_border(ui_paint* p, ld_rectf r, float width, float radius, ui_color color);
 void ui_paint_line(ui_paint* p, ld_pointf a, ld_pointf b, float width, ui_color color);
 void ui_paint_ellipse(ui_paint* p, ld_rectf r, ui_color color);
@@ -555,13 +579,44 @@ void ui_paint_salt(ui_paint* p, uint64_t value);
 
 /* ---- Scrolling ------------------------------------------------------------------------------------------------ */
 
-/* A scroller's content and viewport as laid out, its offset held to them. */
+/* A scroller's content and viewport as laid out, its offset held to them. ui_scroller_extend takes a content too
+   long for a float to place a row precisely. */
 void ui_scroller_set(ui_scroller* s, ld_sizef content, ld_sizef viewport, uint8_t axes);
+void ui_scroller_extend(ui_scroller* s, ui_scroll_size content, ld_sizef viewport, uint8_t axes);
 bool ui_scroller_overflows(const ui_scroller* s, uint8_t axis);
 /* Moves the offset by delta dips, held to the content; true where it moved. */
 bool ui_scroller_by(ui_scroller* s, ld_pointf delta);
-/* Moves the offset the least that shows target, a rectangle of the content; true where it moved. */
+/* Moves the offset to at, held to the content; true where it moved. */
+bool ui_scroller_to(ui_scroller* s, ui_scroll_point at);
+/* Moves the offset the least that shows target, a rectangle of the content; true where it moved.
+   ui_scroller_reveal_at takes its corner in double. */
 bool ui_scroller_reveal(ui_scroller* s, ld_rectf target);
+bool ui_scroller_reveal_at(ui_scroller* s, ui_scroll_point at, ld_sizef size);
+
+/* The offset, as the float the view's own geometry works in. */
+static inline ld_pointf ui_scroller_offset(const ui_scroller* s)
+{
+	ld_pointf p;
+	p.x = (float)s->offset.x;
+	p.y = (float)s->offset.y;
+	return p;
+}
+/* The gaps are visual only. The two hit areas meet at the seam. */
+enum
+{
+	UI_RAIL_SCROLL_PERCENT = 60
+};
+
+static inline float ui_rail_seam(ld_rectf rail)
+{
+	return rail.y + rail.height * (100 - UI_RAIL_SCROLL_PERCENT) / 100.0f;
+}
+
+static inline float ui_rail_gap(float length)
+{
+	return length * 0.03f;
+}
+
 /* A bar's track and thumb within bounds, for an axis; empty where it does not scroll that way. */
 ld_rectf ui_scroller_track(const ui_ctx* c, const ui_scroller* s, ld_rectf bounds, uint8_t axis);
 ld_rectf ui_scroller_thumb(const ui_ctx* c, const ui_scroller* s, ld_rectf bounds, uint8_t axis);
@@ -635,7 +690,7 @@ uint32_t ui_emit_number(ui_input_ctx* c, uint16_t type, uint64_t item, double nu
 uint32_t ui_emit_text(ui_input_ctx* c, uint16_t type, uint64_t item, dd_string text);
 /* A whole event, its id and via filled from the context where they are 0. */
 uint32_t ui_emit_event(ui_input_ctx* c, const ui_event* e);
-bool ui_query_code_link(ui_ctx* c, txt_location at, uint32_t style, txt_selection* span);
+bool ui_query_code_link(ui_ctx* c, txt_location at, uint32_t style, txt_selection* span, bool* passive);
 
 /* From layout, which may not call the view: the records the control shows now - after a resize, a binding, a scroll
    layout made - heard as UI_EV_RANGE once the operation in hand is done. A later call for the same control before
@@ -682,6 +737,12 @@ uint32_t ui_query_picture(ui_ctx* c, uint64_t item, ld_size pixels, draw_texture
 bool ui_query_text(ui_ctx* c, uint16_t type, uint64_t item, int64_t value, dd_string* out);
 
 /* ---- The control's popup -------------------------------------------------------------------------------------- */
+
+enum
+{
+	UI_POPUP_ROWS = 96,  /* the rows a list popup holds */
+	UI_POPUP_TEXT = 4096 /* their text */
+};
 
 /* A list popup below anchor (dips in the view), owned by the control: a dropdown's choices, an edit's completions, a
    breadcrumb's children, the keyboard on row selected - 1 (0: none). Its rows are added after it is opened,
@@ -748,6 +809,28 @@ void ui_field_format(ui_ctx* c, const ui_binding* b, const ui_field* f, const ui
 
 /* The position of the record of key, looked for outward from hint (a position it was at), or UINT32_MAX. */
 uint32_t ui_binding_find(const ui_binding* b, uint64_t key, uint32_t hint);
+
+/* A binding read in a loop over its records: checked live once, when made, and its key and state fields looked up
+   once, so that a walk of 100k records pays for neither per record. Valid until the binding is bound again. */
+typedef struct ui_binding_reader
+{
+	const ui_binding* binding;
+	const ui_field* key;   /* null: none */
+	const ui_field* state; /* null: the records have no state byte */
+	uint32_t positions;    /* the positions it shows */
+	uint32_t count;        /* its records, the order's or not */
+} ui_binding_reader;
+
+ui_binding_reader ui_binding_read(const ui_binding* b);
+
+/* The record at a position, and by its index; null past the end. */
+uint8_t* ui_reader_at(const ui_binding_reader* r, uint32_t position);
+uint8_t* ui_reader_record(const ui_binding_reader* r, uint32_t record);
+
+/* A record's key, and its state byte read and written, through the fields the reader found. */
+uint64_t ui_reader_key(const ui_binding_reader* r, const uint8_t* record);
+uint8_t ui_reader_state(const ui_binding_reader* r, const uint8_t* record);
+void ui_reader_set_state(const ui_binding_reader* r, uint8_t* record, uint8_t state);
 
 /* The section a position is in, or UINT32_MAX for a binding with none. */
 uint32_t ui_binding_section(const ui_binding* b, uint32_t position);

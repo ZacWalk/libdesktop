@@ -33,7 +33,8 @@ _Noreturn void ld_trap(const char* what, const char* file, int line);
    its report. It must not trap, allocate or take a lock. */
 typedef void (*ld_trap_hook)(const char* what, const char* file, int line);
 
-/* Sets the one hook, or clears it with null. Set before the threads that may trap start. */
+/* Sets the one hook, or clears it with null. It is read and written atomically, so it may be set while other threads
+   run; one that traps at the same moment sees the old hook or the new. */
 void ld_trap_set_hook(ld_trap_hook hook);
 
 /* Stops the program with a report when condition is false. */

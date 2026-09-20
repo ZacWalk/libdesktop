@@ -293,6 +293,43 @@ static void instance_release_on_stop(dd_test* t)
 	sys_instance_receiver_stop(&again);
 }
 
+// Lets go of a lock after a moment, as an instance does at the end of its shutdown.
+static void instance_unlock_later(void* ctx)
+{
+	sys_sleep_ms(200);
+	sys_instance_unlock((sys_instance_lock*)ctx);
+}
+
+static void instance_takes_over(dd_test* t)
+{
+	uint8_t name_text[128];
+	const dd_string name = instance_name(t, "handover", dd_slice_u8_make(name_text, sizeof name_text));
+	const dd_string arg = dd_string_cstr("over");
+	const dd_view_string sent = {&arg, 1};
+	instance_received state;
+	sys_instance_receiver receiver;
+	sys_instance_lock held;
+	sys_thread thread;
+	bool already = false;
+	dd_error error;
+	memset(&receiver, 0, sizeof receiver);
+	memset(&error, 0, sizeof error);
+	instance_received_init(&state);
+	if (!DD_EXPECT_OK(t, sys_instance_lock_acquire(name, &held, &already, &error)) ||
+	    !DD_EXPECT_OK(t, sys_thread_start(&thread, instance_unlock_later, &held, &error)))
+	{
+		sys_instance_unlock(&held);
+		return;
+	}
+	// The lock is held but nothing receives, as while an instance shuts down: the receiver waits for it, and takes over.
+	if (DD_EXPECT_OK(t, instance_receive(name, &state, &receiver, &error)))
+	{
+		DD_EXPECT(t, instance_send(t, name, sent, 5000) == SYS_INSTANCE_ACCEPTED);
+		sys_instance_receiver_stop(&receiver);
+	}
+	sys_thread_join(&thread);
+}
+
 static void instance_too_many_arguments(dd_test* t)
 {
 	enum
@@ -383,6 +420,7 @@ static const dd_test_case instance_cases[] = {
 	{"no_receiver", instance_no_receiver},
 	{"second_receiver", instance_second_receiver},
 	{"release_on_stop", instance_release_on_stop},
+	{"takes_over", instance_takes_over},
 	{"too_many_arguments", instance_too_many_arguments},
 	{"answer_after_timeout", instance_answer_after_timeout},
 };

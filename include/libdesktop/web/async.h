@@ -27,8 +27,8 @@ extern "C"
 #endif
 
 // Each may be null. Callbacks of one request never overlap, and come in this order: url once, then headers once, then
-// data for each piece of the body, then complete; or error, alone or after any of those. A request that cannot be
-// made, or a transfer that fails, is error. The arguments are valid for the call only.
+// data for each piece of the body, then complete; or error, alone or after any of those; and released last, always. A
+// request that cannot be made, or a transfer that fails, is error. The arguments are valid for the call only.
 typedef struct web_async_callbacks
 {
 	void* ctx;
@@ -40,6 +40,11 @@ typedef struct web_async_callbacks
 	void (*data)(void* ctx, dd_view_u8 bytes);
 	void (*complete)(void* ctx);
 	void (*error)(void* ctx, dd_string message);
+	// Once for every request web_async_get started, however it ended - completed, failed or cancelled - after its other
+	// callbacks have returned and before web_async_stop or web_async_session_fini returns: nothing of the session uses
+	// ctx after it, so a cancelled request's ctx is freed here. It runs on a session thread, as the others do, and must
+	// not call web_async_stop or web_async_session_fini.
+	void (*released)(void* ctx);
 } web_async_callbacks;
 
 // A session: one worker thread and the requests in flight, at most the number it was made for. An instance (dd's
@@ -83,8 +88,9 @@ void web_async_session_destroy(web_async_session* session, const dd_allocator* a
 dd_status web_async_get(web_async_session* session, dd_string url, const web_request* options,
                         const web_async_callbacks* callbacks, uint64_t* id, dd_error* error);
 
-// Cancels the request id names. No callback that has not started by the time this returns is made, and the transfer is
-// dropped. An id that no longer names a request does nothing.
+// Cancels the request id names. No callback but released that has not started by the time this returns is made, and the
+// transfer is dropped; one already running may still be, so the request's ctx is freed in released. An id that no
+// longer names a request does nothing.
 void web_async_cancel(web_async_session* session, uint64_t id);
 
 // Cancels every request in flight and returns once none of their callbacks is running or still to come. A callback must

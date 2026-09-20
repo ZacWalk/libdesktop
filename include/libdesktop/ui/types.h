@@ -35,9 +35,10 @@ typedef struct ui_event ui_event;
 typedef struct ui_reply ui_reply;
 
 /* A view's one callback. It returns UI_DEFAULT, UI_DONE or UI_ANSWERED (event.h), and runs under the three rules:
-   on the window's thread, from the loop, never inside another callback; with the view's block alive until its closed
-   event, a view closed during its own callback closing after it; and with no worker touching a block or a bound record,
-   since a worker posts. app is what the view was shown with. */
+   on the window's thread, from the loop, never inside its own call - inside another callback only to answer a query,
+   and never while it answers one itself (event.h); with the view's block alive until its closed event, a view closed
+   during its own callback closing after it; and with no worker touching a block or a bound record, since a worker
+   posts. app is what the view was shown with. */
 typedef uint32_t ui_view_fn(void* app, ui_view* view, const ui_event* e, ui_reply* reply);
 
 /* A window's own callback, which hears what its views pass on (UI_DEFAULT): a command or a key none of them took, and

@@ -13,7 +13,7 @@
 // shows and the key under the pointer. The records are in the order of their x. Zoom and pan move the window; a press
 // selects the record under it.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include <math.h>
 
@@ -228,13 +228,6 @@ static bool chart_zooms(uint32_t style)
 static ui_color chart_series_color(const ui_ctx* c, const ui_field* f, uint32_t i)
 {
 	return f != NULL && f->color != 0 ? f->color : c->theme->series[i % (uint32_t)UI_SERIES];
-}
-
-static ui_color chart_fade(ui_color color, float alpha)
-{
-	const float a = (float)(color >> 24) * alpha;
-	const uint32_t byte = a <= 0.0f ? 0u : (a >= 255.0f ? 255u : (uint32_t)(a + 0.5f));
-	return (color & 0x00FFFFFFu) | (byte << 24);
 }
 
 /* A field's name, as a series or a column is called: its string, else its text. */
@@ -1217,7 +1210,7 @@ static void chart_paint_series(ui_paint* p, ui_ctx* c, const chart_data* cd, con
 			points[n] = ui_pointf(points[n - 1].x, base);
 			points[n + 1] = ui_pointf(points[0].x, base);
 			memset(&style, 0, sizeof style);
-			style.fill = draw_paint_solid(ui_color_draw(chart_fade(color, 0.3f)));
+			style.fill = draw_paint_solid(ui_color_draw(ui_ctrl_color_fade(color, 0.3f)));
 			outline.p = points;
 			outline.len = n + 2;
 			draw_list_polygon(rec, outline, &style);
@@ -1344,7 +1337,7 @@ static void chart_paint_candles(ui_paint* p, ui_ctx* c, const ui_chart_state* s,
 		for (pos = l->first; pos < l->last; ++pos)
 		{
 			const double v = ui_field_f64(cd->volume, chart_record(cd, pos));
-			if (isfinite(v))
+			if (isfinite(v) && v > 0.0)
 			{
 				volume_max = fmax(volume_max, v);
 			}
@@ -1376,17 +1369,27 @@ static void chart_paint_candles(ui_paint* p, ui_ctx* c, const ui_chart_state* s,
 			{
 				break;
 			}
-			if (!open)
 			{
-				open = true;
-				column = col;
-				o = ui_field_f64(cd->open, bytes);
-				h = ui_field_f64(cd->high, bytes);
-				lo = ui_field_f64(cd->low, bytes);
+				const double ro = ui_field_f64(cd->open, bytes);
+				const double rh = ui_field_f64(cd->high, bytes);
+				const double rl = ui_field_f64(cd->low, bytes);
+				const double rc = ui_field_f64(cd->close, bytes);
+				if (!isfinite(ro) || !isfinite(rh) || !isfinite(rl) || !isfinite(rc))
+				{
+					continue;
+				}
+				if (!open)
+				{
+					open = true;
+					column = col;
+					o = ro;
+					h = rh;
+					lo = rl;
+				}
+				h = fmax(h, rh);
+				lo = fmin(lo, rl);
+				cl = rc;
 			}
-			h = fmax(h, ui_field_f64(cd->high, bytes));
-			lo = fmin(lo, ui_field_f64(cd->low, bytes));
-			cl = ui_field_f64(cd->close, bytes);
 		}
 	}
 	else
@@ -1430,9 +1433,12 @@ static void chart_paint_candles(ui_paint* p, ui_ctx* c, const ui_chart_state* s,
 			if (volume_max > 0.0)
 			{
 				const double v = ui_field_f64(cd->volume, bytes);
-				const float tall = isfinite(v) ? (float)(v / volume_max) * l->plot.height * 0.2f : 0.0f;
-				draw_list_fill_rect(rec, chart_px_rect(c, left, plot_bottom - tall, right, plot_bottom),
-				                    ui_color_draw(chart_fade(color, 0.35f)));
+				if (isfinite(v) && v > 0.0)
+				{
+					const float tall = (float)(v / volume_max) * l->plot.height * 0.2f;
+					draw_list_fill_rect(rec, chart_px_rect(c, left, plot_bottom - tall, right, plot_bottom),
+					                    ui_color_draw(ui_ctrl_color_fade(color, 0.35f)));
+				}
 			}
 			draw_list_fill_rect(rec, chart_px_rect(c, wick_left, chart_px_y(l, h), wick_right, chart_px_y(l, lo)),
 			                    ui_color_draw(color));
@@ -1591,7 +1597,7 @@ static void chart_paint_spectrum(ui_paint* p, ui_ctx* c, const ui_chart_state* s
 		if (level <= 0.0f)
 		{
 			draw_list_fill_rect(rec, chart_px_rect(c, left, bottom - pixel, right, bottom),
-			                    ui_color_draw(chart_fade(shown, 0.25f)));
+			                    ui_color_draw(ui_ctrl_color_fade(shown, 0.25f)));
 		}
 		else
 		{
@@ -1697,7 +1703,7 @@ static void chart_paint_pointer(ui_paint* p, ui_ctx* c, const ui_chart_state* s,
 	if (chart_zooms(l->style) && l->style != (uint32_t)UI_CHART_TIMELINE && s->dragging == (uint8_t)CHART_DRAG_NONE &&
 	    ld_rectf_contains(l->plot, s->pointer))
 	{
-		const ui_color hair = chart_fade(th->chart_axis, 0.7f);
+		const ui_color hair = ui_ctrl_color_fade(th->chart_axis, 0.7f);
 		const float x = chart_px_x(l, chart_x(cd, pos));
 		ui_paint_line(p, ui_pointf(x, l->plot.y), ui_pointf(x, l->plot.y + l->plot.height), 1.0f, hair);
 		ui_paint_line(p, ui_pointf(l->plot.x, s->pointer.y), ui_pointf(l->plot.x + l->plot.width, s->pointer.y), 1.0f,
@@ -1774,13 +1780,17 @@ static void chart_paint_map(ui_paint* p, ui_ctx* c, const chart_data* cd, const 
 			if (n >= 2)
 			{
 				draw_list_polyline(ui_paint_recorder(p), line, 1.0f,
-				                   ui_color_draw(chart_fade(chart_series_color(c, f, 0), 0.8f)));
+				                   ui_color_draw(ui_ctrl_color_fade(chart_series_color(c, f, 0), 0.8f)));
 			}
 		}
 	}
-	x0 = l->map.x + (float)((l->x_lo - l->data_lo) / span) * l->map.width;
-	x1 = l->map.x + (float)((l->x_hi - l->data_lo) / span) * l->map.width;
-	ui_paint_rect(p, ui_rectf(x0, l->map.y, ui_maxf(1.0f, x1 - x0), l->map.height), th->minimap_view);
+	{
+		const float map_right = l->map.x + l->map.width;
+		x0 = ui_clampf(l->map.x + (float)((l->x_lo - l->data_lo) / span) * l->map.width, l->map.x, map_right);
+		x1 = ui_clampf(l->map.x + (float)((l->x_hi - l->data_lo) / span) * l->map.width, x0, map_right);
+		ui_paint_rect(p, ui_rectf(x0, l->map.y, ui_maxf(1.0f, ui_minf(x1 - x0, map_right - x0)), l->map.height),
+		              th->minimap_view);
+	}
 }
 
 static void chart_paint(ui_paint* p, const ui_def* d, void* state)
@@ -2014,9 +2024,20 @@ static bool chart_move(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_chart_st
 		ui_ctx_dirty(c);
 		return true;
 	}
-	s->pointer = in->at;
-	chart_set_hot(s, cd, chart_hit(cd, &l, in->at));
-	ui_ctx_dirty(c);
+	{
+		const uint64_t prev_hot = s->hot;
+		const ld_pointf prev_ptr = s->pointer;
+		const bool has_crosshair = chart_zooms(l.style) && l.style != (uint32_t)UI_CHART_TIMELINE;
+		const bool was_in_plot = has_crosshair && prev_hot != 0 && ld_rectf_contains(l.plot, prev_ptr);
+		const bool now_in_plot = has_crosshair && ld_rectf_contains(l.plot, in->at);
+		s->pointer = in->at;
+		chart_set_hot(s, cd, chart_hit(cd, &l, in->at));
+		if (s->hot != prev_hot || (s->hot != 0 && now_in_plot && (in->at.y != prev_ptr.y || !was_in_plot)) ||
+		    (was_in_plot && !now_in_plot))
+		{
+			ui_ctx_dirty(c);
+		}
+	}
 	ui_input_cursor(ic, l.zoomed && ld_rectf_contains(l.plot, in->at) ? UI_CURSOR_GRAB : UI_CURSOR_ARROW);
 	return true;
 }
@@ -2030,7 +2051,7 @@ static bool chart_press(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_chart_s
 	{
 		return false;
 	}
-	if ((ui_ctx_control(c)->flags & (uint32_t)UI_FOCUSABLE) != 0)
+	if ((ui_ctx_control(c)->flags & UI_FOCUSABLE) != 0)
 	{
 		ui_input_focus(ic);
 	}
@@ -2066,11 +2087,11 @@ static bool chart_release(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_chart
                           const ui_input* in)
 {
 	const uint8_t was = s->dragging;
-	s->dragging = (uint8_t)CHART_DRAG_NONE;
-	if (was == (uint8_t)CHART_DRAG_NONE)
+	if (in->button != (uint16_t)UI_POINTER_LEFT || was == (uint8_t)CHART_DRAG_NONE)
 	{
 		return false;
 	}
+	s->dragging = (uint8_t)CHART_DRAG_NONE;
 	ui_input_release(ic);
 	s->pointer = in->at;
 	if (was == (uint8_t)CHART_DRAG_PRESSED)
@@ -2096,7 +2117,7 @@ static bool chart_wheel(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_chart_s
 	{
 		return false;
 	}
-	if ((in->mods & (uint16_t)UI_MOD_CTRL) != 0)
+	if (ui_ctrl_has_primary_mod(in->mods))
 	{
 		/* Control and the wheel zoom about the pointer, a notch a fifth of a doubling. */
 		const double notches = (double)(-in->delta.y / chart_notch);
@@ -2179,6 +2200,10 @@ static bool chart_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 	ui_ctx* c = ui_input_base(ic);
 	ui_chart_state* s = state;
 	const chart_data cd = chart_data_of(&s->binding);
+	if (ui_ctx_disabled(c) && in->kind != UI_IN_CAPTURE_LOST)
+	{
+		return false;
+	}
 	switch (in->kind)
 	{
 	case UI_IN_POINTER_MOVE: return chart_move(ic, c, d, s, &cd, in);

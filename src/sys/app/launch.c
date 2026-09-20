@@ -17,36 +17,6 @@ static bool has_text(dd_string text)
 	return text.len != 0;
 }
 
-// The arguments of a console run in its shell: a command, and the console kept open after it ends.
-static dd_status shell_arguments(sys_host host, dd_string command, dd_arena* arena, dd_view_string* args)
-{
-	const size_t n = has_text(command) ? 3 : 0;
-	dd_string* items = dd_arena_array(arena, n != 0 ? n : 1, sizeof(dd_string), 8);
-	if (items == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	if (n == 0)
-	{
-		*args = (dd_view_string){items, 0};
-		return DD_OK;
-	}
-	if (host == SYS_HOST_WINDOWS)
-	{
-		items[0] = dd_string_cstr("-NoExit");
-		items[1] = dd_string_cstr("-Command");
-		items[2] = command;
-	}
-	else
-	{
-		items[0] = dd_string_cstr("-c");
-		items[1] = command;
-		items[2] = dd_string_cstr("exec \"${SHELL:-sh}\"");
-	}
-	*args = (dd_view_string){items, n};
-	return DD_OK;
-}
-
 static dd_status copy_text(dd_arena* arena, dd_string text, dd_string* out)
 {
 	uint8_t* copy = dd_arena_alloc_uninit(arena, text.len != 0 ? text.len : 1, 1);
@@ -62,10 +32,164 @@ static dd_status copy_text(dd_arena* arena, dd_string text, dd_string* out)
 	return DD_OK;
 }
 
+static dd_string base_name_of(dd_string path)
+{
+	size_t start = path.len;
+	while (start > 0 && path.p[start - 1] != '/' && path.p[start - 1] != '\\')
+	{
+		--start;
+	}
+	return dd_string_make(path.p + start, path.len - start);
+}
+
+static bool ascii_eq_ci(dd_string a, const char* b)
+{
+	const size_t n = strlen(b);
+	if (a.len != n)
+	{
+		return false;
+	}
+	for (size_t i = 0; i < n; ++i)
+	{
+		uint8_t x = a.p[i];
+		uint8_t y = (uint8_t)b[i];
+		if (x >= 'A' && x <= 'Z')
+		{
+			x = (uint8_t)(x - 'A' + 'a');
+		}
+		if (y >= 'A' && y <= 'Z')
+		{
+			y = (uint8_t)(y - 'A' + 'a');
+		}
+		if (x != y)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// Linux terminals that accept "-- <cmd> <args...>" rather than "-e <cmd> <args...>".
+static bool linux_uses_double_dash(dd_string terminal)
+{
+	const dd_string name = base_name_of(terminal);
+	return ascii_eq_ci(name, "gnome-terminal") || ascii_eq_ci(name, "kitty") || ascii_eq_ci(name, "foot");
+}
+
+// Arguments for running command inside a Windows or Linux console and keeping the shell open after it ends.
+static dd_status terminal_arguments(sys_host host, dd_string program, dd_string command, sys_find_fn find, void* ctx,
+                                    dd_arena* arena, dd_view_string* args)
+{
+	if (!has_text(command))
+	{
+		dd_string* empty = dd_arena_array(arena, 1, sizeof(dd_string), 8);
+		if (empty == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		*args = (dd_view_string){empty, 0};
+		return DD_OK;
+	}
+
+	if (host == SYS_HOST_WINDOWS)
+	{
+		dd_string cmd_copy = {NULL, 0};
+		dd_status status = copy_text(arena, command, &cmd_copy);
+		if (status != DD_OK)
+		{
+			return status;
+		}
+		if (ascii_eq_ci(base_name_of(program), "wt.exe"))
+		{
+			// Windows Terminal does not accept PowerShell flags directly: pass "-- <shell> ...".
+			uint8_t storage[4096];
+			dd_string shell_path = {NULL, 0};
+			bool have_ps = find(ctx, dd_string_cstr("pwsh.exe"), (dd_slice_u8){storage, sizeof storage}, &shell_path) ==
+			               DD_OK;
+			if (!have_ps)
+			{
+				have_ps = find(ctx, dd_string_cstr("powershell.exe"), (dd_slice_u8){storage, sizeof storage},
+				               &shell_path) == DD_OK;
+			}
+			if (have_ps)
+			{
+				dd_string shell_owned = {NULL, 0};
+				status = copy_text(arena, shell_path, &shell_owned);
+				if (status != DD_OK)
+				{
+					return status;
+				}
+				dd_string* items = dd_arena_array(arena, 5, sizeof(dd_string), 8);
+				if (items == NULL)
+				{
+					return DD_NO_MEMORY;
+				}
+				items[0] = dd_string_cstr("--");
+				items[1] = shell_owned;
+				items[2] = dd_string_cstr("-NoExit");
+				items[3] = dd_string_cstr("-Command");
+				items[4] = cmd_copy;
+				*args = (dd_view_string){items, 5};
+				return DD_OK;
+			}
+			dd_string* items = dd_arena_array(arena, 4, sizeof(dd_string), 8);
+			if (items == NULL)
+			{
+				return DD_NO_MEMORY;
+			}
+			items[0] = dd_string_cstr("--");
+			items[1] = dd_string_cstr("cmd.exe");
+			items[2] = dd_string_cstr("/k");
+			items[3] = cmd_copy;
+			*args = (dd_view_string){items, 4};
+			return DD_OK;
+		}
+
+		dd_string* items = dd_arena_array(arena, 3, sizeof(dd_string), 8);
+		if (items == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		items[0] = dd_string_cstr("-NoExit");
+		items[1] = dd_string_cstr("-Command");
+		items[2] = cmd_copy;
+		*args = (dd_view_string){items, 3};
+		return DD_OK;
+	}
+
+	// Linux: pass "-- sh -c '<cmd>; exec \"${SHELL:-sh}\"'" or "-e sh -c ..." depending on the terminal emulator.
+	static const char suffix[] = "; exec \"${SHELL:-sh}\"";
+	const size_t suffix_len = sizeof suffix - 1;
+	size_t script_len = 0;
+	if (!dd_add_size(command.len, suffix_len, &script_len))
+	{
+		return DD_TOO_LARGE;
+	}
+	uint8_t* script = dd_arena_alloc_uninit(arena, script_len, 1);
+	if (script == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	memcpy(script, command.p, command.len);
+	memcpy(script + command.len, suffix, suffix_len);
+
+	dd_string* items = dd_arena_array(arena, 4, sizeof(dd_string), 8);
+	if (items == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	items[0] = linux_uses_double_dash(program) ? dd_string_cstr("--") : dd_string_cstr("-e");
+	items[1] = dd_string_cstr("sh");
+	items[2] = dd_string_cstr("-c");
+	items[3] = dd_string_make(script, script_len);
+	*args = (dd_view_string){items, 4};
+	return DD_OK;
+}
+
 // The first of the candidates the finder locates, as the console program: its arguments, and the folder it starts in.
 static dd_status plan_first(sys_host host, dd_string folder, dd_string command, sys_find_fn find, void* ctx,
-                            dd_arena* arena, const char* const* names, size_t count, bool with_shell,
-                            sys_terminal_plan* plan, bool* found)
+                            dd_arena* arena, const char* const* names, size_t count, sys_terminal_plan* plan,
+                            bool* found)
 {
 	for (size_t i = 0; i < count; ++i)
 	{
@@ -83,21 +207,10 @@ static dd_status plan_first(sys_host host, dd_string folder, dd_string command, 
 		}
 
 		dd_view_string args = {NULL, 0};
-		if (with_shell && has_text(command))
+		status = terminal_arguments(host, owned, command, find, ctx, arena, &args);
+		if (status != DD_OK)
 		{
-			status = shell_arguments(host, command, arena, &args);
-			if (status != DD_OK)
-			{
-				return status;
-			}
-		}
-		else
-		{
-			args = (dd_view_string){dd_arena_array(arena, 1, sizeof(dd_string), 8), 0};
-			if (args.p == NULL)
-			{
-				return DD_NO_MEMORY;
-			}
+			return status;
 		}
 
 		dd_string working = {NULL, 0};
@@ -169,7 +282,7 @@ dd_status sys_plan_terminal(sys_host host, dd_string folder, dd_string command, 
 	if (host == SYS_HOST_WINDOWS)
 	{
 		static const char* const windows_names[] = {"wt.exe", "pwsh.exe", "powershell.exe"};
-		return plan_first(host, folder, command, find, find_ctx, arena, windows_names, 3, true, plan, found);
+		return plan_first(host, folder, command, find, find_ctx, arena, windows_names, 3, plan, found);
 	}
 	if (host == SYS_HOST_MACOS)
 	{
@@ -190,13 +303,10 @@ dd_status sys_plan_terminal(sys_host host, dd_string folder, dd_string command, 
 				return status;
 			}
 			dd_view_string args = {NULL, 0};
-			if (has_text(command))
+			status = terminal_arguments(host, owned, command, find, find_ctx, arena, &args);
+			if (status != DD_OK)
 			{
-				status = shell_arguments(host, command, arena, &args);
-				if (status != DD_OK)
-				{
-					return status;
-				}
+				return status;
 			}
 			dd_string working = {NULL, 0};
 			status = copy_text(arena, folder, &working);
@@ -212,7 +322,7 @@ dd_status sys_plan_terminal(sys_host host, dd_string folder, dd_string command, 
 	static const char* const linux_names[] =
 		{"x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "kitty",
 	     "alacritty",           "wezterm",        "foot",    "xterm"};
-	return plan_first(host, folder, command, find, find_ctx, arena, linux_names, 9, true, plan, found);
+	return plan_first(host, folder, command, find, find_ctx, arena, linux_names, 9, plan, found);
 }
 
 // Finds a program for the plan with the search path, ctx the scratch arena. The finder the open call uses.

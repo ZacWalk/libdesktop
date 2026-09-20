@@ -10,6 +10,7 @@
 // arithmetic, so no floating-point rounding and no locale takes part.
 
 #include "libdesktop/text/number.h"
+#include "txt_internal.h"
 
 #include <float.h>
 #include <string.h>
@@ -37,15 +38,21 @@ static void txt_number_big_trim(txt_number_big* b)
 	}
 }
 
-static txt_number_big txt_number_big_from(const uint64_t value)
+static void txt_number_big_set(txt_number_big* b, const uint64_t value)
 {
-	txt_number_big b;
-	memset(&b, 0, sizeof b);
-	b.w[0] = (uint32_t)value;
-	b.w[1] = (uint32_t)(value >> 32);
-	b.n = 2;
-	txt_number_big_trim(&b);
-	return b;
+	b->w[0] = (uint32_t)value;
+	b->w[1] = (uint32_t)(value >> 32);
+	b->n = 2;
+	txt_number_big_trim(b);
+}
+
+static void txt_number_big_copy(txt_number_big* out, const txt_number_big* in)
+{
+	out->n = in->n;
+	if (in->n != 0)
+	{
+		memcpy(out->w, in->w, in->n * sizeof(uint32_t));
+	}
 }
 
 /* b = b * m + add, for m and add below 2^32. */
@@ -84,52 +91,56 @@ static void txt_number_big_mul_pow10(txt_number_big* b, size_t k)
 	}
 }
 
-/* a shifted left by bits. */
-static txt_number_big txt_number_big_shl(const txt_number_big* a, const size_t bits)
+/* out = a << bits. out and a are distinct. */
+static void txt_number_big_shl(txt_number_big* out, const txt_number_big* a, const size_t bits)
 {
-	txt_number_big r;
-	memset(&r, 0, sizeof r);
+	LD_CHECK(out != a);
 	if (a->n == 0)
 	{
-		return r;
+		out->n = 0;
+		return;
 	}
 	const size_t words = bits / 32;
 	const uint32_t shift = (uint32_t)(bits % 32);
-	r.n = a->n + words + 1;
-	LD_CHECK(r.n <= TXT_NUMBER_BIG_WORDS);
+	const size_t n = a->n + words + 1;
+	LD_CHECK(n <= TXT_NUMBER_BIG_WORDS);
+	for (size_t i = 0; i < n; ++i)
+	{
+		out->w[i] = 0;
+	}
 	for (size_t i = 0; i < a->n; ++i)
 	{
 		const uint64_t v = (uint64_t)a->w[i] << shift;
-		r.w[i + words] |= (uint32_t)v;
-		r.w[i + words + 1] |= (uint32_t)(v >> 32);
+		out->w[i + words] |= (uint32_t)v;
+		out->w[i + words + 1] |= (uint32_t)(v >> 32);
 	}
-	txt_number_big_trim(&r);
-	return r;
+	out->n = n;
+	txt_number_big_trim(out);
 }
 
-/* a shifted right by bits: the whole part of a / 2^bits. */
-static txt_number_big txt_number_big_shr(const txt_number_big* a, const size_t bits)
+/* out = a >> bits: the whole part of a / 2^bits. out and a are distinct. */
+static void txt_number_big_shr(txt_number_big* out, const txt_number_big* a, const size_t bits)
 {
-	txt_number_big r;
-	memset(&r, 0, sizeof r);
+	LD_CHECK(out != a);
 	const size_t words = bits / 32;
 	if (words >= a->n)
 	{
-		return r;
+		out->n = 0;
+		return;
 	}
 	const uint32_t shift = (uint32_t)(bits % 32);
-	r.n = a->n - words;
-	for (size_t i = 0; i < r.n; ++i)
+	const size_t n = a->n - words;
+	for (size_t i = 0; i < n; ++i)
 	{
 		uint64_t v = a->w[i + words];
 		if (i + words + 1 < a->n)
 		{
 			v |= (uint64_t)a->w[i + words + 1] << 32;
 		}
-		r.w[i] = (uint32_t)(v >> shift);
+		out->w[i] = (uint32_t)(v >> shift);
 	}
-	txt_number_big_trim(&r);
-	return r;
+	out->n = n;
+	txt_number_big_trim(out);
 }
 
 /* The number of bits b needs: 0 for zero. */
@@ -214,7 +225,8 @@ static bool txt_number_big_any_below(const txt_number_big* b, const size_t pos)
    number. digits must hold TXT_NUMBER_DECIMAL_MAX bytes. */
 static size_t txt_number_big_decimal(const txt_number_big* b, uint8_t* digits)
 {
-	txt_number_big t = *b;
+	txt_number_big t;
+	txt_number_big_copy(&t, b);
 	uint8_t least_first[TXT_NUMBER_DECIMAL_MAX];
 	size_t n = 0;
 	do
@@ -373,18 +385,22 @@ static void txt_number_double_fixed(const double value, const int32_t num_digits
 	size_t int_len = 0;
 	if (exponent >= 0)
 	{
-		const txt_number_big base = txt_number_big_from(significand);
-		const txt_number_big whole = txt_number_big_shl(&base, (size_t)exponent);
+		txt_number_big base;
+		txt_number_big whole;
+		txt_number_big_set(&base, significand);
+		txt_number_big_shl(&whole, &base, (size_t)exponent);
 		int_len = txt_number_big_decimal(&whole, digits);
 	}
 	else
 	{
 		/* value * 10^decimals, rounded to the nearest integer with ties to even: the exact value is significand /
 		   2^shift. */
-		txt_number_big scaled = txt_number_big_from(significand);
+		txt_number_big scaled;
+		txt_number_big q;
+		txt_number_big_set(&scaled, significand);
 		txt_number_big_mul_pow10(&scaled, (size_t)decimals);
 		const size_t shift = (size_t)-exponent;
-		txt_number_big q = txt_number_big_shr(&scaled, shift);
+		txt_number_big_shr(&q, &scaled, shift);
 		const bool half = txt_number_big_bit(&scaled, shift - 1);
 		const bool sticky = txt_number_big_any_below(&scaled, shift - 1);
 		if (half && (sticky || txt_number_big_bit(&q, 0)))
@@ -465,29 +481,13 @@ static bool txt_number_is_digit(const uint8_t c)
 	return c >= '0' && c <= '9';
 }
 
-/* The significant digits of a number, most significant first. The kept ones are the first 800, which outrun no
-   binary64's halfway point; a digit past them counts in dropped, and a nonzero one sets sticky, which the rounding
-   reads as a tail just above the kept digits. */
-enum
-{
-	TXT_NUMBER_KEPT_DIGITS = 800
-};
-
-typedef struct txt_number_digits
-{
-	uint8_t d[TXT_NUMBER_KEPT_DIGITS + 1];
-	size_t n;
-	int64_t dropped;
-	bool sticky;
-} txt_number_digits;
-
-static void txt_number_digits_add(txt_number_digits* g, const uint8_t v)
+void txt_number_digits_add(txt_number_digits* g, const uint8_t v, const size_t keep)
 {
 	if (g->n == 0 && v == 0)
 	{
 		return;
 	}
-	if (g->n < TXT_NUMBER_KEPT_DIGITS)
+	if (g->n < keep)
 	{
 		g->d[g->n++] = v;
 		return;
@@ -503,14 +503,21 @@ static const uint64_t txt_number_inf_bits = UINT64_C(0x7FF0000000000000);
 static const uint64_t txt_number_nan_bits = UINT64_C(0x7FF8000000000000);
 static const uint64_t txt_number_sign_bit = UINT64_C(0x8000000000000000);
 
+/* Powers of ten that are exact in IEEE-754 binary64 (10^0 through 10^22). */
+static const double txt_number_pow10_exact[23] = {
+	1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+	1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+};
+
 /* The bits of the binary64 nearest to num / den, which is positive, rounded as an IEEE conversion rounds: to even, into
    the subnormals where the exponent runs out, and to infinity past the largest finite value. */
 static uint64_t txt_number_round_ratio(const txt_number_big* num, const txt_number_big* den)
 {
 	int64_t b = txt_number_big_bits(num) - txt_number_big_bits(den);
+	txt_number_big t;
 	if (b >= 0)
 	{
-		const txt_number_big t = txt_number_big_shl(den, (size_t)b);
+		txt_number_big_shl(&t, den, (size_t)b);
 		if (txt_number_big_cmp(num, &t) < 0)
 		{
 			--b;
@@ -518,7 +525,7 @@ static uint64_t txt_number_round_ratio(const txt_number_big* num, const txt_numb
 	}
 	else
 	{
-		const txt_number_big t = txt_number_big_shl(num, (size_t)-b);
+		txt_number_big_shl(&t, num, (size_t)-b);
 		if (txt_number_big_cmp(&t, den) < 0)
 		{
 			--b;
@@ -527,31 +534,36 @@ static uint64_t txt_number_round_ratio(const txt_number_big* num, const txt_numb
 
 	const bool subnormal = b < -1022;
 	const int64_t unit = subnormal ? -1074 : b - 52;
-	txt_number_big scaled_num = *num;
-	txt_number_big scaled_den = *den;
+	txt_number_big scaled_num;
+	txt_number_big scaled_den;
+	const txt_number_big* a = num;
+	const txt_number_big* d = den;
 	if (unit < 0)
 	{
-		scaled_num = txt_number_big_shl(num, (size_t)-unit);
+		txt_number_big_shl(&scaled_num, num, (size_t)-unit);
+		a = &scaled_num;
 	}
 	else if (unit > 0)
 	{
-		scaled_den = txt_number_big_shl(den, (size_t)unit);
+		txt_number_big_shl(&scaled_den, den, (size_t)unit);
+		d = &scaled_den;
 	}
 
 	/* The quotient of the scaled values is below 2^53: long division, one bit at a time, from the top. */
-	txt_number_big r = scaled_num;
+	txt_number_big r;
+	txt_number_big_copy(&r, a);
 	uint64_t q = 0;
 	for (int i = 53; i >= 0; --i)
 	{
-		const txt_number_big t = txt_number_big_shl(&scaled_den, (size_t)i);
+		txt_number_big_shl(&t, d, (size_t)i);
 		if (txt_number_big_cmp(&r, &t) >= 0)
 		{
 			txt_number_big_sub(&r, &t);
 			q |= UINT64_C(1) << i;
 		}
 	}
-	const txt_number_big twice = txt_number_big_shl(&r, 1);
-	const int32_t half = txt_number_big_cmp(&twice, &scaled_den);
+	txt_number_big_shl(&t, &r, 1);
+	const int32_t half = txt_number_big_cmp(&t, d);
 	if (half > 0 || (half == 0 && (q & 1) != 0))
 	{
 		++q;
@@ -576,8 +588,34 @@ static uint64_t txt_number_round_ratio(const txt_number_big* num, const txt_numb
 /* The bits of the binary64 nearest to digits * 10^e10: infinity when the value is past the range, and zero when it is
    below the smallest subnormal's half. The sticky tail is the digit 1 one place past the kept digits, so the value is
    just above them, as the tail is. */
-static uint64_t txt_number_decimal_bits(txt_number_digits* g, int64_t e10)
+uint64_t txt_number_decimal_bits(txt_number_digits* g, int64_t e10)
 {
+	if (g->n == 0)
+	{
+		return 0;
+	}
+	/* Clinger's fast path: <= 15 decimal digits and |e10| <= 22 are both exact in binary64, so a single IEEE-754
+	   multiply or divide yields the correctly rounded result. */
+	if (!g->sticky && g->n <= 15 && e10 >= -22 && e10 <= 22)
+	{
+		uint64_t mantissa = 0;
+		for (size_t i = 0; i < g->n; ++i)
+		{
+			mantissa = mantissa * 10 + g->d[i];
+		}
+		double value = (double)mantissa;
+		if (e10 > 0)
+		{
+			value *= txt_number_pow10_exact[(size_t)e10];
+		}
+		else if (e10 < 0)
+		{
+			value /= txt_number_pow10_exact[(size_t)(-e10)];
+		}
+		uint64_t bits = 0;
+		memcpy(&bits, &value, sizeof bits);
+		return bits;
+	}
 	if (g->sticky)
 	{
 		g->d[g->n++] = 1;
@@ -593,12 +631,14 @@ static uint64_t txt_number_decimal_bits(txt_number_digits* g, int64_t e10)
 		return 0;
 	}
 
-	txt_number_big num = txt_number_big_from(0);
+	txt_number_big num;
+	txt_number_big den;
+	txt_number_big_set(&num, 0);
 	for (size_t i = 0; i < g->n; ++i)
 	{
 		txt_number_big_mul_add(&num, 10, g->d[i]);
 	}
-	txt_number_big den = txt_number_big_from(1);
+	txt_number_big_set(&den, 1);
 	if (e10 >= 0)
 	{
 		txt_number_big_mul_pow10(&num, (size_t)e10);
@@ -607,6 +647,48 @@ static uint64_t txt_number_decimal_bits(txt_number_digits* g, int64_t e10)
 	{
 		txt_number_big_mul_pow10(&den, (size_t)-e10);
 	}
+	return txt_number_round_ratio(&num, &den);
+}
+
+/* The bits of digits * 2^e2, rounded: the hexadecimal form of txt_number_decimal_bits. */
+uint64_t txt_number_binary_bits(txt_number_digits* g, int64_t e2)
+{
+	if (g->n == 0)
+	{
+		return 0;
+	}
+	txt_number_big num;
+	txt_number_big_set(&num, 0);
+	for (size_t i = 0; i < g->n; ++i)
+	{
+		txt_number_big_mul_add(&num, 16, g->d[i]);
+	}
+	if (g->sticky)
+	{
+		txt_number_big_mul_add(&num, 2, 1);
+		--e2;
+	}
+
+	const int64_t bits = txt_number_big_bits(&num);
+	if (bits + e2 >= 1025)
+	{
+		return txt_number_inf_bits;
+	}
+	if (bits + e2 <= -1076)
+	{
+		return 0;
+	}
+
+	txt_number_big one;
+	txt_number_big_set(&one, 1);
+	if (e2 >= 0)
+	{
+		txt_number_big scaled;
+		txt_number_big_shl(&scaled, &num, (size_t)e2);
+		return txt_number_round_ratio(&scaled, &one);
+	}
+	txt_number_big den;
+	txt_number_big_shl(&den, &one, (size_t)-e2);
 	return txt_number_round_ratio(&num, &den);
 }
 
@@ -730,14 +812,16 @@ static bool txt_number_scan_decimal(const dd_string text, const size_t start, ui
 	*end = i;
 
 	txt_number_digits g;
-	memset(&g, 0, sizeof g);
+	g.n = 0;
+	g.dropped = 0;
+	g.sticky = false;
 	for (size_t k = int_start; k < int_end; ++k)
 	{
-		txt_number_digits_add(&g, (uint8_t)(text.p[k] - '0'));
+		txt_number_digits_add(&g, (uint8_t)(text.p[k] - '0'), TXT_NUMBER_KEPT_DIGITS);
 	}
 	for (size_t k = frac_start; k < frac_end; ++k)
 	{
-		txt_number_digits_add(&g, (uint8_t)(text.p[k] - '0'));
+		txt_number_digits_add(&g, (uint8_t)(text.p[k] - '0'), TXT_NUMBER_KEPT_DIGITS);
 	}
 	if (g.n == 0)
 	{
@@ -781,6 +865,53 @@ bool txt_number_parse_double(const dd_string text, double* out)
 static bool txt_number_is_white_space(const uint8_t c)
 {
 	return c == ' ' || c == '\t';
+}
+
+static bool txt_number_parse_magnitude(const dd_string text, size_t i, const uint64_t limit, uint64_t* out)
+{
+	if (i == text.len)
+	{
+		return false;
+	}
+	uint64_t magnitude = 0;
+	for (; i < text.len; ++i)
+	{
+		const uint8_t c = text.p[i];
+		if (!txt_number_is_digit(c))
+		{
+			return false;
+		}
+		const uint64_t digit = (uint64_t)(c - '0');
+		if (magnitude > (limit - digit) / 10)
+		{
+			return false;
+		}
+		magnitude = magnitude * 10 + digit;
+	}
+	*out = magnitude;
+	return true;
+}
+
+bool txt_parse_int64(const dd_string text, int64_t* out)
+{
+	LD_CHECK(out != NULL);
+	const bool negative = text.len > 0 && text.p[0] == '-';
+	const size_t start = text.len > 0 && (text.p[0] == '-' || text.p[0] == '+') ? 1 : 0;
+	const uint64_t limit = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+	uint64_t magnitude = 0;
+	if (!txt_number_parse_magnitude(text, start, limit, &magnitude))
+	{
+		return false;
+	}
+	*out = negative ? (int64_t)(0 - magnitude) : (int64_t)magnitude;
+	return true;
+}
+
+bool txt_parse_uint64(const dd_string text, uint64_t* out)
+{
+	LD_CHECK(out != NULL);
+	const size_t start = text.len > 0 && text.p[0] == '+' ? 1 : 0;
+	return txt_number_parse_magnitude(text, start, UINT64_MAX, out);
 }
 
 int32_t txt_to_int(const dd_string text)
@@ -1100,7 +1231,9 @@ int64_t txt_number_round64(const double d)
 uint64_t txt_number_round64_u(const uint64_t i, const uint64_t d)
 {
 	LD_CHECK(d != 0);
-	return (i + d / 2) / d;
+	const uint64_t q = i / d;
+	const uint64_t r = i % d;
+	return q + (r >= d - d / 2 ? UINT64_C(1) : UINT64_C(0));
 }
 
 int64_t txt_number_round64_i(const int64_t i, const int64_t d)

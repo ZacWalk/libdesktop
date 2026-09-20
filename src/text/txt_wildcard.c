@@ -212,16 +212,9 @@ bool txt_is_wildcard(const dd_string text)
 {
 	for (size_t i = 0; i < text.len; ++i)
 	{
-		const uint8_t c = text.p[i];
-		if (c == '*')
+		if (text.p[i] == '*' || text.p[i] == '?')
 		{
 			return true;
-		}
-
-		// A backslash escapes the byte after it, so that byte is skipped whatever it is.
-		if (c == '\\')
-		{
-			i += 1;
 		}
 	}
 
@@ -258,7 +251,7 @@ bool txt_wildcard_icmp(const dd_string text, const dd_string wildcard)
 				continue;
 			}
 
-			if (tc == wc)
+			if (tc == wc || wc == '?')
 			{
 				t = next_text;
 				w = next_w;
@@ -377,6 +370,19 @@ static void txt_find_emit(txt_find_part* parts, size_t* count, const size_t offs
 	*count += 1;
 }
 
+// Whether the remainder of sub from pos onward holds only characters that normalise to space.
+static bool txt_find_only_spaces(const dd_string sub, size_t pos)
+{
+	while (pos < sub.len)
+	{
+		if (txt_normalize_for_compare(txt_utf8_pop(sub, &pos)) != 0x20)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 // The scan of a word-by-word find. Reports whether the text holds sub, and emits each part of the match as it goes.
 static bool txt_find_scan(const dd_string text, const dd_string sub, const size_t parts_offset, txt_find_part* parts,
                           size_t* count)
@@ -391,6 +397,10 @@ static bool txt_find_scan(const dd_string text, const dd_string sub, const size_
 	while (first == 0x20 && sub_p < sub.len)
 	{
 		first = txt_normalize_for_compare(txt_utf8_pop(sub, &sub_p));
+	}
+	if (first == 0x20)
+	{
+		return false;
 	}
 
 	size_t text_p = 0;
@@ -426,25 +436,34 @@ static bool txt_find_scan(const dd_string text, const dd_string sub, const size_
 			}
 		}
 
-		if (matching && sub_match == sub.len)
+		if (matching && txt_find_only_spaces(sub, sub_match))
 		{
 			txt_find_emit(parts, count, text_start + parts_offset, text_match - text_start);
 			return true;
 		}
 
-		// A match that stopped at a space of sub has found one word of it: the scan goes on from the text after the
-		// match for the next word.
-		if (sub_match_char == 0x20 && text_match > text_start && sub_match < sub.len && text_match < text.len)
+		// A match that stopped at a space of sub has found one word of it: skip any further spaces, finishing if only
+		// trailing spaces remain, or continuing from the text after the match for the next word.
+		if (!matching && sub_match_char == 0x20 && text_match > text_start)
 		{
 			while (sub_match_char == 0x20 && sub_match < sub.len)
 			{
 				sub_match_char = txt_normalize_for_compare(txt_utf8_pop(sub, &sub_match));
 			}
 
-			txt_find_emit(parts, count, text_start + parts_offset, text_match - text_start);
-			first = sub_match_char;
-			text_p = text_match;
-			sub_p = sub_match;
+			if (sub_match_char == 0x20)
+			{
+				txt_find_emit(parts, count, text_start + parts_offset, text_match - text_start);
+				return true;
+			}
+
+			if (text_match < text.len)
+			{
+				txt_find_emit(parts, count, text_start + parts_offset, text_match - text_start);
+				first = sub_match_char;
+				text_p = text_match;
+				sub_p = sub_match;
+			}
 		}
 	}
 
@@ -494,15 +513,7 @@ static bool txt_selector_is_slash(const uint8_t c)
 // Whether text holds a wildcard character, which makes its last part a file pattern rather than a folder.
 static bool txt_selector_has_pattern(const dd_string text)
 {
-	for (size_t i = 0; i < text.len; ++i)
-	{
-		if (text.p[i] == '*' || text.p[i] == '?')
-		{
-			return true;
-		}
-	}
-
-	return false;
+	return txt_is_wildcard(text);
 }
 
 // The index of the last separator of text, a backslash or a slash, if it has one.

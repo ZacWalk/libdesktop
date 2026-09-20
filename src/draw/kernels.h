@@ -14,6 +14,7 @@
 #ifndef LIBDESKTOP_DRAW_KERNELS_H
 #define LIBDESKTOP_DRAW_KERNELS_H
 
+#include "libdesktop/draw/color.h"
 #include "libdesktop/draw/raster.h"
 
 #include <stdbool.h>
@@ -124,6 +125,16 @@ typedef struct draw_kernels
 	void (*interpolate)(dd_slice_u32 destination, dd_view_u32 first, dd_view_u32 second, uint32_t fraction);
 	// Each pixel blended with foreground, 0xAABBGGRR, at its alpha.
 	void (*blend_constant)(dd_slice_u32 pixels, uint32_t foreground);
+
+	// The blends into a translucent canvas, a layer's: straight alpha over straight alpha, each pixel's own alpha taking
+	// part, in float as draw_blend_over works it, each channel divided by the alpha it ends with and rounded once by
+	// draw_to_byte. A source alpha of zero or less, or NaN, leaves a pixel alone; of one or more replaces it, opaque.
+	// The colour at its alpha times each coverage byte over 255, or at its alpha alone where coverage is empty.
+	void (*over_colour)(dd_slice_u32 dst, dd_view_u8 coverage, const draw_color* c);
+	// Each source pixel at a, times its own alpha byte over 255 where has_alpha.
+	void (*over_image)(dd_slice_u32 dst, dd_view_u32 src, float a, bool has_alpha);
+	// Each source pixel at its alpha, from 0 to 32768.
+	void (*over_pixels)(dd_slice_u32 dst, dd_view_u32 src, dd_view_u16 alpha);
 } draw_kernels;
 
 // Traps unless dst and coverage hold rows of count pixels, the strides apart.
@@ -144,12 +155,28 @@ static inline void draw_kernels_check_rect(size_t dst_len, ptrdiff_t dst_stride,
 	         dd_add_size(coverage_need, count, &coverage_need) && coverage_need <= coverage_len);
 }
 
-// Traps unless out holds whole pixels and offsets and weights hold taps for each of them.
-static inline void draw_kernels_check_filter_row(size_t out_len, size_t offsets_len, size_t weights_len, int32_t taps)
+// Traps unless out holds whole pixels, offsets and weights hold taps for each of them, and every offset a pixel reads
+// lies in the row: the least at zero or past it, the greatest four bytes or more short of its end.
+static inline void draw_kernels_check_filter_row(size_t out_len, dd_view_i32 offsets, size_t weights_len,
+                                                 size_t row_len, int32_t taps)
 {
 	size_t need;
+	int32_t least = 0;
+	int32_t most = 0;
 	LD_CHECK(taps > 0 && out_len % 4 == 0);
-	LD_CHECK(dd_mul_size(out_len / 4, (size_t)taps, &need) && offsets_len >= need && weights_len >= need);
+	LD_CHECK(dd_mul_size(out_len / 4, (size_t)taps, &need) && offsets.len >= need && weights_len >= need);
+	if (need == 0)
+	{
+		return;
+	}
+	least = offsets.p[0];
+	most = offsets.p[0];
+	for (size_t k = 1; k < need; ++k)
+	{
+		least = offsets.p[k] < least ? offsets.p[k] : least;
+		most = offsets.p[k] > most ? offsets.p[k] : most;
+	}
+	LD_CHECK(least >= 0 && row_len >= 4 && (size_t)most <= row_len - 4);
 }
 
 // The plain kernels, which every processor runs and every other set is held to.

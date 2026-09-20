@@ -55,8 +55,8 @@ static int compare_names(dd_string a, dd_string b)
 	return a.len < b.len ? -1 : a.len > b.len ? 1 : 0;
 }
 
-// The path of name in folder, written into storage.
-static dd_string path_in(dd_string folder, dd_string name, dd_slice_u8 storage)
+// The path of name in folder, written into storage. False when truncated.
+static bool path_in(dd_string folder, dd_string name, dd_slice_u8 storage, dd_string* out)
 {
 	ld_string_buf path = ld_string_buf_make(storage);
 	ld_string_buf_add(&path, folder);
@@ -65,16 +65,28 @@ static dd_string path_in(dd_string folder, dd_string name, dd_slice_u8 storage)
 		ld_string_buf_add(&path, dd_string_cstr("/"));
 	}
 	ld_string_buf_add(&path, name);
-	return ld_string_buf_text(&path);
+	if (path.truncated)
+	{
+		*out = dd_string_make(NULL, 0);
+		return false;
+	}
+	*out = ld_string_buf_text(&path);
+	return true;
 }
 
-// The name with its last n bytes replaced by suffix, in storage.
-static dd_string renamed(dd_string name, size_t n, const char* suffix, dd_slice_u8 storage)
+// The name with its last n bytes replaced by suffix, in storage. False when truncated.
+static bool renamed(dd_string name, size_t n, const char* suffix, dd_slice_u8 storage, dd_string* out)
 {
-	ld_string_buf out = ld_string_buf_make(storage);
-	ld_string_buf_add(&out, ld_string_make(name.p, name.len - n));
-	ld_string_buf_add(&out, dd_string_cstr(suffix));
-	return ld_string_buf_text(&out);
+	ld_string_buf b = ld_string_buf_make(storage);
+	ld_string_buf_add(&b, ld_string_make(name.p, name.len - n));
+	ld_string_buf_add(&b, dd_string_cstr(suffix));
+	if (b.truncated)
+	{
+		*out = dd_string_make(NULL, 0);
+		return false;
+	}
+	*out = ld_string_buf_text(&b);
+	return true;
 }
 
 // Every crash file of the application in folder, sorted by name, into arena.
@@ -272,7 +284,10 @@ dd_status sys_crash_install(const sys_crash_config* config, dd_arena* scratch, d
 		return status;
 	}
 
-	sys_crash_tidy(config->folder, config->app.stem, scratch);
+	if (!config->notify_only)
+	{
+		sys_crash_tidy(config->folder, config->app.stem, scratch);
+	}
 	sys_crash_clear_check();
 	ld_trap_set_hook(sys_crash_note_check);
 	sys_crash_set_installed(true);
@@ -301,17 +316,16 @@ bool sys_crash_remove(dd_string path, dd_string stem)
 	}
 
 	// The minidump beside the report, which has the same name with .dmp for .txt, goes with it.
-	uint8_t folder_text[SYS_CRASH_PATH_TEXT_MAX];
 	uint8_t dump_text[SYS_CRASH_PATH_TEXT_MAX];
 	uint8_t name_text[SYS_CRASH_NAME_MAX];
 	const dd_string folder = sys_app_folder_of(path);
-	const dd_string dump_name = renamed(name, 4, ".dmp", (dd_slice_u8){name_text, sizeof name_text});
-	const dd_string dump = path_in(folder, dump_name, (dd_slice_u8){dump_text, sizeof dump_text});
-	if (dump.len != 0)
+	dd_string dump_name = {NULL, 0};
+	dd_string dump = {NULL, 0};
+	if (renamed(name, 4, ".dmp", (dd_slice_u8){name_text, sizeof name_text}, &dump_name) &&
+	    path_in(folder, dump_name, (dd_slice_u8){dump_text, sizeof dump_text}, &dump) && dump.len != 0)
 	{
 		(void)sys_path_delete(dump, NULL);
 	}
-	(void)folder_text;
 
 	return sys_path_delete(path, NULL) == DD_OK;
 }
@@ -332,8 +346,13 @@ static int64_t age_seconds(dd_string path)
 static bool writing_report(dd_string folder, dd_string report_name, dd_slice_u8 path_scratch)
 {
 	uint8_t part_name_text[SYS_CRASH_NAME_MAX];
-	const dd_string part = renamed(report_name, 4, ".txt.part", (dd_slice_u8){part_name_text, sizeof part_name_text});
-	const dd_string path = path_in(folder, part, path_scratch);
+	dd_string part = {NULL, 0};
+	dd_string path = {NULL, 0};
+	if (!renamed(report_name, 4, ".txt.part", (dd_slice_u8){part_name_text, sizeof part_name_text}, &part) ||
+	    !path_in(folder, part, path_scratch, &path))
+	{
+		return false;
+	}
 	const int64_t age = age_seconds(path);
 	return age >= 0 && age < SYS_CRASH_STALE_SECONDS;
 }
@@ -369,7 +388,11 @@ void sys_crash_tidy(dd_string folder, dd_string stem, dd_arena* scratch)
 		{
 			continue;
 		}
-		const dd_string path = path_in(folder, name, (dd_slice_u8){path_text, sizeof path_text});
+		dd_string path = {NULL, 0};
+		if (!path_in(folder, name, (dd_slice_u8){path_text, sizeof path_text}, &path))
+		{
+			continue;
+		}
 		const int64_t age = age_seconds(path);
 		if (age < 0 || age < SYS_CRASH_STALE_SECONDS)
 		{
@@ -380,9 +403,13 @@ void sys_crash_tidy(dd_string folder, dd_string stem, dd_arena* scratch)
 			(void)sys_path_delete(path, NULL);
 			continue;
 		}
-		const dd_string whole = renamed(name, 5, "", (dd_slice_u8){name_text, sizeof name_text});
-		const dd_string target = path_in(folder, whole, (dd_slice_u8){path_text_2, sizeof path_text_2});
-		(void)sys_path_rename(path, target, NULL);
+		dd_string whole = {NULL, 0};
+		dd_string target = {NULL, 0};
+		if (renamed(name, 5, "", (dd_slice_u8){name_text, sizeof name_text}, &whole) &&
+		    path_in(folder, whole, (dd_slice_u8){path_text_2, sizeof path_text_2}, &target))
+		{
+			(void)sys_path_rename(path, target, NULL);
+		}
 	}
 
 	// The names are listed again once the unfinished files are finished or dropped.
@@ -409,30 +436,17 @@ void sys_crash_tidy(dd_string folder, dd_string stem, dd_arena* scratch)
 		{
 			continue;
 		}
-		const dd_string path = path_in(folder, names[i], (dd_slice_u8){path_text, sizeof path_text});
-		(void)sys_crash_remove(path, stem);
+		dd_string path = {NULL, 0};
+		if (path_in(folder, names[i], (dd_slice_u8){path_text, sizeof path_text}, &path))
+		{
+			(void)sys_crash_remove(path, stem);
+		}
 		names[i].len = 0;
 		--excess;
 	}
 
 	// The minidumps: the newest four whose reports remain are kept, and a minidump whose report is gone or is not kept is
 	// removed; one whose report is still being written stays.
-	size_t kept_dumps = 0;
-	for (size_t i = count; i-- > 0;)
-	{
-		if (!is_report_name(names[i], stem) || names[i].len == 0)
-		{
-			continue;
-		}
-		if (kept_dumps >= SYS_CRASH_KEEP_DUMPS)
-		{
-			break;
-		}
-		const dd_string dump_name = renamed(names[i], 4, ".dmp", (dd_slice_u8){name_text, sizeof name_text});
-		(void)dump_name;
-		++kept_dumps;
-	}
-	size_t dumps_seen = 0;
 	for (size_t i = count; i-- > 0;)
 	{
 		if (!ends_with(names[i], ".dmp") || !is_crash_name(names[i], stem))
@@ -441,8 +455,11 @@ void sys_crash_tidy(dd_string folder, dd_string stem, dd_arena* scratch)
 		}
 		const dd_string dump_name = names[i];
 		uint8_t report_name_text[SYS_CRASH_NAME_MAX];
-		const dd_string report_name = renamed(dump_name, 4, ".txt",
-		                                      (dd_slice_u8){report_name_text, sizeof report_name_text});
+		dd_string report_name = {NULL, 0};
+		if (!renamed(dump_name, 4, ".txt", (dd_slice_u8){report_name_text, sizeof report_name_text}, &report_name))
+		{
+			continue;
+		}
 
 		bool report_kept = false;
 		size_t newer = 0;
@@ -462,13 +479,15 @@ void sys_crash_tidy(dd_string folder, dd_string stem, dd_arena* scratch)
 				report_kept = true;
 			}
 		}
-		(void)dumps_seen;
 		if (report_kept || writing_report(folder, report_name, (dd_slice_u8){path_text, sizeof path_text}))
 		{
 			continue;
 		}
-		const dd_string path = path_in(folder, dump_name, (dd_slice_u8){path_text, sizeof path_text});
-		(void)sys_path_delete(path, NULL);
+		dd_string path = {NULL, 0};
+		if (path_in(folder, dump_name, (dd_slice_u8){path_text, sizeof path_text}, &path))
+		{
+			(void)sys_path_delete(path, NULL);
+		}
 	}
 
 	dd_arena_restore(scratch, mark);

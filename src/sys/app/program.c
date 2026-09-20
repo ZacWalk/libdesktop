@@ -44,11 +44,10 @@ static bool has_extension(dd_string name)
 	return false;
 }
 
-// Whether path names a file (not a folder), as a candidate for a program.
+// Whether path names a regular executable file (following symlinks), as a candidate for a program.
 static bool is_program_file(dd_string path)
 {
-	sys_file_info info;
-	return sys_path_info(path, &info, NULL) == DD_OK && info.kind == SYS_KIND_FILE;
+	return sys_program_is_file(path);
 }
 
 // The candidate folder/name, and folder/name.exe where the system tries that, written into storage when it is a file:
@@ -209,6 +208,78 @@ dd_status sys_quote_command_arg(dd_string arg, dd_arena* arena, dd_string* quote
 		out[n++] = '"';
 	}
 	*quoted = dd_string_make(out, n);
+	return DD_OK;
+}
+
+dd_status sys_split_command_args(dd_string tail, dd_arena* arena, dd_view_string* args)
+{
+	// No argument is shorter than a character and its separator, and none is longer than the tail.
+	const size_t most = tail.len / 2 + 1;
+	dd_string* list = (dd_string*)dd_arena_array(arena, most, sizeof(dd_string), _Alignof(dd_string));
+	uint8_t* text = (uint8_t*)dd_arena_alloc_uninit(arena, tail.len != 0 ? tail.len : 1, 1);
+	size_t count = 0;
+	size_t n = 0;
+	size_t i = 0;
+	if (list == NULL || text == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	for (;;)
+	{
+		while (i < tail.len && (tail.p[i] == ' ' || tail.p[i] == '\t'))
+		{
+			++i;
+		}
+		if (i == tail.len)
+		{
+			break;
+		}
+		const size_t start = n;
+		bool quoted = false;
+		while (i < tail.len && (quoted || (tail.p[i] != ' ' && tail.p[i] != '\t')))
+		{
+			const uint8_t c = tail.p[i];
+			if (c == '\\')
+			{
+				size_t run = 0;
+				while (i < tail.len && tail.p[i] == '\\')
+				{
+					++run;
+					++i;
+				}
+				const bool before_quote = i < tail.len && tail.p[i] == '"';
+				for (size_t k = 0; k < (before_quote ? run / 2 : run); ++k)
+				{
+					text[n++] = '\\';
+				}
+				if (before_quote && run % 2 == 1)
+				{
+					text[n++] = '"';
+					++i;
+				}
+			}
+			else if (c == '"')
+			{
+				if (quoted && i + 1 < tail.len && tail.p[i + 1] == '"')
+				{
+					text[n++] = '"';
+					i += 2;
+				}
+				else
+				{
+					quoted = !quoted;
+					++i;
+				}
+			}
+			else
+			{
+				text[n++] = c;
+				++i;
+			}
+		}
+		list[count++] = dd_string_make(text + start, n - start);
+	}
+	*args = (dd_view_string){list, count};
 	return DD_OK;
 }
 

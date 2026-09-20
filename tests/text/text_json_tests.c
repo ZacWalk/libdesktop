@@ -561,6 +561,9 @@ static void the_scratch_is_given_back_and_the_output_left_alone_on_failure(dd_te
 		DD_EXPECT(t, pack.allocated);
 		dd_block_free(&out->block, t->alloc);
 	}
+	scratch.failed = true;
+	DD_EXPECT_STATUS(t, DD_NO_MEMORY, txt_json_parse(json_cstr("[1,2,3]"), &scratch, &pack, &out, NULL));
+	DD_EXPECT(t, scratch.failed);
 	dd_arena_free(&scratch);
 }
 
@@ -580,6 +583,74 @@ static void a_fixed_scratch_too_small_is_dd_too_small(dd_test* t)
 	DD_EXPECT_EQ_U64(t, before.used, dd_arena_save(&scratch).used);
 }
 
+/* The draft is sized once from the document, so a fixed scratch a little larger than the tree's records suffices: an
+   array doubled through the arena would abandon each smaller copy and need about twice that. */
+static void the_draft_is_sized_from_the_document(dd_test* t)
+{
+	size_t at = json_append(0, "[");
+	for (size_t i = 0; i < 10000; ++i)
+	{
+		at = json_append(at, i == 0 ? "0" : ",0");
+	}
+	at = json_append(at, "]");
+	static uint64_t block[(10001 * (24 + 4 + 4) + 4096) / 8];
+	dd_arena scratch;
+	dd_arena_init(&scratch, dd_slice_u8_make((uint8_t*)block, sizeof block));
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	const txt_json* out = NULL;
+	if (DD_EXPECT_OK(t, txt_json_parse(dd_string_make(json_text, at), &scratch, &pack, &out, NULL)))
+	{
+		DD_EXPECT_EQ_U64(t, 10000, txt_json_element_count(out, txt_json_root(out)));
+		dd_block_free(&out->block, t->alloc);
+	}
+}
+
+/* A value of another kind than an accessor reads, or a missing member, is the document's choice: the accessors answer
+   an empty string, 0, false or no value, and never stop the program. */
+static void a_value_of_another_kind_reads_as_empty(dd_test* t)
+{
+	json_parsed p = json_parse(t, json_cstr(
+									  "{\"name\":5,\"n\":\"7\",\"list\":[1],\"obj\":{\"x\":1},\"t\":true,\"z\":null}"));
+	if (!DD_EXPECT_OK(t, p.status))
+	{
+		return;
+	}
+	const txt_json* doc = p.doc;
+	const txt_json_node root = txt_json_root(doc);
+	const txt_json_node name = txt_json_find(doc, root, json_cstr("name"));
+	const txt_json_node n = txt_json_find(doc, root, json_cstr("n"));
+	const txt_json_node list = txt_json_find(doc, root, json_cstr("list"));
+	const txt_json_node obj = txt_json_find(doc, root, json_cstr("obj"));
+	const txt_json_node missing = txt_json_find(doc, root, json_cstr("missing"));
+	DD_EXPECT(t, missing == TXT_JSON_NONE);
+
+	dd_string s = json_cstr("unchanged");
+	DD_EXPECT(t, !txt_json_get_string(doc, name, &s));
+	DD_EXPECT(t, s.len == 0 && s.p != NULL && s.p[0] == 0);
+	DD_EXPECT_EQ_U64(t, 0, txt_json_string(doc, name).len);
+	DD_EXPECT_EQ_U64(t, 0, txt_json_string(doc, missing).len);
+	DD_EXPECT(t, txt_json_get_string(doc, n, &s) && json_same(s, json_cstr("7")));
+
+	DD_EXPECT_EQ_I64(t, 0, txt_json_get_int64(doc, n));
+	DD_EXPECT_EQ_U64(t, 0, txt_json_get_uint64(doc, missing));
+	DD_EXPECT(t, txt_json_get_double(doc, list) == 0.0);
+	DD_EXPECT(t, !txt_json_is_int(doc, missing) && !txt_json_is_double(doc, n));
+	DD_EXPECT_EQ_I64(t, 5, txt_json_get_int64(doc, name));
+
+	DD_EXPECT_EQ_U64(t, 0, txt_json_member_count(doc, list));
+	DD_EXPECT_EQ_U64(t, 0, txt_json_element_count(doc, obj));
+	DD_EXPECT_EQ_U64(t, 0, txt_json_member_count(doc, missing));
+	DD_EXPECT(t, txt_json_find(doc, list, json_cstr("x")) == TXT_JSON_NONE);
+	DD_EXPECT(t, txt_json_find(doc, missing, json_cstr("x")) == TXT_JSON_NONE);
+	DD_EXPECT(t, txt_json_kind_of(doc, missing) == TXT_JSON_NULL);
+
+	bool b = true;
+	DD_EXPECT(t, !txt_json_get_bool(doc, txt_json_find(doc, root, json_cstr("z")), &b) && !b);
+	DD_EXPECT(t, txt_json_get_bool(doc, txt_json_find(doc, root, json_cstr("t")), &b) && b);
+	DD_EXPECT(t, !txt_json_get_bool(doc, missing, &b) && !b);
+	json_release(t, &p);
+}
+
 /* ---- The packed block --------------------------------------------------------------------------------------- */
 
 static const char* const json_sample = "{\"a\":[1,-2.5,\"x\\u00e9\"],\"b\":{\"c\":true,\"d\":null},\"e\":\"\"}";
@@ -591,13 +662,14 @@ static bool json_holds_sample(const txt_json* doc)
 	const txt_json_node a = txt_json_find(doc, root, json_cstr("a"));
 	const txt_json_node b = txt_json_find(doc, root, json_cstr("b"));
 	const txt_json_node e = txt_json_find(doc, root, json_cstr("e"));
+	const dd_string empty = e != TXT_JSON_NONE ? txt_json_string(doc, e) : dd_string_make(NULL, 0);
 	return txt_json_member_count(doc, root) == 3 && a != TXT_JSON_NONE && b != TXT_JSON_NONE && e != TXT_JSON_NONE &&
 	       txt_json_element_count(doc, a) == 3 && txt_json_get_int64(doc, txt_json_element(doc, a, 0)) == 1 &&
 	       txt_json_get_double(doc, txt_json_element(doc, a, 1)) == -2.5 &&
 	       json_same(txt_json_string(doc, txt_json_element(doc, a, 2)), json_cstr("x\xC3\xA9")) &&
 	       txt_json_kind_of(doc, txt_json_find(doc, b, json_cstr("c"))) == TXT_JSON_TRUE &&
-	       txt_json_kind_of(doc, txt_json_find(doc, b, json_cstr("d"))) == TXT_JSON_NULL &&
-	       txt_json_string(doc, e).len == 0;
+	       txt_json_kind_of(doc, txt_json_find(doc, b, json_cstr("d"))) == TXT_JSON_NULL && empty.len == 0 &&
+	       empty.p != NULL && empty.p[0] == 0;
 }
 
 static void the_tree_packs_into_the_callers_buffer(dd_test* t)
@@ -807,6 +879,8 @@ static const dd_test_case json_cases[] = {
 	{"the_scratch_is_given_back_and_the_output_left_alone_on_failure",
      the_scratch_is_given_back_and_the_output_left_alone_on_failure},
 	{"a_fixed_scratch_too_small_is_dd_too_small", a_fixed_scratch_too_small_is_dd_too_small},
+	{"the_draft_is_sized_from_the_document", the_draft_is_sized_from_the_document},
+	{"a_value_of_another_kind_reads_as_empty", a_value_of_another_kind_reads_as_empty},
 	{"the_tree_packs_into_the_callers_buffer", the_tree_packs_into_the_callers_buffer},
 	{"a_copy_of_the_block_reads_alike", a_copy_of_the_block_reads_alike},
 	{"every_refused_allocation_fails_cleanly", every_refused_allocation_fails_cleanly},

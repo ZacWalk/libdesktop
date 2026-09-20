@@ -159,8 +159,14 @@ dd_status pf_frame_resolve(const pf_frame* frame)
 
 /* ---- Layers ------------------------------------------------------------------------------------------------------ */
 
-static pf_layer* layer_find(pf_window* w, uint32_t key)
+/* The layer of key: looked for first at hint, where the last frame's list put the layer this frame lists at hint, since
+   the layers are kept in that order and a frame mostly lists them as the last did. */
+static pf_layer* layer_find(pf_window* w, uint32_t key, uint32_t hint)
 {
+	if (hint < w->layer_count && w->layers[hint].key == key)
+	{
+		return &w->layers[hint];
+	}
 	for (uint32_t i = 0; i < w->layer_count; ++i)
 	{
 		if (w->layers[i].key == key)
@@ -205,6 +211,7 @@ static void layer_pixels_free(pf_layer* l)
 	dd_free(pf_alloc(), l->pixels, l->bytes);
 	l->pixels = NULL;
 	l->bytes = 0;
+	memset(&l->held, 0, sizeof l->held);
 }
 
 /* The native window that shows a surface of owner: the owner for 0, its popup otherwise; null for a popup that has
@@ -224,13 +231,25 @@ static void owe(pf_window* owner, uint32_t surface, ld_rect r)
 	target->damage = pf_rect_add(target->damage, ld_rect_intersect(r, pf_rect_of_size(target->client)));
 }
 
-static void layer_remove_at(pf_window* w, uint32_t index)
+/* The layers back to front by the order the frame listed them in: an insertion sort, which costs a pass over them for
+   a frame that lists them as the last did. */
+static void layers_sort(pf_window* w)
 {
-	pf_layer* l = &w->layers[index];
-	owe(w, l->surface, l->placed);
-	layer_pixels_free(l);
-	w->layers[index] = w->layers[w->layer_count - 1];
-	--w->layer_count;
+	for (uint32_t i = 1; i < w->layer_count; ++i)
+	{
+		if (w->layers[i - 1].order <= w->layers[i].order)
+		{
+			continue;
+		}
+		const pf_layer moving = w->layers[i];
+		uint32_t j = i;
+		while (j > 0 && w->layers[j - 1].order > moving.order)
+		{
+			w->layers[j] = w->layers[j - 1];
+			--j;
+		}
+		w->layers[j] = moving;
+	}
 }
 
 void pf_layers_free(pf_window* w)
@@ -247,66 +266,19 @@ void pf_layers_free(pf_window* w)
 
 void pf_layers_free_surface(pf_window* owner, uint32_t surface)
 {
-	uint32_t i = 0;
-	while (i < owner->layer_count)
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < owner->layer_count; ++i)
 	{
 		if (owner->layers[i].surface == surface)
 		{
 			layer_pixels_free(&owner->layers[i]);
-			owner->layers[i] = owner->layers[owner->layer_count - 1];
-			--owner->layer_count;
 		}
 		else
 		{
-			++i;
+			owner->layers[kept++] = owner->layers[i];
 		}
 	}
-}
-
-/* A layer's pixels the size of its bounds, made new - transparent - where they were not that size: *fresh says so, and
-   the layer is then drawn whole. */
-static dd_status layer_size(pf_layer* l, ld_size size, bool* fresh)
-{
-	*fresh = false;
-	if (l->pixels != NULL && l->size.width == size.width && l->size.height == size.height)
-	{
-		return DD_OK;
-	}
-	layer_pixels_free(l);
-	l->size = size;
-	*fresh = true;
-	if (size.width <= 0 || size.height <= 0)
-	{
-		return DD_OK;
-	}
-	size_t stride = 0;
-	size_t bytes = 0;
-	if (!dd_mul_size((size_t)size.width, 4, &stride) || !dd_mul_size(stride, (size_t)size.height, &bytes))
-	{
-		return DD_TOO_LARGE;
-	}
-	uint8_t* pixels = (uint8_t*)dd_alloc(pf_alloc(), bytes);
-	if (pixels == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	memset(pixels, 0, bytes);
-	dd_image_slice slice;
-	memset(&slice, 0, sizeof slice);
-	slice.pixels = pixels;
-	slice.stride = (ptrdiff_t)stride;
-	slice.width = size.width;
-	slice.height = size.height;
-	slice.format = DD_PIXEL_BGRA8;
-	const dd_status status = draw_textures_borrow(pf.textures, dd_image_slice_view(slice), &l->texture);
-	if (status != DD_OK)
-	{
-		dd_free(pf_alloc(), pixels, bytes);
-		return status;
-	}
-	l->pixels = pixels;
-	l->bytes = bytes;
-	return DD_OK;
+	owner->layer_count = kept;
 }
 
 static dd_image_slice layer_slice(const pf_layer* l)
@@ -314,11 +286,90 @@ static dd_image_slice layer_slice(const pf_layer* l)
 	dd_image_slice s;
 	memset(&s, 0, sizeof s);
 	s.pixels = l->pixels;
-	s.stride = (ptrdiff_t)l->size.width * 4;
+	s.stride = (ptrdiff_t)l->held.width * 4;
 	s.width = l->size.width;
 	s.height = l->size.height;
 	s.format = DD_PIXEL_BGRA8;
 	return s;
+}
+
+/* A side of a layer's pixels made for want where held is too small: a quarter more than held where that is enough, so
+   that a layer that grows frame by frame - a splitter dragged, a panel animated - is not made again at each. */
+static int32_t layer_side(int32_t want, int32_t held)
+{
+	if (want <= held)
+	{
+		return held;
+	}
+	const int64_t grown = (int64_t)held + held / 4;
+	return (int64_t)want > grown ? want : (int32_t)grown;
+}
+
+/* A layer's pixels that its bounds' size fits in, lent to the texture table at that size. They are made again only to
+   grow, or to shrink where a quarter of them would do; where the size changed *fresh says so, they are cleared to
+   transparent, and the layer is then drawn whole. */
+static dd_status layer_size(pf_layer* l, ld_size size, bool* fresh)
+{
+	*fresh = false;
+	if (l->pixels != NULL && l->size.width == size.width && l->size.height == size.height)
+	{
+		return DD_OK;
+	}
+	*fresh = true;
+	if (size.width <= 0 || size.height <= 0)
+	{
+		layer_pixels_free(l);
+		l->size = size;
+		return DD_OK;
+	}
+	const bool fits = l->pixels != NULL && size.width <= l->held.width && size.height <= l->held.height &&
+	                  (int64_t)size.width * size.height * 4 >= (int64_t)l->held.width * l->held.height;
+	if (fits)
+	{
+		/* The texture is lent again at the new size: the table's view of it is its size. */
+		draw_textures_remove(pf.textures, l->texture);
+		memset(&l->texture, 0, sizeof l->texture);
+		const size_t stride = (size_t)l->held.width * 4;
+		for (int32_t y = 0; y < size.height; ++y)
+		{
+			memset(l->pixels + (size_t)y * stride, 0, (size_t)size.width * 4);
+		}
+	}
+	else
+	{
+		ld_size want;
+		want.width = layer_side(size.width, l->pixels != NULL ? l->held.width : 0);
+		want.height = layer_side(size.height, l->pixels != NULL ? l->held.height : 0);
+		if ((int64_t)want.width * want.height > (int64_t)size.width * size.height * 4)
+		{
+			want = size;
+		}
+		layer_pixels_free(l);
+		l->size = size;
+		size_t stride = 0;
+		size_t bytes = 0;
+		if (!dd_mul_size((size_t)want.width, 4, &stride) || !dd_mul_size(stride, (size_t)want.height, &bytes))
+		{
+			return DD_TOO_LARGE;
+		}
+		uint8_t* pixels = (uint8_t*)dd_alloc(pf_alloc(), bytes);
+		if (pixels == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		memset(pixels, 0, bytes);
+		l->pixels = pixels;
+		l->bytes = bytes;
+		l->held = want;
+	}
+	l->size = size;
+	const dd_status status = draw_textures_borrow(pf.textures, dd_image_slice_view(layer_slice(l)), &l->texture);
+	if (status != DD_OK)
+	{
+		layer_pixels_free(l);
+		return status;
+	}
+	return DD_OK;
 }
 
 /* The damage of a layer cleared to transparent, and drawn again from its list. */
@@ -335,8 +386,8 @@ static dd_status layer_draw(pf_layer* l, const draw_list* list, ld_rect damage)
 		memset(l->pixels + (size_t)y * (size_t)target.stride + (size_t)r.left * 4, 0, (size_t)(r.right - r.left) * 4);
 	}
 	const dd_status status = raster(list, target, r);
-	/* The pixels changed in place: the table's version rises, so a GPU that keeps an upload sends it again. */
-	(void)draw_textures_replace(pf.textures, l->texture, dd_image_slice_view(target));
+	/* The pixels changed in place: record the dirty sub-rectangle so a GPU backend can upload only what changed. */
+	(void)draw_textures_replace_rect(pf.textures, l->texture, dd_image_slice_view(target), r);
 	return status;
 }
 
@@ -396,7 +447,7 @@ static bool same_transform(draw_layer_transform a, draw_layer_transform b)
    lands added to its surface's damage. */
 static bool frame_layer(pf_window* w, const ui_layer* in, uint32_t order)
 {
-	pf_layer* l = layer_find(w, in->key);
+	pf_layer* l = layer_find(w, in->key, order);
 	const bool known = l != NULL;
 	const bool drawn = (in->flags & UI_LAYER_DRAWN) != 0 && in->list != NULL;
 	if (!drawn && (l == NULL || l->pixels == NULL))
@@ -500,7 +551,6 @@ void pf_window_paint(pf_window* w, uint64_t now_ns)
 		w->frame_due_ns = 0;
 		return;
 	}
-	w->access_dirty = true;
 	dd_arena* arena = &w->frame_arena;
 	if (!w->frame_ready)
 	{
@@ -520,23 +570,17 @@ void pf_window_paint(pf_window* w, uint64_t now_ns)
 	pf_busy_enter();
 	const bool changed = ui_window_record_frame(w->ui, arena, &frame, retry);
 	pf_busy_leave();
+	if (w->closing)
+	{
+		dd_arena_restore(arena, w->frame_empty);
+		return;
+	}
 	bool complete = frame.serial != 0;
 	/* A window's first frame is drawn whatever its views have to draw - its ground where it shows none - so that it is
 	   shown; a refused recording has no serial. */
 	const bool first = !w->framed && frame.serial != 0;
 	if (changed || first)
 	{
-		for (size_t i = 0; i < frame.released_count; ++i)
-		{
-			for (uint32_t k = 0; k < w->layer_count; ++k)
-			{
-				if (w->layers[k].key == frame.released[i])
-				{
-					layer_remove_at(w, k);
-					break;
-				}
-			}
-		}
 		for (uint32_t k = 0; k < w->layer_count; ++k)
 		{
 			w->layers[k].listed = false;
@@ -548,19 +592,23 @@ void pf_window_paint(pf_window* w, uint64_t now_ns)
 				complete = false;
 			}
 		}
-		/* A layer the frame no longer lists has gone with its view. */
-		uint32_t k = 0;
-		while (k < w->layer_count)
+		/* A layer the frame no longer lists has gone with its view; the rest are kept in the frame's order. */
+		uint32_t kept = 0;
+		for (uint32_t k = 0; k < w->layer_count; ++k)
 		{
-			if (!w->layers[k].listed)
+			pf_layer* l = &w->layers[k];
+			if (!l->listed)
 			{
-				layer_remove_at(w, k);
+				owe(w, l->surface, l->placed);
+				layer_pixels_free(l);
 			}
 			else
 			{
-				++k;
+				w->layers[kept++] = *l;
 			}
 		}
+		w->layer_count = kept;
+		layers_sort(w);
 		if (w->ground != frame.ground || !w->framed)
 		{
 			w->ground = frame.ground;
@@ -613,25 +661,14 @@ static draw_sampler sampler_of(draw_layer_transform t)
 static void compose_layers(draw_recorder* rec, const pf_window* owner, uint32_t surface, ld_point offset,
                            ld_rect within)
 {
-	/* Back to front: the order the last frame listed them in. */
-	uint32_t next = 0;
-	for (;;)
+	/* Back to front: the layers are kept in the order the last frame listed them in. */
+	for (uint32_t i = 0; i < owner->layer_count; ++i)
 	{
-		const pf_layer* best = NULL;
-		for (uint32_t i = 0; i < owner->layer_count; ++i)
+		const pf_layer* best = &owner->layers[i];
+		if (best->surface != surface)
 		{
-			const pf_layer* l = &owner->layers[i];
-			if (l->surface != surface || l->order < next || (best != NULL && l->order >= best->order))
-			{
-				continue;
-			}
-			best = l;
+			continue;
 		}
-		if (best == NULL)
-		{
-			return;
-		}
-		next = best->order + 1;
 		ld_rect placed = best->placed;
 		placed.left += offset.x;
 		placed.right += offset.x;
@@ -711,21 +748,25 @@ void pf_window_present(pf_window* w)
 	bool presented = false;
 	pf_busy_enter();
 	const dd_status status = pf_native_present(w->native, &frame, &presented);
-	pf_busy_leave();
-	dd_arena_restore(&pf.pass, mark);
 	if (status == DD_OK && presented)
 	{
 		w->last_damage = damage;
+		/* Clear before pf_busy_leave so damage added by deferred expose/size events is preserved. */
 		w->damage = pf_rect_empty();
 		++w->frames;
 		w->gpu = pf_native_gpu(w->native);
 		w->blocked = false;
-		return;
 	}
-	/* Nothing could be seen, or the backend failed: the damage stays owed and the frame is offered again when the
-	   window can be seen, or after a short wait. */
-	w->blocked = true;
-	w->blocked_until_ns = pf_now_ns() + (uint64_t)PF_BLOCKED_POLL_MS * UINT64_C(1000000);
+	else
+	{
+		/* Nothing could be seen, or the backend failed: the damage stays owed and the frame is offered again when the
+		   window can be seen, or after a short wait - a very short one where only the swapchain was full. */
+		const uint64_t wait_ms = status == DD_TIMEOUT ? (uint64_t)PF_SWAP_POLL_MS : (uint64_t)PF_BLOCKED_POLL_MS;
+		w->blocked = true;
+		w->blocked_until_ns = pf_now_ns() + wait_ms * UINT64_C(1000000);
+	}
+	pf_busy_leave();
+	dd_arena_restore(&pf.pass, mark);
 }
 
 /* ---- The screenshot ---------------------------------------------------------------------------------------------- */
@@ -789,6 +830,7 @@ dd_status pf_window_compose_shot(pf_window* w, dd_image_slice target)
 
 dd_status pf_window_screenshot(uint64_t key, dd_image_slice out)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL)
 	{

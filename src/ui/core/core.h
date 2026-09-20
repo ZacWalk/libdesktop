@@ -20,10 +20,9 @@ enum
 {
 	UI_WINDOW_MAGIC = 0x57444E57, /* "WNDW" */
 	UI_MAX_DEPTH = 32,            /* the deepest a definition nests */
-	UI_DEFERRED = 32,             /* life events waiting for a callback to return */
-	UI_RELEASED = 64,             /* layers released since the last frame */
-	UI_POPUP_ROWS = 96,           /* the rows a list popup holds */
-	UI_POPUP_TEXT = 4096,         /* their text */
+	UI_DEFERRED = 32,             /* the notices that wait for a callback to return; life events have room beyond */
+	UI_DEFERRED_LIFE = 4,         /* the life events room is kept for, per view the window can show */
+	UI_BLURS = 8,                 /* controls whose loss of the keyboard waits for a callback to return */
 	UI_BUILTIN_TEXT = 512,        /* a tooltip's heading text */
 	UI_BUILTIN_DETAIL = 4096,     /* a tooltip's detail, which can include a breakdown */
 	UI_FIRST_LAYER = 1,
@@ -45,6 +44,10 @@ typedef struct ui_slot_rt
 	float drag_start;   /* the requested size before this drag */
 	uint32_t old_layer; /* the layer of the view it swapped out, fading out; 0: none */
 	ld_rect old_bounds; /* where that layer lay */
+	/* What its view asked for along its axis, measured in avail: kept until the view is laid out again */
+	const ui_view* asked_view; /* null: nothing kept */
+	ld_sizef asked_avail;
+	float asked;
 	uint32_t bar_layer;
 	ld_size bar_pixels;
 	ui_color bar_line;
@@ -59,13 +62,24 @@ typedef struct ui_slot_rt
 typedef struct ui_builtin
 {
 	ui_view view;
-	ui_menu_state menu;
-	ui_box_state box;
-	ui_label_state heading;
-	ui_label_state detail;
-	ui_picture_state picture;
-	char heading_text[UI_BUILTIN_TEXT];
-	char detail_text[UI_BUILTIN_DETAIL];
+	union
+	{
+		struct
+		{
+			ui_menu_state menu;
+			ui_choice rows[UI_POPUP_ROWS];
+			uint8_t text[UI_POPUP_TEXT];
+		} list;
+		struct
+		{
+			ui_box_state box;
+			ui_label_state heading;
+			ui_label_state detail;
+			ui_picture_state picture;
+			char heading_text[UI_BUILTIN_TEXT];
+			char detail_text[UI_BUILTIN_DETAIL];
+		} tip;
+	} as;
 } ui_builtin;
 
 /* A popup surface. */
@@ -91,6 +105,7 @@ typedef struct ui_popup_rt
 	uint32_t anchor_view; /* a bubble's anchor: the view's index and the control's id */
 	uint32_t anchor_id;
 	uint64_t item;
+	uint64_t bubble_hash; /* last painted bubble chrome hash for damage tracking */
 	uint32_t opened;      /* the host made its window */
 	uint32_t placed;      /* placed where its rows ask; 0: to be placed again */
 	uint32_t chosen;      /* a row was chosen, and its owner has heard it */
@@ -102,8 +117,6 @@ typedef struct ui_popup_rt
 	bool tooltip_above;
 	uint8_t bubble_side;
 	ui_view* prev_focus; /* a dialog's: the view that had the keyboard before it */
-	ui_choice rows[UI_POPUP_ROWS];
-	uint8_t text[UI_POPUP_TEXT];
 	char title[128];
 } ui_popup_rt;
 
@@ -129,13 +142,9 @@ typedef struct ui_part_rt
 	uint32_t reserved;
 } ui_part_rt;
 
-enum
-{
-	UI_DEFERRED_TEXT = 256 /* the text a deferred event keeps */
-};
-
 /* An event waiting for the callback running to return: a life event, or what an action of the application's made while
-   its callback ran. Its text is kept here; an event with any other borrowed payload is not deferred. */
+   its callback ran. Its text is kept in the window's room for deferred text; an event with any other borrowed payload
+   is not deferred. */
 typedef struct ui_deferred
 {
 	ui_view* view;  /* null: the window's own callback */
@@ -143,10 +152,21 @@ typedef struct ui_deferred
 	void* app;
 	uint64_t generation;
 	ui_event event;
+	uint32_t text_at; /* its text, in ui_window.deferred_text */
 	uint32_t text_len;
+	uint32_t has_text;
 	uint32_t reserved;
-	uint8_t text[UI_DEFERRED_TEXT];
 } ui_deferred;
+
+/* A control that lost the keyboard while its view could not be asked whether its text is valid: it hears UI_IN_FOCUS 0
+   once the callback running returns. */
+typedef struct ui_blur_rt
+{
+	ui_view* view;
+	uint64_t generation;
+	uint32_t row;
+	uint32_t element;
+} ui_blur_rt;
 
 /* The answer to a query, in the window's block. */
 struct ui_reply
@@ -199,7 +219,10 @@ enum
 enum
 {
 	UI_VIEW_RESIZED = 0x0100, /* its size changed: it hears UI_EV_RESIZED once layout is done */
-	UI_VIEW_NO_TOOLTIPS = 0x0200
+	UI_VIEW_NO_TOOLTIPS = 0x0200,
+	UI_VIEW_PARTIAL =
+		0x0400, /* a control of it changed and kept its size, as far as is known: that control is arranged again */
+	UI_VIEW_REPAINT = 0x0800 /* every control of it is hashed again as it is drawn, not only those marked UI_DIRTY */
 };
 
 /* The core's own bits of ui_control.live, above those types.h names. */
@@ -210,6 +233,76 @@ enum
 	UI_LIVE_PAINTED = 0x4000,     /* it was painted in the frame being made */
 	UI_LIVE_WANT = 0x8000         /* it asked to be drawn again at a time (ui_paint_want): its tick marks it dirty */
 };
+
+enum
+{
+	UI_FONT_CACHE = 8 /* cached zoomed/scaled font + cell metrics lookups */
+};
+
+enum
+{
+	UI_MEASURES = 16,      /* the controls whose measures are kept, so that a change to one may not lay out its view */
+	UI_MEASURE_AVAILS = 4, /* the ways one control was measured in a layout */
+	UI_ORDERS_CHECKED = 8, /* the orders of bindings checked last, which a binding again need not check again */
+	UI_ANIMATING = 32,     /* the controls a tick visits by name; more, and it walks every control */
+	UI_REPEATS = 16        /* the repeats whose elements' bounds are kept, so that a hit test may pass one by */
+};
+
+/* A control with a transition, a time to be drawn at or a tick of its kind's: what ui_window_tick visits. */
+typedef struct ui_animating_rt
+{
+	ui_view* view;
+	uint32_t row;
+	uint32_t element;
+	uint32_t offset; /* its base, from the view's block */
+	uint32_t reserved;
+} ui_animating_rt;
+
+/* Where a repeat's elements lie, as its last arrangement put them: every control of every element within united, in
+   its view's dips. A point outside it hits none of them. */
+typedef struct ui_repeat_rt
+{
+	const ui_view* view; /* null: unused */
+	uint32_t row;
+	uint32_t offset; /* its base, from the view's block */
+	ld_rectf united;
+} ui_repeat_rt;
+
+/* A binding's order checked whole: the same order, as long, over as many records, under the same tag, is not checked
+   again. */
+typedef struct ui_order_checked
+{
+	const uint32_t* order; /* null: unused */
+	const uint32_t* tag_at;
+	uint32_t tag;
+	uint32_t order_count;
+	uint32_t count;
+	uint32_t reserved;
+} ui_order_checked;
+
+/* A control ui_update or a binding changed, outside any repeat, and how the last layout of its view measured it: if it
+   measures the same each way again, nothing else in its view moves. */
+typedef struct ui_measure_rt
+{
+	ui_view* view; /* null: unused */
+	uint32_t row;
+	uint32_t avails; /* the ways it was measured; UINT32_MAX: more ways than are kept, or in a scroll's fit */
+	ld_sizef avail[UI_MEASURE_AVAILS];
+	ld_sizef size[UI_MEASURE_AVAILS];
+	uint64_t used;   /* when it was last asked for: the least recent goes first */
+	uint8_t pending; /* changed since its view was laid out */
+	uint8_t reserved[7];
+} ui_measure_rt;
+
+typedef struct ui_font_cache_entry
+{
+	draw_font font;
+	float scale;
+	uint32_t face;
+	uint32_t zoom;
+	ui_cell_metrics cell;
+	bool has_cell;
+} ui_font_cache_entry;
 
 struct ui_window
 {
@@ -230,7 +323,10 @@ struct ui_window
 	uint32_t order;         /* popups opened */
 	/* Fonts at the window's scale. */
 	draw_font fonts[UI_FACE_COUNT];
+	float line_heights[UI_FACE_COUNT];
 	float font_scale;
+	ui_font_cache_entry font_cache[UI_FONT_CACHE];
+	uint32_t font_cache_next;
 	/* The arrangement */
 	const ui_slot* slot_defs;
 	uint32_t slot_count;
@@ -242,6 +338,18 @@ struct ui_window
 	uint32_t view_cap;
 	/* Timers */
 	ui_timer_rt* timers;
+	/* Controls changed one at a time, and how they measured */
+	ui_measure_rt measures[UI_MEASURES];
+	uint64_t measure_stamp;
+	ui_order_checked orders_checked[UI_ORDERS_CHECKED];
+	uint32_t orders_checked_next;
+	/* Controls that animate; past UI_ANIMATING, the next tick walks every control of every view */
+	ui_animating_rt animating[UI_ANIMATING];
+	uint32_t animating_count;
+	bool animating_over;
+	/* Where repeats' elements lie */
+	ui_repeat_rt repeats[UI_REPEATS];
+	uint32_t repeats_next;
 	/* Parts: what each part drew in the last frame, sorted, and what this frame draws */
 	ui_part_rt* parts_prev;
 	ui_part_rt* parts_cur;
@@ -254,7 +362,7 @@ struct ui_window
 	uint8_t notice_text[8];
 	/* Input */
 	ui_view* focus;        /* the view with the keyboard; each view keeps the row of its own control with it, + 1,
-	                          in ui_view.reserved, and a repeat its element in its state's focus */
+	                          in ui_view.focus_row, and a repeat its element in its state's focus */
 	ui_view* hot;          /* the view under the pointer */
 	ui_view* pointer_view; /* the view last heard pointer movement over */
 	ui_view* capture;      /* the view a press holds */
@@ -273,13 +381,23 @@ struct ui_window
 	uint32_t tooltip_element;
 	uint32_t drag_view; /* a drag from outside over a view: its number + 1, the control's row */
 	uint32_t drag_row;
-	/* Deferred life events */
-	ui_deferred deferred[UI_DEFERRED];
+	/* What waits for the callback running to return: events, in order - life events never dropped, at most UI_DEFERRED
+	   notices - and their text; controls' losses of the keyboard; a close asked for */
+	ui_deferred* deferred;
+	uint32_t deferred_cap;
 	uint32_t deferred_count;
-	/* Layers released since the last frame */
-	uint32_t released[UI_RELEASED];
-	uint32_t released_count;
-	double wake_at; /* the earliest tick asked of the host; 0: none */
+	uint32_t deferred_notices;
+	uint32_t deferred_text_cap;
+	uint32_t deferred_text_used;
+	uint8_t* deferred_text;
+	uint64_t deferred_dropped; /* notices dropped for want of room, or their text cut */
+	ui_blur_rt blurs[UI_BLURS];
+	uint32_t blur_count;
+	uint32_t close_pending;
+	uint32_t query_depth;  /* queries being answered: the window has one reply */
+	uint32_t window_depth; /* the window's own callback running */
+	bool layers_released;  /* a layer was released since the last frame: the frame's list differs */
+	double wake_at;        /* the earliest tick asked of the host; 0: none */
 	/* The fixed step */
 	uint64_t steps;
 	double step_at;
@@ -296,7 +414,7 @@ struct ui_window
 	uint32_t agent_refused; /* the command last refused for them; 0 */
 	uint32_t drag_source_row;
 	uint32_t drag_source_element;
-	uint32_t reserved2;
+	uint32_t draining_deferred;
 	ui_view* drag_source;     /* the view a drag out began in */
 	ui_view* drag_over;       /* the view a drag from outside is over */
 	double press_time;        /* when the last press came */
@@ -323,6 +441,7 @@ struct ui_layout
 		uint32_t row;
 		float height;
 	} scroll_fit;
+	uint32_t kept; /* the controls of its view whose measures this layout keeps (ui_measure_rt) */
 };
 
 /* What a frame records for a control, or a part, whose commands it hashes. */
@@ -336,6 +455,7 @@ typedef struct ui_paint_rec
 	uint32_t element;
 	uint32_t control_rec; /* a part's control's record */
 	uint32_t painted;
+	bool kept; /* drawn as it was: its hash is the last frame's, its commands not hashed again */
 } ui_paint_rec;
 
 struct ui_paint
@@ -348,8 +468,9 @@ struct ui_paint
 	ui_paint_rec* recs; /* in the frame's arena */
 	uint32_t rec_count;
 	uint32_t rec_cap;
-	uint32_t current; /* the record being painted: its control's, or its part's */
-	uint32_t control; /* the control's record */
+	uint32_t current;       /* the record being painted: its control's, or its part's */
+	uint32_t control;       /* the control's record */
+	ld_pointf slide_offset; /* cumulative pixel translation from active UI_MOTION_SLIDE layers */
 	double want_at;
 	bool failed;
 };
@@ -449,7 +570,20 @@ ui_view* ui_core_view(const ui_window* w, uint32_t index);
 
 /* Marks view to be drawn again, and laid out again. */
 void ui_core_dirty(ui_window* w, ui_view* view);
+/* view is to be drawn again, and only its controls marked UI_DIRTY look different: what draws only itself, its own
+   transition or time, a picture's new pixels. */
+void ui_core_dirty_alone(ui_window* w, ui_view* view);
+/* The control at row of view, at base in element, animates: the next tick visits it. */
+void ui_core_animate(ui_window* w, ui_view* view, uint32_t row, const uint8_t* base, uint32_t element);
+/* Whether a change to row of view is pixels it alone draws - a picture's, a video's frame, a canvas drawn again -
+   which nothing else of the view, nor a reader of the window, depends on. */
+bool ui_core_draws_alone(const ui_view* view, uint32_t row);
 void ui_core_relayout(ui_window* w, ui_view* view);
+/* Marks one control of view, at row, to be measured and arranged again: alone, where it measures as it did in its
+   view's last layout; otherwise its view is laid out again. */
+void ui_core_relayout_control(ui_window* w, ui_view* view, uint32_t row);
+/* Tells the host what assistive technology reads of view changed: UI_ACCESS_*, of its control id or of the view. */
+void ui_core_access(ui_window* w, const ui_view* view, uint32_t change, uint32_t id);
 
 /* The host is to tick the window at `at`. */
 void ui_core_wake(ui_window* w, double at);
@@ -459,18 +593,25 @@ ld_rect ui_core_layer_rect(const ui_view* view);
 
 /* ---- Events (events.c) ---------------------------------------------------------------------------------------- */
 
-/* Delivers e to view's callback under the rules: deferred, where a life event comes while a callback runs; dropped,
-   for a query, which cannot wait. The callback's answer. reply may be null for what is not a query. */
+/* Delivers e to view's callback under the rules. While a callback runs, a query is asked where ui_core_may_ask says
+   so and is otherwise not asked; what is told waits for the callback to return. An event for a view shown in another
+   window, or in none, is dropped, but for its closed event. The callback's answer. reply may be null for what is not a
+   query. */
 uint32_t ui_core_call(ui_window* w, ui_view* view, const ui_event* e, ui_reply* reply);
 /* The same for the window's own callback. */
 uint32_t ui_core_call_window(ui_window* w, const ui_event* e, ui_reply* reply);
+/* Whether a query may be asked of view now: at any time where no callback runs; while one runs, of a view whose own
+   callback is not running, where no other query is being answered - the window has one reply. Null view: the window's
+   own callback. */
+bool ui_core_may_ask(const ui_window* w, const ui_view* view);
 /* Defers a life event of view until the callback running returns. */
 void ui_core_defer(ui_window* w, ui_view* view, uint16_t type);
 /* Queues a notification for view, heard once the operation in hand is done: what layout and paint, which may not call
    a view, have to tell it. One for the same view, type and control replaces an earlier one still queued. Its payload
    is copied whole, so it may borrow nothing. */
 void ui_core_post(ui_window* w, ui_view* view, const ui_event* e);
-/* Delivers what was deferred. */
+/* Whether anything waits for the callbacks to return; and delivers it. */
+bool ui_core_has_deferred(const ui_window* w);
 void ui_core_run_deferred(ui_window* w);
 
 /* The reply, emptied for a query of type. */
@@ -492,18 +633,34 @@ ld_rectf ui_core_scroll_track_area(const ui_def* d, ld_rectf bounds);
 ld_rectf ui_core_slot_resize_bar(const ui_slot_rt* slot);
 ld_rectf ui_core_split_resize_bar(const ui_view* view, const ui_def* d, const ui_split_state* s, const uint8_t* base);
 bool ui_core_slot_scroll_rail(const ui_slot_rt* slot);
+/* Pixels on each side of the rail's single centre pixel. */
+static inline int32_t ui_rail_half_width(const ui_ctx* c, float width)
+{
+	return (int32_t)ui_maxf(1.0f, ui_px(c, width) * 0.5f);
+}
+
 const ui_slot_rt* ui_core_content_rail_slot(const ui_view* view);
-void ui_core_paint_rail(ui_paint* p, ld_rectf bar, ld_rectf grip_area, bool horizontal, bool hot);
 bool ui_core_popup_bubble(const ui_popup_rt* p);
 ld_rectf ui_core_popup_body(const ui_window* w, const ui_view* view);
 /* Lays out one view within its bounds. */
 void ui_core_layout_view(ui_window* w, ui_view* view);
 /* Scrolls every UI_SCROLL that holds row of view (in element, + 1, inside a repeat) so that the control shows. */
 void ui_core_reveal_control(ui_window* w, ui_view* view, uint32_t row, uint32_t element);
+/* Where the elements of the repeat at row lie, its base offset bytes into view's block; null where it is not known. */
+const ld_rectf* ui_core_repeat_united(const ui_window* w, const ui_view* view, uint32_t row, size_t offset);
+/* Forgets what view asked of the slot that shows it: it is to be laid out again, or goes. */
+void ui_core_forget_extent(ui_window* w, const ui_view* view);
 /* The size view asks within avail, in dips. */
 ld_sizef ui_core_measure_view(ui_window* w, ui_view* view, ld_sizef avail);
 
 /* ---- Painting (paint.c) --------------------------------------------------------------------------------------- */
+
+/* Mixes eight bytes into a hash at once: for a given h, distinct v give distinct results. */
+static inline uint64_t ui_core_mix(uint64_t h, uint64_t v)
+{
+	h = (h ^ v) * UINT64_C(0x9E3779B97F4A7C15);
+	return h ^ (h >> 32);
+}
 
 /* The hash of a span's commands, field by field. */
 uint64_t ui_core_hash_span(uint64_t seed, const draw_list* list, draw_span span);
@@ -529,6 +686,12 @@ bool ui_core_give(ui_window* w, ui_view* view, uint32_t row, uint32_t element, u
                   uint16_t via);
 /* Whether row's control can take the keyboard now: its kind or its flags say it does, and it shows, enabled. */
 bool ui_core_focusable(const ui_window* w, const ui_view* view, uint32_t row, uint8_t* base);
+/* Whether a modal dialog blocks input and actions to view. */
+bool ui_core_view_blocked(const ui_window* w, const ui_view* view);
+/* Releases pointer capture if it is currently held by a control in [row, end) of view. */
+void ui_core_release_capture_in(ui_window* w, ui_view* view, uint32_t row, uint32_t end);
+/* Delivers the losses of the keyboard that waited for a callback to return. */
+void ui_core_run_blurs(ui_window* w);
 /* The base of row's element: the block, or element (+ 1) of the repeat that holds it. */
 uint8_t* ui_core_base_of(ui_view* view, uint32_t row, uint32_t element);
 

@@ -462,6 +462,54 @@ static void thread_pool_dispatch(dd_test* t)
 	sys_pool_stop(&pool);
 }
 
+typedef struct nested_context
+{
+	sys_pool* pool;
+	uint32_t runs[8][8];
+} nested_context;
+
+static void nested_inner(void* ctx, size_t task, uint32_t worker)
+{
+	uint32_t* row = ctx;
+	(void)worker;
+	(void)sys_atomic_add_u32(&row[task], 1);
+}
+
+static void nested_outer(void* ctx, size_t task, uint32_t worker)
+{
+	nested_context* work = ctx;
+	(void)worker;
+	sys_pool_run(work->pool, nested_inner, work->runs[task], 8);
+}
+
+// A task that dispatches on the pool that runs it finds the workers taken and runs its own tasks, rather than wait for
+// the dispatch it is part of.
+static void thread_pool_nested(dd_test* t)
+{
+	static nested_context work;
+	sys_pool pool;
+	size_t exactly_once = 0;
+	dd_error error;
+	memset(&pool, 0, sizeof pool);
+	memset(&work, 0, sizeof work);
+	memset(&error, 0, sizeof error);
+	if (!DD_EXPECT_OK(t, sys_pool_start(&pool, 4, &error)))
+	{
+		return;
+	}
+	work.pool = &pool;
+	sys_pool_run(&pool, nested_outer, &work, 8);
+	for (size_t i = 0; i < 8; ++i)
+	{
+		for (size_t k = 0; k < 8; ++k)
+		{
+			exactly_once += sys_atomic_load_u32(&work.runs[i][k]) == 1 ? 1 : 0;
+		}
+	}
+	DD_EXPECT_EQ_U64(t, 64, exactly_once);
+	sys_pool_stop(&pool);
+}
+
 static const dd_test_case thread_cases[] = {
 	{"start_join", thread_start_join},
 	{"identity", thread_identity},
@@ -477,6 +525,7 @@ static const dd_test_case thread_cases[] = {
 	{"pool_complete", thread_pool_complete},
 	{"pool_stopped", thread_pool_stopped},
 	{"pool_dispatch", thread_pool_dispatch},
+	{"pool_nested", thread_pool_nested},
 };
 
 const dd_test_suite sys_thread_suite = {"thread", thread_cases, sizeof thread_cases / sizeof thread_cases[0]};

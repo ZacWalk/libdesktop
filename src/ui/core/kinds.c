@@ -587,12 +587,12 @@ static void init_control(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 blo
 	const ui_kind_ops* ops = row_ops(d);
 	ui_control* control = ui_core_control(base, d);
 	ui_ctx c;
-	uint32_t kept;
+	uint64_t kept;
 	if (control == NULL)
 	{
 		return;
 	}
-	kept = control->flags & (uint32_t)(UI_HIDDEN | UI_DISABLED | UI_READ_ONLY);
+	kept = control->flags & (uint64_t)(UI_HIDDEN | UI_DISABLED | UI_READ_ONLY);
 	memset(&control->bounds, 0, sizeof control->bounds);
 	memset(&control->from, 0, sizeof control->from);
 	memset(&control->drawn, 0, sizeof control->drawn);
@@ -706,7 +706,14 @@ void ui_ctx_dirty(ui_ctx* c)
 	}
 	if (c->window != NULL && c->view != NULL)
 	{
-		ui_core_dirty(c->window, c->view);
+		if (control != NULL && c->defs == c->view->def && ui_core_draws_alone(c->view, c->row))
+		{
+			ui_core_dirty_alone(c->window, c->view);
+		}
+		else
+		{
+			ui_core_dirty(c->window, c->view);
+		}
 		dirty_custom(c, control);
 	}
 }
@@ -720,7 +727,16 @@ void ui_ctx_relayout(ui_ctx* c)
 	}
 	if (c->window != NULL && c->view != NULL)
 	{
-		ui_core_relayout(c->window, c->view);
+		/* A row of the view's own, not a template's nor an element's: where it measures as it did, it alone is arranged
+		   again. */
+		if (c->defs == c->view->def && c->base == (uint8_t*)c->view && c->element == 0)
+		{
+			ui_core_relayout_control(c->window, c->view, c->row);
+		}
+		else
+		{
+			ui_core_relayout(c->window, c->view);
+		}
 		dirty_custom(c, control);
 	}
 }
@@ -731,6 +747,14 @@ void ui_ctx_wake(ui_ctx* c, double at)
 	if (control != NULL)
 	{
 		control->live |= (uint16_t)UI_LIVE_TICK;
+		if (c->view != NULL && c->defs == c->view->def)
+		{
+			ui_core_animate(c->window, c->view, c->row, c->base, c->element);
+		}
+		else if (c->window != NULL)
+		{
+			c->window->animating_over = true;
+		}
 	}
 	if (c->window != NULL)
 	{
@@ -743,22 +767,24 @@ void ui_ctx_wake(ui_ctx* c, double at)
 uint64_t ui_hash_bytes(uint64_t seed, dd_view_u8 bytes)
 {
 	uint64_t h = seed != 0 ? seed : UINT64_C(0xCBF29CE484222325);
-	size_t i;
-	for (i = 0; i < bytes.len; ++i)
+	size_t i = 0;
+	uint64_t tail = 0;
+	for (; i + 8 <= bytes.len; i += 8)
 	{
-		h ^= bytes.p[i];
-		h *= UINT64_C(0x100000001B3);
+		uint64_t v;
+		memcpy(&v, bytes.p + i, sizeof v);
+		h = ui_core_mix(h, v);
 	}
-	return h;
+	if (i < bytes.len)
+	{
+		memcpy(&tail, bytes.p + i, bytes.len - i);
+	}
+	/* The length, with the last bytes, keeps "a" and "a\0" apart. */
+	h = ui_core_mix(h, tail);
+	return ui_core_mix(h, (uint64_t)bytes.len);
 }
 
 uint64_t ui_hash_u64(uint64_t seed, uint64_t value)
 {
-	uint8_t b[8];
-	size_t i;
-	for (i = 0; i < 8; ++i)
-	{
-		b[i] = (uint8_t)(value >> (i * 8));
-	}
-	return ui_hash_bytes(seed, dd_view_u8_make(b, 8));
+	return ui_core_mix(seed != 0 ? seed : UINT64_C(0xCBF29CE484222325), value);
 }

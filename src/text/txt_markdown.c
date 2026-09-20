@@ -9,6 +9,7 @@
 
 #include "libdesktop/text/markdown.h"
 #include "libdesktop/text/utf.h"
+#include "txt_internal.h"
 
 #include <string.h>
 
@@ -170,11 +171,13 @@ static bool md_is_escapable(const uint8_t c)
 	return c == '*' || c == '`' || c == '[' || c == '\\' || c == '#' || c == '>' || c == '-' || c == '+' || c == '_';
 }
 
-// The first occurrence of ch from start on, if any.
-static size_t md_find_byte(const dd_string text, const size_t start, const uint8_t ch, bool* found)
+// The first occurrence of ch in [start, min(limit, text.len)), if any.
+static size_t md_find_byte_limit(const dd_string text, const size_t start, const size_t limit, const uint8_t ch,
+                                 bool* found)
 {
 	*found = false;
-	for (size_t i = start; i < text.len; ++i)
+	const size_t end = limit < text.len ? limit : text.len;
+	for (size_t i = start; i < end; ++i)
 	{
 		if (text.p[i] == ch)
 		{
@@ -183,6 +186,12 @@ static size_t md_find_byte(const dd_string text, const size_t start, const uint8
 		}
 	}
 	return 0;
+}
+
+// The first occurrence of ch from start on, if any.
+static size_t md_find_byte(const dd_string text, const size_t start, const uint8_t ch, bool* found)
+{
+	return md_find_byte_limit(text, start, text.len, ch, found);
 }
 
 // The first occurrence of the literal from start on, if any.
@@ -257,19 +266,62 @@ static void* md_grow(dd_arena* arena, void* old, size_t* cap, const size_t count
 	return grown;
 }
 
+// A growable span sink used by md_interpret to append draft spans directly into scratch without pre-allocating a
+// worst-case per-line buffer.
+typedef struct md_draft_sink
+{
+	dd_arena* arena;
+	const uint8_t* source_base;
+	md_span_draft* spans;
+	size_t count;
+	size_t cap;
+	bool failed;
+} md_draft_sink;
+
 // The inline state of one run of text: which span is open, the emphasis, and where the next span starts.
 typedef struct md_inline
 {
 	dd_string text;
 	txt_md_span_slice spans;
+	md_draft_sink* sink;
 	size_t count;
 	size_t start;
 	bool bold;
 	bool italic;
 } md_inline;
 
+static void md_draft_sink_push(md_draft_sink* sink, const dd_string text, const dd_string link, const uint32_t flags)
+{
+	if (sink->failed)
+	{
+		return;
+	}
+	md_span_draft* grown = md_grow(sink->arena, sink->spans, &sink->cap, sink->count, sizeof *grown, 8,
+	                               sink->count + 1);
+	if (grown == NULL)
+	{
+		sink->failed = true;
+		return;
+	}
+	sink->spans = grown;
+	md_span_draft* out = &sink->spans[sink->count++];
+	out->text_off = text.p != NULL ? (size_t)(text.p - sink->source_base) : 0;
+	out->text_len = text.len;
+	out->link_len = link.len;
+	out->link_off = link.len != 0 ? (size_t)(link.p - sink->source_base) : 0;
+	out->flags = flags;
+}
+
 static void md_inline_push(md_inline* st, const dd_string text, const dd_string link, const bool code)
 {
+	if (st->sink != NULL)
+	{
+		const uint32_t flags = (st->bold ? MD_SPAN_BOLD : 0u) | (st->italic ? MD_SPAN_ITALIC : 0u) |
+		                       (code ? MD_SPAN_CODE : 0u);
+		md_draft_sink_push(st->sink, text, link, flags);
+		++st->count;
+		return;
+	}
 	LD_CHECK(st->count < st->spans.len);
 	txt_md_span* span = &st->spans.p[st->count];
 	span->text = text;
@@ -293,6 +345,10 @@ static void md_parse_inline_run(md_inline* st)
 {
 	const dd_string s = st->text;
 	size_t i = 0;
+	bool no_backtick = false;
+	bool no_bracket = false;
+	size_t cached_bracket = md_nowhere;
+	bool no_paren = false;
 
 	while (i < s.len)
 	{
@@ -322,7 +378,7 @@ static void md_parse_inline_run(md_inline* st)
 			continue;
 		}
 
-		if (s.p[i] == '`')
+		if (s.p[i] == '`' && !no_backtick)
 		{
 			bool found = false;
 			const size_t close = md_find_byte(s, i + 1, '`', &found);
@@ -335,12 +391,31 @@ static void md_parse_inline_run(md_inline* st)
 				st->start = i;
 				continue;
 			}
+			no_backtick = true;
 		}
 
-		if (s.p[i] == '[')
+		if (s.p[i] == '[' && !no_bracket && !no_paren)
 		{
 			bool found_close = false;
-			const size_t close = md_find_byte(s, i + 1, ']', &found_close);
+			size_t close = 0;
+			if (cached_bracket != md_nowhere && i < cached_bracket)
+			{
+				found_close = true;
+				close = cached_bracket;
+			}
+			else
+			{
+				close = md_find_byte(s, i + 1, ']', &found_close);
+				if (found_close)
+				{
+					cached_bracket = close;
+				}
+				else
+				{
+					no_bracket = true;
+				}
+			}
+
 			if (found_close && close + 1 < s.len && s.p[close + 1] == '(')
 			{
 				bool found_paren = false;
@@ -355,6 +430,7 @@ static void md_parse_inline_run(md_inline* st)
 					st->start = i;
 					continue;
 				}
+				no_paren = true;
 			}
 		}
 
@@ -385,25 +461,35 @@ dd_status txt_md_parse_inline(const dd_string text, const txt_md_span_slice span
 	{
 		return DD_TOO_SMALL;
 	}
-	md_inline st = {text, spans, 0, 0, false, false};
+	md_inline st = {text, spans, NULL, 0, 0, false, false};
 	md_parse_inline_run(&st);
 	*count = st.count;
 	return DD_OK;
 }
 
-dd_status txt_md_parse_source_line(dd_string text, bool* in_fence, const txt_md_span_slice spans,
-                                   txt_md_source_line* out)
+typedef struct md_line_header
 {
-	LD_CHECK(in_fence != NULL && out != NULL);
-	if (spans.len < txt_md_spans_for_line(text.len))
-	{
-		return DD_TOO_SMALL;
-	}
+	txt_md_block kind;
+	bool fence;
+	bool code_body;
+	bool inline_body;
+	size_t content_start;
+	dd_string body;
+} md_line_header;
 
-	out->kind = TXT_MD_PARAGRAPH;
-	out->fence = false;
-	out->content_start = 0;
-	out->span_count = 0;
+bool txt_md_line_is_fence(const dd_string text)
+{
+	size_t at = 0;
+	while (at < text.len && (text.p[at] == ' ' || text.p[at] == '\t'))
+	{
+		++at;
+	}
+	return md_has_prefix_at(text, at, "```");
+}
+
+static md_line_header md_parse_line_header(dd_string text, bool* in_fence)
+{
+	md_line_header h = {TXT_MD_PARAGRAPH, false, false, false, 0, {NULL, 0}};
 
 	if (text.len != 0 && text.p[text.len - 1] == '\r')
 	{
@@ -422,86 +508,111 @@ dd_status txt_md_parse_source_line(dd_string text, bool* in_fence, const txt_md_
 	}
 	dd_string body = {text.p + body_start, body_end - body_start};
 
-	if (md_starts_with(body, "```"))
+	if (txt_md_line_is_fence(body))
 	{
 		*in_fence = !*in_fence;
-		out->fence = true;
-		out->kind = TXT_MD_CODE;
-		out->content_start = body_start;
-		return DD_OK;
+		h.fence = true;
+		h.kind = TXT_MD_CODE;
+		h.content_start = body_start;
+		return h;
 	}
 
 	if (*in_fence)
 	{
-		out->kind = TXT_MD_CODE;
-		if (text.len != 0)
-		{
-			const txt_md_span code = {text, {NULL, 0}, false, false, true};
-			spans.p[0] = code;
-			out->span_count = 1;
-		}
-		return DD_OK;
+		h.kind = TXT_MD_CODE;
+		h.code_body = text.len != 0;
+		h.body = text;
+		return h;
 	}
 
 	if (body.len == 0)
 	{
-		out->kind = TXT_MD_BLANK;
-		out->content_start = text.len;
-		return DD_OK;
+		h.kind = TXT_MD_BLANK;
+		h.content_start = text.len;
+		return h;
 	}
 
 	if (md_is_rule(body))
 	{
-		out->kind = TXT_MD_RULE;
-		out->content_start = body_start;
-		return DD_OK;
+		h.kind = TXT_MD_RULE;
+		h.content_start = body_start;
+		return h;
 	}
 
 	size_t drop = 0;
 	if (md_starts_with(body, "### "))
 	{
-		out->kind = TXT_MD_HEADING3;
+		h.kind = TXT_MD_HEADING3;
 		drop = 4;
 	}
 	else if (md_starts_with(body, "## "))
 	{
-		out->kind = TXT_MD_HEADING2;
+		h.kind = TXT_MD_HEADING2;
 		drop = 3;
 	}
 	else if (md_starts_with(body, "# "))
 	{
-		out->kind = TXT_MD_HEADING1;
+		h.kind = TXT_MD_HEADING1;
 		drop = 2;
 	}
 	else if (md_starts_with(body, "> "))
 	{
-		out->kind = TXT_MD_QUOTE;
+		h.kind = TXT_MD_QUOTE;
 		drop = 2;
 	}
 	else if (body.len == 1 && body.p[0] == '>')
 	{
-		out->kind = TXT_MD_QUOTE;
+		h.kind = TXT_MD_QUOTE;
 		drop = 1;
 	}
 	else if (md_starts_with(body, "- ") || md_starts_with(body, "* ") || md_starts_with(body, "+ "))
 	{
-		out->kind = TXT_MD_BULLET;
+		h.kind = TXT_MD_BULLET;
 		drop = 2;
 	}
 	else if (md_ordered_marker(body) > 0)
 	{
-		out->kind = TXT_MD_NUMBERED;
+		h.kind = TXT_MD_NUMBERED;
 		drop = md_ordered_marker(body);
 	}
 
 	body.p += drop;
 	body.len -= drop;
 	body_start += drop;
-	out->content_start = body_start;
+	h.content_start = body_start;
+	h.inline_body = true;
+	h.body = body;
+	return h;
+}
 
-	md_inline st = {body, spans, 0, 0, false, false};
-	md_parse_inline_run(&st);
-	out->span_count = st.count;
+dd_status txt_md_parse_source_line(dd_string text, bool* in_fence, const txt_md_span_slice spans,
+                                   txt_md_source_line* out)
+{
+	LD_CHECK(in_fence != NULL && out != NULL);
+	if (spans.len < txt_md_spans_for_line(text.len))
+	{
+		return DD_TOO_SMALL;
+	}
+
+	const md_line_header h = md_parse_line_header(text, in_fence);
+	out->kind = h.kind;
+	out->fence = h.fence;
+	out->content_start = h.content_start;
+	out->span_count = 0;
+
+	if (h.code_body)
+	{
+		const txt_md_span code = {h.body, {NULL, 0}, false, false, true};
+		spans.p[0] = code;
+		out->span_count = 1;
+		return DD_OK;
+	}
+	if (h.inline_body)
+	{
+		md_inline st = {h.body, spans, NULL, 0, 0, false, false};
+		md_parse_inline_run(&st);
+		out->span_count = st.count;
+	}
 	return DD_OK;
 }
 
@@ -558,36 +669,10 @@ static void md_layout(dd_packer* p, const void* draft_ptr)
 // Interprets source into a draft in scratch: the lines the parser keeps, and their spans, as offsets into source.
 static dd_status md_interpret(const dd_string source, dd_arena* scratch, md_draft* draft)
 {
-	// The longest line bounds the spans any one line needs, so one array serves every line.
-	size_t longest = 0;
-	{
-		size_t start = 0;
-		for (size_t i = 0; i <= source.len; ++i)
-		{
-			if (i == source.len || source.p[i] == '\n')
-			{
-				if (i - start > longest)
-				{
-					longest = i - start;
-				}
-				start = i + 1;
-			}
-		}
-	}
-
-	const size_t line_span_room = longest == 0 ? 1 : longest;
-	txt_md_span* line_spans = dd_arena_array(scratch, line_span_room, sizeof(txt_md_span), 8);
-	if (line_spans == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-
 	md_line_draft* lines = NULL;
 	size_t line_cap = 0;
 	size_t line_count = 0;
-	md_span_draft* spans = NULL;
-	size_t span_cap = 0;
-	size_t span_count = 0;
+	md_draft_sink sink = {scratch, source.p, NULL, 0, 0, false};
 
 	bool in_fence = false;
 	bool prev_blank = true; /* drops leading blank lines */
@@ -604,19 +689,12 @@ static dd_status md_interpret(const dd_string source, dd_arena* scratch, md_draf
 		const dd_string raw = {source.p + pos, eol - pos};
 		pos = found ? eol + 1 : source.len + 1;
 
-		const txt_md_span_slice room = {line_spans, line_span_room};
-		txt_md_source_line parsed;
-		const dd_status status = txt_md_parse_source_line(raw, &in_fence, room, &parsed);
-		if (status != DD_OK)
-		{
-			return status;
-		}
-
-		if (parsed.fence)
+		const md_line_header h = md_parse_line_header(raw, &in_fence);
+		if (h.fence)
 		{
 			continue; /* the fence itself is punctuation, not content */
 		}
-		if (parsed.kind == TXT_MD_BLANK && prev_blank)
+		if (h.kind == TXT_MD_BLANK && prev_blank)
 		{
 			continue; /* one blank separates; more add nothing */
 		}
@@ -627,32 +705,28 @@ static dd_status md_interpret(const dd_string source, dd_arena* scratch, md_draf
 			return DD_NO_MEMORY;
 		}
 		lines = grown_lines;
-		md_span_draft* grown_spans = md_grow(scratch, spans, &span_cap, span_count, sizeof *spans, 8,
-		                                     span_count + parsed.span_count);
-		if (grown_spans == NULL)
+
+		const size_t span_first = sink.count;
+		if (h.code_body)
+		{
+			md_draft_sink_push(&sink, h.body, (dd_string){NULL, 0}, MD_SPAN_CODE);
+		}
+		else if (h.inline_body)
+		{
+			md_inline st = {h.body, {NULL, 0}, &sink, 0, 0, false, false};
+			md_parse_inline_run(&st);
+		}
+		if (sink.failed)
 		{
 			return DD_NO_MEMORY;
 		}
-		spans = grown_spans;
 
 		md_line_draft* line = &lines[line_count++];
-		line->kind = parsed.kind;
-		line->span_first = span_count;
-		line->span_count = parsed.span_count;
+		line->kind = h.kind;
+		line->span_first = span_first;
+		line->span_count = sink.count - span_first;
 
-		for (size_t k = 0; k < parsed.span_count; ++k)
-		{
-			const txt_md_span* span = &line_spans[k];
-			md_span_draft* out = &spans[span_count++];
-			out->text_off = (size_t)(span->text.p - source.p);
-			out->text_len = span->text.len;
-			out->link_len = span->link.len;
-			out->link_off = span->link.len != 0 ? (size_t)(span->link.p - source.p) : 0;
-			out->flags = (span->bold ? MD_SPAN_BOLD : 0u) | (span->italic ? MD_SPAN_ITALIC : 0u) |
-			             (span->code ? MD_SPAN_CODE : 0u);
-		}
-
-		prev_blank = parsed.kind == TXT_MD_BLANK;
+		prev_blank = h.kind == TXT_MD_BLANK;
 	}
 
 	// Trailing blank lines add nothing.
@@ -661,7 +735,7 @@ static dd_status md_interpret(const dd_string source, dd_arena* scratch, md_draf
 		--line_count;
 	}
 
-	if (line_count > UINT32_MAX || span_count > UINT32_MAX)
+	if (line_count > UINT32_MAX || sink.count > UINT32_MAX)
 	{
 		return DD_LIMIT;
 	}
@@ -669,8 +743,8 @@ static dd_status md_interpret(const dd_string source, dd_arena* scratch, md_draf
 	draft->source = source;
 	draft->lines = lines;
 	draft->line_count = line_count;
-	draft->spans = spans;
-	draft->span_count = span_count;
+	draft->spans = sink.spans;
+	draft->span_count = sink.count;
 	return DD_OK;
 }
 
@@ -682,7 +756,7 @@ dd_status txt_md_parse(const dd_string source, dd_arena* scratch, dd_pack* pack,
 		return DD_TOO_LARGE;
 	}
 
-	const dd_arena_mark mark = dd_arena_save(scratch);
+	const txt_arena_guard guard = txt_arena_save(scratch);
 	md_draft draft;
 	dd_status status = md_interpret(source, scratch, &draft);
 	if (status == DD_OK)
@@ -694,7 +768,7 @@ dd_status txt_md_parse(const dd_string source, dd_arena* scratch, dd_pack* pack,
 			*out = (const txt_md_document*)block;
 		}
 	}
-	dd_arena_restore(scratch, mark);
+	txt_arena_restore(scratch, guard);
 	return status;
 }
 
@@ -760,7 +834,10 @@ dd_string txt_md_source(const txt_md_document* doc)
 	const txt_md_document* root = md_document(doc);
 	if (root->source.len == 0)
 	{
-		return dd_string_make(NULL, 0);
+		const dd_ref nul = {root->source.off, 1};
+		const dd_view_u8 b = dd_block_bytes(&root->block, nul);
+		LD_CHECK(b.len == 1 && b.p[0] == 0);
+		return ld_string_make(b.p, 0);
 	}
 	const dd_string text = dd_block_string(&root->block, root->source);
 	LD_CHECK(text.p != NULL);
@@ -1075,14 +1152,14 @@ static dd_string md_attribute(const dd_string attrs, const char* name, dd_arena*
 
 		value->arena = arena;
 		value->len = 0;
-		value->failed = false;
 		// Attribute values carry entities too - &amp; is common in query strings.
 		for (size_t k = 0; k < raw.len;)
 		{
 			if (raw.p[k] == '&')
 			{
 				bool found = false;
-				const size_t semi = md_find_byte(raw, k + 1, ';', &found);
+				const size_t limit = raw.len - k > 11 ? k + 11 : raw.len;
+				const size_t semi = md_find_byte_limit(raw, k + 1, limit, ';', &found);
 				if (found && semi - k <= 10)
 				{
 					const dd_string name_text = {raw.p + k + 1, semi - k - 1};
@@ -1109,7 +1186,6 @@ static dd_string md_clean_url(const dd_string url, dd_arena* arena, md_buf* out)
 {
 	out->arena = arena;
 	out->len = 0;
-	out->failed = false;
 	for (size_t i = 0; i < url.len; ++i)
 	{
 		if (url.p[i] > ' ')
@@ -1132,6 +1208,7 @@ typedef struct md_html
 	md_buf body;
 	md_buf tmp;
 	md_buf attr;
+	md_buf url;
 	size_t bold_pos;
 	size_t bold_before;
 	int32_t bold_newlines;
@@ -1276,7 +1353,6 @@ static void md_html_take_body(md_html* h, const size_t marker_pos, const size_t 
                               bool* trailing)
 {
 	h->body.len = 0;
-	h->body.failed = false;
 	*leading = false;
 	*trailing = false;
 	const size_t from = marker_pos + marker_len;
@@ -1309,6 +1385,42 @@ static void md_html_truncate(md_html* h, const size_t len)
 	}
 }
 
+static void md_html_close_link(md_html* h);
+static void md_html_close_mark(md_html* h, md_mark_kind kind, const char* text);
+
+// Markdown cannot cross its markers, so the elements opened inside the one at pos close with it, innermost first; their
+// end tags, when they come, close nothing. Each keeps its text.
+static void md_html_close_inner(md_html* h, const size_t pos)
+{
+	for (;;)
+	{
+		md_mark_kind inner = MD_MARK_BOLD;
+		size_t inner_pos = pos;
+		for (int32_t i = MD_MARK_BOLD; i <= MD_MARK_LINK; ++i)
+		{
+			const md_mark_kind k = (md_mark_kind)i;
+			const size_t p = *md_mark_pos(h, k);
+			if (p != md_nowhere && p > inner_pos)
+			{
+				inner = k;
+				inner_pos = p;
+			}
+		}
+		if (inner_pos == pos)
+		{
+			return;
+		}
+		if (inner == MD_MARK_LINK)
+		{
+			md_html_close_link(h);
+		}
+		else
+		{
+			md_html_close_mark(h, inner, inner == MD_MARK_BOLD ? "**" : "*");
+		}
+	}
+}
+
 static void md_html_close_mark(md_html* h, const md_mark_kind kind, const char* text)
 {
 	const size_t pos = *md_mark_pos(h, kind);
@@ -1316,6 +1428,7 @@ static void md_html_close_mark(md_html* h, const md_mark_kind kind, const char* 
 	{
 		return;
 	}
+	md_html_close_inner(h, pos);
 
 	bool leading = false;
 	bool trailing = false;
@@ -1352,6 +1465,7 @@ static void md_html_close_link(md_html* h)
 	{
 		return;
 	}
+	md_html_close_inner(h, h->link_pos);
 
 	bool leading = false;
 	bool trailing = false;
@@ -1393,7 +1507,7 @@ static bool md_is_end_tag_at(const dd_string html, const size_t at, const dd_str
 dd_status txt_html_to_markdown(const dd_string html, dd_arena* scratch, const dd_slice_u8 out, size_t* len)
 {
 	LD_CHECK(scratch != NULL && len != NULL);
-	const dd_arena_mark mark = dd_arena_save(scratch);
+	const txt_arena_guard guard = txt_arena_save(scratch);
 	dd_arena* arena = scratch;
 
 	md_html h;
@@ -1403,6 +1517,7 @@ dd_status txt_html_to_markdown(const dd_string html, dd_arena* scratch, const dd
 	h.body.arena = arena;
 	h.tmp.arena = arena;
 	h.attr.arena = arena;
+	h.url.arena = arena;
 	h.bold_pos = md_nowhere;
 	h.italic_pos = md_nowhere;
 	h.link_pos = md_nowhere;
@@ -1604,10 +1719,9 @@ dd_status txt_html_to_markdown(const dd_string html, dd_arena* scratch, const dd
 				}
 				else if (h.link_pos == md_nowhere)
 				{
-					// The target keeps a buffer of its own: entity decoding reuses h.tmp while the link is open.
+					// The target keeps its own reusable buffer: entity decoding reuses h.tmp while the link is open.
 					const dd_string raw_href = md_attribute(attrs, "href", arena, &h.attr);
-					md_buf url = {arena, NULL, 0, 0, false};
-					h.href = md_clean_url(raw_href, arena, &url);
+					h.href = md_clean_url(raw_href, arena, &h.url);
 					// A ')' would end the markdown link early; a scheme we will not open must not look clickable.
 					bool has_paren = false;
 					for (size_t k = 0; k < h.href.len && !has_paren; ++k)
@@ -1632,12 +1746,12 @@ dd_status txt_html_to_markdown(const dd_string html, dd_arena* scratch, const dd
 		if (c == '&')
 		{
 			bool found = false;
-			const size_t semi = md_find_byte(html, i + 1, ';', &found);
+			const size_t limit = html.len - i > 11 ? i + 11 : html.len;
+			const size_t semi = md_find_byte_limit(html, i + 1, limit, ';', &found);
 			if (found && semi - i <= 10)
 			{
 				h.tmp.arena = arena;
 				h.tmp.len = 0;
-				h.tmp.failed = false;
 				const dd_string name = {html.p + i + 1, semi - i - 1};
 				if (md_decode_entity(name, &h.tmp))
 				{
@@ -1660,9 +1774,8 @@ dd_status txt_html_to_markdown(const dd_string html, dd_arena* scratch, const dd
 	md_html_close_link(&h);
 
 	dd_status status = DD_OK;
-	// A refusal anywhere - in a buffer since reset for its next use, or in a link target's own - leaves the arena failed
-	// until it is restored.
-	if (scratch->failed || h.out.failed || h.body.failed || h.tmp.failed || h.attr.failed)
+	if ((!guard.failed && scratch->failed) || h.out.failed || h.body.failed || h.tmp.failed || h.attr.failed ||
+	    h.url.failed)
 	{
 		status = DD_NO_MEMORY;
 	}
@@ -1678,6 +1791,6 @@ dd_status txt_html_to_markdown(const dd_string html, dd_arena* scratch, const dd
 			memcpy(out.p, h.out.p, h.out.len);
 		}
 	}
-	dd_arena_restore(scratch, mark);
+	txt_arena_restore(scratch, guard);
 	return status;
 }

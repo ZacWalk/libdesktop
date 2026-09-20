@@ -959,23 +959,130 @@ static SDL_Surface* clipboard_picture(bool* opaque)
 	return bgra;
 }
 
+static uint32_t read_be32(const uint8_t* p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint16_t read_le16(const uint8_t* p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_le32(const uint8_t* p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool png_header_size(const dd_view_u8 bytes, ld_size* out)
+{
+	if (bytes.len < 33 || png_file_size(bytes) == 0)
+	{
+		return false;
+	}
+	if (read_be32(bytes.p + 8) != 13u || memcmp(bytes.p + 12, "IHDR", 4) != 0)
+	{
+		return false;
+	}
+	const uint32_t width = read_be32(bytes.p + 16);
+	const uint32_t height = read_be32(bytes.p + 20);
+	if (width == 0 || height == 0 || width > INT32_MAX || height > INT32_MAX)
+	{
+		return false;
+	}
+	out->width = (int32_t)width;
+	out->height = (int32_t)height;
+	return true;
+}
+
+static bool bmp_header_size(const dd_view_u8 bytes, ld_size* out)
+{
+	if (bytes.len < 26 || memcmp(bytes.p, "BM", 2) != 0)
+	{
+		return false;
+	}
+	const uint32_t info_size = read_le32(bytes.p + 14);
+	int64_t width = 0;
+	int64_t height = 0;
+	uint16_t depth = 0;
+	uint32_t compression = 0;
+	if (info_size == 12)
+	{
+		width = read_le16(bytes.p + 18);
+		height = read_le16(bytes.p + 20);
+		depth = read_le16(bytes.p + 24);
+	}
+	else if (info_size >= 40 && bytes.len >= 34)
+	{
+		width = (int32_t)read_le32(bytes.p + 18);
+		height = (int32_t)read_le32(bytes.p + 22);
+		depth = read_le16(bytes.p + 28);
+		compression = read_le32(bytes.p + 30);
+	}
+	else
+	{
+		return false;
+	}
+	if (height < 0)
+	{
+		height = -height;
+	}
+	const bool is_depth = depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16 || depth == 24 ||
+	                      depth == 32;
+	const bool is_compression = compression <= 3u;
+	if (width <= 0 || height <= 0 || width > INT32_MAX || height > INT32_MAX || !is_depth || !is_compression)
+	{
+		return false;
+	}
+	out->width = (int32_t)width;
+	out->height = (int32_t)height;
+	return true;
+}
+
 dd_status pf_clipboard_image_size(ld_size* out)
 {
+	if (out == NULL)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 	memset(out, 0, sizeof *out);
 	if (!sdl.video)
 	{
 		return DD_NOT_FOUND;
 	}
-	bool opaque = false;
-	SDL_Surface* const picture = clipboard_picture(&opaque);
-	if (picture == NULL)
+	if (SDL_HasClipboardData("image/png"))
 	{
-		return DD_NOT_FOUND;
+		size_t size = 0;
+		void* const data = SDL_GetClipboardData("image/png", &size);
+		if (data != NULL && size != 0)
+		{
+			const bool ok = png_header_size(dd_view_u8_make((const uint8_t*)data, size), out);
+			SDL_free(data);
+			if (!ok)
+			{
+				log_clipboard("The picture on the clipboard is not a PNG file");
+			}
+			return ok ? DD_OK : DD_NOT_FOUND;
+		}
+		SDL_free(data);
 	}
-	out->width = picture->w;
-	out->height = picture->h;
-	SDL_DestroySurface(picture);
-	return DD_OK;
+	if (SDL_HasClipboardData("image/bmp"))
+	{
+		size_t size = 0;
+		void* const data = SDL_GetClipboardData("image/bmp", &size);
+		if (data != NULL && size != 0)
+		{
+			const bool ok = bmp_header_size(dd_view_u8_make((const uint8_t*)data, size), out);
+			SDL_free(data);
+			if (!ok)
+			{
+				log_clipboard("The picture on the clipboard is not a BMP file");
+			}
+			return ok ? DD_OK : DD_NOT_FOUND;
+		}
+		SDL_free(data);
+	}
+	return DD_NOT_FOUND;
 }
 
 dd_status pf_clipboard_image(dd_image_slice out)

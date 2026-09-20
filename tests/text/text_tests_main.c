@@ -497,7 +497,7 @@ int main(int argc, char** argv)
 	static const dd_test_suite* const suites[] = {
 		&txt_utf_suite,    &txt_case_suite,   &txt_wildcard_suite,   &txt_fuzzy_suite,  &txt_date_suite,
 		&txt_base64_suite, &txt_json_suite,   &txt_json_write_suite, &txt_number_suite, &txt_strings_suite,
-		&txt_buffer_suite, &txt_syntax_suite, &txt_markdown_suite,   &txt_table_suite,  &txt_lines_suite,
+		&txt_buffer_suite, &txt_syntax_suite, &txt_markdown_suite,   &txt_table_suite,
 	};
 	return dd_test_main(argc, argv, suites, sizeof suites / sizeof suites[0]);
 }

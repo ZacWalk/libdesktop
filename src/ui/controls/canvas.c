@@ -62,7 +62,7 @@ static bool canvas_pointer(ui_input_ctx* ic, ui_ctx* c, ui_canvas_state* s, cons
 			return false;
 		}
 		if (canvas_wants(s, (uint32_t)(UI_CANVAS_KEYS | UI_CANVAS_TEXT)) ||
-		    (ui_ctx_control(c)->flags & (uint32_t)UI_FOCUSABLE) != 0)
+		    (ui_ctx_control(c)->flags & UI_FOCUSABLE) != 0)
 		{
 			ui_input_focus(ic);
 		}
@@ -76,10 +76,12 @@ static bool canvas_pointer(ui_input_ctx* ic, ui_ctx* c, ui_canvas_state* s, cons
 			}
 			ui_input_capture(ic);
 			s->captured = 1;
+			s->button = (uint8_t)in->button;
 			return true;
 		}
 		ui_input_capture(ic);
 		s->captured = 1;
+		s->button = (uint8_t)in->button;
 		(void)canvas_emit(ic, (uint16_t)UI_EV_POINTER, in);
 		return true;
 	case UI_IN_POINTER_MOVE:
@@ -103,8 +105,11 @@ static bool canvas_pointer(ui_input_ctx* ic, ui_ctx* c, ui_canvas_state* s, cons
 		}
 		if (s->captured != 0)
 		{
-			s->captured = 0;
-			ui_input_release(ic);
+			if (in->button == (uint16_t)s->button)
+			{
+				s->captured = 0;
+				ui_input_release(ic);
+			}
 		}
 		else if (in->button == UI_POINTER_RIGHT)
 		{
@@ -140,6 +145,10 @@ static bool canvas_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 	ui_ctx* c = ui_input_base(ic);
 	ui_canvas_state* s = state;
 	(void)d;
+	if (ui_ctx_disabled(c) && in->kind != UI_IN_CAPTURE_LOST)
+	{
+		return false;
+	}
 	switch (in->kind)
 	{
 	case UI_IN_POINTER_DOWN:

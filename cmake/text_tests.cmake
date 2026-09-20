@@ -9,7 +9,6 @@ add_executable(libdesktop_text_tests
     tests/text/text_tests_main.c
     tests/text/text_utf_tests.c
     tests/text/text_case_tests.c
-    tests/text/text_case_host_${LIBDESKTOP_BACKEND}.c
     tests/text/text_wildcard_tests.c
     tests/text/text_fuzzy_tests.c
     tests/text/text_date_tests.c
@@ -22,7 +21,6 @@ add_executable(libdesktop_text_tests
     tests/text/text_syntax_tests.c
     tests/text/text_markdown_tests.c
     tests/text/text_table_tests.c
-    tests/text/text_lines_tests.c
     tests/dd_test.h)
 target_link_libraries(libdesktop_text_tests PRIVATE libdesktop::text)
 # The date suite's generator steps through doubles with libm's nextafter; MSVC's C runtime has it without a library.

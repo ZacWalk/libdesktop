@@ -33,13 +33,15 @@ static void draw_fail(draw_recorder* rec, dd_status status)
 }
 
 // Room for n more entries past count in items, an array of *cap entries of size bytes: items itself when it has them,
-// else a copy from the arena with its capacity doubled until it fits, *cap updated. Null, failing the recording, past
-// what a command's uint32 indices name or when the arena refuses.
+// else items grown with its capacity doubled until it fits, *cap updated - in place where it is the arena's newest
+// piece, else a copy. Null, failing the recording, past what a command's uint32 indices name or when the arena refuses.
 static void* draw_room(draw_recorder* rec, void* items, size_t* cap, size_t count, size_t n, size_t size, size_t align)
 {
 	size_t need;
 	size_t grown;
+	size_t bytes;
 	uint32_t end;
+	size_t old_bytes;
 	void* copy;
 	if (!dd_add_size(count, n, &need) || !dd_size_to_u32(need, &end))
 	{
@@ -55,15 +57,17 @@ static void* draw_room(draw_recorder* rec, void* items, size_t* cap, size_t coun
 	{
 		grown = grown <= SIZE_MAX / 2 ? grown * 2 : need;
 	}
-	copy = dd_arena_array(rec->arena, grown, size, align);
+	if (!dd_mul_size(grown, size, &bytes))
+	{
+		draw_fail(rec, DD_LIMIT);
+		return NULL;
+	}
+	old_bytes = items != NULL ? *cap * size : 0;
+	copy = dd_arena_grow(rec->arena, items, old_bytes, bytes, align);
 	if (copy == NULL)
 	{
 		draw_fail(rec, DD_NO_MEMORY);
 		return NULL;
-	}
-	if (count != 0)
-	{
-		memcpy(copy, items, count * size);
 	}
 	*cap = grown;
 	return copy;
@@ -251,13 +255,33 @@ static bool draw_transform_add(draw_recorder* rec, const draw_transform* transfo
 	return true;
 }
 
+// Copies one panorama camera to the list's panoramas. index is where it lands.
+static bool draw_panorama_add(draw_recorder* rec, const draw_panorama_params* params, uint32_t* index)
+{
+	draw_list* list = rec->list;
+	const size_t n = list->panoramas.len;
+	draw_panorama_params* panoramas = (draw_panorama_params*)draw_room(rec, rec->panoramas.p, &rec->panoramas.len, n, 1,
+	                                                                   sizeof(draw_panorama_params),
+	                                                                   _Alignof(draw_panorama_params));
+	if (panoramas == NULL)
+	{
+		return false;
+	}
+	rec->panoramas.p = panoramas;
+	panoramas[n] = *params;
+	list->panoramas.p = panoramas;
+	list->panoramas.len = n + 1;
+	*index = (uint32_t)n;
+	return true;
+}
+
 draw_recorder draw_list_begin(draw_list* list, dd_arena* arena)
 {
 	draw_recorder rec;
 	uint32_t generation;
 	LD_CHECK(list != NULL && arena != NULL);
 	// The arrays were in an arena the owner restores, so none of them is freed here; the table keeps its generation, so
-	// its refs from the last recording go stale when it clears.
+	// its refs from the last recording go stale when it clears. Nothing else of the list is read: it may be new.
 	generation = list->texts.generation;
 	memset(list, 0, sizeof *list);
 	list->texts.generation = generation;
@@ -310,15 +334,28 @@ void draw_list_fill_border(draw_recorder* rec, ld_rect inside, ld_rect outside, 
 	(void)draw_emit(rec, cmd); // a refusal fails the recording
 }
 
+static int32_t draw_clamp_i64(const int64_t v)
+{
+	if (v < INT32_MIN)
+	{
+		return INT32_MIN;
+	}
+	if (v > INT32_MAX)
+	{
+		return INT32_MAX;
+	}
+	return (int32_t)v;
+}
+
 // A stroke is the border whose inside rect is the rect moved in by the width on every side.
 void draw_list_stroke_rect(draw_recorder* rec, ld_rect rect, int32_t width, draw_color colour)
 {
 	ld_rect inside;
 	LD_CHECK(width >= 0);
-	inside.left = rect.left + width;
-	inside.top = rect.top + width;
-	inside.right = rect.right - width;
-	inside.bottom = rect.bottom - width;
+	inside.left = draw_clamp_i64((int64_t)rect.left + (int64_t)width);
+	inside.top = draw_clamp_i64((int64_t)rect.top + (int64_t)width);
+	inside.right = draw_clamp_i64((int64_t)rect.right - (int64_t)width);
+	inside.bottom = draw_clamp_i64((int64_t)rect.bottom - (int64_t)width);
 	draw_list_fill_border(rec, inside, rect, colour, colour);
 }
 
@@ -522,11 +559,16 @@ void draw_list_panorama(draw_recorder* rec, draw_texture_ref texture, ld_rect ds
                         float alpha)
 {
 	draw_cmd cmd;
+	uint32_t index = 0;
 	LD_CHECK(params != NULL);
+	if (!draw_panorama_add(rec, params, &index))
+	{
+		return;
+	}
 	cmd = draw_cmd_make(DRAW_OP_PANORAMA);
+	cmd.first = index;
 	cmd.p.panorama.texture = texture;
 	cmd.p.panorama.dst = dst;
-	cmd.p.panorama.params = *params;
 	cmd.p.panorama.alpha = alpha;
 	(void)draw_emit(rec, cmd); // a refusal fails the recording
 }
@@ -687,6 +729,12 @@ static const draw_transform* draw_transform_at(const draw_list* list, uint32_t i
 	return &list->transforms.p[index];
 }
 
+static const draw_panorama_params* draw_panorama_at(const draw_list* list, uint32_t index)
+{
+	LD_CHECK((size_t)index < list->panoramas.len);
+	return &list->panoramas.p[index];
+}
+
 draw_pointf_view draw_list_points(const draw_list* list, const draw_cmd* cmd)
 {
 	LD_CHECK(cmd->op == DRAW_OP_POLYLINE || cmd->op == DRAW_OP_POLYGON);
@@ -715,6 +763,12 @@ const draw_transform* draw_list_transform(const draw_list* list, const draw_cmd*
 {
 	LD_CHECK(cmd->op == DRAW_OP_IMAGE_GRADED);
 	return draw_transform_at(list, cmd->p.quad.transform);
+}
+
+const draw_panorama_params* draw_list_panorama_params(const draw_list* list, const draw_cmd* cmd)
+{
+	LD_CHECK(cmd->op == DRAW_OP_PANORAMA);
+	return draw_panorama_at(list, cmd->first);
 }
 
 const draw_text_layout* draw_list_layout(const draw_list* list, const draw_cmd* cmd)
@@ -935,7 +989,7 @@ static bool draw_cmd_equal(const draw_list* la, size_t ia, draw_span sa, const d
 	case DRAW_OP_PANORAMA:
 		return draw_texture_equal(a->p.panorama.texture, b->p.panorama.texture) &&
 		       draw_rect_equal(a->p.panorama.dst, b->p.panorama.dst) && a->p.panorama.alpha == b->p.panorama.alpha &&
-		       draw_panorama_equal(&a->p.panorama.params, &b->p.panorama.params);
+		       draw_panorama_equal(draw_panorama_at(la, a->first), draw_panorama_at(lb, b->first));
 	case DRAW_OP_CLIP_PUSH:
 		return draw_rect_equal(a->p.clip.rect, b->p.clip.rect) && draw_clip_equal(la, ia, sa, lb, ib, sb);
 	case DRAW_OP_CLIP_POP: return true;
@@ -950,8 +1004,8 @@ static bool draw_cmd_equal(const draw_list* la, size_t ia, draw_span sa, const d
 
 bool draw_list_span_equal(const draw_list* list_a, draw_span a, const draw_list* list_b, draw_span b)
 {
-	LD_CHECK((size_t)a.first + a.count <= list_a->commands.len);
-	LD_CHECK((size_t)b.first + b.count <= list_b->commands.len);
+	LD_CHECK((size_t)a.first <= list_a->commands.len && (size_t)a.count <= list_a->commands.len - a.first);
+	LD_CHECK((size_t)b.first <= list_b->commands.len && (size_t)b.count <= list_b->commands.len - b.first);
 	if (a.count != b.count)
 	{
 		return false;

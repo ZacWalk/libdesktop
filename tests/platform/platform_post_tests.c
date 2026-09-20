@@ -348,6 +348,57 @@ static void test_a_block_nobody_hears_is_given_back(dd_test* t)
 	}
 	(void)pt_end(&f);
 }
+typedef struct owned_tally
+{
+	uint32_t count;
+	uint64_t tokens[4];
+	bool on_loop;
+} owned_tally;
+
+static void owned_discard(void* ctx, uint64_t token, dd_view_u8 payload)
+{
+	owned_tally* tally = ctx;
+	if (tally->count < 4 && payload.len == 5 && memcmp(payload.p, "owned", 5) == 0)
+	{
+		tally->tokens[tally->count] = token;
+	}
+	tally->on_loop = tally->on_loop && pf_is_ui_thread();
+	++tally->count;
+}
+
+/* An owned post is given back exactly once when no view hears it - a view no longer shown, or the run's end - and not
+   at all when its view hears it. */
+static void test_an_owned_post_nobody_hears_is_discarded_once(dd_test* t)
+{
+	pt_fixture f;
+	pt_init(&f, t);
+	owned_tally tally = {.on_loop = true};
+	const dd_view_u8 payload = dd_view_u8_make((const uint8_t*)"owned", 5);
+	DD_EXPECT_OK(t, pt_begin(&f, NULL));
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(320, 200)));
+	DD_EXPECT_OK(t, pt_open(&f, 2, 0, size_of(320, 200)));
+	ui_view* main_view = &pt_view_of(&f, PT_MAIN)->view;
+	ui_view* second = &pt_view_of(&f, 2)->view;
+	DD_EXPECT_OK(t, pf_window_close(2));
+	pt_pump_for(&f, 30);
+	pt_forget(&f);
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, pf_post_owned(main_view, 60, 0, payload, NULL, &tally));
+	DD_EXPECT_OK(t, pf_post_owned(second, 61, 0, payload, owned_discard, &tally));
+	DD_EXPECT_OK(t, pf_post_owned(main_view, 62, main_view->generation, payload, owned_discard, &tally));
+	uint32_t one = 1;
+	DD_EXPECT(t, pt_pump_until(&f, posts_reach, &one, PT_PATIENCE_MS));
+	pt_pump_for(&f, 20);
+	DD_EXPECT_EQ_U64(t, 1, tally.count);
+	DD_EXPECT_EQ_U64(t, 61, tally.tokens[0]);
+	DD_EXPECT_EQ_U64(t, 1, pt_count(&f, UI_EV_POSTED));
+	/* One the run's end finds in the mailbox is discarded by the end. */
+	DD_EXPECT_OK(t, pf_post_owned(main_view, 63, 0, payload, owned_discard, &tally));
+	(void)pt_end(&f);
+	DD_EXPECT_EQ_U64(t, 2, tally.count);
+	DD_EXPECT_EQ_U64(t, 63, tally.tokens[1]);
+	DD_EXPECT(t, tally.on_loop);
+}
+
 static void test_a_refused_block_stays_the_callers(dd_test* t)
 {
 	pt_fixture f;
@@ -536,6 +587,7 @@ static const dd_test_case cases[] = {
 	{"block_handed_over", test_a_block_is_handed_over_whole_and_given_back},
 	{"block_unheard", test_a_block_nobody_hears_is_given_back},
 	{"block_refused", test_a_refused_block_stays_the_callers},
+	{"owned_unheard_discarded", test_an_owned_post_nobody_hears_is_discarded_once},
 	{"mailbox_grows", test_the_mailbox_grows_while_the_loop_is_held_up},
 	{"mailbox_cannot_grow", test_a_mailbox_that_cannot_grow_says_so},
 	{"payload_copied", test_a_payload_is_copied},

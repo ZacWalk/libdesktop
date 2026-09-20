@@ -13,7 +13,8 @@
 // list is drawn with today's shaders: the solid fill, the
 // anti-aliased circle, the glyph atlas's coverage and the picture shaders with the grade, as triangles in the order the
 // list gives them, batched by state. The projection shader draws mipmapped panoramas; the planar shader reads uploaded
-// Y and CbCr planes. Lists with unsupported commands fall back to software, copied to the swap chain. Recovery after
+// Y and CbCr planes. Lists with unsupported commands, or pictures past the device's largest texture, fall back to
+// software over their damage, and what the back buffer lacks of the window's surface is copied to it. Recovery after
 // device loss runs on the loop, outside the failing present.
 //
 // The device is made with video support where the driver has it. win_gpu_device hands it out, but the list does not yet
@@ -139,6 +140,7 @@ typedef struct tex_entry
 		version; /* the table's version of the texture it was uploaded from: a replaced picture is uploaded again */
 	bool mipped;
 	ID3D11Texture2D* tex;
+	ID3D11Texture2D* uv_tex; /* planar chroma plane texture (NV12/P010), for in-place UpdateSubresource */
 	ID3D11ShaderResourceView* srv;
 	ID3D11ShaderResourceView* chroma;
 } tex_entry;
@@ -187,9 +189,12 @@ typedef struct gpu_device
 	size_t quad_cap;
 	bool failed; /* a buffer could not grow: the frame is not drawn */
 	bool frame_failure_logged;
+	bool pass_vsync_used; /* sync interval 1 used by the first visible GPU window in this pass */
+	int32_t max_side;     /* the largest texture's side at the device's feature level */
 } gpu_device;
 
 static gpu_device dev;
+static uint32_t device_generation; /* devices made in the run, kept through device_free */
 
 /* What the renderer keeps comes from the run's allocator, zeroed, and goes back to it with the size it was asked
    for. */
@@ -237,9 +242,12 @@ struct win_gpu
 	int32_t buf_height;
 	ld_rect previous;     /* what the frame before changed */
 	uint32_t full_frames; /* frames that draw everything: the buffers hold nothing */
+	bool cpu_current;     /* the last frame was drawn by frame_cpu, and the window's DIB still holds it */
 	tex_entry* tex;
 	uint32_t tex_count;
 	uint32_t tex_cap;
+	uint32_t* tex_map; /* open-addressed hash table storing (entry_index + 1), 0 = empty; power-of-two capacity */
+	uint32_t tex_map_cap;
 	ID3D11Texture2D* upload;
 	int32_t upload_width;
 	int32_t upload_height;
@@ -500,7 +508,11 @@ static bool adapter_is_hardware(ID3D11Device* device)
 	if (hardware && SUCCEEDED(IDXGIDevice_QueryInterface(dxgi, &IID_IDXGIDevice1, (void**)&dxgi1)))
 	{
 		/* One frame in flight, as today's renderer keeps it: input is never more than a frame behind what is shown. */
-		IDXGIDevice1_SetMaximumFrameLatency(dxgi1, 1);
+		const HRESULT hr = IDXGIDevice1_SetMaximumFrameLatency(dxgi1, 1);
+		if (FAILED(hr))
+		{
+			win_log_failure("win_gpu", "SetMaximumFrameLatency", (DWORD)hr);
+		}
 		IDXGIDevice1_Release(dxgi1);
 	}
 	IDXGIDevice_Release(dxgi);
@@ -550,6 +562,13 @@ static bool device_make(void)
 	{
 		return false;
 	}
+	/* Direct3D 10's levels take textures and render targets to 8192 on a side, 11's to 16384. */
+	dev.max_side = level >= D3D_FEATURE_LEVEL_11_0 ? D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION : 8192;
+	if (dev.max_side > MAX_SIDE)
+	{
+		dev.max_side = MAX_SIDE;
+	}
+	++device_generation;
 	describe_device(level);
 	return true;
 }
@@ -583,6 +602,7 @@ bool win_gpu_loss_pending(void)
 
 void win_gpu_prepare_present(uint64_t now_ns)
 {
+	dev.pass_vsync_used = false;
 	if (!recovery.pending)
 	{
 		return;
@@ -689,11 +709,17 @@ dd_string win_gpu_description(void)
 
 static int32_t quantise(int32_t side)
 {
-	if (side > MAX_SIDE)
+	if (side > dev.max_side)
 	{
-		side = MAX_SIDE;
+		side = dev.max_side;
 	}
 	return (side + QUANTUM - 1) / QUANTUM * QUANTUM;
+}
+
+/* A window the device can make buffers for: no side past its largest texture. */
+static bool fits_device(ld_size size)
+{
+	return size.width <= dev.max_side && size.height <= dev.max_side;
 }
 
 static bool make_rtv(struct win_gpu* g)
@@ -715,7 +741,8 @@ bool win_gpu_attach(pf_native* n)
 		return false;
 	}
 	RECT client;
-	if (!GetClientRect(n->hwnd, &client) || client.right <= 0 || client.bottom <= 0)
+	if (!GetClientRect(n->hwnd, &client) || client.right <= 0 || client.bottom <= 0 ||
+	    !fits_device((ld_size){client.right, client.bottom}))
 	{
 		return false;
 	}
@@ -742,17 +769,28 @@ bool win_gpu_attach(pf_native* n)
 	                                                &g->chain)))
 	{
 		gpu_free(g, sizeof *g);
-		pf_core_gpu_release();
+		if (recovery.attached == NULL)
+		{
+			pf_core_gpu_release();
+		}
 		return false;
 	}
 	/* The window is the application's: DXGI does not watch its messages or take Alt+Enter for full screen. */
-	IDXGIFactory2_MakeWindowAssociation(dev.factory, n->hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+	const HRESULT associated = IDXGIFactory2_MakeWindowAssociation(dev.factory, n->hwnd,
+	                                                               DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+	if (FAILED(associated))
+	{
+		win_log_failure("win_gpu_attach", "MakeWindowAssociation", (DWORD)associated);
+	}
 	if (!make_rtv(g))
 	{
 		com_release(g->chain);
 		g->chain = NULL;
 		gpu_free(g, sizeof *g);
-		pf_core_gpu_release();
+		if (recovery.attached == NULL)
+		{
+			pf_core_gpu_release();
+		}
 		return false;
 	}
 	g->full_frames = 2;
@@ -787,10 +825,13 @@ void win_gpu_detach(pf_native* n)
 		g->tex[i].srv = NULL;
 		com_release(g->tex[i].tex);
 		g->tex[i].tex = NULL;
+		com_release(g->tex[i].uv_tex);
+		g->tex[i].uv_tex = NULL;
 		com_release(g->tex[i].chroma);
 		g->tex[i].chroma = NULL;
 	}
 	gpu_free(g->tex, (size_t)g->tex_cap * sizeof(tex_entry));
+	gpu_free(g->tex_map, (size_t)g->tex_map_cap * sizeof(uint32_t));
 	com_release(g->upload);
 	g->upload = NULL;
 	com_release(g->staging);
@@ -810,12 +851,14 @@ void win_gpu_resized(pf_native* n)
 	(void)n;
 }
 
-/* The buffers cover the client area: made again when it grows past them, or shrinks to fewer quanta. */
+/* The buffers cover the client area: made again when it grows past them, or shrinks to fewer quanta. The size is kept
+   only once the buffers have a target again, so a frame after a failure tries once more rather than drawing into
+   none. */
 static bool ensure_size(struct win_gpu* g, ld_size extent)
 {
 	const int32_t w = quantise(extent.width);
 	const int32_t h = quantise(extent.height);
-	if (w == g->buf_width && h == g->buf_height)
+	if (w == g->buf_width && h == g->buf_height && g->rtv != NULL)
 	{
 		return true;
 	}
@@ -823,14 +866,16 @@ static bool ensure_size(struct win_gpu* g, ld_size extent)
 	ID3D11DeviceContext_OMSetRenderTargets(dev.context, 0, NULL, NULL);
 	com_release(g->rtv);
 	g->rtv = NULL;
-	if (FAILED(IDXGISwapChain1_ResizeBuffers(g->chain, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0)))
+	g->buf_width = 0;
+	g->buf_height = 0;
+	g->full_frames = 2;
+	if (FAILED(IDXGISwapChain1_ResizeBuffers(g->chain, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0)) || !make_rtv(g))
 	{
 		return false;
 	}
 	g->buf_width = w;
 	g->buf_height = h;
-	g->full_frames = 2;
-	return make_rtv(g);
+	return true;
 }
 
 /* ---- Making a frame ---------------------------------------------------------------------------------------------- */
@@ -844,9 +889,19 @@ static bool grow(void** p, uint32_t* cap, uint32_t need, size_t item)
 	uint32_t next = *cap == 0 ? 1024 : *cap;
 	while (next < need)
 	{
+		if (next > UINT32_MAX / 2)
+		{
+			next = need;
+			break;
+		}
 		next *= 2;
 	}
-	void* made = gpu_alloc((size_t)next * item);
+	size_t bytes = 0;
+	if (!dd_mul_size((size_t)next, item, &bytes))
+	{
+		return false;
+	}
+	void* made = gpu_alloc(bytes);
 	if (made == NULL)
 	{
 		return false;
@@ -1234,7 +1289,7 @@ static void fill_shadow(const frame_state* fs, ld_rect r, int32_t width, float a
 	const uint32_t base = dev.vcount;
 	gpu_vertex* v = take_vertices(N * N);
 	const uint32_t first = dev.icount;
-	uint32_t* ind = take_indices((N - 1) * (N - 1) * 6);
+	uint32_t* ind = take_indices(((N - 1) * (N - 1) - 1) * 6);
 	if (v == NULL || ind == NULL)
 	{
 		return;
@@ -1515,11 +1570,103 @@ static bool texture_drawable(const dd_image_view* view)
 	{
 		return false;
 	}
+	/* Past the device's largest texture, the picture could never be made: the CPU draws that frame, at once, rather
+	   than after a failed upload each frame. */
+	if (view->width > dev.max_side || view->height > dev.max_side)
+	{
+		return false;
+	}
 	return view->orientation == DD_ORIENTATION_NONE || view->orientation == DD_ORIENTATION_TOP_LEFT;
 }
 
-static ID3D11ShaderResourceView* texture_chroma(const dd_image_view* view, D3D11_TEXTURE2D_DESC desc)
+static uint32_t tex_hash(uint32_t index, bool mipped)
 {
+	return ((index << 1) | (mipped ? 1u : 0u)) * UINT32_C(2654435761);
+}
+
+static void tex_map_insert_raw(struct win_gpu* g, uint32_t entry_idx)
+{
+	const uint32_t mask = g->tex_map_cap - 1u;
+	uint32_t slot = tex_hash(g->tex[entry_idx].index, g->tex[entry_idx].mipped) & mask;
+	while (g->tex_map[slot] != 0)
+	{
+		slot = (slot + 1u) & mask;
+	}
+	g->tex_map[slot] = entry_idx + 1u;
+}
+
+static void tex_map_rebuild(struct win_gpu* g, uint32_t min_cap)
+{
+	uint32_t cap = g->tex_map_cap;
+	if (cap < min_cap)
+	{
+		cap = cap == 0 ? 64u : cap;
+		while (cap < min_cap && cap <= UINT32_MAX / 2)
+		{
+			cap *= 2u;
+		}
+		uint32_t* grown = (uint32_t*)gpu_alloc((size_t)cap * sizeof(uint32_t));
+		if (grown == NULL)
+		{
+			gpu_free(g->tex_map, (size_t)g->tex_map_cap * sizeof(uint32_t));
+			g->tex_map = NULL;
+			g->tex_map_cap = 0;
+			return;
+		}
+		gpu_free(g->tex_map, (size_t)g->tex_map_cap * sizeof(uint32_t));
+		g->tex_map = grown;
+		g->tex_map_cap = cap;
+	}
+	else if (g->tex_map != NULL)
+	{
+		memset(g->tex_map, 0, (size_t)g->tex_map_cap * sizeof(uint32_t));
+	}
+	if (g->tex_map == NULL)
+	{
+		return;
+	}
+	for (uint32_t i = 0; i < g->tex_count; ++i)
+	{
+		tex_map_insert_raw(g, i);
+	}
+}
+
+static tex_entry* tex_find(struct win_gpu* g, uint32_t index, bool mipped)
+{
+	if (g->tex_map != NULL && g->tex_map_cap != 0)
+	{
+		const uint32_t mask = g->tex_map_cap - 1u;
+		uint32_t slot = tex_hash(index, mipped) & mask;
+		for (;;)
+		{
+			const uint32_t v = g->tex_map[slot];
+			if (v == 0)
+			{
+				return NULL;
+			}
+			tex_entry* e = &g->tex[v - 1u];
+			if (e->index == index && e->mipped == mipped)
+			{
+				return e;
+			}
+			slot = (slot + 1u) & mask;
+		}
+	}
+	for (uint32_t i = 0; i < g->tex_count; ++i)
+	{
+		if (g->tex[i].index == index && g->tex[i].mipped == mipped)
+		{
+			return &g->tex[i];
+		}
+	}
+	return NULL;
+}
+
+static bool texture_chroma(const dd_image_view* view, D3D11_TEXTURE2D_DESC desc, ID3D11Texture2D** tex_out,
+                           ID3D11ShaderResourceView** srv_out)
+{
+	*tex_out = NULL;
+	*srv_out = NULL;
 	desc.Width = (desc.Width + 1) / 2;
 	desc.Height = (desc.Height + 1) / 2;
 	desc.Format = view->format == DD_PIXEL_P010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
@@ -1527,62 +1674,177 @@ static ID3D11ShaderResourceView* texture_chroma(const dd_image_view* view, D3D11
 	ID3D11Texture2D* tex = NULL;
 	if (FAILED(ID3D11Device_CreateTexture2D(dev.device, &desc, &data, &tex)))
 	{
-		return NULL;
+		return false;
 	}
 	ID3D11ShaderResourceView* srv = NULL;
 	if (FAILED(ID3D11Device_CreateShaderResourceView(dev.device, (ID3D11Resource*)tex, NULL, &srv)))
 	{
-		com_release(srv);
-		srv = NULL;
+		com_release(tex);
+		return false;
 	}
-	com_release(tex);
-	tex = NULL;
-	return srv;
+	*tex_out = tex;
+	*srv_out = srv;
+	return true;
 }
 
-static ID3D11ShaderResourceView* texture_srv(struct win_gpu* g, draw_texture_ref ref, uint32_t version,
-                                             const dd_image_view* view, bool mipped,
+static int32_t format_bpp(dd_pixel_format f)
+{
+	switch (f)
+	{
+	case DD_PIXEL_BGRA8:
+	case DD_PIXEL_BGRX8: return 4;
+	case DD_PIXEL_RGBA16:
+	case DD_PIXEL_RGBX16: return 8;
+	case DD_PIXEL_NV12:
+	case DD_PIXEL_GRAY8:
+	case DD_PIXEL_P010: break;
+	}
+	return 0;
+}
+
+/* Luma as grey, for the colour shaders, which read all three channels: the rectangle r of a GRAY8 view as BGRX rows of
+   its own width. */
+static void expand_gray(const dd_image_view* view, ld_rect r, uint8_t* out)
+{
+	const size_t width = (size_t)(r.right - r.left);
+	for (int32_t y = r.top; y < r.bottom; ++y)
+	{
+		const uint8_t* row = view->pixels + (ptrdiff_t)y * view->stride + r.left;
+		uint8_t* px = out + (size_t)(y - r.top) * width * 4;
+		for (size_t x = 0; x < width; ++x, px += 4)
+		{
+			px[0] = px[1] = px[2] = row[x];
+			px[3] = 255;
+		}
+	}
+}
+
+/* The rectangle r of a GRAY8 view, expanded, into the texture it already has. */
+static bool update_gray(ID3D11Texture2D* tex, const dd_image_view* view, ld_rect r)
+{
+	dd_arena temp;
+	win_arena(&temp, 4096);
+	const size_t width = (size_t)(r.right - r.left);
+	uint8_t* expanded = (uint8_t*)dd_arena_alloc_uninit(&temp, width * (size_t)(r.bottom - r.top) * 4, 4);
+	if (expanded == NULL)
+	{
+		dd_arena_free(&temp);
+		return false;
+	}
+	expand_gray(view, r, expanded);
+	D3D11_BOX box;
+	box.left = (UINT)r.left;
+	box.top = (UINT)r.top;
+	box.right = (UINT)r.right;
+	box.bottom = (UINT)r.bottom;
+	box.front = 0;
+	box.back = 1;
+	ID3D11DeviceContext_UpdateSubresource(dev.context, (ID3D11Resource*)tex, 0, &box, expanded, (UINT)width * 4, 0);
+	dd_arena_free(&temp);
+	return true;
+}
+
+static ID3D11ShaderResourceView* texture_srv(struct win_gpu* g, const draw_textures* textures, draw_texture_ref ref,
+                                             uint32_t version, const dd_image_view* view, bool mipped,
                                              ID3D11ShaderResourceView** chroma_out)
 {
-	for (uint32_t i = 0; i < g->tex_count; ++i)
+	tex_entry* existing = tex_find(g, ref.index, mipped);
+	if (existing != NULL && existing->generation == ref.generation && existing->version == version)
 	{
-		const tex_entry* e = &g->tex[i];
-		if (e->index == ref.index && e->generation == ref.generation && e->version == version && e->mipped == mipped)
+		if (chroma_out != NULL)
 		{
-			if (chroma_out != NULL)
-			{
-				*chroma_out = e->chroma;
-			}
-			return e->srv;
+			*chroma_out = existing->chroma;
 		}
+		return existing->srv;
 	}
 	/* A picture replaced in place - a layer drawn again, a video's next frame - of the same size and format is uploaded
 	   into the texture it had, which is not made again. */
-	if (!mipped && !planar_texture(view->format) && view->format != DD_PIXEL_GRAY8)
+	if (existing != NULL && existing->generation == ref.generation && !mipped && existing->tex != NULL)
 	{
-		for (uint32_t i = 0; i < g->tex_count; ++i)
+		if (planar_texture(view->format))
 		{
-			tex_entry* e = &g->tex[i];
-			if (e->index != ref.index || e->generation != ref.generation || e->mipped || e->tex == NULL)
+			if (existing->uv_tex != NULL)
 			{
-				continue;
+				D3D11_TEXTURE2D_DESC y_desc;
+				D3D11_TEXTURE2D_DESC uv_desc;
+				memset(&y_desc, 0, sizeof y_desc);
+				memset(&uv_desc, 0, sizeof uv_desc);
+				ID3D11Texture2D_GetDesc(existing->tex, &y_desc);
+				ID3D11Texture2D_GetDesc(existing->uv_tex, &uv_desc);
+				const DXGI_FORMAT want_y = view->format == DD_PIXEL_P010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+				const DXGI_FORMAT want_uv = view->format == DD_PIXEL_P010 ? DXGI_FORMAT_R16G16_UNORM
+				                                                          : DXGI_FORMAT_R8G8_UNORM;
+				if (y_desc.Width == (UINT)view->width && y_desc.Height == (UINT)view->height &&
+				    y_desc.Format == want_y && uv_desc.Width == ((UINT)view->width + 1u) / 2u &&
+				    uv_desc.Height == ((UINT)view->height + 1u) / 2u && uv_desc.Format == want_uv)
+				{
+					ID3D11DeviceContext_UpdateSubresource(dev.context, (ID3D11Resource*)existing->tex, 0, NULL,
+					                                      view->pixels, (UINT)view->stride, 0);
+					ID3D11DeviceContext_UpdateSubresource(dev.context, (ID3D11Resource*)existing->uv_tex, 0, NULL,
+					                                      view->chroma, (UINT)view->chroma_stride, 0);
+					existing->version = version;
+					if (chroma_out != NULL)
+					{
+						*chroma_out = existing->chroma;
+					}
+					return existing->srv;
+				}
 			}
+		}
+		else
+		{
 			D3D11_TEXTURE2D_DESC held;
 			memset(&held, 0, sizeof held);
-			ID3D11Texture2D_GetDesc(e->tex, &held);
-			if (held.Width == (UINT)view->width && held.Height == (UINT)view->height &&
-			    held.Format == format_of(view->format))
+			ID3D11Texture2D_GetDesc(existing->tex, &held);
+			const bool gray = view->format == DD_PIXEL_GRAY8;
+			const DXGI_FORMAT want = gray ? DXGI_FORMAT_B8G8R8X8_UNORM : format_of(view->format);
+			if (held.Width == (UINT)view->width && held.Height == (UINT)view->height && held.Format == want)
 			{
-				ID3D11DeviceContext_UpdateSubresource(dev.context, (ID3D11Resource*)e->tex, 0, NULL, view->pixels,
-				                                      (UINT)view->stride, 0);
-				e->version = version;
+				ld_rect area = {0, 0, view->width, view->height};
+				ld_rect dirty = {0, 0, 0, 0};
+				const int32_t bpp = gray ? 1 : format_bpp(view->format);
+				const bool partial = bpp != 0 && textures != NULL &&
+				                     draw_textures_dirty(textures, ref, existing->version, &dirty) &&
+				                     !ld_rect_is_empty(dirty);
+				if (partial)
+				{
+					area = ld_rect_intersect(dirty, area);
+				}
+				bool updated = true;
+				if (gray)
+				{
+					updated = ld_rect_is_empty(area) || update_gray(existing->tex, view, area);
+				}
+				else if (partial && !ld_rect_is_empty(area))
+				{
+					D3D11_BOX box;
+					box.left = (UINT)area.left;
+					box.top = (UINT)area.top;
+					box.right = (UINT)area.right;
+					box.bottom = (UINT)area.bottom;
+					box.front = 0;
+					box.back = 1;
+					ID3D11DeviceContext_UpdateSubresource(dev.context, (ID3D11Resource*)existing->tex, 0, &box,
+					                                      view->pixels + (ptrdiff_t)area.top * view->stride +
+					                                          (ptrdiff_t)area.left * bpp,
+					                                      (UINT)view->stride, 0);
+				}
+				else if (!partial)
+				{
+					ID3D11DeviceContext_UpdateSubresource(dev.context, (ID3D11Resource*)existing->tex, 0, NULL,
+					                                      view->pixels, (UINT)view->stride, 0);
+				}
+				if (!updated)
+				{
+					return NULL;
+				}
+				existing->version = version;
 				if (chroma_out != NULL)
 				{
-					*chroma_out = e->chroma;
+					*chroma_out = existing->chroma;
 				}
-				return e->srv;
+				return existing->srv;
 			}
-			break;
 		}
 	}
 	D3D11_TEXTURE2D_DESC desc;
@@ -1600,7 +1862,6 @@ static ID3D11ShaderResourceView* texture_srv(struct win_gpu* g, draw_texture_ref
 	win_arena(&temp, 4096);
 	if (view->format == DD_PIXEL_GRAY8)
 	{
-		/* Luma as grey, for the colour shaders, which read all three channels. */
 		desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM;
 		uint8_t* expanded = (uint8_t*)dd_arena_alloc_uninit(&temp, (size_t)view->width * (size_t)view->height * 4, 4);
 		if (expanded == NULL)
@@ -1608,16 +1869,8 @@ static ID3D11ShaderResourceView* texture_srv(struct win_gpu* g, draw_texture_ref
 			dd_arena_free(&temp);
 			return NULL;
 		}
-		for (int32_t y = 0; y < view->height; ++y)
-		{
-			const uint8_t* row = view->pixels + (ptrdiff_t)y * view->stride;
-			for (int32_t x = 0; x < view->width; ++x)
-			{
-				uint8_t* px = expanded + ((size_t)y * (size_t)view->width + (size_t)x) * 4;
-				px[0] = px[1] = px[2] = row[x];
-				px[3] = 255;
-			}
-		}
+		const ld_rect all = {0, 0, view->width, view->height};
+		expand_gray(view, all, expanded);
 		data.pSysMem = expanded;
 		data.SysMemPitch = (UINT)view->width * 4;
 	}
@@ -1669,11 +1922,11 @@ static ID3D11ShaderResourceView* texture_srv(struct win_gpu* g, draw_texture_ref
 	{
 		ID3D11DeviceContext_GenerateMips(dev.context, srv);
 	}
+	ID3D11Texture2D* uv_tex = NULL;
 	ID3D11ShaderResourceView* chroma = NULL;
 	if (planar_texture(view->format))
 	{
-		chroma = texture_chroma(view, desc);
-		if (chroma == NULL)
+		if (!texture_chroma(view, desc, &uv_tex, &chroma))
 		{
 			com_release(tex);
 			tex = NULL;
@@ -1683,40 +1936,53 @@ static ID3D11ShaderResourceView* texture_srv(struct win_gpu* g, draw_texture_ref
 		}
 	}
 	/* The slot's older texture, of an earlier generation, goes: its ref is stale. */
-	tex_entry* slot = NULL;
-	for (uint32_t i = 0; i < g->tex_count; ++i)
+	tex_entry* slot = existing;
+	bool appended = false;
+	if (slot != NULL)
 	{
-		if (g->tex[i].index == ref.index && g->tex[i].mipped == mipped)
-		{
-			slot = &g->tex[i];
-			com_release(slot->srv);
-			slot->srv = NULL;
-			com_release(slot->tex);
-			slot->tex = NULL;
-			com_release(slot->chroma);
-			slot->chroma = NULL;
-			break;
-		}
+		com_release(slot->srv);
+		slot->srv = NULL;
+		com_release(slot->tex);
+		slot->tex = NULL;
+		com_release(slot->uv_tex);
+		slot->uv_tex = NULL;
+		com_release(slot->chroma);
+		slot->chroma = NULL;
 	}
-	if (slot == NULL)
+	else
 	{
 		if (!grow((void**)&g->tex, &g->tex_cap, g->tex_count + 1, sizeof(tex_entry)))
 		{
 			ID3D11ShaderResourceView_Release(srv);
 			ID3D11Texture2D_Release(tex);
+			com_release(uv_tex);
+			uv_tex = NULL;
 			com_release(chroma);
 			chroma = NULL;
 			return NULL;
 		}
 		slot = &g->tex[g->tex_count++];
+		appended = true;
 	}
 	slot->index = ref.index;
 	slot->generation = ref.generation;
 	slot->version = version;
 	slot->mipped = mipped;
 	slot->tex = tex;
+	slot->uv_tex = uv_tex;
 	slot->srv = srv;
 	slot->chroma = chroma;
+	if (appended)
+	{
+		if (g->tex_map == NULL || g->tex_count * 2u >= g->tex_map_cap)
+		{
+			tex_map_rebuild(g, g->tex_count * 2u + 1u);
+		}
+		else
+		{
+			tex_map_insert_raw(g, g->tex_count - 1u);
+		}
+	}
 	if (chroma_out != NULL)
 	{
 		*chroma_out = chroma;
@@ -1744,10 +2010,19 @@ static void sweep_textures(struct win_gpu* g, const draw_textures* textures)
 		e->srv = NULL;
 		com_release(e->tex);
 		e->tex = NULL;
+		com_release(e->uv_tex);
+		e->uv_tex = NULL;
 		com_release(e->chroma);
 		e->chroma = NULL;
 	}
-	g->tex_count = kept;
+	if (kept != g->tex_count)
+	{
+		g->tex_count = kept;
+		if (g->tex_map != NULL)
+		{
+			tex_map_rebuild(g, g->tex_map_cap);
+		}
+	}
 }
 
 /* One atlas page as a texture the device keeps, made again whole when its epoch changes and updated by the rectangle
@@ -1971,8 +2246,8 @@ static void add_image(const frame_state* fs, struct win_gpu* g, const pf_frame* 
 		return;
 	}
 	ID3D11ShaderResourceView* chroma = NULL;
-	ID3D11ShaderResourceView* srv = texture_srv(g, ref, draw_textures_version(frame->textures, ref), view, false,
-	                                            &chroma);
+	ID3D11ShaderResourceView* srv = texture_srv(g, frame->textures, ref, draw_textures_version(frame->textures, ref),
+	                                            view, false, &chroma);
 	if (srv == NULL)
 	{
 		dev.failed = true;
@@ -2017,10 +2292,10 @@ static void add_image(const frame_state* fs, struct win_gpu* g, const pf_frame* 
 	add_quad(fs, &s, x, y, u, v, c, w, h);
 }
 
-static void add_panorama(const frame_state* fs, struct win_gpu* g, const pf_frame* frame, const draw_panorama_op* pano)
+static void add_panorama(const frame_state* fs, struct win_gpu* g, const pf_frame* frame, const draw_panorama_op* pano,
+                         const draw_panorama_params* p)
 {
-	if (!(pano->alpha > 0.0f) || !isfinite(pano->alpha) || !visible(fs, pano->dst) ||
-	    !draw_panorama_camera_valid(&pano->params))
+	if (!(pano->alpha > 0.0f) || !isfinite(pano->alpha) || !visible(fs, pano->dst) || !draw_panorama_camera_valid(p))
 	{
 		return;
 	}
@@ -2029,15 +2304,15 @@ static void add_panorama(const frame_state* fs, struct win_gpu* g, const pf_fram
 	{
 		return;
 	}
-	ID3D11ShaderResourceView* srv = texture_srv(g, pano->texture, draw_textures_version(frame->textures, pano->texture),
-	                                            view, true, NULL);
+	ID3D11ShaderResourceView* srv = texture_srv(g, frame->textures, pano->texture,
+	                                            draw_textures_version(frame->textures, pano->texture), view, true,
+	                                            NULL);
 	if (srv == NULL)
 	{
 		dev.failed = true;
 		return;
 	}
 
-	const draw_panorama_params* p = &pano->params;
 	const float constants[] = {p->yaw,     p->pitch,        p->tan_half_fov, p->aspect, p->longitude_left,
 	                           p->u_scale, p->latitude_top, p->v_scale};
 	state s = make_state(SH_PANORAMA, false);
@@ -2059,12 +2334,14 @@ static void add_panorama(const frame_state* fs, struct win_gpu* g, const pf_fram
 
 /* ---- The list ---------------------------------------------------------------------------------------------------- */
 
-/* Whether the GPU path draws every command of the list as the CPU rasteriser does. */
-static bool list_drawable(const pf_frame* frame, bool* has_layers)
+/* Whether the GPU path draws every command of the list as the CPU rasteriser does; and whether it has layers, and text,
+   whose glyphs the atlas's pages are brought up to date for. */
+static bool list_drawable(const pf_frame* frame, bool* has_layers, bool* has_text)
 {
 	const draw_cmd_view cmds = draw_list_commands(frame->list);
 	uint32_t depth = 0;
 	*has_layers = false;
+	*has_text = false;
 	for (size_t i = 0; i < cmds.len; ++i)
 	{
 		const draw_cmd* c = &cmds.p[i];
@@ -2134,8 +2411,8 @@ static bool list_drawable(const pf_frame* frame, bool* has_layers)
 		case DRAW_OP_ELLIPSE:
 		case DRAW_OP_FILL_TRIANGLE:
 		case DRAW_OP_LINE:
+		case DRAW_OP_TEXT: *has_text = true; break;
 		case DRAW_OP_POLYLINE:
-		case DRAW_OP_TEXT:
 		case DRAW_OP_CLIP_PUSH:
 		case DRAW_OP_CLIP_POP: break;
 		}
@@ -2151,7 +2428,8 @@ static bool ensure_layer_target(layer_target* target, ld_size extent)
 	}
 	extent.width = (extent.width + LAYER_QUANTUM - 1) & ~(LAYER_QUANTUM - 1);
 	extent.height = (extent.height + LAYER_QUANTUM - 1) & ~(LAYER_QUANTUM - 1);
-	if (extent.width > MAX_SIDE || extent.height > MAX_SIDE || (int64_t)extent.width * extent.height > LAYER_MAX_PIXELS)
+	if (extent.width > dev.max_side || extent.height > dev.max_side ||
+	    (int64_t)extent.width * extent.height > LAYER_MAX_PIXELS)
 	{
 		return false;
 	}
@@ -2320,7 +2598,9 @@ static void build_scene(frame_state* fs, struct win_gpu* g, const pf_frame* fram
 		case DRAW_OP_IMAGE:
 		case DRAW_OP_IMAGE_QUAD:
 		case DRAW_OP_IMAGE_GRADED: add_image(fs, g, frame, c); break;
-		case DRAW_OP_PANORAMA: add_panorama(fs, g, frame, &c->p.panorama); break;
+		case DRAW_OP_PANORAMA:
+			add_panorama(fs, g, frame, &c->p.panorama, draw_list_panorama_params(frame->list, c));
+			break;
 		case DRAW_OP_CLIP_PUSH:
 			if (fs->depth < DRAW_CLIP_DEPTH)
 			{
@@ -2393,8 +2673,14 @@ static bool upload(ID3D11Buffer** buffer, uint32_t* cap, UINT bind, const dd_vie
 		com_release(*buffer);
 		*buffer = NULL;
 		uint32_t size = *cap == 0 ? 64 * 1024 : *cap;
+		*cap = 0;
 		while (size < bytes)
 		{
+			if (size > UINT32_MAX / 2)
+			{
+				size = bytes;
+				break;
+			}
 			size *= 2;
 		}
 		D3D11_BUFFER_DESC desc;
@@ -2537,7 +2823,7 @@ static void d3d_batches(struct win_gpu* g, ld_size size)
 
 /* ---- Presenting -------------------------------------------------------------------------------------------------- */
 
-static bool frame_gpu(struct win_gpu* g, const pf_frame* frame, ld_rect redraw, bool has_layers)
+static bool frame_gpu(struct win_gpu* g, const pf_frame* frame, ld_rect redraw, bool has_layers, bool has_text)
 {
 	frame_state fs = {0};
 	fs.inv_w = 1.0f / (float)frame->size.width;
@@ -2552,7 +2838,11 @@ static bool frame_gpu(struct win_gpu* g, const pf_frame* frame, ld_rect redraw, 
 	dev.tcount = 0;
 	dev.failed = false;
 	(void)pf_frame_resolve(frame);
-	sync_atlas(frame);
+	/* The atlas's changes wait in it, unioned, for a frame that draws text. */
+	if (has_text)
+	{
+		sync_atlas(frame);
+	}
 
 	draw_layer_placement_view plan = {0};
 	bool planned = true;
@@ -2593,19 +2883,23 @@ static bool frame_gpu(struct win_gpu* g, const pf_frame* frame, ld_rect redraw, 
 	}
 	d3d_batches(g, frame->size);
 	ID3D11DeviceContext_OMSetRenderTargets(dev.context, 0, NULL, NULL);
-	sweep_textures(g, frame->textures);
 	return true;
 }
 
-/* A frame the GPU path does not draw: the CPU rasteriser draws all of it, and the surface is copied to the back
-   buffer. */
-static bool frame_cpu(pf_native* n, struct win_gpu* g, const pf_frame* frame)
+/* A frame the GPU path does not draw: the CPU rasteriser draws its damage into the window's surface, which holds the
+   frame before, and what the back buffer lacks of it - the redraw, the damage of this frame and the one before - is
+   uploaded and copied there. A surface that does not hold the frame before - new, or the GPU drew last - is drawn
+   whole, and *whole says so. */
+static bool frame_cpu(pf_native* n, struct win_gpu* g, const pf_frame* frame, ld_rect damage, ld_rect redraw,
+                      bool* whole_frame)
 {
 	HDC screen = GetDC(NULL);
 	if (screen == NULL)
 	{
 		return false;
 	}
+	const bool fresh = n->dib.bitmap == NULL || n->dib.width != frame->size.width ||
+	                   n->dib.height != frame->size.height;
 	const dd_status made = win_dib_ensure(&n->dib, screen, frame->size.width, frame->size.height);
 	ReleaseDC(NULL, screen);
 	if (made != DD_OK)
@@ -2624,15 +2918,25 @@ static bool frame_cpu(pf_native* n, struct win_gpu* g, const pf_frame* frame)
 	whole.top = 0;
 	whole.right = frame->size.width;
 	whole.bottom = frame->size.height;
-	pf_frame all = *frame;
-	all.damage = whole;
-	if (pf_frame_raster(&all, target, whole) != DD_OK)
+	*whole_frame = !g->cpu_current || fresh;
+	/* Whatever the surface had is not the frame before: the GPU drew since, or it is new. */
+	g->cpu_current = false;
+	const ld_rect paint = *whole_frame ? whole : damage;
+	if (*whole_frame)
+	{
+		redraw = whole;
+	}
+	pf_frame drawn = *frame;
+	drawn.damage = paint;
+	if (!ld_rect_is_empty(paint) && pf_frame_raster(&drawn, target, paint) != DD_OK)
 	{
 		return false;
 	}
 
 	if (g->upload == NULL || g->upload_width != frame->size.width || g->upload_height != frame->size.height)
 	{
+		/* A new texture holds nothing yet: all of the surface goes up. */
+		redraw = whole;
 		com_release(g->upload);
 		g->upload = NULL;
 		D3D11_TEXTURE2D_DESC desc;
@@ -2651,22 +2955,30 @@ static bool frame_cpu(pf_native* n, struct win_gpu* g, const pf_frame* frame)
 		g->upload_width = frame->size.width;
 		g->upload_height = frame->size.height;
 	}
-	ID3D11DeviceContext_UpdateSubresource(dev.context, (ID3D11Resource*)g->upload, 0, NULL, n->dib.bits,
+	redraw = ld_rect_intersect(redraw, whole);
+	g->cpu_current = true;
+	if (ld_rect_is_empty(redraw))
+	{
+		return true;
+	}
+	D3D11_BOX box;
+	box.left = (UINT)redraw.left;
+	box.top = (UINT)redraw.top;
+	box.front = 0;
+	box.right = (UINT)redraw.right;
+	box.bottom = (UINT)redraw.bottom;
+	box.back = 1;
+	ID3D11DeviceContext_UpdateSubresource(dev.context, (ID3D11Resource*)g->upload, 0, &box,
+	                                      n->dib.bits + (ptrdiff_t)redraw.top * n->dib.stride +
+	                                          (ptrdiff_t)redraw.left * 4,
 	                                      (UINT)n->dib.stride, 0);
 	ID3D11Texture2D* back = NULL;
 	if (FAILED(IDXGISwapChain1_GetBuffer(g->chain, 0, &IID_ID3D11Texture2D, (void**)&back)))
 	{
 		return false;
 	}
-	D3D11_BOX box;
-	box.left = 0;
-	box.top = 0;
-	box.front = 0;
-	box.right = (UINT)frame->size.width;
-	box.bottom = (UINT)frame->size.height;
-	box.back = 1;
-	ID3D11DeviceContext_CopySubresourceRegion(dev.context, (ID3D11Resource*)back, 0, 0, 0, 0,
-	                                          (ID3D11Resource*)g->upload, 0, &box);
+	ID3D11DeviceContext_CopySubresourceRegion(dev.context, (ID3D11Resource*)back, 0, (UINT)redraw.left,
+	                                          (UINT)redraw.top, 0, (ID3D11Resource*)g->upload, 0, &box);
 	ID3D11Texture2D_Release(back);
 	return true;
 }
@@ -2778,6 +3090,19 @@ void win_gpu_simulate_recoverable_loss(void)
 	device_lost(false);
 }
 
+void win_gpu_sweep(pf_native* n, const draw_textures* textures)
+{
+	if (n->gpu != NULL && dev.ok)
+	{
+		sweep_textures(n->gpu, textures);
+	}
+}
+
+uint32_t win_gpu_generation(void)
+{
+	return device_generation;
+}
+
 static dd_status report_device_failure(void)
 {
 	if (dev.device != NULL && FAILED(ID3D11Device_GetDeviceRemovedReason(dev.device)))
@@ -2791,7 +3116,7 @@ dd_status win_gpu_present(pf_native* n, const pf_frame* frame, bool* presented)
 {
 	struct win_gpu* g = n->gpu;
 	*presented = false;
-	if (g == NULL || !dev.ok)
+	if (g == NULL || !dev.ok || !fits_device(frame->size))
 	{
 		return DD_UNSUPPORTED;
 	}
@@ -2815,13 +3140,18 @@ dd_status win_gpu_present(pf_native* n, const pf_frame* frame, bool* presented)
 	redraw = ld_rect_intersect(redraw, whole);
 
 	bool drawn = false;
-	bool cpu_frame = false;
+	bool whole_frame = false;
 	bool has_layers;
+	bool has_text;
 	g->layers_drawn = 0;
 	g->planar_draws = 0;
-	if (list_drawable(frame, &has_layers))
+	if (list_drawable(frame, &has_layers, &has_text))
 	{
-		drawn = frame_gpu(g, frame, redraw, has_layers);
+		/* The buffer holds what the CPU drew, which the GPU's drawing of the same list need not match pixel for
+		   pixel: the first frame back on the GPU draws everything. */
+		whole_frame = g->cpu_current;
+		drawn = frame_gpu(g, frame, whole_frame ? whole : redraw, has_layers, has_text);
+		g->cpu_current = false;
 		if (!drawn)
 		{
 			if (FAILED(ID3D11Device_GetDeviceRemovedReason(dev.device)))
@@ -2838,9 +3168,9 @@ dd_status win_gpu_present(pf_native* n, const pf_frame* frame, bool* presented)
 	}
 	if (!drawn)
 	{
-		cpu_frame = true;
-		drawn = frame_cpu(n, g, frame);
+		drawn = frame_cpu(n, g, frame, damage, redraw, &whole_frame);
 	}
+	sweep_textures(g, frame->textures);
 	if (!drawn)
 	{
 		return report_device_failure();
@@ -2853,13 +3183,20 @@ dd_status win_gpu_present(pf_native* n, const pf_frame* frame, bool* presented)
 	RECT dirty = win_to_rect(damage);
 	DXGI_PRESENT_PARAMETERS params;
 	memset(&params, 0, sizeof params);
-	if (!full && !cpu_frame && !ld_rect_is_empty(damage))
+	if (!full && !whole_frame && !ld_rect_is_empty(damage))
 	{
 		params.DirtyRectsCount = 1;
 		params.pDirtyRects = &dirty;
 	}
-	/* A window the desktop never shows has nothing to wait for: its frames are not paced by the display. */
-	const HRESULT hr = IDXGISwapChain1_Present1(g->chain, n->offscreen ? 0 : 1, 0, &params);
+	/* A window the desktop never shows has nothing to wait for, and only the first visible GPU window in a pass waits
+	   for VSync so multi-window updates do not multiply VSync waits. */
+	UINT sync_interval = 0;
+	if (!n->offscreen && !dev.pass_vsync_used)
+	{
+		sync_interval = 1;
+		dev.pass_vsync_used = true;
+	}
+	const HRESULT hr = IDXGISwapChain1_Present1(g->chain, sync_interval, 0, &params);
 	if (FAILED(hr))
 	{
 		if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG)
@@ -2869,7 +3206,7 @@ dd_status win_gpu_present(pf_native* n, const pf_frame* frame, bool* presented)
 		}
 		return report_device_failure();
 	}
-	g->previous = cpu_frame ? whole : damage;
+	g->previous = whole_frame ? whole : damage;
 	if (g->full_frames != 0)
 	{
 		--g->full_frames;

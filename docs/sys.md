@@ -22,7 +22,8 @@ sys makes the pieces of [dd.h](../../dd/docs/dd-h.md#what-it-holds) an applicati
 
 Each provider's context is the object it is made from, which must stay alive, and not move, while it is used.
 `src/sys/heap.c` is the one file of sys that calls `malloc` and `free`: the application's door to the heap, which the
-[`alloc-sites`](../../dd/docs/build.md#the-checks) check allows for that reason.
+[`alloc-sites`](../../dd/docs/build.md#the-checks) check allows for that reason. In a build without `NDEBUG` it keeps
+each block's size in 16 bytes before it, and a free that names another size is a broken invariant (`LD_CHECK`).
 
 ## Memory and results
 
@@ -68,6 +69,30 @@ sys keeps [design.md's table](design.md#memory), in [memory.md's shapes](../../d
   overrides applied, for `sys_process_options.environment`: an override replaces the variable of its name - on
   Windows whatever its ASCII case - the last override of a name wins, one naming no variable is added at the end, and
   one without a name or an equals sign is refused (`DD_INVALID_ARGUMENT`).
+- **A child's input.** A capture that feeds its child's input (`sys_capture_run`) writes it from a thread of its own
+  without blocking on a child that never reads: the timeout and the kill still end the child, and the writer with it.
+  A child inherits its three streams alone: on Windows through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and none at all
+  where it is given none.
+- **Settings.** An INI store writes a change at once, or at the `sys_settings_commit` that ends a
+  `sys_settings_begin` batch, so a burst of sets is one write; batches nest and are counted per store. A write reads
+  the file again and merges it under a lock on `<path>.lock`, so two instances over one file keep each other's values,
+  this store's winning where both set one, then replaces the file atomically. A value whose write failed stays in
+  memory and goes with the next; stages a crashed write left are deleted at open. The store's text is compacted when
+  its room runs short, so a value set over and over, growing, never fails a set its capacity allows.
+- **File locks.** `sys_file_lock` and `sys_file_unlock` (`file.h`) lock an open file against other processes, shared
+  or exclusive, waiting up to a limit: `LockFileEx` on Windows, `flock` on POSIX. A file replaced whole is locked
+  through a sibling that is never replaced, such as `<path>.lock`. `sys_instance_lock` is one per user and session;
+  a file lock is the file's, whoever opens it.
+- **Launching.** `sys_launch` gives each argument as it is. On Windows a batch file runs in cmd.exe, which reads its
+  command line, so its arguments are escaped for cmd.exe too, and an argument with a line break, or a batch file whose
+  name holds `"`, `^` or `%`, is refused (`DD_INVALID_ARGUMENT`). `sys_launch_command_line` starts a program with a
+  command line's tail as a user wrote it for a tool: the program is named once and the tail passed as it is on Windows,
+  and split by `sys_split_command_args` (`program.h`, the inverse of `sys_quote_command_arg`) elsewhere. On Windows it
+  refuses a batch file (`DD_UNSUPPORTED`), whose arguments go to `sys_launch` instead.
+- **A single instance.** `sys_instance_receive` waits up to a second for an instance that holds the lock but no longer
+  serves - one shutting down - and takes over from it. On Windows the request pipe must be the first of its name, so
+  another process that holds the name is `DD_EXISTS`, and it is the user's alone; `sys_instance_send` speaks only to a
+  pipe the user owns.
 - **A test seam.** `sys_test_set_atomic_file_failure` (`path.h`) makes an atomic publish's stage or commit fail, or its
   stage names collide, process-wide until set back to `SYS_ATOMIC_TEST_NONE`, so a test sets it around one publish.
 
@@ -77,19 +102,28 @@ sys keeps [design.md's table](design.md#memory), in [memory.md's shapes](../../d
 libdesktop's threads; sys makes them.
 
 - **The pool** (`pool.h`): `sys_pool_start` starts its workers and `sys_pool_stop` joins them; `sys_pool_run` runs a
-  dispatch's tasks, the calling thread taking part, until every one has run. Idle workers spin a moment, then park. A
-  pool allocates nothing, must not move between start and stop, and a task must not dispatch on the pool that runs it.
+  dispatch's tasks, the calling thread taking part, until every one has run. Idle workers spin a moment - longer while
+  dispatches come back to back, down to a few microseconds when they do not - then park. The workers serve one
+  dispatch at a time: a dispatch that finds them busy, another thread's or a nested one from a task of the pool, runs
+  its tasks on its own thread as participant 0 instead of waiting. A pool allocates nothing and must not move between
+  start and stop.
 - **Strands** (`tasks.h`): a scheduler serves its strands on a pool of its own - the ready strand of the highest
-  priority first, and of those the least recently served - in batches of up to 32 tasks run outside its lock.
-  An accepted post either runs or invokes its optional discard callback outside the lock. A refusal leaves ownership
-  with the caller. Replacement, queue close and strand stop discard waiting tasks, never tasks already taken for a
-  batch. `sys_tasks_stop` also discards work in unserved queues and waits for batches and callbacks to finish. The caller
-  keeps queue and ring storage alive even before a strand starts, and serializes terminal scheduler operations.
+  priority first, and of those the least recently served - in batches of up to 32 tasks run outside its lock. A batch
+  that has run for about 4 ms gives the tasks it has not begun back to the front of their queue, so higher-priority
+  work waits no longer than that. A post that finds every serving thread busy makes no system call.
+  `sys_queue_post`, `sys_queue_replace` and `sys_queue_replace_after` are for payloads that own nothing, which a
+  replace, close or stop may drop; their `_owned` forms take a discard callback that must not be null, and an accepted
+  owned post either runs or invokes its discard outside the lock. A refusal leaves ownership with the caller.
+  Replacement, queue close and strand stop discard waiting tasks, never tasks already taken for a batch; a replace while
+  another thread's discards of the queue run is accepted, and what it drops waits behind them. `sys_tasks_stop` also
+  discards work in unserved queues and waits for batches and callbacks to finish. The caller keeps queue and ring
+  storage alive even before a strand starts, and serializes terminal scheduler operations.
 - **A loop** (`loop.h`, `sys_loop_start` and `sys_loop_stop`) is the one place a thread is started for the
   application's own work. Inside sys the instance receiver runs on a loop, and the crash reporter, a scheduler's
   dispatcher and a capture that feeds its child's input each start a thread of their own.
 - **The log** takes lines from any thread, and its observer is called holding the log's lock, so it must be quick and
-  must not log.
+  must not log. A line of up to 1 KB is written to the file outside the lock, so a slow disk holds up only the thread
+  that logs.
 - **Locks**: a `sys_mutex` is a reader-writer lock, unlocked when zeroed and not recursive: an SRWLOCK on Windows, and
   on POSIX a writer-fair word over a shared table of condition variables. A wait over several events is one call; on
   Windows `sys_event.native` is the event's HANDLE, for a wait that also pumps messages.
@@ -103,7 +137,8 @@ libdesktop's threads; sys makes them.
   written. Everything a report is written with - the application's text (`sys_crash_set_text`, `SYS_CRASH_MAX_TEXT`
   bytes), the work in flight (`sys_crash_add_work`, up to `SYS_CRASH_MAX_WORK` pieces of `SYS_CRASH_MAX_WORK_TEXT`
   bytes), the log's tail and the signal stack - is static storage reserved at install, so a crash allocates nothing.
-- **A reporter thread**, started at install, writes the report - on Windows the minidump beside it after - and then
+- **A reporter thread**, started at install, builds the report's text without the C runtime's formatting, which may
+  take locale state the crashed thread holds, writes the report - on Windows the minidump beside it after - and then
   calls the application's `notify`, while the thread that crashed waits for it, 20 seconds at most. Where no reporter
   thread could be started, the thread that crashed writes the report itself and `notify` is not called; a crash of the
   reporter's own leaves no report. A `notify_only` reporter writes no file - a Store package's crashes reach its
@@ -114,8 +149,12 @@ libdesktop's threads; sys makes them.
   `-- end` - and one read back is packed (`SYS_CRASH_MAGIC`, "SYCR"). Its `frame:` lines are the crashed thread's
   stack, up to `SYS_CRASH_FRAMES` (64) from the crash outward, each `module+0x<offset>` where the system says which
   module holds it, else the bare address. The first is where it crashed; the rest are return addresses, which a
-  symbolizer looks up one byte back.
-- **On Windows** an unhandled exception, abort, an invalid parameter and a pure virtual call are reported. Until both
+  symbolizer looks up one byte back. The local report keeps the log tail; its shareable copy omits that section
+  and the work paths, retaining the stack and any process status and filtered maps.
+- **On Windows** an unhandled exception, abort, an invalid parameter and a pure virtual call are reported, and heap
+  corruption, an overrun stack buffer and a raised fail-fast are caught at their first sight by a vectored handler,
+  before a handler further down can end the process unreported. A `__fastfail` itself, and an abort or invalid
+  parameter in a DLL's own static C runtime, reach none of these and leave no report. Until both
   files are written the reporter takes no lock and allocates nothing: it opens them through the kernel's own calls, so
   a crash that holds the heap's lock is still reported, and the minidump is written by the system's dbghelp. The report
   names the program's `load-base:` and its `build-id:`, the configured one or else the PDB's GUID and age. The reporter
@@ -124,16 +163,19 @@ libdesktop's threads; sys makes them.
   installs the reporter, keeps 32 KB of its stack for the handler (`SetThreadStackGuarantee`), so a stack overflow still
   leaves a report.
 - **On Linux and macOS** a handler for SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT and SIGTRAP wakes the reporter, waits,
-  and then ends the process with the signal's default disposition. It runs on an alternate stack: the installing thread
-  is given a static 64 KB one where it has none. The handler walks the stack with glibc's or Apple's `backtrace`, whose
-  unwinder install loads first, and drops its own frames, those before the crash's. The crash signals are unblocked for
-  the walk and a fault in it ends the walk, not the process: glibc's unwinder reads the code at a program counter it has
-  no unwind data for, which faults where a bad pointer was called. Where the walk stops short of the crash, Linux walks
-  again from the caller, as though the function that crashed were a leaf (x64 and ARM64); where it cannot, and on
-  macOS, whose walk passes over the frame that crashed, the crash's address is put first and the handler's frames kept.
-  Linux names each frame's module from `/proc/self/maps`, and macOS writes bare addresses. `build-id:` is the
-  configured one or "none", with no load base or minidump; Linux adds `-- status` and `-- maps` from `/proc/self`, cut
-  at 8 KB and 1 MB.
+  and then gives the signal to the handler set before install, or with none ends the process with the signal's default
+  disposition: a fault is passed on by putting that handler back and returning, so a handler that recovers (a guard
+  page, a mapping's SIGBUS) still does. It runs on an alternate stack, which is per thread: the installing thread is
+  given a static 64 KB one where it has none, and each thread sys starts has one of its own for its life, so a stack
+  overflow on it is reported; a thread sys did not start has none unless its owner set one. The handler walks the
+  stack with glibc's or Apple's `backtrace`, whose unwinder install loads first, and drops its own frames, those
+  before the crash's. The crash signals are unblocked for the walk and a fault in it ends the walk, not the process:
+  glibc's unwinder reads the code at a program counter it has no unwind data for, which faults where a bad pointer was
+  called. Where the walk stops short of the crash, Linux walks again from the caller, as though the function that
+  crashed were a leaf (x64 and ARM64); where it cannot, and on macOS, whose walk passes over the frame that crashed, the
+  crash's address is put first and the handler's frames kept. Linux names each frame's module from `/proc/self/maps`,
+  and macOS writes bare addresses. `build-id:` is the configured one or "none", with no load base or minidump; Linux
+  adds `-- status` and `-- maps` from `/proc/self`, cut at 8 KB and 1 MB.
 
 ## Behaviour that differs by system
 
@@ -171,6 +213,17 @@ libdesktop's threads; sys makes them.
   written before the item moves. Network, Windows and memory mounts are refused, as is a move where an atomic rename
   cannot protect an existing entry from replacement.
 - **INI settings.** A file that exceeds the store's entry or byte capacity is refused rather than opened partially.
+  Floating-point values are written and read with '.' whatever the locale.
+- **The application's settings on Windows** are the registry key where it exists, else `<stem>.ini` as an INI store
+  of UTF-8 lines, or through the profile API where an earlier version wrote that file in UTF-16 or the config has no
+  allocator.
+- **Names on Windows.** NTFS allows a name with an unpaired surrogate, which is no UTF-8; sys gives such a name as
+  WTF-8 - the surrogate encoded as its own three bytes - and takes it back, so the file lists, opens and deletes by
+  that name. Every other name is plain UTF-8.
+- **A path's state on Windows** (`sys_path_state_get`) is one call, `GetFileInformationByName`, where Windows has it,
+  identity included; elsewhere the attributes, then an open for the identity.
+- **Moves.** `sys_move_item` renames within a volume, and copies then deletes only where the target is on another one;
+  a rename refused for any other reason is that error.
 - **Thumbnails.** Windows decodes pictures with WIC, draws compound documents' own with GDI and asks the shell for
   others when allowed; macOS decodes with ImageIO and asks QuickLook for the rest; Linux answers `DD_UNSUPPORTED`.
 

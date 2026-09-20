@@ -21,18 +21,24 @@ typedef LONG(WINAPI* rtl_get_version_fn)(OSVERSIONINFOW*);
 // The version of the running Windows, read from the kernel's own answer.
 static bool windows_version(DWORD* major, DWORD* minor, DWORD* build)
 {
-	static rtl_get_version_fn get_version = NULL;
-	static bool looked = false;
-	if (!looked)
+	static uintptr_t cached = 0;
+	uintptr_t resolved = sys_atomic_load_uptr(&cached);
+	if (resolved == 0)
 	{
-		looked = true;
 		const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-		get_version = ntdll != NULL ? (rtl_get_version_fn)(void*)GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+		const FARPROC proc = ntdll != NULL ? GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+		resolved = proc != NULL ? (uintptr_t)(void*)proc : 1;
+		sys_atomic_store_uptr(&cached, resolved);
 	}
+	if (resolved == 1)
+	{
+		return false;
+	}
+	const rtl_get_version_fn get_version = (rtl_get_version_fn)(void*)resolved;
 	OSVERSIONINFOW info;
 	memset(&info, 0, sizeof info);
 	info.dwOSVersionInfoSize = sizeof info;
-	if (get_version == NULL || get_version(&info) != 0 || info.dwMajorVersion == 0)
+	if (get_version(&info) != 0 || info.dwMajorVersion == 0)
 	{
 		return false;
 	}

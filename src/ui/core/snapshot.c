@@ -157,10 +157,9 @@ static ld_rect px_of(const ui_view* view, ld_rectf b)
 	return r;
 }
 
-static void read_rows(ui_snapshot_ctx* s, uint32_t first, uint32_t end, uint8_t* base, uint32_t element);
+static uint32_t read_rows(ui_snapshot_ctx* s, uint32_t first, uint32_t child_count, uint8_t* base, uint32_t element);
 
-static void read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, uint32_t element, ui_control* control,
-                         uint32_t next)
+static uint32_t read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, uint32_t element, ui_control* control)
 {
 	ui_window* w = s->w;
 	ui_view* view = s->base.view;
@@ -169,34 +168,51 @@ static void read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, uint32
 	const ui_kind_ops* ops;
 	ui_snapshot_entry entry;
 	uint32_t node = UINT32_MAX;
+	uint32_t next = row + 1;
 	ld_rect saved_clip = s->clip;
 	uint32_t saved_id = s->id;
 	bool own;
 	if (!ui_kind_from_u16(d->kind, &kind))
 	{
-		return;
+		return ui_def_next(ui_def_list_make(view->def, view->count), row);
 	}
 	ops = ui_kind_ops_of(kind);
 	own = !layout_kind(d->kind) || d->id != 0 || (d->flags & UI_CAPTION) != 0;
 	if (kind == UI_SCROLL)
 	{
 		const ui_scroll_state* ss = (const ui_scroll_state*)(const void*)control;
-		own = d->id != 0 || ss->scroll.content.height > ss->scroll.viewport.height + 0.5f ||
-		      ss->scroll.content.width > ss->scroll.viewport.width + 0.5f;
+		own = d->id != 0 || ss->scroll.content.height > (double)ss->scroll.viewport.height + 0.5 ||
+		      ss->scroll.content.width > (double)ss->scroll.viewport.width + 0.5;
 	}
 	if (own)
 	{
 		ui_ctx* c = &s->base;
 		uint8_t storage[256];
+		uint8_t keys[64];
 		bool focusable = ui_core_focusable(w, view, row, base);
 		memset(&entry, 0, sizeof entry);
 		c->row = row;
 		c->base = base;
+		c->base_size = ui_core_block_at(view, base).len;
 		c->state = control;
 		c->element = element;
 		entry.key = element != 0 ? (uint64_t)(element - 1) : 0;
 		entry.role = ops != NULL ? ops->role : (uint32_t)UI_ROLE_GROUP;
 		entry.name = ui_mnemonic_parse(ui_def_label(c, d), dd_slice_u8_make(storage, sizeof storage)).text;
+		if (entry.name.len == 0 && kind == UI_BUTTON && (d->flags & UI_TOOLTIP) != 0 && d->id != 0)
+		{
+			ui_event q;
+			ui_reply* r = ui_core_reply(w, (uint16_t)UI_Q_TOOLTIP);
+			memset(&q, 0, sizeof q);
+			q.type = (uint16_t)UI_Q_TOOLTIP;
+			q.via = (uint16_t)UI_VIA_NONE;
+			q.id = d->id;
+			q.item = entry.key;
+			if (ui_core_call(w, view, &q, r) == UI_ANSWERED)
+			{
+				entry.name = ui_answer_text(r);
+			}
+		}
 		entry.bounds = control->bounds;
 		entry.command = d->command;
 		if (ui_ctx_disabled(c))
@@ -238,34 +254,44 @@ static void read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, uint32
 			entry.actions |= UI_CAN_PRESS;
 			if (cmd != NULL)
 			{
-				uint8_t keys[64];
-				entry.hint = keep(s, ui_command_keys_text(cmd, dd_slice_u8_make(keys, sizeof keys)));
+				entry.hint = ui_command_keys_text(cmd, dd_slice_u8_make(keys, sizeof keys));
 			}
 		}
-		entry.name = keep(s, entry.name);
 		node = append(s, &entry, d->id, (uint32_t)kind);
 		if (node == UINT32_MAX)
 		{
-			return;
+			return view->count;
 		}
 		push_node(s, node);
 		s->id = d->id;
 		if (ops != NULL && ops->snapshot != NULL)
 		{
-			/* The kind fills its node and adds what shows within it; the strings it gives are kept at once, since
-			   they may lie in a reply the next query overwrites. */
-			ui_snapshot_entry filled = s->nodes[node].entry;
+			/* The kind fills its node and adds what shows within it; only strings it replaces are copied again,
+			   since they may lie in a reply the next query overwrites. */
+			const ui_snapshot_entry before = s->nodes[node].entry;
+			ui_snapshot_entry filled = before;
 			c->row = row;
 			c->base = base;
+			c->base_size = ui_core_block_at(view, base).len;
 			c->state = control;
 			c->element = element;
 			ops->snapshot(s, d, control, &filled);
-			filled.name = keep(s, filled.name);
-			filled.text = keep(s, filled.text);
-			filled.hint = keep(s, filled.hint);
+			if (filled.name.p != before.name.p || filled.name.len != before.name.len)
+			{
+				filled.name = keep(s, filled.name);
+			}
+			if (filled.text.p != before.text.p || filled.text.len != before.text.len)
+			{
+				filled.text = keep(s, filled.text);
+			}
+			if (filled.hint.p != before.hint.p || filled.hint.len != before.hint.len)
+			{
+				filled.hint = keep(s, filled.hint);
+			}
 			if (!s->failed)
 			{
 				bool offscreen = false;
+				filled.state &= ~(uint64_t)UI_STATE_OFFSCREEN;
 				s->nodes[node].entry = filled;
 				s->nodes[node].pixels = node_pixels(s, filled.bounds, &offscreen);
 				if (offscreen)
@@ -275,26 +301,40 @@ static void read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, uint32
 			}
 		}
 	}
-	if (d->children != 0 && !ui_core_choices(d))
+	if (d->children != 0)
 	{
-		if (kind == UI_SCROLL || (d->flags & UI_CLIP) != 0)
+		if (ui_core_choices(d))
 		{
-			s->clip = ld_rect_intersect(s->clip, px_of(view, control->bounds));
-		}
-		if (kind == UI_REPEAT)
-		{
-			const ui_repeat_state* rs = (const ui_repeat_state*)(const void*)control;
-			uint32_t capacity = ui_core_repeat_capacity(d);
-			uint32_t n = rs->count < capacity ? rs->count : capacity;
-			uint32_t e;
-			for (e = 0; e < n && !s->failed; ++e)
-			{
-				read_rows(s, row + 1, next, ui_core_repeat_base(base, d, e), e + 1);
-			}
+			next = ui_def_next(ui_def_list_make(view->def, view->count), row);
 		}
 		else
 		{
-			read_rows(s, row + 1, next, base, element);
+			if (kind == UI_SCROLL || (d->flags & UI_CLIP) != 0)
+			{
+				s->clip = ld_rect_intersect(s->clip, px_of(view, control->bounds));
+			}
+			if (kind == UI_REPEAT)
+			{
+				const ui_repeat_state* rs = (const ui_repeat_state*)(const void*)control;
+				uint32_t capacity = ui_core_repeat_capacity(d);
+				uint32_t n = rs->count < capacity ? rs->count : capacity;
+				uint32_t e;
+				if (n == 0)
+				{
+					next = ui_def_next(ui_def_list_make(view->def, view->count), row);
+				}
+				else
+				{
+					for (e = 0; e < n && !s->failed; ++e)
+					{
+						next = read_rows(s, row + 1, d->children, ui_core_repeat_base(base, d, e), e + 1);
+					}
+				}
+			}
+			else
+			{
+				next = read_rows(s, row + 1, d->children, base, element);
+			}
 		}
 	}
 	s->clip = saved_clip;
@@ -303,57 +343,42 @@ static void read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, uint32
 	{
 		ui_snapshot_pop(s);
 	}
+	return next;
 }
 
-static void read_rows(ui_snapshot_ctx* s, uint32_t first, uint32_t end, uint8_t* base, uint32_t element)
+static uint32_t read_rows(ui_snapshot_ctx* s, uint32_t first, uint32_t child_count, uint8_t* base, uint32_t element)
 {
 	ui_view* view = s->base.view;
 	const ui_def* defs = view->def;
 	uint32_t count = view->count;
 	uint32_t row = first;
-	while (row < end && row < count && !s->failed)
+	uint32_t done = 0;
+	while (done < child_count && row < count && !s->failed)
 	{
 		const ui_def* d = &defs[row];
-		uint32_t next = ui_def_next(ui_def_list_make(defs, count), row);
 		ui_control* control = ui_core_control(base, d);
 		if (control == NULL)
 		{
 			if (d->children != 0 && !ui_core_choices(d))
 			{
-				read_rows(s, row + 1, next, base, element);
+				row = read_rows(s, row + 1, d->children, base, element);
+			}
+			else
+			{
+				row = ui_def_next(ui_def_list_make(defs, count), row);
 			}
 		}
 		else if ((control->flags & (UI_HIDDEN | UI_DECORATIVE)) == 0 && (control->live & UI_SHOWN) != 0)
 		{
-			read_control(s, row, base, element, control, next);
+			row = read_control(s, row, base, element, control);
 		}
-		row = next;
-	}
-}
-
-static bool view_blocked(const ui_window* w, const ui_view* view)
-{
-	uint32_t modal = 0;
-	uint32_t i;
-	const ui_popup_rt* own;
-	for (i = 0; i < w->config.popups; ++i)
-	{
-		const ui_popup_rt* p = &w->popups[i];
-		if (p->used != 0 && p->closing == 0 && (p->flags & UI_POPUP_MODAL) != 0 && p->order > modal)
+		else
 		{
-			modal = p->order;
+			row = ui_def_next(ui_def_list_make(defs, count), row);
 		}
+		done += 1;
 	}
-	if (modal == 0)
-	{
-		return false;
-	}
-	if (view->surface == 0)
-	{
-		return true;
-	}
-	own = ui_core_popup(w, view->surface);
-	return own == NULL || own->order < modal;
+	return row;
 }
 
 static void read_view(ui_snapshot_ctx* s, ui_view* view)
@@ -399,7 +424,7 @@ static void read_view(ui_snapshot_ctx* s, ui_view* view)
 	{
 		entry.state |= UI_STATE_MODAL;
 	}
-	if (view_blocked(w, view))
+	if (ui_core_view_blocked(w, view))
 	{
 		entry.state |= UI_STATE_BLOCKED;
 	}
@@ -409,7 +434,7 @@ static void read_view(ui_snapshot_ctx* s, ui_view* view)
 		return;
 	}
 	push_node(s, node);
-	read_rows(s, 0, view->count, (uint8_t*)view, 0);
+	(void)read_rows(s, 0, UINT32_MAX, (uint8_t*)view, 0);
 	ui_snapshot_pop(s);
 }
 
@@ -501,35 +526,39 @@ dd_status ui_window_snapshot(ui_window* w, dd_pack* pack, const ui_snapshot** ou
 			draft.views += 1;
 		}
 	}
-	for (;;)
 	{
-		/* Popups in the order they opened. */
-		const ui_popup_rt* next = NULL;
-		uint32_t k;
-		for (k = 0; k < w->config.popups; ++k)
+		uint64_t seen[4] = {0, 0, 0, 0};
+		for (;;)
 		{
-			const ui_popup_rt* p = &w->popups[k];
-			bool read = false;
-			uint32_t j;
-			if (p->used == 0 || p->closing != 0 || p->view == NULL || p->view->window != w)
+			/* Popups in the order they opened (at most 255 per plan_window). */
+			const ui_popup_rt* next = NULL;
+			uint32_t next_idx = 0;
+			uint32_t k;
+			for (k = 0; k < w->config.popups && k < 256u; ++k)
 			{
-				continue;
+				const ui_popup_rt* p = &w->popups[k];
+				if (p->used == 0 || p->closing != 0 || p->view == NULL || p->view->window != w)
+				{
+					continue;
+				}
+				if ((seen[k >> 6] & (UINT64_C(1) << (k & 63u))) != 0)
+				{
+					continue;
+				}
+				if (next == NULL || p->order < next->order)
+				{
+					next = p;
+					next_idx = k;
+				}
 			}
-			for (j = 0; j < s.count; ++j)
+			if (next == NULL || s.failed)
 			{
-				read = read || (s.nodes[j].parent == UINT32_MAX && s.nodes[j].surface == p->number);
+				break;
 			}
-			if (!read && (next == NULL || p->order < next->order))
-			{
-				next = p;
-			}
+			seen[next_idx >> 6] |= UINT64_C(1) << (next_idx & 63u);
+			read_view(&s, next->view);
+			draft.views += 1;
 		}
-		if (next == NULL || s.failed)
-		{
-			break;
-		}
-		read_view(&s, next->view);
-		draft.views += 1;
 	}
 	if (s.failed)
 	{
@@ -812,8 +841,8 @@ dd_status ui_window_act(ui_window* w, const ui_action* action)
 	ui_core_layout(w);
 	if (action->id == 0)
 	{
-		st = view_blocked(w, view) && action->kind != (uint32_t)UI_DO_DISMISS ? DD_ACCESS_DENIED
-		                                                                      : act_view(w, view, &a, via);
+		st = ui_core_view_blocked(w, view) && action->kind != (uint32_t)UI_DO_DISMISS ? DD_ACCESS_DENIED
+		                                                                              : act_view(w, view, &a, via);
 		ui_core_end(w);
 		return act_refused(w, refused, st);
 	}
@@ -823,11 +852,21 @@ dd_status ui_window_act(ui_window* w, const ui_action* action)
 		ui_core_end(w);
 		return act_refused(w, refused, DD_NOT_FOUND);
 	}
-	if (ui_core_repeat_of(view, row) != UINT32_MAX)
 	{
-		/* A control of a repeat's element: the key names the element. */
-		element = (uint32_t)action->key + 1;
-		a.key = 0;
+		uint32_t repeat = ui_core_repeat_of(view, row);
+		if (repeat != UINT32_MAX)
+		{
+			/* A control of a repeat's element: the key names the element. */
+			const ui_repeat_state* rs = (const ui_repeat_state*)ui_core_state((uint8_t*)view, &view->def[repeat]);
+			uint32_t cap = ui_core_repeat_capacity(&view->def[repeat]);
+			if (rs == NULL || action->key >= (uint64_t)rs->count || action->key >= (uint64_t)cap)
+			{
+				ui_core_end(w);
+				return act_refused(w, refused, DD_NOT_FOUND);
+			}
+			element = (uint32_t)action->key + 1;
+			a.key = 0;
+		}
 	}
 	base = ui_core_base_of(view, row, element);
 	d = &view->def[row];
@@ -839,7 +878,7 @@ dd_status ui_window_act(ui_window* w, const ui_action* action)
 		return act_refused(w, refused, DD_UNSUPPORTED);
 	}
 	if ((control->flags & UI_HIDDEN) != 0 || (control->live & UI_SHOWN) == 0 || (control->flags & UI_DISABLED) != 0 ||
-	    (control->live & UI_LIVE_DISABLED_UP) != 0 || view_blocked(w, view))
+	    (control->live & UI_LIVE_DISABLED_UP) != 0 || ui_core_view_blocked(w, view))
 	{
 		ui_core_end(w);
 		return act_refused(w, refused, DD_ACCESS_DENIED);
@@ -852,6 +891,11 @@ dd_status ui_window_act(ui_window* w, const ui_action* action)
 	if (st == DD_UNSUPPORTED)
 	{
 		st = ui_core_act_default(&ic, d, control, &a);
+	}
+	/* What it did - a toggle, a value, a selection - is read again by assistive technology, where the view still shows. */
+	if (st == DD_OK && ui_core_view(w, action->view) == view)
+	{
+		ui_core_access(w, view, (uint32_t)UI_ACCESS_VALUE, action->id);
 	}
 	ui_core_end(w);
 	return act_refused(w, refused, st);

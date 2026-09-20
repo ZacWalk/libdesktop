@@ -483,7 +483,10 @@ static void handle_window(const SDL_Event* e)
 	case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
 	case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
 		/* The size or the screen changed: so may the window's pixel density, and the scale the interface draws at. */
-		(void)sdl_update_metrics(n);
+		if (sdl_update_metrics(n) || e->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED)
+		{
+			sdl_apply_min_size(n);
+		}
 		sdl_report_size(n);
 		break;
 	case SDL_EVENT_WINDOW_MINIMIZED:
@@ -568,10 +571,11 @@ static void handle_appearance(void)
 
 void sdl_handle_event(const SDL_Event* e)
 {
-	if (e->type == sdl.wake_event && sdl.wake_event != 0)
+	const uint32_t wake_event = sys_atomic_load_u32(&sdl_waker.event);
+	if (wake_event != 0 && e->type == wake_event)
 	{
 		/* Cleared as the loop takes it, before the pass that reads what made the wake. */
-		sys_atomic_store_u32(&sdl.wake_pending, 0);
+		sys_atomic_store_u32(&sdl_waker.pending, 0);
 		return;
 	}
 	if (e->type >= SDL_EVENT_WINDOW_FIRST && e->type <= SDL_EVENT_WINDOW_LAST)
@@ -597,7 +601,10 @@ void sdl_handle_event(const SDL_Event* e)
 	case SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED:
 	case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
 	case SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED:
-	case SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED: sdl_report_system(PF_SYS_SCREENS_CHANGED); break;
+	case SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED:
+		sdl_primary_hz_refresh();
+		sdl_report_system(PF_SYS_SCREENS_CHANGED);
+		break;
 	case SDL_EVENT_AUDIO_DEVICE_ADDED:
 	case SDL_EVENT_AUDIO_DEVICE_REMOVED:
 	case SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED: sdl_report_system(PF_SYS_DEVICES_CHANGED); break;

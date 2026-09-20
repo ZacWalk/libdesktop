@@ -25,7 +25,7 @@
 // Ctrl+Shift+Z. Copying takes the selection, or the caret's byte, as the column with the caret shows it. ui_reveal's
 // key, and the agent's SCROLL and SELECT keys, are an offset + 1; SELECT's number the bytes it selects from there.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include <math.h>
 #include <string.h>
@@ -114,20 +114,14 @@ static uint64_t hex_sel_to(const ui_hex_state* st)
 
 static bool hex_digit_of(uint32_t cp, uint8_t* out)
 {
-	if (cp >= '0' && cp <= '9')
+	if (cp <= 0xFFu)
 	{
-		*out = (uint8_t)(cp - '0');
-		return true;
-	}
-	if (cp >= 'a' && cp <= 'f')
-	{
-		*out = (uint8_t)(cp - 'a' + 10u);
-		return true;
-	}
-	if (cp >= 'A' && cp <= 'F')
-	{
-		*out = (uint8_t)(cp - 'A' + 10u);
-		return true;
+		const int32_t d = ui_ctrl_hex_digit((uint8_t)cp);
+		if (d >= 0)
+		{
+			*out = (uint8_t)d;
+			return true;
+		}
 	}
 	return false;
 }
@@ -217,7 +211,7 @@ static uint32_t hex_text_col(const hex_geo* g, uint32_t i)
 
 static uint64_t hex_top_row(const ui_hex_state* st, const hex_geo* g)
 {
-	return g->rh > 0.0f && st->scroll.offset.y > 0.0f ? (uint64_t)(st->scroll.offset.y / g->rh) : 0;
+	return g->rh > 0.0f && st->scroll.offset.y > 0.0 ? (uint64_t)(st->scroll.offset.y / (double)g->rh) : 0;
 }
 
 static void hex_geometry(ui_ctx* c, ui_hex_state* st, ld_rectf bounds, bool set, hex_geo* g)
@@ -225,7 +219,7 @@ static void hex_geometry(ui_ctx* c, ui_hex_state* st, ld_rectf bounds, bool set,
 	const float bar = (float)c->theme->metrics.scroll_bar;
 	const uint64_t len = hex_len(st);
 	float content_w;
-	float content_h;
+	double content_h;
 	bool vbar;
 	bool hbar;
 	memset(g, 0, sizeof *g);
@@ -245,10 +239,10 @@ static void hex_geometry(ui_ctx* c, ui_hex_state* st, ld_rectf bounds, bool set,
 	g->columns = hex_bar(g) + 2u + g->row;
 	g->rows = len / g->row + (len % g->row != 0 ? 1u : 0u);
 	content_w = 2.0f * g->pad + (float)g->columns * g->cw;
-	content_h = (float)g->rows * g->rh;
-	vbar = !g->parent_scroll && content_h > bounds.height;
+	content_h = (double)g->rows * (double)g->rh;
+	vbar = !g->parent_scroll && content_h > (double)bounds.height;
 	hbar = !g->parent_scroll && content_w > bounds.width - (vbar ? bar : 0.0f);
-	if (hbar && !vbar && content_h > bounds.height - bar)
+	if (hbar && !vbar && content_h > (double)(bounds.height - bar))
 	{
 		vbar = true;
 	}
@@ -256,8 +250,9 @@ static void hex_geometry(ui_ctx* c, ui_hex_state* st, ld_rectf bounds, bool set,
 	                   ui_maxf(0.0f, bounds.height - (hbar ? bar : 0.0f)));
 	if (set)
 	{
-		ui_scroller_set(&st->scroll, ui_sizef(content_w, content_h), ui_sizef(g->text.width, g->text.height),
-		                g->parent_scroll ? 0 : (uint8_t)(UI_AXIS_X | UI_AXIS_Y));
+		ui_scroller_extend(&st->scroll, (ui_scroll_size){(double)content_w, content_h},
+		                   ui_sizef(g->text.width, g->text.height),
+		                   g->parent_scroll ? 0 : (uint8_t)(UI_AXIS_X | UI_AXIS_Y));
 		st->first_row = hex_top_row(st, g);
 		const float page = g->parent_scroll ? ui_ctx_scrollport(c).height : g->text.height;
 		st->rows_shown = g->rh > 0.0f ? (uint32_t)(page / g->rh) : 0;
@@ -274,8 +269,8 @@ static ld_rectf hex_viewport(const ui_ctx* c, const hex_geo* g)
 
 static uint64_t hex_visible_row(const ui_hex_state* st, const hex_geo* g, ld_rectf viewport)
 {
-	const float top = ui_maxf(0.0f, viewport.y - g->text.y + st->scroll.offset.y);
-	return g->rh > 0.0f ? (uint64_t)(top / g->rh) : 0;
+	const double top = (double)viewport.y - (double)g->text.y + (double)st->scroll.offset.y;
+	return g->rh > 0.0f && top > 0.0 ? (uint64_t)(top / (double)g->rh) : 0;
 }
 
 /* Row r as it shows into out, which holds g->columns bytes: the bytes past the end are spaces. */
@@ -307,11 +302,11 @@ static void hex_format(const ui_hex_state* st, const hex_geo* g, uint64_t r, uin
 static hex_hit hex_hit_at(const ui_hex_state* st, const hex_geo* g, ld_pointf at)
 {
 	const uint64_t len = hex_len(st);
-	const float x = at.x - g->text.x + st->scroll.offset.x - g->pad;
-	const float y = at.y - g->text.y + st->scroll.offset.y;
+	const float x = at.x - g->text.x + (float)st->scroll.offset.x - g->pad;
+	const double y = (double)at.y - (double)g->text.y + (double)st->scroll.offset.y;
 	const float colf = g->cw > 0.0f && x > 0.0f ? floorf(x / g->cw) : 0.0f;
 	const uint32_t col = colf < 65535.0f ? (uint32_t)colf : 65535u;
-	const uint64_t r = g->rh > 0.0f && y > 0.0f ? (uint64_t)(y / g->rh) : 0;
+	const uint64_t r = g->rh > 0.0f && y > 0.0 ? (uint64_t)(y / (double)g->rh) : 0;
 	const uint64_t last_row = g->rows != 0 ? g->rows - 1u : 0;
 	const uint32_t bar = hex_bar(g);
 	uint32_t i = 0;
@@ -364,8 +359,13 @@ static bool hex_show(ui_ctx* c, ui_hex_state* st, const hex_geo* g, uint64_t off
 	const uint64_t r = offset / g->row;
 	const uint32_t i = (uint32_t)(offset % g->row);
 	const uint32_t col = st->in_text != 0 ? hex_text_col(g, i) : hex_col(g, i) + st->nibble;
-	const ld_rectf target = ui_rectf(g->pad + (float)col * g->cw, (float)r * g->rh, g->cw, g->rh);
-	return g->parent_scroll ? ui_ctx_reveal_in_scrolls(c, target) : ui_scroller_reveal(&st->scroll, target);
+	const double y = (double)r * (double)g->rh;
+	if (g->parent_scroll)
+	{
+		return ui_ctx_reveal_in_scrolls(c, ui_rectf(g->pad + (float)col * g->cw, (float)y, g->cw, g->rh));
+	}
+	return ui_scroller_reveal_at(&st->scroll, (ui_scroll_point){(double)(g->pad + (float)col * g->cw), y},
+	                             ui_sizef(g->cw, g->rh));
 }
 
 /* The caret to offset, on digit nibble: a plain move stays on a byte, a move that extends the selection may go past
@@ -837,7 +837,7 @@ static bool hex_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 			ui_ctx_dirty(c);
 			return true;
 		}
-		if (st->selecting != 0)
+		if (in->button == (uint16_t)UI_POINTER_LEFT && st->selecting != 0)
 		{
 			st->selecting = 0;
 			ui_input_release(ic);
@@ -845,7 +845,13 @@ static bool hex_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 			return true;
 		}
 		return false;
-	case UI_IN_CAPTURE_LOST: st->selecting = 0; return true;
+	case UI_IN_CAPTURE_LOST:
+		st->selecting = 0;
+		if (ui_scroller_input(ic, &st->scroll, g.bounds, in))
+		{
+			ui_ctx_dirty(c);
+		}
+		return true;
 	case UI_IN_FOCUS:
 		st->blink = c->now;
 		ui_ctx_dirty(c);
@@ -869,7 +875,8 @@ static bool hex_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t
 	}
 	if (command == (uint32_t)UI_CMD_PASTE)
 	{
-		return hex_writable(st) && st->caret < hex_len(st) && (!run || hex_paste(ic, st, &g));
+		const uint64_t from = st->anchor != st->caret ? hex_sel_from(st) : st->caret;
+		return hex_writable(st) && from < hex_len(st) && (!run || hex_paste(ic, st, &g));
 	}
 	if (command == (uint32_t)UI_CMD_SELECT_ALL)
 	{
@@ -939,26 +946,28 @@ static void hex_paint(ui_paint* p, const ui_def* d, void* state)
 	ui_paint_rect(p, g.parent_scroll ? viewport : g.bounds, th->code[TXT_STYLE_NORMAL_BKGND]);
 	if (focused)
 	{
-		const double period = (double)th->metrics.blink / 1000.0;
-		caret_on = true;
-		if (period > 0.0)
+		double next_blink = 0.0;
+		caret_on = ui_ctrl_caret_blink(c, st->blink, &next_blink);
+		if (next_blink > 0.0)
 		{
-			const double t = c->now - st->blink;
-			const double phase = t > 0.0 ? fmod(t, 2.0 * period) : 0.0;
-			caret_on = phase < period;
-			ui_paint_want(p, c->now + (caret_on ? period - phase : 2.0 * period - phase));
+			ui_paint_want(p, next_blink);
 		}
 	}
 	if (g.rows != 0 && g.rh > 0.0f && g.font != 0 && g.columns <= (uint32_t)HEX_LINE && c->host != NULL &&
 	    c->host->text != NULL && ui_paint_clip_push(p, viewport))
 	{
-		const float x0 = g.text.x + g.pad - st->scroll.offset.x;
+		const float x0 = g.text.x + g.pad - (float)st->scroll.offset.x;
 		const uint32_t bar = hex_bar(&g);
 		const float caret_w = ui_maxf(1.0f, (float)th->metrics.caret);
-		uint64_t r = hex_visible_row(st, &g, viewport);
-		float y = g.text.y + (float)r * g.rh - st->scroll.offset.y;
-		for (; r < g.rows && y < viewport.y + viewport.height; ++r, y += g.rh)
+		const uint64_t r0 = hex_visible_row(st, &g, viewport);
+		const float y0 = g.text.y + (float)((double)r0 * (double)g.rh - (double)st->scroll.offset.y);
+		for (uint64_t r = r0; r < g.rows; ++r)
 		{
+			const float y = y0 + (float)(r - r0) * g.rh;
+			if (y >= viewport.y + viewport.height)
+			{
+				break;
+			}
 			const uint64_t first = r * g.row;
 			const uint64_t end = first + g.row < len ? first + g.row : len;
 			draw_text_highlight lights[HEX_LIGHTS];
@@ -1113,7 +1122,7 @@ static dd_status hex_bind(ui_ctx* c, const ui_def* d, void* state, const ui_boun
 		}
 		if (st->bytes.bytes.p != b->bytes.p)
 		{
-			st->scroll.offset = ui_pointf(0.0f, 0.0f);
+			st->scroll.offset = (ui_scroll_point){0.0, 0.0};
 			st->caret = 0;
 			st->anchor = 0;
 			st->nibble = 0;
@@ -1177,12 +1186,15 @@ static void hex_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_sn
 	text = ld_string_buf_make(dd_arena_bytes(c->scratch, (size_t)HEX_SNAPSHOT_ROWS * ((size_t)g.columns + 1u)));
 	if (g.columns <= (uint32_t)HEX_LINE)
 	{
-		r = hex_visible_row(st, &g, viewport);
-		float y = g.text.y + (float)r * g.rh - st->scroll.offset.y;
-		for (; viewport.height > 0.0f && r < g.rows && y < viewport.y + viewport.height &&
-		       rows < (uint32_t)HEX_SNAPSHOT_ROWS;
-		     ++r, ++rows, y += g.rh)
+		const uint64_t r0 = hex_visible_row(st, &g, viewport);
+		const float y0 = g.text.y + (float)((double)r0 * (double)g.rh - (double)st->scroll.offset.y);
+		for (r = r0; viewport.height > 0.0f && r < g.rows && rows < (uint32_t)HEX_SNAPSHOT_ROWS; ++r, ++rows)
 		{
+			const float y = y0 + (float)(r - r0) * g.rh;
+			if (y >= viewport.y + viewport.height)
+			{
+				break;
+			}
 			hex_format(st, &g, r, line);
 			if (rows != 0)
 			{
@@ -1243,7 +1255,11 @@ static dd_status hex_act(ui_input_ctx* ic, const ui_def* d, void* state, const u
 	case UI_DO_SELECT:
 	{
 		const uint64_t offset = action->key != 0 ? action->key - 1u : st->caret;
-		if (action->key > len || (action->key == 0 && action->number <= 0.0))
+		if (!isfinite(action->number))
+		{
+			return DD_INVALID_ARGUMENT;
+		}
+		if (len == 0 || action->key > len || offset >= len || (action->key == 0 && action->number <= 0.0))
 		{
 			return DD_NOT_FOUND;
 		}

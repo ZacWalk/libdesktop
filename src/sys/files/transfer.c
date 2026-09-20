@@ -223,16 +223,25 @@ static dd_status sys_files_copy_known(dd_string from, dd_string to, const sys_tr
 		return status;
 	}
 	// The copy keeps the source's modification time and attributes, where the system lets it; where it does not, the
-	// copy is still whole, so a refusal is not the copy's failure.
+	// copy is still whole, so a refusal is not the copy's failure. Read-only is applied after the staged rename so a
+	// failed stage can still be deleted on Windows.
 	(void)sys_path_set_times(target, SYS_TIME_UNSET, info.modified, SYS_TIME_UNSET, &ignored);
-	(void)sys_path_set_attributes(target, info.attributes, &ignored);
 	if (staged)
 	{
+		(void)sys_path_set_attributes(target, info.attributes & ~(uint32_t)SYS_ATTR_READ_ONLY, &ignored);
 		status = sys_path_replace(target, to, error);
 		if (status != DD_OK)
 		{
 			(void)sys_path_delete(target, &ignored);
 		}
+		else if ((info.attributes & SYS_ATTR_READ_ONLY) != 0)
+		{
+			(void)sys_path_set_attributes(to, info.attributes, &ignored);
+		}
+	}
+	else
+	{
+		(void)sys_path_set_attributes(target, info.attributes, &ignored);
 	}
 	dd_arena_restore(scratch, mark);
 	return status;
@@ -395,8 +404,11 @@ dd_status sys_move_item(dd_string from, dd_string to, const sys_transfer_options
 	}
 	{
 		dd_error words;
-		status = there ? sys_path_replace(from, to, &words) : sys_path_rename(from, to, &words);
-		if (status != DD_IO || o->rename_only)
+		bool cross_volume = false;
+		status = sys_path_move_native(from, to, there, &cross_volume, &words);
+		// Only a refusal across volumes becomes a copy: any other failure - a share's transient error among them - is
+		// the caller's, and leaves the file where it was.
+		if (status == DD_OK || !cross_volume || o->rename_only)
 		{
 			if (status != DD_OK && error != NULL)
 			{

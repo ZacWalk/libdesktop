@@ -18,9 +18,17 @@ enum
 {
 	SYS_TASKS_MAGIC = 0x5442534b,
 	SYS_TASKS_BATCH = 32,
+	SYS_TASKS_SLICE_US = 4000, // a batch that has run this long gives the tasks it has not begun back to their queue
 	SYS_TASKS_MAX_THREADS = SYS_POOL_MAX_PARTICIPANTS,
 	SYS_PRIORITY_COUNT = 4
 };
+
+typedef struct sys_progress_waiter
+{
+	sys_event event;
+	struct sys_progress_waiter* next;
+	bool queued;
+} sys_progress_waiter;
 
 struct sys_tasks
 {
@@ -29,15 +37,17 @@ struct sys_tasks
 	uint32_t threads; // the participants serving strands
 	uint32_t max_strands;
 	size_t strand_count;
-	sys_strand** strands;  // the registered strands, max_strands slots
-	sys_pool pool;         // its workers serve; the dispatching thread is the pool's caller
-	sys_thread dispatcher; // runs the pool's dispatch, which returns once every serve loop has ended
-	sys_mutex lock;        // guards everything below, and each queue and strand
-	sys_event work;        // automatic: a post or a change in what is due wakes one waiting loop
-	sys_event stop;        // manual: set once, ending every wait
+	sys_strand** strands;                  // the registered strands, max_strands slots
+	sys_pool pool;                         // its workers serve; the dispatching thread is the pool's caller
+	sys_thread dispatcher;                 // runs the pool's dispatch, which returns once every serve loop has ended
+	sys_mutex lock;                        // guards everything below, and each queue and strand
+	sys_event work;                        // automatic: a post or a change in what is due wakes one waiting loop
+	sys_event stop;                        // manual: set once, ending every wait
+	sys_progress_waiter* progress_waiters; // waiters in stop/close woken when a batch or drain finishes
 	bool stopping;
-	sys_queue* pending;                         // queues with waiting work or an active drain
-	uint64_t turn;                              // counts the batches begun, which orders the strands of one priority
+	uint32_t idle;      // serve loops waiting for work: a post sets the work event only for them
+	sys_queue* pending; // queues with waiting work or an active drain
+	uint64_t turn;      // counts the batches begun, which orders the strands of one priority
 	sys_strand* running[SYS_TASKS_MAX_THREADS]; // the strand a participant runs a batch of
 	uint64_t serving[SYS_TASKS_MAX_THREADS];    // the thread a participant's serve loop is on
 };
@@ -51,7 +61,8 @@ size_t sys_tasks_size(const sys_tasks_config* config)
 {
 	size_t total = align8(sizeof(sys_tasks));
 	size_t strands = 0;
-	if (config == NULL || !dd_mul_size(config->max_strands, sizeof(sys_strand*), &strands))
+	if (config == NULL || config->threads == 0 || config->threads > SYS_TASKS_MAX_THREADS || config->max_strands == 0 ||
+	    !dd_mul_size(config->max_strands, sizeof(sys_strand*), &strands))
 	{
 		return 0;
 	}
@@ -103,9 +114,11 @@ static bool queue_release(const sys_queue* q, uint64_t now, uint64_t* at)
 	return true;
 }
 
+// Wakes one waiting serve loop. A loop that is serving goes back for more work before it waits, so a post finds none
+// to wake while every loop is busy and makes no system call.
 static void queue_wake(sys_tasks* t)
 {
-	if (!t->stopping)
+	if (!t->stopping && t->idle != 0)
 	{
 		sys_event_set(&t->work);
 	}
@@ -189,6 +202,18 @@ static sys_task queue_take_retired(sys_queue* q)
 	return item;
 }
 
+static void signal_progress(sys_tasks* t)
+{
+	while (t->progress_waiters != NULL)
+	{
+		sys_progress_waiter* waiter = t->progress_waiters;
+		t->progress_waiters = waiter->next;
+		waiter->next = NULL;
+		waiter->queued = false;
+		sys_event_set(&waiter->event);
+	}
+}
+
 // One caller owns this drain, including while its copy of a retired slot is outside the lock.
 static void queue_drain(sys_tasks* t, sys_queue* q, sys_task item)
 {
@@ -209,6 +234,7 @@ static void queue_drain(sys_tasks* t, sys_queue* q, sys_task item)
 	q->draining = false;
 	queue_unlink_if_idle(q);
 	strand_finish_ready_stops(t);
+	signal_progress(t);
 	if (q->count != 0)
 	{
 		queue_wake(t);
@@ -228,9 +254,36 @@ static bool queue_try_drain(sys_tasks* t, sys_queue* q)
 
 static void wait_for_progress(sys_tasks* t)
 {
+	sys_progress_waiter waiter;
+	memset(&waiter, 0, sizeof waiter);
+	// An event the system will not make is the one case that polls: the wait still ends, a millisecond at a time.
+	if (sys_event_init(&waiter.event, true, false, NULL) != DD_OK)
+	{
+		sys_mutex_unlock_exclusive(&t->lock);
+		sys_sleep_ms(1);
+		sys_mutex_lock_exclusive(&t->lock);
+		return;
+	}
+	waiter.next = t->progress_waiters;
+	waiter.queued = true;
+	t->progress_waiters = &waiter;
 	sys_mutex_unlock_exclusive(&t->lock);
-	sys_sleep_ms(1);
+	(void)sys_event_wait(&waiter.event, SYS_WAIT_INFINITE);
 	sys_mutex_lock_exclusive(&t->lock);
+	if (waiter.queued)
+	{
+		sys_progress_waiter** link = &t->progress_waiters;
+		while (*link != NULL)
+		{
+			if (*link == &waiter)
+			{
+				*link = waiter.next;
+				break;
+			}
+			link = &(*link)->next;
+		}
+	}
+	sys_event_destroy(&waiter.event);
 }
 
 static dd_status queue_add(sys_queue* q, sys_task_fn fn, void* ctx, dd_view_u8 payload, sys_task_fn discard,
@@ -248,7 +301,10 @@ static dd_status queue_add(sys_queue* q, sys_task_fn fn, void* ctx, dd_view_u8 p
 		sys_mutex_unlock_exclusive(&t->lock);
 		return DD_INVALID_ARGUMENT;
 	}
-	if (replace ? queue_retiring(q) : q->count + q->retired == q->items.len)
+	// A replace retires what waits behind any slots retired already, and a drain that is running discards them after
+	// what it has begun; it is refused only when every slot would then wait for that drain.
+	const size_t retired_after = q->retired + (q->owned != 0 ? q->count : 0);
+	if (replace ? q->draining && retired_after >= q->items.len : q->count + q->retired == q->items.len)
 	{
 		sys_mutex_unlock_exclusive(&t->lock);
 		return DD_LIMIT;
@@ -257,8 +313,9 @@ static dd_status queue_add(sys_queue* q, sys_task_fn fn, void* ctx, dd_view_u8 p
 	bool drain = false;
 	if (replace)
 	{
+		++q->replaced;
 		queue_retire(q);
-		if (q->retired != 0)
+		if (q->retired != 0 && !q->draining)
 		{
 			// Make room even when replacing a full, single-slot queue.
 			q->draining = true;
@@ -284,19 +341,37 @@ static dd_status queue_add(sys_queue* q, sys_task_fn fn, void* ctx, dd_view_u8 p
 	return DD_OK;
 }
 
-dd_status sys_queue_post(sys_queue* queue, sys_task_fn fn, void* ctx, dd_view_u8 payload, sys_task_fn discard)
+dd_status sys_queue_post(sys_queue* queue, sys_task_fn fn, void* ctx, dd_view_u8 payload)
 {
+	return queue_add(queue, fn, ctx, payload, NULL, false, false, 0);
+}
+
+dd_status sys_queue_post_owned(sys_queue* queue, sys_task_fn fn, void* ctx, dd_view_u8 payload, sys_task_fn discard)
+{
+	LD_CHECK(discard != NULL);
 	return queue_add(queue, fn, ctx, payload, discard, false, false, 0);
 }
 
-dd_status sys_queue_replace(sys_queue* queue, sys_task_fn fn, void* ctx, dd_view_u8 payload, sys_task_fn discard)
+dd_status sys_queue_replace(sys_queue* queue, sys_task_fn fn, void* ctx, dd_view_u8 payload)
 {
+	return queue_add(queue, fn, ctx, payload, NULL, true, false, 0);
+}
+
+dd_status sys_queue_replace_owned(sys_queue* queue, sys_task_fn fn, void* ctx, dd_view_u8 payload, sys_task_fn discard)
+{
+	LD_CHECK(discard != NULL);
 	return queue_add(queue, fn, ctx, payload, discard, true, false, 0);
 }
 
-dd_status sys_queue_replace_after(sys_queue* queue, uint32_t delay_ms, sys_task_fn fn, void* ctx, dd_view_u8 payload,
-                                  sys_task_fn discard)
+dd_status sys_queue_replace_after(sys_queue* queue, uint32_t delay_ms, sys_task_fn fn, void* ctx, dd_view_u8 payload)
 {
+	return queue_add(queue, fn, ctx, payload, NULL, true, true, delay_ms);
+}
+
+dd_status sys_queue_replace_after_owned(sys_queue* queue, uint32_t delay_ms, sys_task_fn fn, void* ctx,
+                                        dd_view_u8 payload, sys_task_fn discard)
+{
+	LD_CHECK(discard != NULL);
 	return queue_add(queue, fn, ctx, payload, discard, true, true, delay_ms);
 }
 
@@ -353,25 +428,28 @@ static bool strand_ready(const sys_strand* strand, uint64_t now)
 
 // The ready strand to serve next: the highest priority, and within it the least recently served. Under the lock. *release
 // is the earliest release of any queue held behind a replace_after, when *has_release is true, so a waiting loop wakes
-// for it.
+// for it. It walks every strand's queues, which is cheap for the handful of strands and queues an application makes;
+// due work kept per strand would be the change if they grew to hundreds.
 static sys_strand* pick_strand(sys_tasks* t, uint64_t now, uint64_t* release, bool* has_release)
 {
 	sys_strand* best = NULL;
 	*has_release = false;
-	for (int priority = 0; priority < SYS_PRIORITY_COUNT && best == NULL; ++priority)
+	for (size_t i = 0; i < t->strand_count; ++i)
 	{
-		for (size_t i = 0; i < t->strand_count; ++i)
+		sys_strand* s = t->strands[i];
+		if (best != NULL && (s->options.priority > best->options.priority ||
+		                     (s->options.priority == best->options.priority && s->served >= best->served)))
 		{
-			sys_strand* s = t->strands[i];
-			if ((int)s->options.priority != priority || !strand_ready(s, now))
-			{
-				continue;
-			}
-			if (best == NULL || s->served < best->served)
-			{
-				best = s;
-			}
+			continue;
 		}
+		if (strand_ready(s, now))
+		{
+			best = s;
+		}
+	}
+	if (best != NULL)
+	{
+		return best;
 	}
 	for (size_t i = 0; i < t->strand_count; ++i)
 	{
@@ -405,8 +483,9 @@ static bool any_due(const sys_tasks* t, uint64_t now)
 	return false;
 }
 
-// Takes up to limit due tasks of the strand's first due queue into batch, in order. Under the lock. Returns the count.
-static size_t strand_take(sys_strand* strand, uint64_t now, sys_task* batch, size_t limit)
+// Takes up to limit due tasks of the strand's first due queue into batch, in order, and names that queue in *from. Under
+// the lock. Returns the count.
+static size_t strand_take(sys_strand* strand, uint64_t now, sys_task* batch, size_t limit, sys_queue** from)
 {
 	for (size_t i = 0; i < strand->queues.len; ++i)
 	{
@@ -415,6 +494,7 @@ static size_t strand_take(sys_strand* strand, uint64_t now, sys_task* batch, siz
 		{
 			continue;
 		}
+		*from = q;
 		const size_t n = q->count < limit ? q->count : limit;
 		for (size_t k = 0; k < n; ++k)
 		{
@@ -430,7 +510,33 @@ static size_t strand_take(sys_strand* strand, uint64_t now, sys_task* batch, siz
 		queue_unlink_if_idle(q);
 		return n;
 	}
+	*from = NULL;
 	return 0;
+}
+
+// Gives the tasks of a batch it has not begun back to the front of their queue, when nothing has replaced, closed or
+// stopped that work since it was taken and the ring has room. Under the lock. Returns whether it did; if not, the batch
+// runs them, so a task taken is never lost.
+static bool strand_give_back(sys_tasks* t, sys_strand* strand, sys_queue* q, uint32_t replaced, const sys_task* rest,
+                             size_t n)
+{
+	if (t->stopping || strand->stopping || q->closed || q->replaced != replaced || queue_retiring(q) ||
+	    q->count + n > q->items.len)
+	{
+		return false;
+	}
+	q->head = (q->head + q->items.len - n) % q->items.len;
+	for (size_t k = 0; k < n; ++k)
+	{
+		q->items.p[(q->head + k) % q->items.len] = rest[k];
+		if (rest[k].discard != NULL)
+		{
+			++q->owned;
+		}
+	}
+	q->count += n;
+	queue_link(q);
+	return true;
 }
 
 static uint32_t ms_until(uint64_t at, uint64_t now)
@@ -507,11 +613,13 @@ static void serve(sys_tasks* t, uint32_t slot)
 		if (strand != NULL)
 		{
 			const size_t limit = strand->options.max_concurrency > 1 ? 1 : SYS_TASKS_BATCH;
-			const size_t n = strand_take(strand, now, batch, limit);
+			sys_queue* from = NULL;
+			const size_t n = strand_take(strand, now, batch, limit, &from);
+			const uint32_t replaced = from != NULL ? from->replaced : 0;
 			++strand->in_flight;
 			strand->served = ++t->turn;
 			t->running[slot] = strand;
-			if (any_due(t, now))
+			if (t->idle != 0 && any_due(t, now))
 			{
 				queue_wake(t);
 			}
@@ -520,6 +628,16 @@ static void serve(sys_tasks* t, uint32_t slot)
 			for (size_t k = 0; k < n; ++k)
 			{
 				batch[k].fn(batch[k].ctx, (dd_view_u8){batch[k].payload, batch[k].len});
+				if (k + 1 < n && now_ns() - now >= (uint64_t)SYS_TASKS_SLICE_US * 1000u)
+				{
+					sys_mutex_lock_exclusive(&t->lock);
+					const bool gave = strand_give_back(t, strand, from, replaced, &batch[k + 1], n - k - 1);
+					sys_mutex_unlock_exclusive(&t->lock);
+					if (gave)
+					{
+						break;
+					}
+				}
 			}
 			if (strand->options.after_batch != NULL)
 			{
@@ -533,15 +651,18 @@ static void serve(sys_tasks* t, uint32_t slot)
 			{
 				strand_finish_stop(t, strand);
 			}
+			signal_progress(t);
 			continue;
 		}
 
 		const uint32_t timeout = has_release ? ms_until(release, now) : SYS_WAIT_INFINITE;
+		++t->idle;
 		sys_mutex_unlock_exclusive(&t->lock);
 		sys_event* events[2] = {&t->work, &t->stop};
 		size_t index = 0;
 		(void)sys_event_wait_any((sys_event_list){events, 2}, timeout, &index);
 		sys_mutex_lock_exclusive(&t->lock);
+		--t->idle;
 	}
 	t->serving[slot] = 0;
 	sys_mutex_unlock_exclusive(&t->lock);
@@ -761,6 +882,7 @@ void sys_tasks_stop(sys_tasks* t)
 	}
 	sys_event_set(&t->stop);
 	strand_finish_ready_stops(t);
+	signal_progress(t);
 	while (t->pending != NULL)
 	{
 		sys_queue* q = t->pending;

@@ -9,6 +9,7 @@
 // GetFileAttributesEx, FindFirstFileEx and GetFinalPathNameByHandle. The paths are long-path aware.
 
 #include "files_win.h"
+#include "libdesktop/sys/atomic.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -26,32 +27,7 @@ bool sys_files_win_missing(DWORD code)
 dd_string sys_files_win_text(dd_arena* arena, const wchar_t* text, size_t units)
 {
 	dd_string result = {NULL, 0};
-	int need = 0;
-	uint8_t* p;
-	if (units > INT32_MAX)
-	{
-		return result;
-	}
-	if (units != 0)
-	{
-		need = WideCharToMultiByte(CP_UTF8, 0, text, (int)units, NULL, 0, NULL, NULL);
-	}
-	if (need < 0)
-	{
-		return result;
-	}
-	p = (uint8_t*)dd_arena_alloc_uninit(arena, (size_t)need + 1, 1);
-	if (p == NULL)
-	{
-		return result;
-	}
-	if (need > 0)
-	{
-		WideCharToMultiByte(CP_UTF8, 0, text, (int)units, (LPSTR)p, need, NULL, NULL);
-	}
-	p[need] = 0;
-	result.p = p;
-	result.len = (size_t)need;
+	(void)sys_win_arena_text(arena, text, units, &result);
 	return result;
 }
 
@@ -79,12 +55,29 @@ dd_status sys_files_win_path(dd_arena* arena, dd_string path, wchar_t** out, siz
 	return DD_OK;
 }
 
-// The base's flags for a Windows attribute set.
-static uint32_t sys_files_win_flags(DWORD attributes)
+static bool sys_files_win_is_link_tag(DWORD tag)
+{
+	return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
+static DWORD sys_files_win_reparse_tag(const wchar_t* path)
+{
+	WIN32_FIND_DATAW found;
+	const HANDLE search = FindFirstFileW(path, &found);
+	if (search == INVALID_HANDLE_VALUE)
+	{
+		return 0;
+	}
+	FindClose(search);
+	return found.dwReserved0;
+}
+
+// The base's flags for a Windows attribute set and reparse tag (dwReserved0).
+static uint32_t sys_files_win_flags(DWORD attributes, DWORD reparse_tag)
 {
 	uint32_t flags = 0;
 	const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-	const bool link = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+	const bool link = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && sys_files_win_is_link_tag(reparse_tag);
 	if (directory)
 	{
 		flags |= SYS_STATE_DIRECTORY;
@@ -157,6 +150,95 @@ wchar_t* sys_files_win_plain_of(sys_win_path* path)
 	return wide;
 }
 
+// GetFileInformationByName's FileStatBasicByNameInfo answer, as the Windows 11 24H2 SDK lays it out: the build targets
+// systems older than the call, so it is declared here and resolved at run time.
+typedef struct sys_files_win_stat_basic
+{
+	LARGE_INTEGER file_id;
+	LARGE_INTEGER creation_time;
+	LARGE_INTEGER last_access_time;
+	LARGE_INTEGER last_write_time;
+	LARGE_INTEGER change_time;
+	LARGE_INTEGER allocation_size;
+	LARGE_INTEGER end_of_file;
+	DWORD attributes;
+	DWORD reparse_tag;
+	DWORD links;
+	DWORD device_type;
+	DWORD device_characteristics;
+	DWORD reserved;
+	LARGE_INTEGER volume_serial;
+	uint8_t file_id_128[16];
+} sys_files_win_stat_basic;
+
+enum
+{
+	SYS_FILES_WIN_STAT_BASIC_BY_NAME = 3 // FileStatBasicByNameInfo
+};
+
+typedef BOOL(WINAPI* sys_files_win_by_name_fn)(PCWSTR, int, PVOID, ULONG);
+
+// GetFileInformationByName, from Windows 11 24H2, or NULL on a system without it. Resolved once.
+static sys_files_win_by_name_fn sys_files_win_by_name(void)
+{
+	static uintptr_t resolved_once;
+	uintptr_t resolved = sys_atomic_load_uptr(&resolved_once);
+	if (resolved == 0)
+	{
+		FARPROC proc = NULL;
+		const HMODULE base = GetModuleHandleW(L"kernelbase.dll");
+		proc = base != NULL ? GetProcAddress(base, "GetFileInformationByName") : NULL;
+		if (proc == NULL)
+		{
+			const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+			proc = kernel32 != NULL ? GetProcAddress(kernel32, "GetFileInformationByName") : NULL;
+		}
+		resolved = proc != NULL ? (uintptr_t)(void*)proc : 1;
+		sys_atomic_store_uptr(&resolved_once, resolved);
+	}
+	return resolved != 1 ? (sys_files_win_by_name_fn)(void*)resolved : NULL;
+}
+
+static FILETIME sys_files_win_filetime(const LARGE_INTEGER time)
+{
+	FILETIME out;
+	out.dwLowDateTime = (DWORD)((uint64_t)time.QuadPart & 0xFFFFFFFFu);
+	out.dwHighDateTime = (DWORD)((uint64_t)time.QuadPart >> 32);
+	return out;
+}
+
+// The state of path from one call that opens nothing, where the system has GetFileInformationByName and the file
+// system answers it: true with *out filled, or with *missing set where nothing is there. False where the caller must
+// ask the older way.
+static bool sys_files_win_state_by_name(const wchar_t* wide, sys_path_state* out, bool* missing)
+{
+	const sys_files_win_by_name_fn by_name = sys_files_win_by_name();
+	if (by_name == NULL)
+	{
+		return false;
+	}
+	sys_files_win_stat_basic info;
+	memset(&info, 0, sizeof info);
+	if (!by_name(wide, SYS_FILES_WIN_STAT_BASIC_BY_NAME, &info, (ULONG)sizeof info))
+	{
+		*missing = sys_files_win_missing(GetLastError());
+		return *missing;
+	}
+	out->presence = SYS_PRESENCE_FOUND;
+	out->flags = sys_files_win_flags(info.attributes, info.reparse_tag);
+	out->size = (out->flags & SYS_STATE_DIRECTORY) != 0 ? 0 : (uint64_t)info.end_of_file.QuadPart;
+	out->created = sys_win_time(sys_files_win_filetime(info.creation_time));
+	out->modified = sys_win_time(sys_files_win_filetime(info.last_write_time));
+	// The serial is the 32 bits the older call gives, so a file's identity is the same whichever way it was asked.
+	out->flags |= SYS_STATE_IDENTITY;
+	out->volume = (uint32_t)((uint64_t)info.volume_serial.QuadPart & 0xFFFFFFFFu);
+	out->index = (uint64_t)info.file_id.QuadPart;
+	return true;
+}
+
+// One call that opens nothing where the system has GetFileInformationByName, since a state is asked for each item a
+// view shows and an open costs a round trip on a share; otherwise the attributes, the reparse tag of a reparse point,
+// and the identity from a handle.
 dd_status sys_native_state(dd_string path, sys_path_state* out, dd_error* error)
 {
 	sys_win_path converted;
@@ -167,7 +249,16 @@ dd_status sys_native_state(dd_string path, sys_path_state* out, dd_error* error)
 	status = sys_win_path_make(path, &converted, error);
 	if (status == DD_OK)
 	{
-		if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &data))
+		bool missing = false;
+		if (sys_files_win_state_by_name(wide, out, &missing))
+		{
+			if (missing)
+			{
+				memset(out, 0, sizeof *out);
+				out->presence = SYS_PRESENCE_NOT_FOUND;
+			}
+		}
+		else if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &data))
 		{
 			const DWORD code = GetLastError();
 			if (sys_files_win_missing(code))
@@ -182,8 +273,11 @@ dd_status sys_native_state(dd_string path, sys_path_state* out, dd_error* error)
 		else
 		{
 			uint64_t volume = 0, index = 0;
+			const DWORD reparse_tag = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+			                              ? sys_files_win_reparse_tag(wide)
+			                              : 0;
 			out->presence = SYS_PRESENCE_FOUND;
-			out->flags = sys_files_win_flags(data.dwFileAttributes);
+			out->flags = sys_files_win_flags(data.dwFileAttributes, reparse_tag);
 			out->size = (out->flags & SYS_STATE_DIRECTORY) != 0
 			                ? 0
 			                : sys_files_win_size(data.nFileSizeHigh, data.nFileSizeLow);
@@ -232,7 +326,7 @@ static dd_status sys_files_win_add(dd_arena* arena, const WIN32_FIND_DATAW* data
 		(void)dd_fail(error, DD_NO_MEMORY, dd_string_cstr("The folder's entries could not be read: memory is short."));
 		return DD_NO_MEMORY;
 	}
-	entry.flags = sys_files_win_flags(data->dwFileAttributes);
+	entry.flags = sys_files_win_flags(data->dwFileAttributes, data->dwReserved0);
 	entry.size = (entry.flags & SYS_STATE_DIRECTORY) != 0 ? 0
 	                                                      : sys_files_win_size(data->nFileSizeHigh, data->nFileSizeLow);
 	entry.created = sys_win_time(data->ftCreationTime);
@@ -350,16 +444,11 @@ bool sys_native_name_valid(dd_string name)
 static dd_status sys_files_win_store(const wchar_t* text, size_t units, dd_slice_u8 storage, dd_string* out,
                                      dd_error* error)
 {
-	const int need = WideCharToMultiByte(CP_UTF8, 0, text, (int)units, NULL, 0, NULL, NULL);
-	if (need < 0 || (size_t)need + 1 > storage.len)
+	if (sys_win_narrow(text, units, storage, out) != DD_OK)
 	{
 		(void)dd_fail(error, DD_TOO_SMALL, dd_string_cstr("The storage is too small for the canonical path."));
 		return DD_TOO_SMALL;
 	}
-	WideCharToMultiByte(CP_UTF8, 0, text, (int)units, (LPSTR)storage.p, need, NULL, NULL);
-	storage.p[need] = 0;
-	out->p = storage.p;
-	out->len = (size_t)need;
 	return DD_OK;
 }
 

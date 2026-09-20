@@ -12,6 +12,7 @@
 
 #include "draw_tests.h"
 
+#include "canvas.h"
 #include "kernels.h"
 
 #include <inttypes.h>
@@ -25,14 +26,16 @@ enum
 	KERNEL_OFFSETS = 4,    /* pointers misaligned by 0 to 3 elements */
 	KERNEL_TRIALS = 9,     /* trials per count and offset */
 	KERNEL_GUARD = 8,      /* elements past a case's last pixel, so a write beyond the count changes what is compared */
-	KERNEL_COUNT = 12,
-	KERNEL_OUT = 4096 /* the most bytes one case writes */
+	KERNEL_COUNT = 15,
+	KERNEL_GOLDEN = 12, /* the kernels the earlier implementation had, which the golden digests hold */
+	KERNEL_OUT = 4096   /* the most bytes one case writes */
 };
 
 static const char* const kernel_names[KERNEL_COUNT] = {"blend_solid", "blend_mask",    "blend_mask_rect",
                                                        "blend_alpha", "blend_pixels",  "blend_image",
                                                        "filter_row",  "filter_column", "nv12_row",
-                                                       "p010_row",    "interpolate",   "blend_constant"};
+                                                       "p010_row",    "interpolate",   "blend_constant",
+                                                       "over_colour", "over_image",    "over_pixels"};
 
 /* One case: the kernel, its pixel count, its misalignment in elements and its trial. */
 typedef struct kernel_key
@@ -396,12 +399,85 @@ static void case_blend_constant(const kernel_run* run, const kernel_key* c, draw
 	kernel_append(out, pixels, n * sizeof(uint32_t));
 }
 
+/* A translucent layer's pixels: often wholly transparent or wholly opaque, else any alpha. */
+static uint32_t* kernel_layer_pixels(const kernel_run* run, size_t n, draw_test_rng* s)
+{
+	uint32_t* v = kernel_destination_pixels(run, n, s);
+	for (size_t i = 0; i < n; ++i)
+	{
+		const uint32_t pick = draw_test_rng_below(s, 4);
+		if (pick == 0)
+		{
+			v[i] &= 0x00ffffffu;
+		}
+		else if (pick == 1)
+		{
+			v[i] |= 0xff000000u;
+		}
+	}
+	return v;
+}
+
+/* A float alpha over a layer: zero, whole, past both ends, NaN, small enough that the blend is transparent, or any. */
+static float kernel_over_alpha(draw_test_rng* s)
+{
+	switch (draw_test_rng_below(s, 10))
+	{
+	case 0: return 0.0f;
+	case 1: return 1.0f;
+	case 2: return draw_test_rng_between(s, -0.1f, 1.1f);
+	case 3: return draw_test_rng_below(s, 2) == 0 ? NAN : 0.00001f;
+	default: return draw_test_rng_between(s, 0.0f, 1.0f);
+	}
+}
+
+static void case_over_colour(const kernel_run* run, const kernel_key* c, draw_test_rng* s, kernel_out* out)
+{
+	const size_t n = c->offset + c->count + KERNEL_GUARD;
+	uint32_t* dst = kernel_layer_pixels(run, n, s);
+	uint8_t* coverage = (uint8_t*)kernel_alloc(run->arena, n);
+	draw_color colour;
+	kernel_fill_coverage(coverage, n, s);
+	colour.r = draw_test_rng_between(s, -0.1f, 1.1f);
+	colour.g = draw_test_rng_between(s, -0.1f, 1.1f);
+	colour.b = draw_test_rng_between(s, -0.1f, 1.1f);
+	colour.a = kernel_over_alpha(s);
+	run->k->over_colour(ld_slice_u32_make(dst + c->offset, c->count),
+	                    c->trial % 3 == 0 ? ld_view_u8_make(NULL, 0) : ld_view_u8_make(coverage + c->offset, c->count),
+	                    &colour);
+	kernel_append(out, dst, n * sizeof(uint32_t));
+}
+
+static void case_over_image(const kernel_run* run, const kernel_key* c, draw_test_rng* s, kernel_out* out)
+{
+	const size_t n = c->offset + c->count + KERNEL_GUARD;
+	uint32_t* dst = kernel_layer_pixels(run, n, s);
+	const uint32_t* src = kernel_layer_pixels(run, n, s);
+	const float a = kernel_over_alpha(s);
+	const bool has_alpha = draw_test_rng_below(s, 2) == 1;
+	run->k->over_image(ld_slice_u32_make(dst + c->offset, c->count), ld_view_u32_make(src + c->offset, c->count), a,
+	                   has_alpha);
+	kernel_append(out, dst, n * sizeof(uint32_t));
+}
+
+static void case_over_pixels(const kernel_run* run, const kernel_key* c, draw_test_rng* s, kernel_out* out)
+{
+	const size_t n = c->offset + c->count + KERNEL_GUARD;
+	uint32_t* dst = kernel_layer_pixels(run, n, s);
+	const uint32_t* src = kernel_pixels(run->arena, n, s);
+	const uint16_t* alpha = kernel_alphas(run->arena, n, s);
+	run->k->over_pixels(ld_slice_u32_make(dst + c->offset, c->count), ld_view_u32_make(src + c->offset, c->count),
+	                    ld_view_u16_make(alpha + c->offset, c->count));
+	kernel_append(out, dst, n * sizeof(uint32_t));
+}
+
 typedef void kernel_case_fn(const kernel_run* run, const kernel_key* c, draw_test_rng* s, kernel_out* out);
 
 static kernel_case_fn* const kernel_cases[KERNEL_COUNT] = {case_blend_solid, case_blend_mask,    case_blend_mask_rect,
                                                            case_blend_alpha, case_blend_pixels,  case_blend_image,
                                                            case_filter_row,  case_filter_column, case_nv12_row,
-                                                           case_p010_row,    case_interpolate,   case_blend_constant};
+                                                           case_p010_row,    case_interpolate,   case_blend_constant,
+                                                           case_over_colour, case_over_image,    case_over_pixels};
 
 /* Runs one case with a fresh generator from its key, its inputs in the arena, which is given back. */
 static void kernel_run_case(const kernel_run* run, const kernel_key* c, kernel_out* out)
@@ -503,7 +579,7 @@ static void kernel_check_golden(dd_test* t, const draw_kernels* k, const char* p
 {
 	dd_arena arena;
 	dd_arena_init_growable(&arena, t->alloc, 0);
-	for (uint32_t kernel = 0; kernel < KERNEL_COUNT; ++kernel)
+	for (uint32_t kernel = 0; kernel < KERNEL_GOLDEN; ++kernel)
 	{
 		char name[64];
 		(void)snprintf(name, sizeof name, "%s.%s", prefix, kernel_names[kernel]);
@@ -626,6 +702,33 @@ static void plain_blends_by_hand(dd_test* t)
 	k->interpolate(ld_slice_u32_make(mixed, 2), ld_view_u32_make(first, 2), ld_view_u32_make(second, 2), 256);
 	DD_EXPECT_EQ_U64(t, second[0], mixed[0]);
 	DD_EXPECT_EQ_U64(t, second[1], mixed[1]);
+}
+
+/* The plain set's over_colour is the canvas's draw_blend_over, pixel for pixel, on a translucent canvas: what a layer
+   wrote before its rows were kernels. */
+static void plain_over_is_the_canvas_blend(dd_test* t)
+{
+	const draw_kernels* k = draw_kernels_plain();
+	draw_test_rng s = draw_test_rng_make(0x0b1e4du);
+	uint64_t differ = 0;
+	for (uint32_t trial = 0; trial < 4096; ++trial)
+	{
+		const uint32_t d = draw_test_rng_word(&s);
+		const uint32_t pixel = draw_test_rng_below(&s, 3) == 0 ? d & 0x00ffffffu : d;
+		const uint8_t m = (uint8_t)(draw_test_rng_word(&s) & 0xffu);
+		draw_color c;
+		uint8_t want[4];
+		uint32_t got = pixel;
+		c.r = draw_test_rng_between(&s, -0.1f, 1.1f);
+		c.g = draw_test_rng_between(&s, -0.1f, 1.1f);
+		c.b = draw_test_rng_between(&s, -0.1f, 1.1f);
+		c.a = kernel_over_alpha(&s);
+		memcpy(want, &pixel, sizeof want);
+		draw_blend_over(want, c, (float)m / 255.0f, false);
+		k->over_colour(ld_slice_u32_make(&got, 1), ld_view_u8_make(&m, 1), &c);
+		differ += memcmp(want, &got, sizeof want) != 0 ? 1u : 0u;
+	}
+	DD_EXPECT_EQ_U64(t, 0, differ);
 }
 
 /* ---- The selection ------------------------------------------------------------------------------------------ */
@@ -782,6 +885,7 @@ static const dd_test_case kernel_cases_list[] = {
 	{"alpha_rounds_and_holds", alpha_rounds_and_holds},
 	{"solid_rounds_each_channel", solid_rounds_each_channel},
 	{"plain_blends_by_hand", plain_blends_by_hand},
+	{"plain_over_is_the_canvas_blend", plain_over_is_the_canvas_blend},
 	{"cases_reproduce", cases_reproduce},
 	{"sse2_holds_to_plain", sse2_holds_to_plain},
 	{"avx2_holds_to_plain", avx2_holds_to_plain},

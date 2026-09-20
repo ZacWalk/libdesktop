@@ -165,6 +165,9 @@ interrupts is answered at once where the tool said it may be.
 A tool starts its job on the session its call came to, `ui_agent_call_agent(call)`: `ui_agent_job_start` there, and
 the call waits with `ui_agent_call_wait`. A job is the loop's thread's: a worker hands what it has to the loop, which
 reports it with `ui_agent_job_progress` and `ui_agent_job_output` and completes the job with `ui_agent_job_complete`.
+A job keeps its result until the call waiting on it is answered. It keeps a sixteenth of `result_bytes`, at least
+4 KiB, of each of the result's words, structure and image: `ui_agent_job_complete` answers `DD_LIMIT` for more, its words
+cut at a character and the call told what was left out.
 
 ## The tools
 

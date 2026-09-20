@@ -56,16 +56,29 @@ dd_status txt_number_double_text(double value, int32_t num_digits, dd_slice_u8 o
 
 /* ---- Numbers read from text --------------------------------------------------------------------------------- */
 
-/* The sign and the decimal digits at the start of text. 0 when there are none, or when they pass the range of int32.
-   Reads text. */
+/* The integer the whole of text names: an optional '+' or '-', then one or more decimal digits, and nothing else, not
+   even white space. Answers false, leaving *out as it was, for any other text and for a value past the range of
+   int64. This is the reader for text that came from a person, a file or another program. Reads text, writes *out. */
+bool txt_parse_int64(dd_string text, int64_t* out);
+
+/* The integer the whole of text names by txt_parse_int64's rule, with no '-': false past UINT64_MAX. Reads text,
+   writes *out. */
+bool txt_parse_uint64(dd_string text, uint64_t* out);
+
+/* The lenient readers below never fail and cannot tell 0 from text that names no number; each has its own rule, kept
+   for the callers that rely on it. Prefer txt_parse_int64 and txt_parse_uint64. */
+
+/* Lenient: the sign and the decimal digits at the start of text. 0 when there are none, or when they pass the range
+   of int32. Reads text. */
 int32_t txt_to_int(dd_string text);
 
-/* Every decimal digit of text adds to the value, a '-' before the first digit makes it negative, and all else is passed
-   over. A value past the range of int64 is INT64_MAX, negated when the sign is minus. Reads text. */
+/* Lenient: every decimal digit of text adds to the value, a '-' before the first digit makes it negative, and all else
+   is passed over, so "2024-05-06" is 20240506. A value past the range of int64 is INT64_MAX, negated when the sign is
+   minus. Reads text. */
 int64_t txt_to_int64(dd_string text);
 
-/* Every decimal digit of text adds to the value, and all else is passed over. A value past UINT32_MAX is UINT32_MAX.
-   Reads text. */
+/* Lenient: every decimal digit of text adds to the value, and all else is passed over. A value past UINT32_MAX is
+   UINT32_MAX. Reads text. */
 uint32_t txt_to_uint(dd_string text);
 
 /* The white space, sign, digits, point, fraction and exponent of text, read leniently: the digits are accumulated as

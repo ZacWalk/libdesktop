@@ -19,6 +19,18 @@
 
 #include <string.h>
 
+/* The lines other threads wrote for the agent's session: outside the run's state, which each run's end clears, so that
+   a thread that writes to the log as the run ends never finds its lock cleared under it. */
+typedef struct pf_log_queue
+{
+	sys_mutex lock;
+	pf_log_line* lines; /* PF_LOG_QUEUE, a ring, oldest at head; from the run's allocator; null outside a run */
+	uint32_t head;
+	uint32_t count;
+} pf_log_queue;
+
+static pf_log_queue queue;
+
 /* ---- Where the files are ----------------------------------------------------------------------------------------- */
 
 static bool is_separator(uint8_t c)
@@ -311,8 +323,8 @@ dd_status pf_log_begin(void)
 	{
 		return placed;
 	}
-	l->queue = (pf_log_line*)dd_alloc(pf_alloc(), (size_t)PF_LOG_QUEUE * sizeof(pf_log_line));
-	if (l->queue == NULL)
+	pf_log_line* lines = (pf_log_line*)dd_alloc(pf_alloc(), (size_t)PF_LOG_QUEUE * sizeof(pf_log_line));
+	if (lines == NULL)
 	{
 		return DD_NO_MEMORY;
 	}
@@ -326,8 +338,7 @@ dd_status pf_log_begin(void)
 	uint8_t* bytes = size != 0 ? (uint8_t*)dd_alloc(pf_alloc(), size) : NULL;
 	if (bytes == NULL)
 	{
-		dd_free(pf_alloc(), l->queue, (size_t)PF_LOG_QUEUE * sizeof(pf_log_line));
-		l->queue = NULL;
+		dd_free(pf_alloc(), lines, (size_t)PF_LOG_QUEUE * sizeof(pf_log_line));
 		return DD_NO_MEMORY;
 	}
 	memset(bytes, 0, size);
@@ -336,10 +347,15 @@ dd_status pf_log_begin(void)
 	if (status != DD_OK)
 	{
 		dd_free(pf_alloc(), bytes, size);
-		dd_free(pf_alloc(), l->queue, (size_t)PF_LOG_QUEUE * sizeof(pf_log_line));
+		dd_free(pf_alloc(), lines, (size_t)PF_LOG_QUEUE * sizeof(pf_log_line));
 		memset(l, 0, sizeof *l);
 		return status;
 	}
+	sys_mutex_lock_exclusive(&queue.lock);
+	queue.lines = lines;
+	queue.head = 0;
+	queue.count = 0;
+	sys_mutex_unlock_exclusive(&queue.lock);
 	if (name.len != 0)
 	{
 		log_file_open(l);
@@ -366,10 +382,13 @@ void pf_log_end(void)
 	sys_log_close(l->log);
 	l->log = NULL;
 	settings_block_free(&l->log_block);
-	dd_free(pf_alloc(), l->queue, (size_t)PF_LOG_QUEUE * sizeof(pf_log_line));
-	l->queue = NULL;
-	l->queue_head = 0;
-	l->queue_count = 0;
+	sys_mutex_lock_exclusive(&queue.lock);
+	pf_log_line* lines = queue.lines;
+	queue.lines = NULL;
+	queue.head = 0;
+	queue.count = 0;
+	sys_mutex_unlock_exclusive(&queue.lock);
+	dd_free(pf_alloc(), lines, (size_t)PF_LOG_QUEUE * sizeof(pf_log_line));
 }
 
 sys_log* pf_log(void)
@@ -425,7 +444,7 @@ dd_status pf_app_data_folder(dd_slice_u8 storage, dd_string* folder)
 static void log_observer(void* ctx, dd_string line)
 {
 	(void)ctx;
-	if (pf.session != NULL)
+	if (sys_atomic_load_uptr(&pf.session) != 0)
 	{
 		pf_log_queue_put(line);
 	}
@@ -433,67 +452,61 @@ static void log_observer(void* ctx, dd_string line)
 
 void pf_log_queue_put(dd_string line)
 {
-	pf_logging* l = &pf.logging;
-	if (l->queue == NULL)
+	sys_mutex_lock_exclusive(&queue.lock);
+	if (queue.lines == NULL)
 	{
+		sys_mutex_unlock_exclusive(&queue.lock);
 		return;
 	}
-	sys_mutex_lock_exclusive(&l->queue_lock);
 	/* A full queue lets go of its oldest line, as the session's own ring does. */
-	const uint32_t at = (l->queue_head + l->queue_count) % PF_LOG_QUEUE;
-	if (l->queue_count == PF_LOG_QUEUE)
+	const uint32_t at = (queue.head + queue.count) % PF_LOG_QUEUE;
+	if (queue.count == PF_LOG_QUEUE)
 	{
-		l->queue_head = (l->queue_head + 1) % PF_LOG_QUEUE;
+		queue.head = (queue.head + 1) % PF_LOG_QUEUE;
 	}
 	else
 	{
-		++l->queue_count;
+		++queue.count;
 	}
-	pf_log_line* slot = &l->queue[at];
+	pf_log_line* slot = &queue.lines[at];
 	slot->len = line.len < PF_LOG_QUEUE_LINE ? (uint32_t)line.len : (uint32_t)PF_LOG_QUEUE_LINE;
 	if (slot->len != 0)
 	{
 		memcpy(slot->text, line.p, slot->len);
 	}
-	sys_mutex_unlock_exclusive(&l->queue_lock);
+	sys_mutex_unlock_exclusive(&queue.lock);
 }
 
 void pf_log_queue_take(void (*fn)(void* ctx, dd_string line), void* ctx)
 {
-	pf_logging* l = &pf.logging;
-	if (l->queue == NULL)
-	{
-		return;
-	}
 	/* No more than the queue holds in one go, so that a thread that logs faster than this runs cannot keep the loop
 	   here. */
 	for (uint32_t taken = 0; taken < PF_LOG_QUEUE; ++taken)
 	{
 		pf_log_line line;
-		sys_mutex_lock_exclusive(&l->queue_lock);
-		if (l->queue_count == 0)
+		sys_mutex_lock_exclusive(&queue.lock);
+		if (queue.lines == NULL || queue.count == 0)
 		{
-			sys_mutex_unlock_exclusive(&l->queue_lock);
+			sys_mutex_unlock_exclusive(&queue.lock);
 			return;
 		}
-		const pf_log_line* oldest = &l->queue[l->queue_head];
+		const pf_log_line* oldest = &queue.lines[queue.head];
 		line.len = oldest->len;
 		if (line.len != 0)
 		{
 			memcpy(line.text, oldest->text, line.len);
 		}
-		l->queue_head = (l->queue_head + 1) % PF_LOG_QUEUE;
-		--l->queue_count;
-		sys_mutex_unlock_exclusive(&l->queue_lock);
+		queue.head = (queue.head + 1) % PF_LOG_QUEUE;
+		--queue.count;
+		sys_mutex_unlock_exclusive(&queue.lock);
 		fn(ctx, dd_string_make(line.text, line.len));
 	}
 }
 
 void pf_log_queue_clear(void)
 {
-	pf_logging* l = &pf.logging;
-	sys_mutex_lock_exclusive(&l->queue_lock);
-	l->queue_head = 0;
-	l->queue_count = 0;
-	sys_mutex_unlock_exclusive(&l->queue_lock);
+	sys_mutex_lock_exclusive(&queue.lock);
+	queue.head = 0;
+	queue.count = 0;
+	sys_mutex_unlock_exclusive(&queue.lock);
 }

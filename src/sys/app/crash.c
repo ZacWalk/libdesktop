@@ -68,6 +68,7 @@ typedef struct crash_state
 	uint32_t installed;
 	uint32_t reporting;
 	uint32_t text_writer; // taken by a writer of the application's text; a handler never takes it
+	uint32_t log_writer;  // taken by a writer of the log tail ring; a handler never takes it
 	crash_text_slot application_text;
 	crash_work_slot work[SYS_CRASH_MAX_WORK];
 	uint32_t next_work;
@@ -113,7 +114,7 @@ void sys_crash_set_text(dd_string text)
 	const uint32_t before = sys_atomic_load_u32(&slot->sequence);
 	sys_atomic_store_u32(&slot->sequence, before + 1);
 	sys_atomic_fence();
-	slot->length = (uint32_t)text.len;
+	sys_atomic_store_u32(&slot->length, (uint32_t)text.len);
 	if (text.len != 0)
 	{
 		memcpy(slot->text, text.p, text.len);
@@ -133,7 +134,8 @@ static size_t read_text(const dd_slice_u8 out)
 		{
 			continue;
 		}
-		const size_t length = crash.application_text.length < out.len ? crash.application_text.length : out.len;
+		const size_t raw_length = sys_atomic_load_u32(&crash.application_text.length);
+		const size_t length = raw_length < out.len ? raw_length : out.len;
 		if (length != 0)
 		{
 			memcpy(out.p, crash.application_text.text, length);
@@ -169,8 +171,8 @@ uint32_t sys_crash_add_work(dd_string text)
 			continue;
 		}
 
-		slot->thread = (uint32_t)sys_thread_id();
-		slot->length = (uint32_t)text.len;
+		sys_atomic_store_u32(&slot->thread, (uint32_t)sys_thread_id());
+		sys_atomic_store_u32(&slot->length, (uint32_t)text.len);
 		memcpy(slot->text, text.p, text.len);
 		sys_atomic_store_u32(&slot->state, (before & ~3u) | SYS_CRASH_WORK_LIVE);
 		return (((before >> 2) & SYS_CRASH_GENERATION_MASK) << SYS_CRASH_WORK_ID_BITS) | (uint32_t)(index + 1);
@@ -273,6 +275,12 @@ void sys_crash_write_check(sys_crash_writer* w, uint64_t thread)
 
 void sys_crash_keep_log(dd_string line)
 {
+	uint32_t expected = 0;
+	while (!sys_atomic_compare_exchange_u32(&crash.log_writer, &expected, 1))
+	{
+		expected = 0;
+		sys_cpu_pause();
+	}
 	uintptr_t position = sys_atomic_load_uptr(&crash.log_written);
 	if (line.len > SYS_CRASH_LOG_TAIL)
 	{
@@ -284,6 +292,7 @@ void sys_crash_keep_log(dd_string line)
 		crash.log_ring[(position + i) % SYS_CRASH_LOG_TAIL] = line.p[i];
 	}
 	sys_atomic_store_uptr(&crash.log_written, position + line.len);
+	sys_atomic_store_u32(&crash.log_writer, 0);
 }
 
 // ---- The writer ------------------------------------------------------------------------------------------------------
@@ -411,8 +420,9 @@ void sys_crash_write_shared(sys_crash_writer* w)
 			continue;
 		}
 
-		const uint32_t thread = slot->thread;
-		const size_t work_length = slot->length < SYS_CRASH_MAX_WORK_TEXT ? slot->length : SYS_CRASH_MAX_WORK_TEXT;
+		const uint32_t thread = sys_atomic_load_u32(&slot->thread);
+		const size_t raw_length = sys_atomic_load_u32(&slot->length);
+		const size_t work_length = raw_length < SYS_CRASH_MAX_WORK_TEXT ? raw_length : SYS_CRASH_MAX_WORK_TEXT;
 		uint8_t work[SYS_CRASH_MAX_WORK_TEXT];
 		memcpy(work, slot->text, work_length);
 		sys_atomic_fence();
@@ -626,6 +636,7 @@ static bool parse_int(dd_string text, int base, int64_t* out)
 		return false;
 	}
 	uint64_t value = 0;
+	const uint64_t ubase = (uint64_t)base;
 	for (; i < text.len; ++i)
 	{
 		const uint8_t c = text.p[i];
@@ -642,13 +653,24 @@ static bool parse_int(dd_string text, int base, int64_t* out)
 		{
 			digit = c - 'A' + 10;
 		}
-		if (digit < 0)
+		if (digit < 0 || value > (UINT64_MAX - (uint64_t)digit) / ubase)
 		{
 			return false;
 		}
-		value = value * (uint64_t)base + (uint64_t)digit;
+		value = value * ubase + (uint64_t)digit;
 	}
-	*out = negative ? -(int64_t)value : (int64_t)value;
+	if (negative)
+	{
+		if (value > UINT64_C(0x8000000000000000))
+		{
+			return false;
+		}
+		*out = (int64_t)(UINT64_C(0) - value);
+	}
+	else
+	{
+		*out = (int64_t)value;
+	}
 	return true;
 }
 
@@ -901,13 +923,14 @@ static dd_slice_u8 slice_from(const dd_slice_u8 out, const size_t at)
 	return ld_slice_u8_sub(out, at, out.len - at);
 }
 
-// The report for a person: the text and the work's headers as they are, the work itself left out, and in the maps only the
-// programs and libraries. Written into out, which must hold twice the text. Returns the length.
+// The report for sharing omits work paths and the local log tail. In maps keep only programs and libraries.
+// Written into out, which must hold twice the text. Returns the length.
 static size_t shareable_text(dd_string text, dd_string executable, const dd_slice_u8 out)
 {
 	size_t n = 0;
 	size_t at = 0;
 	bool in_maps = false;
+	bool in_log = false;
 	while (at < text.len)
 	{
 		const size_t start = at;
@@ -919,6 +942,21 @@ static size_t shareable_text(dd_string text, dd_string executable, const dd_slic
 		const bool has_newline = end < text.len;
 		const dd_string line = {text.p + at, end - at};
 		const size_t next = has_newline ? end + 1 : end;
+
+		if (equals(line, "-- log"))
+		{
+			in_log = true;
+		}
+		if (in_log)
+		{
+			// Linux can append process status and mappings after the log.
+			if (!equals(line, "-- status") && !equals(line, "-- maps") && !(equals(line, "-- end") && next == text.len))
+			{
+				at = next;
+				continue;
+			}
+			in_log = false;
+		}
 
 		if (starts(line, "-- text ") || starts(line, "-- work "))
 		{
@@ -933,7 +971,7 @@ static size_t shareable_text(dd_string text, dd_string executable, const dd_slic
 			{
 				length = 0;
 			}
-			const size_t content_end = (size_t)length + 1 <= text.len - next ? next + (size_t)length + 1 : text.len;
+			const size_t content_end = (uint64_t)length < text.len - next ? next + (size_t)length + 1 : text.len;
 			if (starts(line, "-- text "))
 			{
 				ld_slice_u8_copy(slice_from(out, n), (dd_view_u8){text.p + start, content_end - start});

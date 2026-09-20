@@ -267,7 +267,7 @@ static void source_lines_are_laid_out_by_kind(dd_test* t)
 
 static void markdown_source_is_copied_and_moved_through_as_text(dd_test* t)
 {
-	const txt_buffer_config config = {t->alloc};
+	const txt_buffer_config config = {.alloc = t->alloc};
 	txt_buffer* b = NULL;
 	if (!DD_EXPECT_OK(t, txt_buffer_create(&config, t->alloc, &b)))
 	{
@@ -420,6 +420,23 @@ static void text_too_long_for_the_slice_writes_nothing_and_says_what_it_needs(dd
 	const size_t needed = len;
 	DD_EXPECT_OK(t, txt_html_to_markdown(html, &scratch, dd_slice_u8_make(md_storage, needed), &len));
 	DD_EXPECT_EQ_U64(t, needed, len);
+
+	/* Empty packed markdown document keeps a trailing NUL on its source. */
+	dd_pack empty_pack = dd_pack_alloc(t->alloc);
+	const txt_md_document* empty_doc = NULL;
+	if (DD_EXPECT_OK(t, txt_md_parse(md_cstr(""), &scratch, &empty_pack, &empty_doc)))
+	{
+		const dd_string src = txt_md_source(empty_doc);
+		DD_EXPECT(t, src.len == 0 && src.p != NULL && src.p[0] == 0);
+		dd_block_free(&empty_doc->block, t->alloc);
+	}
+
+	/* Caller's pre-set scratch.failed is preserved across both parse and HTML reduction. */
+	scratch.failed = true;
+	DD_EXPECT_STATUS(t, DD_NO_MEMORY, txt_md_parse(md_cstr("# hi"), &scratch, &empty_pack, &empty_doc));
+	DD_EXPECT(t, scratch.failed);
+	DD_EXPECT_STATUS(t, DD_NO_MEMORY, txt_html_to_markdown(html, &scratch, dd_slice_u8_make(md_storage, needed), &len));
+	DD_EXPECT(t, scratch.failed);
 	dd_arena_free(&scratch);
 
 	txt_md_span spans[2];
@@ -515,6 +532,53 @@ static void tag_soup_is_reduced_and_always_parses(dd_test* t)
 			txt_diff_note(&diff, "its output did not parse");
 		}
 		md_release(t, &p);
+	}
+	txt_diff_none(t, &diff);
+}
+
+/* Bold, italic and links closed out of order, as mail writes them: each closes the marks opened inside it, and no text
+   is lost. */
+static void mis_nested_marks_keep_their_text(dd_test* t)
+{
+	DD_EXPECT(t, md_same(md_html(t, md_cstr("<b> aa<i>bb</b>cc</i>")), md_cstr("**aa*bb***cc")));
+	DD_EXPECT(t, md_same(md_html(t, md_cstr("<i>aa<b>bb</i>cc</b>")), md_cstr("*aa**bb***cc")));
+	DD_EXPECT(t, md_same(md_html(t, md_cstr("<b>aa<a href=\"https://q.test\">bb</b>cc</a>")),
+	                     md_cstr("**aa[bb](https://q.test)**cc")));
+
+	static const char* const tokens[] = {"<b>",      "</b>",      "<i>",
+	                                     "</i>",     "<em>",      "</em>",
+	                                     "<strong>", "</strong>", "<a href=\"https://q.test\">",
+	                                     "</a>",     " ",         "w"};
+	static uint8_t html[1024];
+	txt_diff diff = {0, {0}};
+	for (uint64_t seed = 1; seed <= 2000; ++seed)
+	{
+		uint64_t state = seed * UINT64_C(0x9e3779b97f4a7c15) + 1;
+		size_t at = 0;
+		size_t ws = 0;
+		for (size_t i = 0; i < 24; ++i)
+		{
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			const char* token = tokens[(state >> 16) % (sizeof tokens / sizeof tokens[0])];
+			const size_t n = strlen(token);
+			memcpy(html + at, token, n);
+			at += n;
+			ws += token[0] == 'w' ? 1 : 0;
+		}
+		const dd_string reduced = md_html(t, dd_string_make(html, at));
+		size_t kept = 0;
+		for (size_t i = 0; i < reduced.len; ++i)
+		{
+			kept += reduced.p[i] == 'w' ? 1 : 0;
+		}
+		if (kept != ws)
+		{
+			char what[160];
+			(void)snprintf(what, sizeof what, "%.*s keeps %zu of %zu", (int)at, (const char*)html, kept, ws);
+			txt_diff_note(&diff, what);
+		}
 	}
 	txt_diff_none(t, &diff);
 }
@@ -728,6 +792,7 @@ static const dd_test_case markdown_cases[] = {
 	{"text_too_long_for_the_slice_writes_nothing_and_says_what_it_needs",
      text_too_long_for_the_slice_writes_nothing_and_says_what_it_needs},
 	{"tag_soup_is_reduced_and_always_parses", tag_soup_is_reduced_and_always_parses},
+	{"mis_nested_marks_keep_their_text", mis_nested_marks_keep_their_text},
 	{"documents_and_reductions_match_the_golden_file", documents_and_reductions_match_the_golden_file},
 };
 

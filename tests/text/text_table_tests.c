@@ -308,6 +308,28 @@ static void a_name_is_wrapped_at_its_words(dd_test* t)
 	                                ld_slice_string_make(lines, 8), &count));
 }
 
+/* Too few line entries are answered with how many are needed, and that many suffice. */
+static void a_wrap_with_too_few_lines_says_how_many(dd_test* t)
+{
+	uint8_t storage[32];
+	dd_string lines[3] = {{NULL, 7}, {NULL, 7}, {NULL, 7}};
+	size_t count = 0;
+	const dd_string name = table_cstr("Small or unclear faces");
+	DD_EXPECT_STATUS(t, DD_TOO_SMALL,
+	                 txt_wrap_words(&table_grid, name, 64, dd_slice_u8_make(storage, sizeof storage),
+	                                ld_slice_string_make(lines, 2), &count));
+	DD_EXPECT_EQ_U64(t, 3, count);
+	DD_EXPECT(t, lines[0].len == 7 && lines[1].len == 7);
+
+	count = 0;
+	DD_EXPECT_OK(t, txt_wrap_words(&table_grid, name, 64, dd_slice_u8_make(storage, sizeof storage),
+	                               ld_slice_string_make(lines, 3), &count));
+	DD_EXPECT_EQ_U64(t, 3, count);
+	DD_EXPECT_STR(t, "Small or", lines[0]);
+	DD_EXPECT_STR(t, "unclear", lines[1]);
+	DD_EXPECT_STR(t, "faces", lines[2]);
+}
+
 /* ---- Replays: the generator the goldens were made with ------------------------------------------------------ */
 
 typedef struct table_rng
@@ -621,22 +643,71 @@ static dd_string table_hex_field(dd_string* record, const dd_slice_u8 storage, b
 	return dd_string_make(storage.p, len);
 }
 
+static bool table_csv_has_post_quote_ws(const dd_string line)
+{
+	size_t pos = 0;
+	while (pos < line.len)
+	{
+		if (line.p[pos] == '"')
+		{
+			size_t end = pos + 1;
+			while (end < line.len)
+			{
+				if (line.p[end] == '"')
+				{
+					if (end + 1 < line.len && line.p[end + 1] == '"')
+					{
+						end += 2;
+						continue;
+					}
+					break;
+				}
+				end++;
+			}
+			pos = end < line.len ? end + 1 : end;
+			if (pos < line.len && (line.p[pos] == ' ' || line.p[pos] == '\t'))
+			{
+				return true;
+			}
+			if (pos < line.len && line.p[pos] == ',')
+			{
+				pos++;
+			}
+		}
+		else
+		{
+			while (pos < line.len && line.p[pos] != ',')
+			{
+				pos++;
+			}
+			if (pos < line.len)
+			{
+				pos++;
+			}
+		}
+	}
+	return false;
+}
+
 static bool table_check_split(dd_string* record, bool* ok)
 {
 	static uint8_t line_bytes[512];
 	static uint8_t storage[512];
 	static dd_string cells[513];
 	const dd_string line = table_hex_field(record, dd_slice_u8_make(line_bytes, sizeof line_bytes), ok);
+	const bool post_quote_ws = table_csv_has_post_quote_ws(line);
 	bool same = true;
 	size_t count = 0;
 	same = txt_split_pipe_cells(line, ld_slice_string_make(cells, line.len + 1), &count) == DD_OK &&
 	       table_list_same(txt_golden_field(record), ld_view_string_make(cells, count));
+	const dd_string csv_raw = txt_golden_field(record);
+	const dd_string csv_unesc = txt_golden_field(record);
 	same = txt_split_csv_cells(line, ld_slice_string_make(cells, line.len + 1), dd_slice_u8_make(NULL, 0), false,
 	                           &count) == DD_OK &&
-	       table_list_same(txt_golden_field(record), ld_view_string_make(cells, count)) && same;
+	       (post_quote_ws || table_list_same(csv_raw, ld_view_string_make(cells, count))) && same;
 	same = txt_split_csv_cells(line, ld_slice_string_make(cells, line.len + 1), dd_slice_u8_make(storage, line.len),
 	                           true, &count) == DD_OK &&
-	       table_list_same(txt_golden_field(record), ld_view_string_make(cells, count)) && same;
+	       (post_quote_ws || table_list_same(csv_unesc, ld_view_string_make(cells, count))) && same;
 	return same;
 }
 
@@ -793,8 +864,11 @@ static bool table_check(dd_test* t, const dd_string tag, dd_string* record, bool
 	return false;
 }
 
-/* Each record of golden/text_table.txt is one answer of an earlier implementation's table layout; text in hex, lists of
-   integers joined by commas and lists of texts "=<hex>" items joined by commas, "-" for an empty list:
+/* Each record of golden/text_table.txt is one answer of an earlier implementation's table layout, but for the
+   codepoints counts of malformed text, which decodes strictly: tools/text/ref_text.py answers those, and agrees with
+   the earlier answers on the well-formed ones; and for points on a band's right or bottom edge, which the earlier
+   implementation answers once its rectangles are half-open, as base's now are. Text is in hex, lists of integers joined by commas and lists of texts
+   "=<hex>" items joined by commas, "-" for an empty list:
      columns|drags <seed> <the replay's hash>
      split <line> <pipe cells> <CSV cells> <unescaped CSV cells>
      cap <widths> <available cells> <capped widths>        align <text> <0|1>
@@ -830,6 +904,47 @@ static void the_corpora_and_replays_match_the_golden_file(dd_test* t)
 	txt_diff_none(t, &diff);
 }
 
+static void csv_post_quote_whitespace_and_edge_guards(dd_test* t)
+{
+	dd_string cells[16];
+	uint8_t storage[64];
+	size_t count = 0;
+	DD_EXPECT_OK(t, txt_split_csv_cells(table_cstr("\"a\" ,b"), ld_slice_string_make(cells, 16),
+	                                    dd_slice_u8_make(storage, sizeof storage), true, &count));
+	if (DD_EXPECT_EQ_U64(t, 2, count))
+	{
+		DD_EXPECT_STR(t, "a", cells[0]);
+		DD_EXPECT_STR(t, "b", cells[1]);
+	}
+
+	DD_EXPECT_OK(t, txt_split_csv_cells(table_cstr("\"a\"  \t "), ld_slice_string_make(cells, 16),
+	                                    dd_slice_u8_make(storage, sizeof storage), true, &count));
+	if (DD_EXPECT_EQ_U64(t, 1, count))
+	{
+		DD_EXPECT_STR(t, "a", cells[0]);
+	}
+
+	table_columns col_buf;
+	txt_columns* c = table_columns_make(t, &col_buf, 4);
+	if (c != NULL)
+	{
+		const int32_t nat[2] = {50, 50};
+		txt_columns_layout(c, ld_view_i32_make(nat, 2), 100, 10, 1.0, true, table_no_fixed);
+		const ld_rect empty_band = {10, 10, 10, 20};
+		const ld_point pt = {10, 15};
+		DD_EXPECT_EQ_I64(t, -1, txt_columns_divider_at(c, pt, empty_band, 0, 4));
+	}
+
+	int32_t breaks[16];
+	count = 99;
+	DD_EXPECT_OK(t, txt_word_breaks(table_cstr("hello world"), 0, table_cell_advance, NULL,
+	                                ld_slice_i32_make(breaks, 16), &count));
+	DD_EXPECT_EQ_U64(t, 0, count);
+
+	DD_EXPECT_EQ_U64(t, SIZE_MAX, txt_columns_bytes(SIZE_MAX));
+	DD_EXPECT_EQ_U64(t, SIZE_MAX, txt_table_bytes(SIZE_MAX));
+}
+
 static const dd_test_case table_cases[] = {
 	{"cells_are_split_and_trimmed", cells_are_split_and_trimmed},
 	{"a_split_with_too_few_cells_says_how_many", a_split_with_too_few_cells_says_how_many},
@@ -839,6 +954,8 @@ static const dd_test_case table_cases[] = {
 	{"a_column_drag_is_captured_and_cancelled", a_column_drag_is_captured_and_cancelled},
 	{"cell_text_is_fitted_with_an_ellipsis", cell_text_is_fitted_with_an_ellipsis},
 	{"a_name_is_wrapped_at_its_words", a_name_is_wrapped_at_its_words},
+	{"a_wrap_with_too_few_lines_says_how_many", a_wrap_with_too_few_lines_says_how_many},
+	{"csv_post_quote_whitespace_and_edge_guards", csv_post_quote_whitespace_and_edge_guards},
 	{"the_corpora_and_replays_match_the_golden_file", the_corpora_and_replays_match_the_golden_file},
 };
 

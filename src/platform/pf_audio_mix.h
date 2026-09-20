@@ -130,6 +130,25 @@ dd_status pf_mix_stream_create(uint32_t sample_rate, uint32_t channels, uint32_t
 void pf_mix_stream_destroy(pf_mix_stream* stream);
 uint32_t pf_mix_stream_queued(const pf_mix_stream* stream);
 bool pf_mix_stream_can_write(const pf_mix_stream* stream);
+/* Prepared ring storage for a lock-free swap during pf_mix_stream_write_locked. */
+typedef struct pf_mix_ring_buf
+{
+	int16_t* samples;
+	size_t cap;
+} pf_mix_ring_buf;
+
+/* How many samples the stream's ring would need to accept block on top of what is queued, or 0 if it already fits or
+   the block would be refused. Under the mixer's lock. */
+size_t pf_mix_stream_need(const pf_mix_stream* stream, dd_view_u8 block);
+/* Allocates a ring buffer of at least need samples using the stream's allocator, without touching mutable stream state.
+   Outside the mixer's lock. */
+bool pf_mix_stream_alloc_buf(const pf_mix_stream* stream, size_t need, pf_mix_ring_buf* out);
+/* Frees a ring buffer returned in *buf by pf_mix_stream_write_locked or an unused buffer from pf_mix_stream_alloc_buf.
+   Outside the mixer's lock. */
+void pf_mix_stream_free_buf(const pf_mix_stream* stream, pf_mix_ring_buf* buf);
+/* As pf_mix_stream_write, but never allocates or frees: if *buf has enough capacity, swaps it in and returns the old
+   ring in *buf for the caller to free after dropping the lock. Under the mixer's lock. */
+bool pf_mix_stream_write_locked(pf_mix_stream* stream, dd_view_u8 block, pf_mix_ring_buf* buf);
 /* Queues one block of little-endian 16-bit samples, interleaved. A block that is empty, or ends part-way through a
    frame, or comes when the stream holds max_blocks, is refused whole: false. */
 bool pf_mix_stream_write(pf_mix_stream* stream, dd_view_u8 block);

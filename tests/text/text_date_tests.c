@@ -105,18 +105,18 @@ static int64_t date_days_since_1601(const int64_t y, const int64_t m, const int6
 	return 365 * (y - 1601) + leaps_before + before_month[m - 1] + (m > 2 && leap ? 1 : 0) + d - 1;
 }
 
-/* The intervals the fields name, by the rule the header states: each field taken in 16 bits, a month or day of 0 read
-   as 1, and zero for fields that name no date. */
+/* The intervals the fields name, by the rule the header states: a month or day of 0 read as 1, and zero for fields that
+   name no date, whatever their size or sign. */
 static uint64_t date_expected_from_day(const txt_day day)
 {
 	static const int64_t days_in_month[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-	const int64_t y = (uint16_t)day.year;
-	const int64_t m = (uint16_t)day.month == 0 ? 1 : (uint16_t)day.month;
-	const int64_t d = (uint16_t)day.day == 0 ? 1 : (uint16_t)day.day;
-	const int64_t h = (uint16_t)day.hour;
-	const int64_t mi = (uint16_t)day.minute;
-	const int64_t s = (uint16_t)day.second;
-	if (y < 1601 || y > 30827 || m > 12 || h > 23 || mi > 59 || s > 59)
+	const int64_t y = day.year;
+	const int64_t m = day.month == 0 ? 1 : day.month;
+	const int64_t d = day.day == 0 ? 1 : day.day;
+	const int64_t h = day.hour;
+	const int64_t mi = day.minute;
+	const int64_t s = day.second;
+	if (y < 1601 || y > 30827 || m < 1 || m > 12 || d < 1 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59)
 	{
 		return 0;
 	}
@@ -149,7 +149,7 @@ static void the_calendar_fields_name_the_epochs(dd_test* t)
 }
 
 /* The calendar's edges: years at each end of the range and past it, fields at and past their limits, and the fields a
-   16-bit truncation folds back into range. */
+   16-bit truncation would fold back into range. */
 static void from_day_follows_its_rule_at_every_edge(dd_test* t)
 {
 	static const int32_t years[] = {-1,   0,    1,     1600,  1601,  1602,  1700,  1900,  2000, 2004,
@@ -158,7 +158,7 @@ static void from_day_follows_its_rule_at_every_edge(dd_test* t)
 	static const int32_t days[] = {-1, 0, 1, 28, 29, 30, 31, 32, 65537};
 	static const int32_t hours[] = {-1, 0, 23, 24, 65539};
 	static const int32_t minutes[] = {0, 59, 60};
-	static const int32_t seconds[] = {0, 59, 60, 65536};
+	static const int32_t seconds[] = {0, 59, 60, 65536, INT32_MIN, INT32_MAX};
 	txt_diff diff = {0, {0}};
 	for (size_t a = 0; a < sizeof years / sizeof years[0]; ++a)
 	{
@@ -355,8 +355,9 @@ static void the_xmp_text_reads_back(dd_test* t)
 		uint8_t out[TXT_DATE_XMP_MAX];
 		size_t len = 0;
 		txt_date back = {date_untouched};
+		int32_t zone = 0;
 		const bool ok = txt_date_to_xmp((txt_date){v}, dd_slice_u8_make(out, sizeof out), &len) == DD_OK &&
-		                txt_date_parse_xml(&back, dd_string_make(out, len), txt_words_english());
+		                txt_date_parse_xml(&back, &zone, dd_string_make(out, len), txt_words_english());
 		if ((v >= TXT_DATE_INTERVALS_PER_SECOND && !ok) ||
 		    (ok && back.intervals != v - v % TXT_DATE_INTERVALS_PER_SECOND))
 		{
@@ -411,9 +412,11 @@ static void iso_exif_and_xml_dates_read(dd_test* t)
 	DD_EXPECT(t, date_parse("2006-01-14 15:51:60").ok);
 
 	txt_date d = {date_untouched};
-	DD_EXPECT(t, txt_date_parse_xml(&d, dd_string_cstr("2019-09-23T18:45:46.309-07:00"), txt_words_english()));
+	int32_t zone = 0;
+	DD_EXPECT(t, txt_date_parse_xml(&d, &zone, dd_string_cstr("2019-09-23T18:45:46.309-07:00"), txt_words_english()));
 	const txt_day xml = txt_date_to_day(d);
 	DD_EXPECT(t, xml.year == 2019 && xml.month == 9 && xml.day == 23 && xml.hour == 18 && xml.second == 46);
+	DD_EXPECT_EQ_I64(t, -420, zone);
 
 	const txt_day camera = date_parsed_day("THU OCT 26 16:46:04 2006");
 	DD_EXPECT(t, camera.year == 2006 && camera.month == 10 && camera.day == 26 && camera.minute == 46);
@@ -422,6 +425,42 @@ static void iso_exif_and_xml_dates_read(dd_test* t)
 	d.intervals = date_untouched;
 	DD_EXPECT(t, !txt_date_parse(&d, dd_string_cstr("garbage"), txt_words_english()));
 	DD_EXPECT_EQ_U64(t, date_untouched, d.intervals);
+}
+
+static int32_t date_zone_of(const char* text)
+{
+	txt_date d = {date_untouched};
+	int32_t zone = 12345;
+	return txt_date_parse_xml(&d, &zone, dd_string_cstr(text), txt_words_english()) ? zone : 12345;
+}
+
+static void an_xml_date_keeps_its_zone(dd_test* t)
+{
+	DD_EXPECT_EQ_I64(t, 0, date_zone_of("2011-10-03T02:59:13Z"));
+	DD_EXPECT_EQ_I64(t, 0, date_zone_of("2011-10-03T02:59:13.000000Z"));
+	DD_EXPECT_EQ_I64(t, 330, date_zone_of("2011-10-03T02:59:13+05:30"));
+	DD_EXPECT_EQ_I64(t, 330, date_zone_of("2011-10-03T02:59:13+0530"));
+	DD_EXPECT_EQ_I64(t, -300, date_zone_of("2011-10-03T02:59:13-05"));
+	DD_EXPECT_EQ_I64(t, TXT_DATE_NO_ZONE, date_zone_of("2011-10-03T02:59:13"));
+	DD_EXPECT_EQ_I64(t, TXT_DATE_NO_ZONE, date_zone_of("2011-10-03T02:59:13 +05:30"));
+	DD_EXPECT_EQ_I64(t, TXT_DATE_NO_ZONE, date_zone_of("2011-10-03T02:59:13+25:00"));
+	DD_EXPECT_EQ_I64(t, TXT_DATE_NO_ZONE, date_zone_of("2011-10-03"));
+	DD_EXPECT_EQ_I64(t, 12345, date_zone_of("garbage"));
+
+	txt_date local = {date_untouched};
+	int32_t zone = 0;
+	DD_EXPECT(t, txt_date_parse_xml(&local, &zone, dd_string_cstr("2011-10-03T02:59:13-07:00"), txt_words_english()));
+	DD_EXPECT_EQ_U64(t, txt_date_from_day((txt_day){2011, 10, 3, 2, 59, 13}).intervals, local.intervals);
+}
+
+static void a_field_out_of_range_names_no_date(dd_test* t)
+{
+	DD_EXPECT_EQ_U64(t, 0, txt_date_from_day((txt_day){2024, 1, 1, -1, 0, 0}).intervals);
+	DD_EXPECT_EQ_U64(t, 0, txt_date_from_day((txt_day){2024, 1, 65537, 0, 0, 0}).intervals);
+	DD_EXPECT_EQ_U64(t, 0, txt_date_from_day((txt_day){67137, 1, 1, 0, 0, 0}).intervals);
+	DD_EXPECT(t, !date_exif("2024-01-01 00:00:4294967356").ok);
+	DD_EXPECT(t, !date_exif("2024-01-99999999999 00:00:00").ok);
+	DD_EXPECT(t, date_exif("2024-01-31 23:59:59").ok);
 }
 
 static int32_t date_second_of(const char* text)
@@ -794,7 +833,8 @@ static void date_reader_records(txt_digest* d, const dd_string s)
 	txt_digest_record(d, &line);
 
 	txt_date xml = {date_untouched};
-	const bool xml_ok = txt_date_parse_xml(&xml, s, txt_words_english());
+	int32_t zone = 0;
+	const bool xml_ok = txt_date_parse_xml(&xml, &zone, s, txt_words_english());
 	txt_line_start(&line, "xml");
 	txt_line_hex(&line, bytes);
 	txt_line_u64(&line, xml_ok ? 1 : 0);
@@ -977,6 +1017,8 @@ static const dd_test_case date_cases[] = {
 	{"the_xmp_text_is_written_into_the_slice", the_xmp_text_is_written_into_the_slice},
 	{"the_xmp_text_reads_back", the_xmp_text_reads_back},
 	{"iso_exif_and_xml_dates_read", iso_exif_and_xml_dates_read},
+	{"an_xml_date_keeps_its_zone", an_xml_date_keeps_its_zone},
+	{"a_field_out_of_range_names_no_date", a_field_out_of_range_names_no_date},
 	{"a_date_reads_alike_on_every_platform", a_date_reads_alike_on_every_platform},
 	{"a_field_out_of_range_is_refused", a_field_out_of_range_is_refused},
 	{"the_fields_and_readers_match_the_golden_digest", the_fields_and_readers_match_the_golden_digest},
