@@ -1,445 +1,265 @@
-// This file is part of libdesktop, a C++20 platform layer for desktop applications
+// This file is part of libdesktop, a platform layer for desktop applications
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: The application and its lifecycle: the log, the startup scope, the process's events, run and the event loop
-// it turns, the UI thread's tasks and modal loops, watched folders, the desktop's appearance, and the system prompts an
-// agent session reads and answers.
+// Purpose: the application and its loop. An application is three functions - start, step, stop - and the configuration
+// that names it and gives it its allocator; pf_run drives one loop that routes what the system reports to each window's
+// ui, hands posted work and timers to the views they are for, runs the game's fixed step, draws what changed and
+// presents it, and waits on the system when nothing does. Everything the platform keeps comes from the application's
+// allocator. Nothing nests: a dialog is a window and its answer an event. Agent mode is the same loop with its input
+// from a session. C17 that also compiles as C++.
 
-#pragma once
+#ifndef LIBDESKTOP_PLATFORM_APP_H
+#define LIBDESKTOP_PLATFORM_APP_H
 
-#include <chrono>
-#include <functional>
+#include "libdesktop/base.h"
+#include "libdesktop/draw/text.h"
+#include "libdesktop/sys/crash.h"
+#include "libdesktop/sys/log.h"
+#include "libdesktop/sys/settings.h"
+#include "libdesktop/ui/agent.h"
+#include "libdesktop/ui/command.h"
 
-#include "libdesktop/core.h"
-#include "libdesktop/platform/input.h"
-#include "libdesktop/platform/settings.h"
-#include "libdesktop/platform/threads.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
-namespace platform
+#ifdef __cplusplus
+extern "C"
 {
-	// True once the application has begun to close - quit was called, the session is ending, or its main window
-	// closed - from any thread: what runs on, a worker's loop or a long task, checks it and stops.
-	bool is_closing();
-	extern core::file_path log_path;
-	extern core::file_path previous_log_path;
+#endif
 
-	void start_log();
-	core::file_path close_log();
+/* ---- Names ------------------------------------------------------------------------------------------------------- */
 
-	// Last-resort feedback for a failure that happens before there is a window or a message loop to
-	// show the app's own dialog. Blocks until the user dismisses it.
-	void show_startup_failure(std::string_view message);
-
-	// What process_events::crash is told of a crash: the thread that took it, and the minidump written beside its report
-	// in the application's data folder, empty where none was.
-	struct crash_info
-	{
-		uint32_t thread = 0;
-		core::file_path dump;
-	};
-
-	// What the process tells the application from outside its message loop, on Windows. A crash, once the crash
-	// reporter has written its report and minidump, which stay for the application's next start (crash.h): it is told
-	// on the reporter's own thread while the thread that crashed waits, a bounded time, so it must not wait on that
-	// thread, nor send to a window of its; it is not told at all where the reporter itself crashed. And a termination by
-	// Windows' recovery, before which the application may save its state. Linux tells it nothing, for a signal handler
-	// may call nothing of the application's.
-	class process_events
-	{
-	public:
-		virtual ~process_events() = default;
-		virtual void crash(const crash_info& info) = 0;
-		virtual void save_recovery_state() = 0;
-	};
-
-	void sync_app_window_enabled();
-
-	// Claimed while this launch has not yet reached the user, and released once it has. Answers false
-	// when another instance already holds it, which is a concurrent launch rather than a repeat of one.
-	bool claim_startup_scope();
-	void release_startup_scope();
-}
-
-namespace platform
+enum
 {
-	enum class sys_command_type
-	{
-		minimize,
-		maximize,
-		restore,
-		// Restore if minimized and request the foreground, without unmaximizing.
-		activate
-	};
-	enum class os_event_type
-	{
-		options_changed,
-		dpi_changed,
-		// The session was locked, or its screen saver started: nothing the application shows is seen until
-		// screen_unlocked. Linux reports either only in an X11 session, from its screen saver.
-		screen_locked,
-		screen_unlocked,
-		system_device_change,
+	/* The longest pf_config.name, in bytes: the stem of the log's file name must fit a file name with ".previous.log"
+	   after it. */
+	PF_NAME_MAX = 200
+};
 
-		// The machine is about to suspend. A suspend is not guaranteed to be followed by a
-		// resume, so this is the last chance to persist state, and audio must not survive it.
-		system_suspending,
+/* The key of no window. A window's key is any other number the application chooses when it opens the window. */
+static const uint64_t PF_NO_WINDOW = 0;
 
-		// Woken from suspend. Volumes, displays and the index may all have moved on.
-		system_resumed,
+/* A wait with no end: pf_pump's timeout, an audio output's wait. */
+static const uint32_t PF_WAIT_FOREVER = UINT32_MAX;
 
-		// The Windows session is ending (shutdown, restart, log off). Persist state without
-		// prompting: UI shown here is ignored or force-closed by the shutdown sequence.
-		session_ending,
+/* ---- The application --------------------------------------------------------------------------------------------- */
 
-		// The Direct3D device was lost. Release every GPU-backed resource; rendering
-		// continues on the CPU software backend for the rest of the session.
-		graphics_device_lost
-	};
-
-	// Colours supplied by the running desktop theme, kept neutral so UI does not name an OS API. A high-contrast theme
-	// is these colours; Linux, which reports none, answers a light theme's.
-	enum class system_color
-	{
-		window,
-		window_text,
-		desktop,
-		button_face,
-		button_text,
-		highlight,
-		highlight_text,
-		gray_text,
-		scrollbar
-	};
-
-	core::color32 system_color_value(system_color c);
-
-	// What the desktop's theme asks of an application: dark rather than light, and high contrast, whose colours are
-	// system_color_value's in place of the application's own. Linux says dark where its desktop does, and never high
-	// contrast. options_changed follows a change to either.
-	struct desktop_appearance
-	{
-		bool dark = false;
-		bool high_contrast = false;
-	};
-
-	desktop_appearance system_appearance();
-
-	// Whether the desktop hosts one system menu bar at the top of the screen (macOS NSMenu) rather than drawing a
-	// menu bar inside each window.
-	bool has_global_menu_bar();
-	// Whether native window caption buttons sit at the top-left (macOS traffic lights) rather than top-right.
-	bool caption_buttons_on_left();
-	// Idiomatic menu text for revealing a file in the system file manager ("Reveal in File &Explorer" on Windows,
-	// "Reveal in &Finder" on macOS, "Open Containing &Folder" on Linux).
-	std::string_view reveal_in_file_browser_label();
-
-	// Role hint allowing platforms with a system Application menu (macOS) to hoist standard items into it without
-	// duplicating them under File/Help.
-	enum class app_menu_role : uint8_t
-	{
-		none,
-		about,
-		settings,
-		quit,
-	};
-
-	// Portable declarative menu item mirrored into a native global menu bar on platforms where has_global_menu_bar()
-	// is true (macOS NSMenu). Optional on_update / on_open hooks refresh dynamic state on demand when a menu opens.
-	struct app_menu_item
-	{
-		std::string title;
-		std::string id;
-		std::optional<keyboard_accelerator_t> accelerator;
-		app_menu_role role = app_menu_role::none;
-		bool separator = false;
-		bool enabled = true;
-		bool checked = false;
-		std::function<void()> invoke;
-		std::function<void(app_menu_item&)> on_update;
-		std::function<std::vector<app_menu_item>()> on_open;
-		std::vector<app_menu_item> children;
-	};
-
-	// Mirrors the application's top-level menus into the system's global menu bar (no-op when !has_global_menu_bar()).
-	void set_app_menu_bar(std::span<const app_menu_item> menus);
-
-	// Controls how the desktop represents the running process (e.g. macOS NSApplicationActivationPolicy): regular shows
-	// a Dock icon and menu bar; accessory hides them for menubar/tray-only utilities. No-op where unsupported.
-	enum class app_activation_policy : uint8_t
-	{
-		regular,
-		accessory,
-	};
-
-	void set_app_activation_policy(app_activation_policy policy);
-
-	core::recti desktop_bounds(bool work_area);
-	bool is_ui_thread();
-}
-namespace core::mcp
+/* How a window is drawn where it does not say. */
+typedef enum pf_render
 {
-	class server;
-}
-namespace platform
+	/* Direct3D or the GPU where the system has one that works, and the CPU rasteriser otherwise - and from then on, for
+	   a window whose device is lost. The next run is a recovery session, which draws on the CPU alone: the crash guard
+	   (a marker in pf_settings(), section "crash", name gpu_render_active) is set while the GPU is first made, cleared
+	   by the first frame it presents and left set by a device lost, and a run that finds it left set by one that
+	   crashed sets the GPU aside and says so in the log; its clean end lets the GPU back. An agent session leaves the
+	   marker alone. */
+	PF_RENDER_AUTO = 0,
+	/* The CPU rasteriser everywhere: the same pixels on every machine. */
+	PF_RENDER_SOFTWARE,
+	/* Software by default. Consume -cpu/--cpu and -gpu/--gpu before "--" in the command line; the last wins.
+	   GPU requests PF_RENDER_AUTO, retaining software fallback and the crash guard. */
+	PF_RENDER_SOFTWARE_DEFAULT
+} pf_render;
+
+/* The faces the windows' text is set in. Zero is the system's own. A family is a CSS list - "Calibri, Segoe UI" -
+   resolved to the first family the system has. */
+typedef struct pf_fonts
 {
-	class window;
+	dd_string text;  /* the body, dialog and title faces */
+	dd_string code;  /* the code face */
+	dd_string icons; /* an installed family whose code points are the icon indices; or, with icon_font, its name */
+	dd_view_u8
+		icon_font; /* the application's icon font file, which must outlive the run; empty: icons names a family */
+	int32_t size;  /* the body text's em size in pixels at scale 1; 0: 16 */
+} pf_fonts;
 
-	// The application's lifecycle, which run() drives on the UI thread.
-	class app : public process_events
-	{
-	public:
-		// Before anything else; false ends the process.
-		virtual bool pre_init() { return true; }
-		// The whole command line, before any window; true when it asks for a headless mode.
-		virtual bool parse_command_line(std::string_view /*command_line*/) { return false; }
-		// That headless mode, in the console run() has attached; the process's exit code.
-		virtual int run_console_mode() { return 0; }
-		// Asked once parse_command_line has answered false. A server makes this run an agent session, which
-		// serves it on stdin and stdout until stdin closes: load_settings and init as for a window, though init
-		// may make none, and its handlers run on the UI thread; but no restart registration, no message box, and
-		// nothing on stdout but the protocol - what else is printed there goes to stderr. Null is an ordinary run.
-		virtual std::shared_ptr<core::mcp::server> agent_server() { return {}; }
-		virtual bool load_settings(const setting_file_ptr& /*store*/) { return true; }
-		// Makes the application's windows; false ends the process, with the code given to quit if
-		// init called it.
-		virtual bool init(std::string_view command_line) = 0;
-		// A realtime application (a game, an emulator) replaces run's blocking loop with its own after
-		// init: run calls main_loop, which pumps with pump_events, and returns its result after teardown.
-		virtual bool owns_loop() const { return false; }
-		virtual int main_loop() { return 0; }
-		virtual void idle() {}
-		// Each tick of the frame delay set with set_frame_delay.
-		virtual void frame_tick() {}
-		virtual void system_event(os_event_type /*e*/) {}
-		virtual void folder_changed(core::folder_path /*folder*/) {}
-		// Files handed to the running application by the desktop shell (e.g. macOS Finder Open With / Dock drops).
-		// Returning true marks them handled; false falls back to delivering them as a drop on the application window.
-		virtual bool open_files(std::span<const core::file_path> /*paths*/) { return false; }
-		virtual bool can_exit() { return true; }
-		virtual void exit() {}
-		virtual void final_exit() {}
-		virtual void fail(std::string_view /*message*/, std::string_view /*more_text*/) {}
-		virtual std::string restart_command_line() { return {}; }
-		void crash(const crash_info& /*info*/) override {}
-		void save_recovery_state() override {}
-	};
+/* Where the application keeps what it writes from one run to the next: its settings - the crash guard's markers among
+   them - and its log. */
+typedef enum pf_data_place
+{
+	/* As sys names them: the log in the folder the running program is in where that is writable (not on macOS), else in
+	   the data folder; the settings in the registry key Software\<name> where it exists (Windows), else <stem>.ini in
+	   the data folder. */
+	PF_DATA_SYSTEM = 0,
+	/* A portable application's: <stem>.ini and <stem>.log in the folder the running program is in where that is
+	   writable, else in the data folder - the registry is not used. */
+	PF_DATA_BESIDE_PROGRAM,
+	/* <stem>.ini and <stem>.log in pf_config.data_folder - a profile the user named, a folder of a test's own - the
+	   registry not used. */
+	PF_DATA_FOLDER
+} pf_data_place;
 
-	// The application's main calls this and returns what it returns: process setup (COM, DPI
-	// awareness, the UI thread, the log, crash handling), the console for a headless mode, the
-	// event loop with idle, frame ticks and folder notifications, and teardown.
-	int run(app& a, int argc, char** argv);
+/* What names the application and how it runs. Zero is the default of every field but alloc. The platform copies what it
+   keeps, into memory from alloc. */
+typedef struct pf_config
+{
+	/* The application's name, as a person reads it: its log, settings and folders are named from it - its lower case is
+	   the stem of the files - and the platform names nothing else. At most PF_NAME_MAX bytes: pf_begin fails with
+	   DD_INVALID_ARGUMENT for a longer one. Empty: the application has no files - its log is kept in memory alone and
+	   its settings for the run. */
+	dd_string name;
+	/* What the window system calls it: Wayland's app_id, X11's WM_CLASS, a Windows application user model id. Empty:
+	   the stem. */
+	dd_string app_id;
+	/* The command line, program first, in UTF-8. Empty: the process's own. pf_start omits consumed renderer switches. */
+	dd_view_string args;
+	/* The application's allocator: every block the platform makes - its own state, each window's, the mailbox, the text
+	   engine's caches, textures, the packed results it hands out - comes from it and goes back to it when it ends. It
+	   is called on the loop's thread, on sys's pool while a frame is rasterised - each band's arena grows there - and
+	   by whatever worker makes a block to post: it must be safe from any thread, as sys_heap_allocator() is. Required;
+	   it must outlive the run. */
+	const dd_allocator* alloc;
+	/* The application's tables: what every window's ui reads its strings, commands, menus and theme from
+	   (ui/command.h). They must outlive the run. Their theme is the windows' own where it names one; where it names
+	   none, each window's follows the system's appearance, dark or light. Null: no strings, commands or menus. */
+	const ui_app_def* ui;
+	/* What the application tells the agent that only it knows - its own tools, topics, its make_window (ui/agent.h).
+	   Null: the generic tools alone. It must outlive the run. */
+	const ui_agent_app* agent;
+	/* A game's fixed step: pf_app.step is called at this many steps a second, at most five at once - a stall is
+	   dropped, not caught up. 0: never. pf_step_rate changes it while the run goes, to a rate that need not be
+	   whole. */
+	uint32_t steps_per_second;
+	uint32_t render; /* pf_render */
+	/* Set: the loop goes on when the last window has closed, until pf_quit. Clear: the last window's closing ends
+	   it. */
+	bool keep_running;
+	pf_fonts fonts;
+	/* Where the settings and the log are kept: a pf_data_place. Only PF_DATA_FOLDER takes data_folder - an absolute
+	   path in UTF-8, made, with its parents, where it is missing - and any place but the system's needs a name to name
+	   its files from: pf_begin fails with DD_INVALID_ARGUMENT for a place that is none, a folder that is missing or not
+	   absolute, or a folder given to another place. A folder that cannot be made or written is no failure of the run:
+	   the log has no file and the settings are held in memory. */
+	uint32_t data_place;
+	dd_string data_folder;
+	/* Set: crash reports (sys/crash.h) are written to the data folder while the run goes - each one the next start
+	   finds with sys_crash_list_pending - and a broken invariant (LD_CHECK) is named in the report of the abort after
+	   it. The log says where they go, or why they do not; a reporter that cannot be installed is no failure of the run.
+	   An agent session and an application with no name have none. */
+	bool crash_reports;
+	/* With crash_reports: no report is written - a Store package's crashes reach its publisher through Windows Error
+	   Reporting - and crash_notify is still told of a crash. */
+	bool crash_notify_only;
+	/* A report's "build-id:" line. Empty: the program's own where the system names one (Windows: the PDB's), else
+	   none. */
+	dd_string build_id;
+	/* Told of a crash on the reporter's thread once the report is written (sys_crash_notify_fn), with crash_ctx. Null:
+	   nothing is. */
+	sys_crash_notify_fn crash_notify;
+	void* crash_ctx;
+} pf_config;
 
-	// Zero-inheritance compile-time adapter for platform::run: any struct providing `bool init(std::string_view)` (plus
-	// whichever optional lifecycle methods it implements) runs without deriving from platform::app or overriding virtuals.
-	template <class App>
-		requires(!std::derived_from<std::remove_cvref_t<App>, app> &&
-	             requires(App& a, std::string_view cmd) { { a.init(cmd) } -> std::convertible_to<bool>; })
-	int run_app(App& instance, const int argc, char** argv)
-	{
-		struct adapter final : app
-		{
-			App& target;
-			explicit adapter(App& t) noexcept : target(t) {}
+/* What start is told. */
+typedef struct pf_start
+{
+	dd_view_string args; /* the command line, program first, as pf_config.args gave it or the process was started */
+	dd_string name;      /* pf_config.name */
+	/* The command line asks for an agent's session (-mcp) or a tool called once (-tool:): the windows the application
+	   opens are kept out of sight unless the session says otherwise, and the run ends when the client goes. */
+	bool agent;
+} pf_start;
 
-			bool pre_init() override
-			{
-				if constexpr (requires { target.pre_init(); }) return target.pre_init();
-				else return true;
-			}
-			bool parse_command_line(const std::string_view cmd) override
-			{
-				if constexpr (requires { target.parse_command_line(cmd); }) return target.parse_command_line(cmd);
-				else return false;
-			}
-			int run_console_mode() override
-			{
-				if constexpr (requires { target.run_console_mode(); }) return target.run_console_mode();
-				else return 0;
-			}
-			std::shared_ptr<core::mcp::server> agent_server() override
-			{
-				if constexpr (requires { target.agent_server(); }) return target.agent_server();
-				else return {};
-			}
-			bool load_settings(const setting_file_ptr& store) override
-			{
-				if constexpr (requires { target.load_settings(store); }) return target.load_settings(store);
-				else return true;
-			}
-			bool init(const std::string_view cmd) override { return target.init(cmd); }
-			bool owns_loop() const override
-			{
-				if constexpr (requires(const App& c) { c.owns_loop(); }) return target.owns_loop();
-				else return false;
-			}
-			int main_loop() override
-			{
-				if constexpr (requires { target.main_loop(); }) return target.main_loop();
-				else return 0;
-			}
-			void idle() override
-			{
-				if constexpr (requires { target.idle(); }) target.idle();
-			}
-			void frame_tick() override
-			{
-				if constexpr (requires { target.frame_tick(); }) target.frame_tick();
-			}
-			void system_event(const os_event_type e) override
-			{
-				if constexpr (requires { target.system_event(e); }) target.system_event(e);
-			}
-			void folder_changed(const core::folder_path folder) override
-			{
-				if constexpr (requires { target.folder_changed(folder); }) target.folder_changed(folder);
-			}
-			bool open_files(const std::span<const core::file_path> paths) override
-			{
-				if constexpr (requires { target.open_files(paths); }) return target.open_files(paths);
-				else return false;
-			}
-			bool can_exit() override
-			{
-				if constexpr (requires { target.can_exit(); }) return target.can_exit();
-				else return true;
-			}
-			void exit() override
-			{
-				if constexpr (requires { target.exit(); }) target.exit();
-			}
-			void final_exit() override
-			{
-				if constexpr (requires { target.final_exit(); }) target.final_exit();
-			}
-			void fail(const std::string_view message, const std::string_view more_text) override
-			{
-				if constexpr (requires { target.fail(message, more_text); }) target.fail(message, more_text);
-			}
-			std::string restart_command_line() override
-			{
-				if constexpr (requires { target.restart_command_line(); }) return target.restart_command_line();
-				else return {};
-			}
-			void crash(const crash_info& info) override
-			{
-				if constexpr (requires { target.crash(info); }) target.crash(info);
-			}
-			void save_recovery_state() override
-			{
-				if constexpr (requires { target.save_recovery_state(); }) target.save_recovery_state();
-			}
-		};
+/* The application: its state, and what the loop asks of it. Every function is called on the loop's thread, never inside
+   another, and each may be null. What the user does reaches the application's views, through their callbacks; what its
+   workers finish reaches them through pf_post. */
+typedef struct pf_app
+{
+	void* ctx;
+	/* The command line: the application opens its first window here - pf_window_open - shows its views and starts its
+	   workers. Anything but DD_OK ends the run without a loop, and pf_run returns 1. */
+	dd_status (*start)(void* ctx, const pf_start* start);
+	/* A game's fixed step, at pf_config.steps_per_second. A step changes the application's state; the views it shows
+	   are told with ui_update, as any change is. */
+	void (*step)(void* ctx);
+	/* The loop has ended - the last window closed, pf_quit was called, or the session ends: called once, before the
+	   platform closes any window still open, so the application can save what it must - pf_window_get's placement. The
+	   application's workers must be stopped by the time it returns. */
+	void (*stop)(void* ctx);
+} pf_app;
 
-		adapter bound(instance);
-		return run(bound, argc, argv);
-	}
+/* Names the application, takes its allocator and runs it: pf_begin, pf_pump until it ends, pf_end. Returns the exit
+   code pf_quit gave, or 1 where start failed or the platform could not begin. A process's main is `return
+   pf_run(&config, &app);`. */
+int pf_run(const pf_config* config, const pf_app* app);
 
-	// True while run serves an agent session (app::agent_server).
-	bool is_agent_session();
-	// Whether an agent session may open another program, a folder or a web page - open, run, show_in_file_browser, an
-	// Open with handler - which would open on the user's desktop, beyond the session: the application's to allow, as
-	// its client grants. Until it does, each is skipped and logged. Outside an agent session, each always opens.
-	void allow_agent_to_open(bool allowed);
+/* The loop in three parts, for whatever owns the thread otherwise: a test, an agent's tool that waits, a host that
+   pumps beside work of its own. pf_begin makes the platform ready - the system, the text engine, the rasteriser's
+   threads, the agent's session where the command line asks for one - and calls start; it fails with start's status or
+   the system's, having undone what it made. DD_EXISTS while a run is going, DD_INVALID_ARGUMENT for a configuration
+   with no allocator. pf_pump runs one pass of the loop and answers whether it goes on. pf_end ends the run - stop,
+   every window closed (each view hears it), everything the platform made given back - and returns the exit code, which
+   it answers again when called once the run has ended. One run at a time. */
+dd_status pf_begin(const pf_config* config, const pf_app* app);
+/* One pass: what the system reported is routed, posted work and due timers are handed to their views, steps run, and
+   every window with something to show draws and presents it. When nothing is waiting it waits on the system for at most
+   timeout_ms - 0 never waits, PF_WAIT_FOREVER until something happens - and wakes earlier for a timer, a step or a
+   frame that comes due. False once pf_quit has been called or the system asked the application to end. */
+bool pf_pump(uint32_t timeout_ms);
+int pf_end(void);
 
-	// A window the system puts up in front of the application's while a call into it waits - a confirmation, a
-	// question, or an error the system reports itself, as the shell's file operations do. An agent session lists one
-	// with the application's own dialogs and answers it, since nobody else is there to.
-	struct system_prompt
-	{
-		uintptr_t id = 0;
-		std::string title;
-		std::vector<std::string> texts;
-		std::vector<std::string> buttons;
-	};
-	// Whether one shows - or, given its id, whether that one still does - without reading it: cheap enough to ask every
-	// frame.
-	bool system_prompt_shown(uintptr_t id = 0);
-	// Those showing, each read as a screen reader reads it.
-	std::vector<system_prompt> system_prompts();
-	// Presses the prompt's button with that text, or, given none, cancels it as Escape does. False where the prompt has
-	// gone or has no such button.
-	bool answer_system_prompt(uintptr_t id, std::string_view button);
-	// Ends run's loop once the current event has been handled; run then returns exit_code.
-	void quit(int exit_code = 0);
-	// Handles every pending event, UI tasks included, without blocking; false once the application
-	// should stop. For an app whose owns_loop answers true.
-	bool pump_events();
+/* Asks the loop to end once the pass it is in is done: pf_pump then returns false, and pf_run's exit code is code. Any
+   thread. */
+void pf_quit(int code);
+/* Whether a run has begun and not ended. */
+bool pf_is_running(void);
+/* Whether the calling thread is the one that began the run: the only one that may call the platform but where a call
+   says otherwise. */
+bool pf_is_ui_thread(void);
 
-	void queue_idle();
-	// The time between the application's frame ticks; zero stops them.
-	void set_frame_delay(std::chrono::milliseconds delay);
-	// Calls frame once, on the UI thread, at the display's next refresh, whatever the frame delay: what animates asks
-	// again from frame while it still moves, and frames stop once nothing asks. False, and nothing called, outside
-	// run's loop.
-	bool request_frame(core::move_only_function<void()> frame);
+/* The allocator the run was given, for what the platform hands over and the application gives back - a posted block, a
+   dialog's answer. Null outside a run. */
+const dd_allocator* pf_allocator(void);
 
-	// A folder whose changes are reported to app::folder_changed. Watched with its subfolders, a change in
-	// one of them is reported as the subfolder it happened in.
-	struct watched_folder
-	{
-		core::folder_path path;
-		bool subfolders = false;
-	};
+/* The text cache every window of the run measures and lays out through, over the system's text engine: for an
+   application's own text outside a paint - a document laid out before it is drawn. Null outside a run, or where the
+   text engine could not be made. */
+draw_text_cache* pf_text_cache(void);
 
-	// Replaces the folders watched before.
-	void monitor_folders(const std::vector<watched_folder>& folders);
-	void enable_screen_saver(bool enable);
-	// How far long-running work has got, on the application's taskbar button; a total of zero is
-	// work of unknown size.
-	void show_progress(int64_t done, int64_t total);
-	void end_progress();
-	// Queues task for execution by the UI thread's main or modal loop: false, and nothing runs, for an empty task or once
-	// the UI thread takes no more.
-	bool run_ui(core::move_only_function<void()> task);
+/* ---- The application's log and settings -------------------------------------------------------------------------- */
 
-	// What an object queues for the UI thread, or hands as a callback to something that calls it there later, that
-	// should run only while the object is still there. The object owns a ui_scope and queues through it; what finds
-	// the scope gone when its turn comes is dropped, so the work may capture its owner by reference. The scope is made
-	// and destroyed on the UI thread, and its work runs there; the work may be queued from any thread.
-	class ui_scope
-	{
-	public:
-		ui_scope();
-		~ui_scope();
-		ui_scope(const ui_scope&) = delete;
-		ui_scope& operator=(const ui_scope&) = delete;
+/* The application's log, which the platform owns so that everything a run holds - the application's workers, the
+   backends, the agent's session - writes one file. pf_begin opens it before start, named from pf_config.name:
+   <stem>.log in the folder the running program is in where that is writable (not on macOS), else in the application's
+   data folder - or where pf_config.data_place says - the file the last run left having been moved to
+   <stem>.previous.log first. With no name the log has no file. A line is sys's - sys_log_write(pf_log(),
+   SYS_LOG_MESSAGE, context, message) - from any thread. An agent's session hears every line the file gets. Never null
+   from before start until after stop; null outside a run. */
+sys_log* pf_log(void);
 
-		// As platform::run_ui, but task does not run once the scope has gone.
-		bool run_ui(core::move_only_function<void()> task) const;
+/* The application's settings: one store, named from pf_config.name - on Windows the registry key Software\<name> where
+   it exists, else <stem>.ini in the application's data folder; elsewhere <stem>.ini there; or, where
+   pf_config.data_place says, <stem>.ini in the folder it names - made by pf_begin and ended with the run, so any thread
+   may use it. An agent's session keeps what it sets in memory over that store, which it reads and never writes, so
+   nothing a session does changes what the user's next start finds. Where there is no name, or the store cannot be
+   opened (the failure is in the log), they are held in memory for the run. The crash guards are kept here, in the
+   section "crash": the platform's for the GPU (see pf_render), and hardware video decoding's - hw_decode_active - which
+   is the decoder's own, through sys_guard_*. Null outside a run. */
+sys_settings* pf_settings(void);
 
-		// f, called on the UI thread, doing nothing - and answering a value-initialized result - once the scope has
-		// gone: a callback for a dictionary, a popup or a list that outlives the call that handed it over. Like
-		// std::function, it can be called whether it is const or not, and calls f as it was given, mutable or not.
-		template <class F> auto guard(F f) const { return _alive.guard(std::move(f)); }
+/* The application's data folder - where its settings file lives, and where it keeps what it needs from one run to the
+   next - named from pf_config.name as sys names it (Windows: %LOCALAPPDATA%\<name>; elsewhere the data home's folder of
+   that name), made where it is missing, and written into storage as UTF-8 with no trailing separator: *folder is a view
+   of it. Where pf_config.data_place says otherwise it is the folder the settings and the log are in. DD_NOT_FOUND where
+   the application has no name or no run is going, DD_TOO_SMALL where storage cannot hold the path, and sys's status
+   where the folder cannot be made. Any thread. */
+dd_status pf_app_data_folder(dd_slice_u8 storage, dd_string* folder);
 
-	private:
-		detail::lifetime _alive;
-	};
-	// Delivers e synchronously on the UI thread.
-	void send_system_event(os_event_type e);
-	// Runs after app::final_exit and before platform COM/OLE teardown.
-	void add_shutdown_hook(core::move_only_function<void()> hook);
+/* ---- The game's step --------------------------------------------------------------------------------------------- */
 
-	// What a modal loop's owner sees of input first, wherever it is going: an open menu takes the
-	// keyboard, and closes on a press outside it or when the application loses activation.
-	// Plain non-virtual callback struct (synchronous for the duration of run_modal_loop).
-	struct modal_filter
-	{
-		// True when the filter consumed the event.
-		core::function_ref<bool(key k, key_state keys)> key_down{};
-		// Every release in the loop is the filter's, so none reaches a window; it may pass one on.
-		core::function_ref<void(key k, key_state keys)> key_up{};
-		core::function_ref<bool(window& target, core::pointi screen)> pointer_down{};
-		core::function_ref<void()> activation_lost{};
-	};
+/* Sets the rate of the game's fixed step while the run goes - a speed menu's - in steps a second, which need not be
+   whole (20.8, 31.25); pf_config.steps_per_second is where it begins. The next step is one step from now: none is made
+   up for the time before the change, and a step that asks for the change is not run again for it. 0 stops the steps
+   until a rate is given again. DD_INVALID_ARGUMENT for a rate that is negative, not a number or more than a billion a
+   second, DD_NOT_FOUND when no run is going. The loop's thread. */
+dd_status pf_step_rate(double steps_per_second);
 
-	// Handles events until done answers true, or the timeout passes - max() waits as long as it takes; false on the
-	// timeout. Events that arrive once done answers true are left for the loop outside, so the filter sees none after
-	// its loop has finished: the release of a press that closed a menu reaches the window under it unfiltered.
-	bool run_modal_loop(core::function_ref<bool()> done, modal_filter* filter = nullptr,
-	                    std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
+#ifdef __cplusplus
 }
+#endif
+
+#endif

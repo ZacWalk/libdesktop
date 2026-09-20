@@ -1,198 +1,94 @@
-# AGENTS.md
+# libdesktop
 
-libdesktop is the platform layer the workspace's applications share: four
-static libraries and no application of its own. The [README](README.md) maps the
-libraries and has the build and test commands; `docs/` has a document for each
-library and [one for the MCP server](docs/mcp.md) every application shares;
-the workspace's root AGENTS.md says who consumes what, at which pin. Read them;
-nothing here copies them.
+libdesktop (`pf_` at the platform layer) is seven [C17 static libraries](docs/design.md#the-layers), not an app:
+native on Windows and over SDL3 on Linux and macOS. [dd's docs](../dd/README.md) hold the workspace's shared rules.
 
-## Non-negotiables
+## Commands
 
-1. **The layers point one way: core ← platform ← render ← ui.** A library
-   includes and calls only those beneath it. What a lower layer needs from
-   above is a hook the application sets, never an include.
-2. **OS code lives only in the backend folders, `src/<library>/<backend>`.**
-   Windows builds `win`. Unix desktops share `sdl` (any SDL desktop) and `posix`
-   (any POSIX system) over a per-OS folder: `linux` and render's `pango` on
-   Linux, `macos` and render's `coretext` on macOS; core's `posix` sits over
-   `linux` and `macos` the same way. Where each Unix answers its own way, the
-   shared folders call a small seam declared in `src/core/posix/system.h` or
-   `src/platform/posix/system.h` and implemented in `linux` and `macos`. `sdl`
-   and `posix` make no call only Linux has. CMake picks the folders by system
-   and stops where there are none. No public header includes an OS header but
-   the semi-public `platform/win32.h` and `render/win32.h`, for an
-   application's own Windows code; `platform/posix.h`, their shared SDL/POSIX
-   counterpart, includes none and holds the test seams of the SDL and POSIX
-   backends. `src/ui` has no OS folder: ui is written over `platform::window`
-   and render's devices.
-3. **The API is expressible on another OS.** Nothing Win32-shaped leaks into a
-   portable signature: no `HWND`, no `HRESULT`, no resource ID, no hundredths
-   of a decibel. Prefer neutral units - linear gain, normalised pan, Hz,
-   physical pixels, UTF-8 `string_view` - and carry a native handle as
-   `platform::native_window_handle`. A concept that makes sense on one platform
-   alone belongs in the application.
-4. **It names no application.** The name comes from `core::set_app_name`, and
-   every file, folder, key and lock is named from it; the platform's messages
-   are English and name nothing. Where libdesktop carries an application's
-   values - `icon_index`, a command's `id` - the type is libdesktop's and the
-   values the application's; library code names no value.
-5. **Every backend, both configurations.** The backends each system builds
-   implement what a portable header declares. A stand-in answers "not
-   available", and a capability query false, never a success it did not have.
-   Build Debug as well as Release - assertions compile only in Debug, which
-   also checks the standard library's preconditions (MSVC's library,
-   libstdc++'s assertions) - across Windows, Linux and macOS.
-6. **No compatibility aliases or forwarding headers.** A rename moves every
-   consumer in the same step: no `using old = new`, no header that only
-   includes another, no wrapper kept for an old spelling.
-7. **The CRT and the character set are the consumer's.** Nothing sets
-   `CMAKE_MSVC_RUNTIME_LIBRARY`; every workspace consumer links the static CRT.
-   `UNICODE` stays private to the Windows backends, so a consumer keeps its own
-   character set - ImageWalker's historical `_MBCS` releases among them.
-8. **A capability comes with a test,** in the suite of the library whose code it
-   is: a core test links core alone, a render test render alone.
-9. **Every source file starts with the MPL-2.0 notice** the others carry:
-   libdesktop is MPL-2.0, and its consumers link it statically.
+Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./dd <command>` on Linux and macOS.
 
-## Where code goes
+| Task | Command |
+| --- | --- |
+| Build Debug and Release | `.\dd.ps1 build` |
+| Test, headless | `.\dd.ps1 test-debug` (`test-release`; `test` for both) |
+| One layer's suites | `.\dd.ps1 test-debug -L libdesktop-ui` (`-base`, `-text`, `-sys`, `-web`, `-draw`, `-platform`) |
+| One suite | `.\build\debug\libdesktop_ui_tests.exe "core_input.*"` |
+| One case | `.\build\debug\libdesktop_ui_tests.exe "core_input.tab_order"` (`--list` names cases) |
+| Sanitizers | `.\dd.ps1 asan` |
+| Format | `.\dd.ps1 fmt` |
 
-- **By what it needs.** Nothing of the OS: core. Asks the OS or owns a native
-  window: platform. Draws: render. Lays out, takes input through the element
-  tree, or is a control or a view: ui.
-- **In the backend folder of every system that shares it.** Over SDL - windows,
-  the event loop, audio, the clipboard, message boxes, image decoding - in
-  `sdl`; over POSIX - files, settings, processes, instances, launching, the web
-  client, crash reports - in `posix`; Linux's alone - the mount table, the
-  Trash, the freedesktop clipboard formats, X11 - in `linux`, and macOS's alone
-  - AppKit/CoreServices desktop integration, Finder Trash, `NSMenu`, `ImageIO`,
-  `FSEvents` - in `macos`, each implementing its half of the shared seams.
-- **At the level that needs a capability, not the level that found it,** which
-  is usually too specific. The clipboard shortcuts belong to `doc_view`, since
-  a read-only transcript has no menu behind it either; a blockquote has a style
-  of its own, `text_style::md_quote`, so a chat panel can mark whose turn it is
-  without the Markdown model knowing what a turn is.
-- **One consumer does not validate a shared component;** the second tests its
-  design. When a second application needs what the first had, ask whether the
-  first put it in the right place before copying its shape, and read the
-  adopter's tests before replacing its code.
-- **Keep libdesktop general-purpose.** Application-specific domain services
-  (portable device/MTP/WIA import, disc burning, desktop wallpaper, or
-  photo-manager shell verbs) belong in the application, not in libdesktop.
-- **One tree, owned from the top down.** An application owns its window's frame
-  and host, a host its elements, an element what it holds - by
-  `std::unique_ptr` (`ui::element_ptr`, `ui::control_ptr`, `ui::controller_ptr`,
-  `ui::frame_ptr`) or as members; nothing in the UI is shared, and no UI class
-  uses `enable_shared_from_this`. A child refers up to its owner by reference;
-  what refers sideways or may outlast its target keeps an id
-  (`element::id()`, `frame::id()` with `ui::find_frame`) and finds it again at
-  use, or borrows it (`platform::borrowed`), which answers null once it has
-  gone; what is queued for later goes through a guard - an element's,
-  controller's, frame's or host's own `guard()`, or a `platform::ui_scope` its
-  object owns. A region of a window with a host of its own is a `ui::pane_of<Host>`, an
-  element of its parent's tree that owns its host. Deleting an element,
-  controller, frame or host during an event is safe:
-  `platform::deferred_deletion` holds it until the event returns.
-  `shared_ptr` is for immutable shared data, cross-thread blocks and
-  `ui::command`. An element names everything it holds in `visit_children`, and
-  one that draws anything of its own draws what it holds with
-  `render_children`: a control left out is neither drawn nor reached. Controls
-  belong to no frame (`ui::make_*`) and measure with the context their layout
-  is given, never through a frame, because they are laid out before one finds
-  them ([docs/ui.md](docs/ui.md#the-element-tree)).
-- **Threads and async I/O.** Serve `platform::work_queue`s on the shared
-  priority-aware, idle-shrinking thread pool via `platform::start_strand`
-  (`max_concurrency = 1` preserves serialisation for spinning-disk scans or
-  single-owner state without reserving an OS thread per queue); use
-  `platform::start_thread` only for real-time loops or OS thread affinity.
-  Batch concurrent file reads with `platform::read_files_async`, and keep
-  `platform::spawn_child_process` pipe reading multiplexed asynchronously
-  rather than one thread per pipe ([docs/platform.md](docs/platform.md#tasks)).
-- **Accessibility.** Drawn controls and text elements expose semantic roles,
-  names, states and bounds through `ui::accessibility_tree` and
-  `platform::accessibility_provider` (UI Automation on Windows). Keep new
-  controls represented there ([docs/ui.md](docs/ui.md#known-gaps)).
-- **The Windows service layer asks nothing of an application.**
-  `src/platform/win/os.h` names no application, writes no log and needs nothing
-  of startup: a service takes what it needs - an owner window, a user agent, a
-  path - and returns failure as a value; the `platform::` wrapper adds the
-  policy, the application's name and the log.
-- **Shapes shared with the sibling libraries match by convention, never by
-  include.** `core::surface_view` shares the layout fields of libfiles' and
-  libmug's `image_view`, with formats and orientations numbered alike;
-  `core::view_as` and `view_of` cross by copying fields, and only the desktop
-  view carries the full planar colour description. `platform::file_stream`
-  answers libfiles' `stream` by its shape. Update the shared fields in all three
-  libraries together.
+## Layout
 
-## Changing an interface
+- [Source and target map](docs/design.md#where-this-lives); UI kinds reach the core only through `src/ui/ui_internal.h`.
+- `src/platform/pf_*.c` is shared; native backends implement `include/libdesktop/platform/backend.h`.
+- `cmake/libdesktop_add_app.cmake` provides `libdesktop_add_app()` and `libdesktop_add_agent_test()`.
+- `tests/ui/ui_test_support.h` supplies UI without a window; `tests/sys/sys_test_temp.h` supplies isolated folders.
+- `examples/hello/hello.c` is the minimal app and agent smoke fixture; [the Python client](docs/mcp.md#the-python-client)
+  scripts agent sessions and screenshots.
 
-A change here reaches every consumer. Each workspace consumer builds against a
-sibling `../libdesktop` checkout, whatever its HEAD, so a local edit reaches it
-with no publish step - which does not validate its published pin. Build them all
-before calling a change done (the workspace's root AGENTS.md has the gate), and
-publish libdesktop before a consumer's pin moves. A pure virtual added to an
-interface breaks everything that implements it:
+## Rules
 
-| Interface | Implemented by |
-|---|---|
-| `platform::window` | `win_window` (`src/platform/win/window.cpp`), `sdl_window` (`src/platform/sdl/window_internal.h`) |
-| `platform::clipboard_bitmap` | `clipboard_bitmap_medium` and `clipboard_png` (`src/platform/win/files.cpp`), `pasted_picture` (`src/platform/sdl/clipboard.cpp`) |
-| `render::draw_context`, `render::measure_context`, `render::draw_context_device` | Non-virtual concrete handles backed by a flat `render::draw_list` and compile-time `ops` tables (Direct3D, software, future Metal/SDL_GPU, and headless test fakes in `ui/test_support.h`); `ui::offset_draw_context` is a zero-vtable RAII origin shift |
-| `ui::frame`, `ui::window_frame`, `ui::dialog_frame` | `frame_impl` (`src/ui/frame.cpp`), `ui::null_frame` - which every fake frame, the consumers' included, derives from |
-| `platform::app`, `ui::app` | Every application |
+- **Layers point one way:** `text`, `draw` and `ui` make no system calls; a
+  [host table](docs/design.md#the-host-tables) change reaches all implementations, including test hosts.
+- **Fence system code** in CMake-selected files; public headers include no OS headers
+  ([c.md](../dd/docs/c.md#the-operating-system-and-fenced-files)).
+- **Implement the entire backend seam** in Debug and Release; use `DD_UNSUPPORTED` and `pf_capabilities` for missing
+  features, never a success result.
+- **Use caller storage and allocators** ([design](docs/design.md#memory)); `pf_config.alloc` must be safe from any thread.
+- **The loop owns** windows, UI, view blocks and bound records; workers reach them only through `pf_post` or `pf_post_block`.
+  `pf_window_open`, `pf_pump`, `pf_step_rate` and `pf_system_listen` enforce [loop affinity](docs/design.md#threads).
+- **Use the existing threads** ([design](docs/design.md#threads)): `dd_dispatch` for data-parallel work, `sys` strands
+  for application background work.
+- **A kind's state struct only grows** by appending fields to `include/libdesktop/ui/controls.h`
+  ([ui.md](docs/ui.md#writing-a-kind)).
+- **It names no application:** derive file, folder, settings and lock names from `pf_config.name`, keep platform messages
+  in English, and leave domain services to the app.
+- **The CRT and character set are the consumer's:** do not set `CMAKE_MSVC_RUNTIME_LIBRARY` or export `UNICODE`.
+- **Errors are a `dd_status`**; `LD_CHECK` stops the program on a broken invariant, never on bad input
+  ([c.md](../dd/docs/c.md#errors-and-checks)).
+- **Test each capability headless** in its layer: Windows cloaking or SDL offscreen/dummy; clipboard suites share the
+  `libdesktop-clipboard` lock, and intrusive cases need explicit [platform opt-ins](docs/platform.md#tests).
+- **Every source file starts with the MPL-2.0 notice** the others carry, and keeps its CRLF line endings.
 
-## Build and test
+## Boundaries
 
-`.\dd.ps1 test` is the gate: every suite, Debug and Release. The
-[README](README.md#building-and-testing) has the commands for one suite, for
-tests by name and for Linux. After changing any library, build and test on
-Linux too, with the packages the CI workflow installs.
+- **Always:** build and test every consumer a change reaches: each builds this checkout, not its pin
+  ([workspace.md](../dd/docs/workspace.md#what-depends-on-what)).
+- **Ask first:** before changing a host table, the backend seam, `pf_config`, `pf_app`, the mailbox, a public header's
+  contract, or the SDL3 pin.
+- **Never:** edit `include/dd.h`, `tests/dd_test.h`, `cmake/dd-c.cmake` or `cmake/dd-h.cmake`; change dd's master and
+  sync it ([dd-h.md](../dd/docs/dd-h.md#changing-it)).
+- **Never:** add a compatibility alias, forwarding header or wrapper; change every consumer in the same step.
+- **Never:** call `malloc` or `free` outside `src/sys/heap.c`; take the caller's allocator, arena or buffer.
+- **Never:** make a golden from the new code's output; record it from an independent reference
+  ([testing.md](../dd/docs/testing.md#a-test-that-can-fail)), and never touch `tests/data/golden` otherwise.
+- **Never:** touch the user's clipboard, settings or files in a test; use `tests/sys/sys_test_temp.h` and the
+  `LD_TEST_*` switches.
 
-- Each library's suite is in `tests/<library>/`, under the CTest label
-  `libdesktop-<library>`; its Windows-only files go in its `win/` folder, built
-  on Windows alone. Platform's tests of the backends Linux builds go, like their
-  code, in `sdl/` and `posix/` - what those backends do wherever they are built
-  - and `linux/`, what Linux alone has.
-- `libdesktop-headers` compiles each public header alone, in a translation unit
-  of its own, at an application's warning level - MSVC's `/W4`, GCC's
-  `-Wall -Wextra` - since what a header holds inline is compiled into the
-  application. A header includes what it uses: the umbrella of the layer
-  beneath, the headers of its own layer it names, and the standard library.
-- Every suite uses one harness, `tests/test.h`: Diffractor's assertions, so a
-  test moves between its suites and these unchanged. A test that asserts
-  nothing fails. The headless fakes ui tests use are public, in
-  `ui/test_support.h`, the headless window among them, so an application tests
-  its panes through the frame layer as these suites do.
-- A test makes files only through `platform::test::temp_files`
-  (`platform/test_support.h`), whose folder the run removes, never with
-  `temp_file` alone: a file a test leaves in the shared temp folder stays there.
-  Applications' suites use the same owner.
-- The platform and ui suites share the CTest resource lock
-  `libdesktop-clipboard`, because both change the real clipboard; keep it on
-  any suite that does. Their fixtures bound retries for a briefly busy
-  clipboard, but never skip a failed round trip or change what the API does on
-  failure, so where a session cannot open the clipboard those tests fail with
-  access denied.
-- `dd` (POSIX `/bin/sh` on Linux/macOS) and `dd.ps1` (Windows PowerShell 5.1 /
-  PowerShell 7+) are small repository-owned wrappers over `CMakePresets.json`,
-  `cmake` and `ctest`; pinned dependency fetching (RapidJSON and SDL3) lives in
-  pure CMake in `cmake/dependencies.cmake` and `cmake/dd-dependencies.json`.
+## Before finishing
 
-## Conventions
+1. Build: `.\dd.ps1 build`. Warnings are errors.
+2. Test what the change touches - `.\dd.ps1 test-debug -L libdesktop-<layer>` - then `.\dd.ps1 test`, which includes
+   `libdesktop-headers` (each public header alone, as C and as C++), `dd-h` and `alloc-sites`.
+3. Format: `.\dd.ps1 fmt`.
+4. Build and test each consumer the change reaches: `.\dd.ps1 build` and `.\dd.ps1 test-debug` there.
+5. After changing a layer, `./dd test` on Linux, with the packages `.github/workflows/build.yml` installs.
+6. Report the commands you ran, what failed, and the platforms you did not check.
 
-- C++23 in `snake_case`, indented with tabs; each library's names in its own
-  namespace: `core`, `platform`, `render` or `ui`. A test seam is named
-  `test_*`.
-- `.clang-format` is the layout (tabs, Allman braces, 120 columns):
-  `.\dd.ps1 fmt` applies it, given clang-format on PATH (Visual Studio installs
-  one in `VC\Tools\Llvm\x64\bin`). Every target builds at `/W4` with no
-  warnings, and the code is kept clean against the bug-finding and performance
-  checks `.clang-tidy` names; a deliberate exception is a
-  `// NOLINT(check): reason` on its line.
-- Comments explain *why*, in a line; they do not narrate the next line.
-- Diagnose a failure with its real error, through `core::log`, rather than
-  failing silently.
-- Documentation describes what is, in British spelling: no change log, no plan,
-  and no history of what something used to be called. The README stays short;
-  depth goes in `docs/`.
+## Documents
+
+| Read | When |
+| --- | --- |
+| [docs/design.md](docs/design.md) | before changing how the layers fit, what they allocate, or which thread runs what |
+| [docs/base.md](docs/base.md) | before changing `LD_CHECK`, the checked views or the geometry |
+| [docs/text.md](docs/text.md) | before changing text: conversions, JSON, Markdown, the text buffer, syntax |
+| [docs/sys.md](docs/sys.md) | before changing files, listings, threads, the pool, strands, processes, settings or the log |
+| [docs/web.md](docs/web.md) | before changing the HTTP clients, downloads or crash sending |
+| [docs/draw.md](docs/draw.md) | before changing the draw list, the rasteriser, its kernels, text, the atlas or textures |
+| [docs/ui.md](docs/ui.md) | before writing a kind, or changing views, events, bindings, layout or commands |
+| [docs/platform.md](docs/platform.md) | before changing the loop, a backend, presentation, or how an application starts |
+| [docs/mcp.md](docs/mcp.md) | before changing agent mode, its tools or its session |
+| [../dd/docs/apps.md](../dd/docs/apps.md) | to see what an application builds with libdesktop |
+| [../dd/docs/memory.md](../dd/docs/memory.md) | before allocating, returning a result, caching, or handing data to another thread |
+| [../dd/docs/threads.md](../dd/docs/threads.md) | before posting work, or applying a result on the loop's thread |
+| [../dd/docs/testing.md](../dd/docs/testing.md) | before writing or changing a test or a golden |

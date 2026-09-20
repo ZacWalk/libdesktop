@@ -1,75 +1,60 @@
 # Agent mode
 
-Every libdesktop application can serve its window to an agent - a test, or a
-model working for its user - over the Model Context Protocol, or run one tool
-from the command line. `ui/agent.h` holds the host they all use: the switches,
-what a session may do, jobs and the calls that wait on them, and the tools any
-window answers - its state, controls and their input, commands, dialogs, menus,
-screenshots and coverage. An application adds its own tools to the host and
-answers the `ui::agent_app` hooks for what only it knows. The protocol is core's
-([core.md](core.md#serving-an-agent)); `platform::run` serves it on stdin and
-stdout ([platform.md](platform.md#the-application)).
+Every libdesktop application can serve its windows to an agent - a test, or a model working for its user - over the
+Model Context Protocol, or run one tool from the command line. The session is ui's (`ui/agent.h`): the switches, what
+a session may do, jobs and the calls that wait on them, and the generic tools any window answers through its views -
+reading them, working their controls through the same events as a person's input, keys, waiting, screenshots and the
+log. An application adds tools only for what those cannot reach, as a table, and answers `ui_agent_app`'s hooks for
+what only it knows. The platform serves the session on the process's standard input and output
+([platform.md](platform.md#agent-mode)).
 
 ## Adopting it
 
-A [shell](ui.md#the-shell) turns it on in one line:
+An application on `pf_run` serves agent mode with no code of its own: `pf_begin` reads the switches below, makes the
+session before `start`, and opens every window the application opens out of sight ([below](#the-windows)), unless the
+client asked to see them; `pf_start.agent` tells `start` that a session asked for the run. The commands a session runs
+are the application's tables' (`ui_app_def`), by name, each needing the tier its table gives it. What the application
+adds goes in `pf_config.agent`:
 
-```cpp
-bool parse_command_line(const std::string_view command_line) override
+```c
+static app_state state;
+
+static void tool_export(void* ctx, ui_agent_call* call)
 {
-	return serve_agent(command_line);
+	app_state* app = ctx;
+	ui_agent_result* result = ui_agent_call_result(call);
+	dd_string path = ui_agent_arg_text(call, dd_string_cstr("path"), dd_string_cstr(""));
+	if (document_export(app, path) != DD_OK)
+	{
+		ui_agent_result_fail(result, dd_string_cstr("the document could not be written there: name another path"));
+		return;
+	}
+	ui_agent_result_say(result, dd_string_cstr("exported"));
+}
+
+static const ui_agent_tool tools[] = {
+	{DD_STR("export"), DD_STR("Export"), DD_STR("Writes the document as a PDF file."),
+	 DD_STR("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"),
+	 DD_STR(""), UI_AGENT_TIER_WRITE, UI_AGENT_TOOL_DESTRUCTIVE | UI_AGENT_TOOL_NEEDS_WINDOW, tool_export, &state},
+};
+static const ui_agent_app agent = {.version = DD_STR("1.2"), .tools = tools, .tool_count = 1};
+
+int main(void)
+{
+	const pf_config config = {.name = DD_STR("My app"), .alloc = sys_heap_allocator(), .agent = &agent};
+	const pf_app app = {.ctx = &state, .start = app_start};
+	return pf_run(&config, &app);
 }
 ```
 
-`serve_agent` makes the host when the command line has `-mcp` or `-tool:`, and
-gives `parse_command_line` its answer: true for a `-tool:` call, which
-`run_console_mode` makes and prints. A session's window is made out of sight and
-drawn by the software renderer unless `-mcp-ui:visible` is given. The shell
-answers every hook: its window, its frame host and its commands (`commands()`),
-which `command_list` names and `command_run` runs by id - `file_open`,
-`view_zoom_in`, the same in every language. A menu row with no id is named by
-its words in lower case joined by `_`, without its `&` wherever it falls, after
-the name of the row whose submenu holds it (`file_open`); a name already taken
-gets its place appended. A shell whose menu hangs off a `...` button at the end
-of its title bar, not a menu bar, answers `agent_commands` with
-`ui::agent_commands_of(menu)`, which names that menu's commands alike, a row's
-buttons each by its own id or text; `ui::agent_command_name` names one menu
-text. `agent()` is the host, for the application's own tools
-([examples/hello](../examples/hello/main.cpp) is a whole one). A shell that owns
-its loop - a game, an emulator, whose `owns_loop()` is true - is served from
-`platform::pump_events`, the tools running on the UI thread as the loop pumps;
-its window can be out of sight too (`tests/ui/agent_loop_app.cpp`).
+A tool runs on the loop's thread and must not block: it answers at once, or starts a job and waits for it
+([below](#long-work-and-waiting)). One named as a generic tool takes its place. An application that makes its window
+only when a tool first needs it - one that loads a library first - answers `make_window`.
 
-An application that implements `ui::app` itself implements `ui::agent_app`
-beside it - at least `agent_window()` and `agent_window_host()` - and keeps the
-host:
-
-```cpp
-bool parse_command_line(const std::string_view command_line) override
-{
-	_agent = ui::agent_host::from_command_line(*this, command_line); // null where neither switch is given
-	if (_agent) _agent->add(my_tool(), ui::agent_tier::read, true);
-	return _agent && _agent->is_console();
-}
-
-int run_console_mode() override { return _agent->run_tool_once(); }
-core::mcp::server_ptr agent_server() override { return ui::agent_server(_agent); }
-```
-
-It calls `_agent->started()` once `init` has made the window - from then on each
-command run is counted and the tiers hold however a command is reached - and,
-unless `options().presence` is `visible`, makes the window with
-`frame_style::offscreen` and without the GPU. One that defers its window and the
-work it loads until a tool needs them - Diffractor defers its index - answers
-`make_agent_window`; `agent_window()` is null until then.
-
-Every application documents its MCP server in its own `docs/mcp.md`:
-configuration snippets for MCP clients, its permission tiers, the tools and
-`ui_state` fields it adds beyond this document, example workflows and how to
-test the session.
-
-Every application tests its session with one line beside its target, driving it
-as an agent does, with no window on the desktop ([Tests](#tests)):
+Every application documents its MCP server in its own `docs/mcp.md`: configuration snippets for MCP clients, its
+permission tiers, the tools it adds beyond this document, example workflows and how to test the session. Every
+application tests its session with one line beside its target, driving it as an agent does, with no window on the
+desktop ([Tests](#tests)):
 
 ```cmake
 libdesktop_add_agent_test(myapp)
@@ -77,11 +62,9 @@ libdesktop_add_agent_test(myapp)
 
 ## Starting a session
 
-A client starts the application and exchanges JSON-RPC over its pipes, one
-message a line. GitHub Copilot reads its servers from
-`%USERPROFILE%\.copilot\mcp-config.json`; a workspace's `.vscode/mcp.json` takes
-the same entry under `servers`; Claude Desktop and Cursor take its `command` and
-`args` under `mcpServers`:
+A client starts the application and exchanges JSON-RPC over its pipes, one message a line. GitHub Copilot reads its
+servers from `%USERPROFILE%\.copilot\mcp-config.json`; a workspace's `.vscode/mcp.json` takes the same entry under
+`servers`; Claude Desktop and Cursor take its `command` and `args` under `mcpServers`:
 
 ```json
 {
@@ -89,7 +72,7 @@ the same entry under `servers`; Claude Desktop and Cursor take its `command` and
     "hello": {
       "type": "stdio",
       "command": "C:\\path\\to\\libdesktop_hello.exe",
-      "args": ["-mcp", "-mcp-allow:capture"]
+      "args": ["-mcp", "-mcp-allow:write,capture"]
     }
   }
 }
@@ -97,352 +80,238 @@ the same entry under `servers`; Claude Desktop and Cursor take its `command` and
 
 | Switch | Effect |
 |--------|--------|
-| `-mcp` | Serves the tools on stdin and stdout; the end of input ends the session |
-| `-mcp-ui:none`, `offscreen` or `visible` | Where the window is. `none`, the default: out of sight, made by the first tool that needs it where the application waits until then, otherwise as it starts. `offscreen`: made at once, out of sight. `visible`: made at once, on the desktop |
-| `-mcp-allow:<tiers>` | What the session may do beyond reading, comma-separated ([below](#what-a-session-may-do)) |
+| `-mcp` | Serves the tools on standard input and output; the end of input ends the session and the run |
+| `-mcp-ui:none`, `offscreen` or `visible` | Where the windows are. `none`, the default, and `offscreen`: out of sight - `none` making a window the application defers only when a tool first needs it. `visible`: on the desktop, drawn as the user's would be |
+| `-mcp-allow:<tiers>` | What the session may do beyond reading, comma-separated; given again, it adds ([below](#what-a-session-may-do)) |
 | `-tool:<name> name=value ...` | Calls one tool once, without a session ([below](#a-single-call-from-the-command-line)) |
 
-A switch starts with `-`, `--`, or `/` where paths are Windows'; its name ignores
-case. What `-mcp-ui` and `-mcp-allow` say that is not understood is reported by
-`status` and in the log, never guessed at. Stdout carries only the protocol: the
-log goes to its file, and messages for the client to stderr. Start with
-`status`, then `help`.
+A switch starts with `-`, `--` or `/`, its name matched without regard to case, and `:` or `=` follows `mcp-ui`,
+`mcp-allow` and `tool`; `-mcp-ui` starts a session as `-mcp` does, and takes `lazy` for `none`, `hidden` for
+`offscreen` and `desktop` for `visible`. What `-mcp-ui` and `-mcp-allow` say that is not understood is said on
+standard error, never guessed at, and what is understood is kept. Standard output carries only the protocol: the log
+goes to its file, and anything else printed to standard error. The session speaks MCP's `initialize`,
+`server/discover`, `ping`, `tools/list`, `tools/call` and `notifications/cancelled`; a line longer than a mebibyte ends
+it. Start with `status`, then `help`.
 
 ## What a session may do
 
-A session reads by default; the client's configuration, which is the user's,
-grants more:
+A session reads by default; the client's configuration, which is the user's, grants more:
 
 | Tier | Allows |
 |------|--------|
-| (none) | The session's own tools, the window's state, commands that change nothing outside the window, and cancelling a dialog or a menu |
-| `write` | Changing files: `ui_act`, `ui_input`, an application's tools that write, and the commands, dialog buttons, check boxes, fields and menu rows that can change files, the clipboard or the system |
-| `capture` | Pictures of the window and of the user's own: `screenshot`, and an application's tools that film or show the user's media; saving one over an existing file needs `write` too |
+| (none) | Reading: the session's own tools, the windows, their views and the log, and waiting |
+| `write` | Acting on the windows - `act`, `press`, `set_text`, `run_command`, `keys`, `type_text`, `resize_window`, `window_command` - saving a screenshot to a file, and an application's tools and commands that change files, the clipboard or the system |
+| `capture` | Pictures of the windows and of the user's own: `screenshot`, and an application's tools that film or show the user's media |
 | `network` | Work that reaches the network on the session's behalf |
 | `dev` | The developer's tools an application offers |
 | `launch` | Opening another program, a folder or a web page on the user's desktop |
 
-A tool the session may not use is not offered: `status` names each one withheld
-and the tier that would allow it, and `help` topic `tiers` lists each tier's
-tools. A command needs what the application declares (`agent_command::need`,
-with why): `command_list` marks it, and `command_run` refuses one the session
-may not run, and any that is `refused` outright - one that ends the session, as
-Exit does, whose `user_may_run` leaves it to whoever watches a visible session.
-The session offers what the menus show: a command not visible
-(`command::visible`), or held by a hidden row's menu
-(`agent_command::in_hidden_menu`, set by `agent_commands_of`), is neither listed
-nor run. The tiers hold however a command is reached - a key, a toolbar button,
-a menu row, a `ui_input` step - and the log says what was not run. A command
-that opens a menu opens it; a row chosen from it needs what its own command
-needs, or `write` where it has none. Without `launch`, nothing opens another
-program, folder or web page, whatever asks (`platform::allow_agent_to_open`),
-and the log says what was not opened.
+A tool or command may also be refused outright (`UI_AGENT_TIER_REFUSED`): one that would end the session, as Exit
+does. A tool the session may not use is not listed; called anyway, it answers with the tier that would allow it and
+the switch that grants it, and `help` with the topic `tiers` says what each allows.
 
-## The window
+A command whose tier, in the application's tables, the session has not been granted runs by no path: not by
+`run_command` or `press` naming it, nor by a control whose press runs it, a menu row, a default button or a key the
+session presses. Before it acts the session tells the window its tiers (`ui_window_set_agent_tiers`), and the window
+refuses every command it is asked to run via `UI_VIA_AGENT` beyond them, whoever asks; the tool answers with the command
+and the tier that would allow it (`ui_window_agent_refused`).
 
-A tool that needs the window makes it on first call, where the application
-waits until then, with the work it loads. A window out of sight never shows on
-the desktop or taskbar - on Windows it is cloaked; on Linux, where no display can
-be reached, SDL's offscreen video driver draws it - yet it is drawn, laid out
-and captured as one on the desktop is. In a Linux session with no display its
-menus, context menus and tooltips are borderless windows of their own, out of
-sight like it and placed where the popup would be
-([platform.md](platform.md#windows-and-input)): they open, are listed, answered
-and closed as on Windows. `window` sizes its client area, at which screenshots
-are made, first restoring a minimized window, or a maximized one it is to size.
+## The windows
 
-## Long work, waiting and dialogs
+`list_windows` lists the application's windows, the main window first and then the others in the order they opened,
+each with its title, size and the views it shows; a tool's `window` is a number from that list, 0 by default. A window
+out of sight never shows on the desktop or the taskbar - Windows cloaks it and gives it no taskbar button; SDL never
+shows it and draws it on the CPU, and where SDL can open no display a session runs on SDL's offscreen video driver on
+Linux and its dummy one on macOS - yet it is drawn, laid out and captured as one on the desktop is. Its menus, lists,
+tooltips and dialogs are surfaces of its ui: the snapshot holds them, and a screenshot shows them where they lie over
+it. `resize_window` sizes a window's client area in pixels, and `window_command` restores or maximises it.
 
-A call that starts long work answers within its `wait_s` seconds (50 by
-default) with its result, or with its job and how far it has got. `job_wait`
-waits again and answers with the result once finished; `job_cancel` stops the
-job. A call whose client asked for progress hears it as the work reports it.
+## Reading and working the views
 
-A dialog that asks, or a menu that opens, stops the input behind it, and a call
-waiting on work it interrupts is answered at once with it: a dialog's title,
-text, buttons, check boxes, fields and the rows of a list a search fills, or a
-menu's rows level by level. Work that holds the window is waited out, whether
-nothing shows or a dialog shows it under way, and a command that starts it is
-answered once it has finished. `ui_state` shows the dialog in front and the open
-menu.
+`snapshot` reads every view of a window - or one, by its name or number - and what it holds: each control's role,
+name, value, state, view number and id, in the order Tab visits them. The tools that act name a control by `view` and
+`id` as the snapshot gives them, or by `name` where no id is given:
 
-`dialog_respond` answers the dialog in front: it fills fields by label - a date
-as `yyyy-mm-dd hh:mm:ss`, a choice by one of its items - sets check boxes and
-radio buttons by their text, chooses a list row by its text as a click does,
-then presses a button by its text or cancels as Escape does; without `write` it
-can only cancel. It finds everything the answer names before it touches
-anything, so a wrong name changes nothing, then finds each control again as it
-reaches it - typing in one field can take away those after it - passing over one
-that has gone. `menu_respond` chooses a row by its text or its path from the
-first level - `Sort by > Name` - or cancels the menu.
+- `act` does one of the actions a control takes, as a person's input or assistive technology would: `press`,
+  `toggle`, `focus`, `set_text`, `set_value`, `select`, `expand`, `collapse`, `scroll` (`dx`, `dy`), `open`, `rename`,
+  `dismiss` or `context`. It goes through the window's ui as UI Automation's actions do (`ui_window_act`), and answers
+  whether it was done - and why not: no such control, one disabled, hidden or under a dialog, or one that does not take
+  the action - with what the application says it shows (`view`).
+- `press` presses a control - a button, a link, a menu row - or, given `command`, runs that command; `set_text` sets an
+  entry's text and commits it, as Enter would.
+- `run_command` runs one of the application's commands by its name in the tables, with an `item` where it takes one,
+  as its menu row or key would.
+- `keys` presses keys and chords in turn, each down and up through the platform's input: `ctrl+`, `shift+`, `alt+` and
+  `cmd+` before a letter, a digit, a key's name - `enter`, `escape`, `space`, `tab`, `backspace`, `delete`, `insert`,
+  the arrows, `home`, `end`, `page-up`, `page-down`, `apps`, `f1` to `f12`; `comma`, `period`, `slash`, `semicolon`,
+  `quote`, `left-bracket`, `right-bracket`, `backslash`, `grave`, `minus` and `equals` or `plus`; `ctrl`, `shift` and
+  `alt` alone; `pause`, `caps-lock`, `num-lock`, `scroll-lock`; `numpad0` to `numpad9`, `add`, `subtract`, `multiply`,
+  `divide` and `decimal` - or the character a key types, a character Shift types taking Shift.
+- `type_text` types text into what has the keyboard, as typed text; a line end in it presses Enter and a tab Tab.
 
-The dialogs listed are libdesktop's drawn ones (`ui::shown_dialogs`), the
-application's own (`agent_dialogs`) and, last and in front, one the system puts
-up while a call into it waits (Windows does, Linux does not): marked `system`,
-read as a screen reader reads it and answered by its buttons alone
-(`platform::system_prompts`). `wait_until_idle` waits until nothing the
-application reports is busy, no dialog shows work under way and the window has
-caught up; a system dialog ends the wait at once, since nothing settles until it
-is answered.
+## Long work and waiting
+
+`wait_until_idle` waits until every window has caught up - nothing due to be laid out, drawn or presented, nothing in
+the mailbox - and the application says nothing is busy (`busy`, `caught_up`), for `quiet_ms` (50) together, or until
+`timeout_ms` (10,000) has passed - or `timeout_s`, in seconds, where `timeout_ms` is not given - and says which. A timer
+yet to fire does not count.
+
+A call that starts long work answers within its `wait_s` seconds (50 by default) with its result, or with its job and
+how far it has got. `job_wait` waits again and answers with the result once finished; `job_cancel` stops the job. A
+call whose client asked for progress (`progressToken`) hears it as the work reports it, and one the client cancels
+(`notifications/cancelled`) is answered no more, its job cancelled. A call waiting on work that a dialog or a menu
+interrupts is answered at once where the tool said it may be.
+
+A tool starts its job on the session its call came to, `ui_agent_call_agent(call)`: `ui_agent_job_start` there, and
+the call waits with `ui_agent_call_wait`. A job is the loop's thread's: a worker hands what it has to the loop, which
+reports it with `ui_agent_job_progress` and `ui_agent_job_output` and completes the job with `ui_agent_job_complete`.
 
 ## The tools
 
-Each tool's description and input schema, from `tools/list`, are its reference.
-A result is text for the model and, where it has structure, the same as JSON in
-`structuredContent`.
+Each tool's description and input schema, from `tools/list`, are its reference. A result is text for the model and,
+where it has structure, the same as JSON in `structuredContent`.
 
 | Tool | Tier | What it does |
 |------|------|--------------|
-| `status` | read | The application's name, version and build; the window's place, whether it is made and its size; what the session may do, the tools withheld, its jobs, the options not understood, and what the application adds |
-| `help` | read | The overview, the tiers, and the application's own topics |
-| `wait_until_idle` | read | Waits until the window has settled, or `timeout_s`, and says what is still busy |
-| `diagnostics` | read | The version, the system, graphics, memory and what the application adds; the renderer's counters as `render` - painting, the GPU's frames and the software renderer's, as [render.md](render.md#what-rendering-costs) names them, summarised in the text - and the application's own as `counters` |
-| `log_read` | read | The log's latest lines, those holding some text, or those since a mark |
+| `status` | read | The application's name, version and system, its windows, what is busy, and what the application adds |
+| `diagnostics` | read | What the application, the platform and the system report of themselves - the application's facts and counters, the graphics, the memory - and the tiers granted: what a bug report needs |
+| `help` | read | The overview, the tiers and the application's own topics, and the tools the session offers |
+| `list_windows` | read | The windows and the views each shows |
+| `snapshot` | read | A window's views and controls, or one view's |
+| `wait_until_idle` | read | Waits until the windows have caught up and nothing is busy, or the time runs out |
+| `log_read` | read | The application's log's last `lines` (50) |
 | `job_wait`, `job_cancel` | read | Waits for a job again, or stops it |
-| `window` | read | Makes the window, and sizes its client area or maximises it |
-| `ui_state` | read | What the window shows, as the application describes it; its size, what is busy, the dialogs and the open menu |
-| `ui_controls` | read | Everything the window offers now, each with an id, in the order Tab visits it |
-| `ui_act` | write | Works one by its id with a user's input: `press`, `double_click`, `right_click`, `hover`, `drag`, `wheel`, `type` or `key` |
-| `ui_input` | write | Acts out steps as a user would: `point`, `click`, `double-click`, `right-click`, `drag`, `wheel`, `type`, `text`, `press`, `key`, `key-down`, `key-up`, `hold`, `command`, `wait`, `settle` |
-| `command_list`, `command_run` | read | The commands by name, and one run as its menu row, button or key would |
-| `dialog_respond`, `menu_respond` | read | Answers the dialog in front, or chooses from the open menu |
-| `coverage` | read | How often each command has run and each command's menu opened, and which listed controls have been used |
-| `screenshot` | capture | A picture of the window with the menus and bubbles open over it, of the dialog in front, or of what shows on another screen |
-
-`ui_controls` names each control, button, tab, menu title, link and drawn part,
-the content itself, the dialog in front and the open menu's rows by place, kind
-and text - `window/button/OK`, `panel/edit/Folder`, `menu/item/Sort by > Name` -
-numbered where several say the same; an edit with no label before it is named
-by its cue. Each says whether it can be used now and why not, its value or
-whether it is checked, the command it runs and what that needs - or what it
-needs itself, as a link in text (`ui::selectable_text`) needs `launch`, which
-`ui_act` refuses a press on without, though not a drag over it or a right-click
-- and its bounds:
-in the window's client pixels, as its screenshot shows them, for everything in
-the window - a pane's own offset by where the pane is - and in their own popup's
-client pixels for a menu's rows and a dialog's controls.
-
-`ui_act` gives one a user's input as the platform's own input to its window
-(`ui::send_pointer` and its kin, [ui.md](ui.md#working-the-window-from-outside)),
-so through whatever is in front: one scrolled out of sight is scrolled into view
-first, a box is typed into as a user replaces what it holds, and a key is
-pressed with the keyboard taken there first, as Tab takes it. It answers once
-the window has caught up, or as soon as a dialog or menu opens. A shell lists
-its content as a whole last, `window/content/content`, so content that draws
-itself - a game's scene, an emulator's screen - can still be pointed into,
-pressed, dragged, wheeled over and given the keyboard.
-
-`ui_input` takes a step a line:
-
-- `point` and `drag` take an anchor: `at <x> <y>`, fractions of the window from
-  its top left; `presentation <x> <y>`, fractions of what the application shows
-  on another screen; `control <id>`, as `ui_controls` names it; or
-  `button <command>`. `click [ctrl] [shift]`, `double-click` and `right-click`
-  act where the pointer is; `wheel up|down [<notches>]` turns there.
-- `type '<text>'` replaces what has the keyboard - it presses `Ctrl+A` first, as
-  a user retyping a box does - and `text '<text>'` types at the caret. In both,
-  a `\n` in the text presses `Enter`.
-- `key <key>` presses a chord (`ui::parse_key_chord`): `ctrl+`, `shift+` and
-  `alt+` before a letter, a digit, a key's name - `enter`, `escape`, `space`,
-  `tab`, `backspace`, `delete`, `insert`, the arrows, `home`, `end`, `page-up`,
-  `page-down`, `apps`, `f1` to `f12`; `comma`, `period`, `slash`, `semicolon`,
-  `quote`, `left-bracket`, `right-bracket`, `backslash`, `grave`, `minus` and
-  `equals` or `plus`; `ctrl`, `shift` and `alt` alone; `pause`, `caps-lock`,
-  `num-lock`, `scroll-lock`; `numpad0` to `numpad9`, `add`, `subtract`,
-  `multiply`, `divide`, `decimal` - or the character a key types, `,` or `/`, or
-  one Shift types, `?`, with Shift. Like `ui_act`'s `key`, it presses each
-  modifier the chord names as a key of its own before the key and lets it go
-  after, as a keyboard does, so a game or an emulator reading keys held sees
-  Shift or Ctrl; a modifier `key-down` already holds is not pressed again.
-- A game or an emulator reads keys held, not text: `key-down <key>` holds a key
-  down, after the modifiers its chord names, each a key of its own, until
-  `key-up <key>` lets it go; `hold <key> <seconds>` holds it that long; and
-  `press '<text>'` types text as key presses on a US keyboard's keys
-  (`ui::key_for_character`), each held a moment, Shift held for a character that
-  needs it, with no text typed. Keys go down and up through the platform's own
-  path (`ui::send_key_down`, `ui::send_key_up`), without repeating, and a key
-  held is let go of as the steps end, however they end - done, cancelled, or
-  ended by a dialog or menu.
-- `command <name>` runs a command, `wait <seconds>` waits and `settle` waits for
-  the window to settle.
-
-Each step is given once the window has caught up with the one before; a dialog
-or menu that opens ends them. An application can offer its own `ui_input` in its
-place, as Diffractor offers its tutorial player.
-
-`coverage` counts each command run and each menu opened, however reached - one
-hidden since it ran included - and which controls `ui_controls` listed have been
-used, by `ui_act`, `menu_respond` or any input that reached them
-(`ui::on_control_used`), so a sweep that presses everything knows what it
-missed.
+| `act`, `press`, `set_text` | write | Works a control by its view and id, or by its name |
+| `run_command` | write | Runs a command by its name |
+| `keys`, `type_text` | write | Presses keys and chords, or types text |
+| `resize_window`, `window_command` | write | Sizes a window's client area; restores or maximises it |
+| `screenshot` | capture | A picture of a window as it was last drawn, with its popups; saved to a file, write too |
 
 ## Screenshots
 
-`screenshot` captures the window - or, with `target` `dialog`, the dialog in
-front, or with `presentation`, what the application shows on another screen -
-as drawn, on the desktop or out of sight (`platform::capture_window_surface`):
-its client area alone, once the window has settled, waiting up to `settle_s`
-seconds (10 by default). The menus, lists and bubbles open over it
-(`frame::shown_windows`, each drawn by `frame::capture`, a bubble with its
-alpha) are drawn where the user sees them unless `popups` is false; the picture
-grows, checkered outside the window, to hold one that reaches past it, and the
-result gives `window` and each of `popups` as rectangles in the picture.
-`max_size` bounds the longer side: 1600 pixels for a picture returned, none for
-one only saved. The picture is returned as a PNG unless it is saved and `image`
-is false, and saved where `path` says, as PNG or a type the application encodes
-by the path's extension (`agent_image_types`, `agent_encode`). PNG is
-libdesktop's own, `platform::encode_png`
-([platform.md](platform.md#audio-movies-and-images)); other codecs are
-[libfiles'](https://github.com/ZacWalk/libfiles), which an application that
-saves other types links. The Python client compresses again what it saves, so a
-picture for a README is small on both systems ([below](#the-python-client)).
+`screenshot` pictures a window as it was last drawn: its views' layers composited by the CPU rasteriser from the pixels
+the platform keeps, its popups over them where they lie - what the window shows, on the desktop or out of sight, on
+every backend. It is a PNG, made by the system's encoder where there is one (WIC on Windows, SDL's elsewhere) and
+uncompressed otherwise. Without a `path` the picture is returned as an image, with its width and height as text
+(`640x420`). With one the application writes the file there and says so, which needs the `write` tier too: as PNG for
+`.png` or no extension, or as a type the application lists in `image_types` - matched without regard to case - which
+its `encode` makes. A file already there is replaced only with `overwrite`. A window that has drawn no frame yet
+answers an error that says to wait until idle first.
 
 ## The hooks
 
-`ui::agent_app` asks the application what only it knows; each hook has an
-answer for an application with nothing more to say. What a hook fills in -
-`agent_command`, `agent_dialog`, `agent_element`, `agent_target`,
-`agent_region` - has a default for every member, so a designated initializer
-names only what it sets.
+`ui_agent_app` holds what the application tells the session that only it knows; each member may be empty or null.
 
-| Hook | What it answers |
-|------|-----------------|
-| `agent_info` | The server's name, version and guidance for the model |
-| `agent_window`, `agent_window_host` | The main window, and the host that draws it |
-| `make_agent_window` | Makes the window when a tool first needs it, where the application waits until then |
-| `agent_help` | `help`'s topics beyond the overview and the tiers; one named `tiers` takes that topic's place |
-| `agent_commands`, `agent_run`, `agent_open_menu` | The commands, by stable names, with what each needs and why; the outcome of running one; and where a command's menu opens when no button shows it |
-| `agent_busy`, `agent_caught_up` | What keeps the window busy - loading, saving, working something out - and whether it has caught up with what was just done |
-| `agent_update` | Brings the commands' states up to date before they are read |
-| `agent_status`, `agent_window_status`, `agent_view` | What `status` adds for the application and for its window, and what the window shows, for `ui_state` and the acting tools' answers |
-| `agent_facts`, `agent_counters` | What `diagnostics` adds |
-| `agent_targets` | What the window offers, region by region, through `ui::agent_walk`: a host's elements, a control called by its purpose, one target named outright; by default everything the window's host draws |
-| `agent_describe` | What an element of the application's own type is - a title, text, the label of what it holds, the command it runs, its parts, its list's rows; a hover describes its own command (`hover_bubble::command`) |
-| `agent_dialogs` | The application's own dialogs, each with whether it only shows work under way and how it is cancelled |
-| `agent_image_types`, `agent_encode` | The picture types a screenshot is saved as beside PNG, and the encoding of one |
+| Member | What it says |
+|--------|--------------|
+| `name`, `version`, `instructions` | The server's name - where empty, the application's (`pf_config.name`), else its tables' - its version, and guidance for the model, which `initialize` and `help` give |
+| `topics` | `help`'s topics beside the overview and the tiers; one named `overview` or `tiers` takes that topic's place |
+| `tools` | The application's own tools, offered where the tiers allow |
+| `make_window` | Makes the window when a tool first needs it, for an application that waits until then |
+| `update` | Brings what the windows show up to date before each tool runs: its command states |
+| `busy`, `caught_up` | What keeps the application busy - loading, saving, working something out - and whether it has caught up beyond what the platform knows, for `status` and `wait_until_idle` |
+| `status` | What `status` adds, and a phrase for its summary |
+| `view` | What the application shows - its mode, what is selected - which the acting tools answer with |
+| `facts`, `counters` | What `diagnostics` reports of the application: facts as names and values, and counters as members of its JSON |
+| `image_types`, `encode` | The types `screenshot` saves as beside PNG, by extension, and the encoder that makes each |
 
-The host's own readings serve the application's tools too: `read_form` reads a
-panel as a dialog is read, `agent_form_answer` fills it in, `answer_when`
-answers a call once a condition has held, `start_job` and `wait` run long work,
-`run_child` runs a copy of the program as a job, `targets` lists what
-`ui_controls` lists, and `command_refusal` says why a command is not run.
+A tool reads its arguments - which have passed its input schema - through `ui_agent_arg_*`, answers through the call's
+result (`ui_agent_result_say`, `_json`, `_fail`: an error the model can act on says what failed, why and what to do),
+and runs long work as a job (`ui_agent_job_start`, `ui_agent_call_wait`, `ui_agent_job_complete` from the loop's thread
+once a worker has posted its result) or waits for a condition (`ui_agent_call_answer_when`). A schema that cannot be
+read when the tool is called - not a JSON object, or no room to parse it in - passes nothing: the call is refused, and
+the application's log says why.
 
 ## A single call from the command line
 
-`-tool:<name> name=value ...` calls one tool once, without a session, and exits.
-Each value is read as the tool's input schema types it - a number, `true` or
-`false`, a list split at commas, an object as JSON, or text; quote a pair whose
-value has a space. What the tool reports as it works goes to stderr; its result
-goes to stdout, as JSON where it has structured content, otherwise as text. The
-exit code is 0 for a result, 1 for an error the tool reports, 2 for a call that
-could not be made. A call from the command line may use every tier, since it
-does only what it names; tools that need the window need a session.
+`-tool:<name> name=value ...` calls one tool once, without a session, after the application's `start`, and exits.
+Each value is read as the tool's input schema types it - a number, `true` or `false`, a list split at commas, an object
+as JSON, or text; quote a pair whose value has a space. What the tool reports as it works goes to standard error; its
+result goes to standard output as one line, its structured content as JSON where it has some, otherwise its text. A
+tool that waits is waited for by pumping the loop; where the loop stops first, its job is cancelled and the call is not
+answered. The exit code is 0 for a result, 1 for an error the tool reports, 2 for a call that could not be made or was
+not answered. A call from the command line may use every tier, since it does only what it names.
 
 ## The Python client
 
-[tools/mcp_client.py](../tools/mcp_client.py) is a client for any of these
-applications, using only Python's standard library. From the command line it
-starts an application with `-mcp`, makes the handshake, sizes the window, calls
-tools in order with `name=value` arguments typed by each tool's schema, and
-saves the pictures they answer with:
+[tools/mcp_client.py](../tools/mcp_client.py) is a client for any of these applications, using only Python's standard
+library. From the command line it starts an application with `-mcp`, makes the handshake, sizes the window, calls tools
+in order with `name=value` arguments typed by each tool's schema, and saves the pictures they answer with:
 
 ```powershell
 python tools\mcp_client.py --exe build\release\libdesktop_hello.exe --size 960x600 --call screenshot path=hello.png
-python tools\mcp_client.py --exe app.exe --allow write --call ui_act id=window/tab/Appearance --call ui_state
+python tools\mcp_client.py --exe app.exe --allow write --call press id=10 --call snapshot
 python tools\mcp_client.py --exe app.exe --allow write,capture --config vscode
 python tools\mcp_client.py --repack docs\screenshot.png
 ```
 
-`--allow` gives `-mcp-allow`, and `capture` for a screenshot where none is
-given; `--ui`, `--args`, `--env`, `--timeout` and `--stderr` say how the
-application starts and how long each call may take; `--list` lists the tools;
-`--config` (`copilot`, `vscode` or `claude`, with optional `--name`) prints a
-JSON snippet registering the executable as a stdio MCP server without starting
-it. A screenshot's `path=<file>.png` is saved where the client runs, from the
-picture the call answers with, at the window's own size. A PNG it saves is compressed
-again unless `--no-optimize` is given - an alpha channel that leaves every pixel
-opaque dropped, and its rows left as they are or each filtered as suits it,
-whichever deflates smaller at zlib's best level, every pixel's colour as it was
-- and `--repack` compresses PNG files again in place, without an application,
-for pictures made otherwise.
+`--allow` gives `-mcp-allow`; where it is not given, `write` is asked for `--size` and for a screenshot the application
+saves - one whose path is not a PNG - and `capture` for a screenshot.
+`--ui`, `--args`, `--env`, `--timeout` and `--stderr` say how the application starts and how long each call may take;
+`--list` lists the tools; `--config` (`copilot`, `vscode` or `claude`, with optional `--name`) prints a JSON snippet
+registering the executable as a stdio MCP server without starting it. A screenshot's `path=<file>.png` is saved where
+the client runs, from the picture the call answers with, at the window's own size. A PNG it saves is compressed again
+unless `--no-optimize` is given - an alpha channel that leaves every pixel opaque dropped, and its rows left as they are
+or each filtered as suits it, whichever deflates smaller at zlib's best level, every pixel's colour as it was - and
+`--repack` compresses PNG files again in place, without an application, for pictures made otherwise.
 
-As a module, `Session` is one application and its session, ended by the end of
-its input when closed and killed only where it does not end in time:
+As a module, `Session` is one application and its session, ended by the end of its input when closed and killed only
+where it does not end in time:
 
 ```python
 from mcp_client import Session
 
 with Session("build/release/libdesktop_hello.exe", allow="write,capture") as session:
     print(session.call("status")["structuredContent"])
-    session.call("ui_act", {"id": "window/tab/Appearance"}, check=True)
+    session.call("press", {"id": 10}, check=True)
     session.screenshot("hello.png")
 ```
 
-`call` answers with the tool's result and raises `ToolError` for the tool's own
-error where `check` is true; `call_pairs` takes `name=value` pairs; `screenshot`
-saves the picture, compressed again; `optimize_png` compresses any PNG. A call
-not answered in time, or a session that ends, raises `McpError` with the last
-lines the application wrote to stderr.
+`call` answers with the tool's result and raises `ToolError` for the tool's own error where `check` is true;
+`call_pairs` takes `name=value` pairs; `screenshot` saves the picture, compressed again, and answers with its size;
+`optimize_png` compresses any PNG. A call not answered in time, or a session that ends, raises `McpError` with the last
+lines the application wrote to standard error.
 
 ## Sweeping an application
 
-[tools/agent_sweep.py](../tools/agent_sweep.py) presses every button of any of
-these applications, out of sight. In each state it is given, it runs every
-command the session may, opens every menu and submenu, right-clicks each kind of
-thing `ui_controls` lists once per scope - an edit among them - and hovers each
-button. It pictures each menu, dialog and view it reaches; flags a crash, a
-hang, a tool's error, an error logged, a window that does not settle, a context
-menu without cut, copy and paste at its top, a row with no name, a row twice, a
-level too long to scan, and a bubble far from what it describes or over it; and
-writes `report.md` and `report.json` beside the pictures:
+[tools/agent_sweep.py](../tools/agent_sweep.py) works any of these applications through its session, out of sight. In
+each state it is given - the window as it starts, or as a states file's tool calls leave it - it pictures the window and
+reads its snapshot, and with `--write` presses each control a person could: every enabled button, link, tab, menu row,
+check and choice the snapshot lists. After each it checks that the process lives, that no tool failed, that the log
+shows no new error and that the window settles, and pictures what the press opened - a dialog, a menu, a page - before
+it starts the state again. It writes `report.md` and `report.json` beside the pictures:
 
 ```powershell
-python tools\agent_sweep.py --out sweep --arg=-profile:C:\tmp\profile --arg=C:\tmp\photos app.exe
+python tools\agent_sweep.py --out sweep --arg=--profile=C:\tmp\profile app.exe
 python tools\agent_sweep.py --states states.json --write app.exe
 ```
 
-A states file lists states as
-`{"name": ..., "steps": [{"tool": ..., "arguments": {...}}]}`, each entered from
-a fresh session. Commands that need `write` run only with `--write`, given data
-they may change; cut, copy and paste, and commands named like them
-(`copy_path`, but not `copy_to_...`), only with `--clipboard`; what needs
-`launch`, `network` or `dev` never runs. `--volatile FIELD` names a `ui_state`
-field that changes by itself - a game's score, an emulator's screen text -
-rather than by what the sweep did.
+A states file lists states as `{"name": ..., "steps": [{"tool": ..., "arguments": {...}}]}`, each entered from a fresh
+session. Without `--write` nothing is pressed: give it data it may change. A control named for the clipboard - cut,
+copy, paste - is pressed only with `--clipboard`, as it changes the user's clipboard.
 
 ## Tests
 
 `libdesktop_add_agent_test(target [NAME name] [ARGS ...] [LABELS ...] [TIMEOUT s])`
-(`cmake/libdesktop_add_app.cmake`) registers a CTest test, labelled `headless`
-unless asked otherwise, that runs [tools/agent_smoke.py](../tools/agent_smoke.py)
-against any application: the handshake, the generic tools offered, the window
-made out of sight and its controls listed, its commands named, a screenshot
-decoded at the window's size, the renderer's counters showing it painted, and
-the end of input ending the session with exit code 0. `ARGS` follow `-mcp` on
-the application's command line; on Linux it runs on SDL's offscreen video
-driver. Without Python 3.9 it registers nothing. By hand:
-`python tools/agent_smoke.py --screenshot shot.png <program>`.
+(`cmake/libdesktop_add_app.cmake`) registers a CTest test, labelled `headless` unless asked otherwise, that runs
+[tools/agent_smoke.py](../tools/agent_smoke.py) against any application: the handshake, the generic tools a session
+that may read and capture is offered, its diagnostics, the window made out of sight and listed with its views, its
+controls read from its snapshot, a screenshot saved and decoded at the window's size, its log read, and the end of
+input ending the session with exit code 0. `ARGS` follow `-mcp` on the application's command line; on Linux it runs
+on SDL's offscreen video driver with no session bus, on macOS on its dummy one. Without Python 3.9 it registers
+nothing. By hand: `python tools/agent_smoke.py --screenshot shot.png <program>`.
 
-- `libdesktop-hello-agent` runs
-  [tools/test_agent_session.py](../tools/test_agent_session.py) against
-  examples/hello: `status`, `ui_controls`, `ui_act` pressing a check box and
-  typing into a box, `ui_input`'s steps choosing a tab, a screenshot saved by
-  the client and one by the application, each decoded as a PNG of the window's
-  size, and the end of input ending the session.
-- `libdesktop-ui-agent-loop` runs it against `tests/ui/agent_loop_app.cpp`, a
-  shell whose own loop steps at 60 a second, its tools answered from
-  `pump_events`: its steps counted, a button and a key that pause it, keys named
-  by their punctuation and typed as key presses, a key held while it steps and
-  let go of as the steps end, its content pressed, dragged and wheeled over, a
-  screenshot, and its menus - its Game menu opened by `command_run` and by its
-  title's `ui_act` press, its rows listed by `ui_state` and `ui_controls`, one
-  chosen by `menu_respond` and the menu cancelled, and a context menu opened by
-  a right click and chosen from. On Linux those menus are SDL's offscreen
-  driver's stand-ins for popup windows ([The window](#the-window)).
-- `libdesktop-mcp-client` tests the client alone: its typing of arguments and
-  its PNG compression, pixel for pixel against a decoder of its own.
-
-On Linux each runs on SDL's offscreen video driver. The ui suite tests the
-switches, the tool arguments, the keys and the characters they type, and the
-commands' names and which are offered; the core suite structured results and a
-tool taken away; the platform suite `encode_png`.
+- `libdesktop-hello-agent-smoke` is that test for examples/hello. Out of sight, hello's session has no name, so its log
+  and settings stay in memory and it writes no file; it still tells the agent it is Hello.
+- `libdesktop-hello-agent` runs [tools/test_agent_session.py](../tools/test_agent_session.py) against examples/hello:
+  the generic tools a session that may write and capture is offered, the window listed with its view, its controls read
+  from the snapshot and worked - the button pressed, the check toggled, a name typed and one set - a screenshot answered
+  and one saved by the application - replaced only with `overwrite` - the window resized, a command that does not
+  exist refused, and the end of input ending the session.
+- `libdesktop-mcp-client` tests the client alone: its typing of arguments and its PNG compression, pixel for pixel
+  against a decoder of its own.
+- The platform's `libdesktop-platform-agent` holds the transport to its contract - lines in and out, standard output
+  the protocol's alone, the client's end, `-tool:` calls - and ui's suite (`tests/ui/core/agent_tests.c`) the session:
+  key chords, the switches and the command line, the tools' arguments, the protocol, reading, pressing and setting, a
+  command its tier refuses by every path that could run it, diagnostics, screenshots saved by type, an application's
+  tools and jobs, and the end of input.

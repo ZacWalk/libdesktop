@@ -1,0 +1,53 @@
+// A small corpus: using directives, types, interfaces, generics, attributes, strings and verbatim strings.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace Corpus.Samples;
+
+[Serializable]
+public sealed class Basket<T> : IEnumerable<T> where T : notnull
+{
+    private const int MaxItems = 512;
+    private readonly List<T> _items = new();
+    private static readonly string Empty = "";
+
+    public int Count => _items.Count;
+
+    public void Add(T item)
+    {
+        if (_items.Count >= MaxItems) throw new InvalidOperationException("full");
+        _items.Add(item);
+    }
+
+    public IEnumerator<T> GetEnumerator() => _items.GetEnumerator();
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+public static class Program
+{
+    /* A block comment
+       over two lines. */
+    public static async Task Main(string[] args)
+    {
+        var basket = new Basket<string>();
+        foreach (var arg in args)
+        {
+            basket.Add(arg.Trim());
+        }
+
+        var total = basket.Count * 2.5m + 0x1F;
+        string text = "tab\tquote \" done";
+        string path = @"C:\temp\new";
+        var names = basket.Where(n => n.Length > 3).Select(n => n.ToUpperInvariant());
+        Console.WriteLine($"{total:F2} {text} {path}");
+        switch (total)
+        {
+            case > 100m: return;
+            default: break;
+        }
+        int? maybe = null;
+        if (maybe is null && names.Any()) { return; }
+    }
+}

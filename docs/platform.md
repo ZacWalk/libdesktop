@@ -1,1253 +1,578 @@
-# libdesktop::platform
+# platform
 
-What an application asks of the operating system. platform never draws:
-`render` binds a device to a window, and the window's events go to `ui`'s
-frames or to an application that draws for itself. Windows has a Win32 backend;
-Linux and macOS build SDL3's windows and desktop over POSIX services, with what
-only each Unix has beneath them
-([the Unix backends](#the-unix-backends-linux-and-macos)).
+`platform` is libdesktop's top layer: the application and its loop, windows and popups, input, the system's services,
+presentation, the accessibility providers and the agent's transport. Its prefix is `pf_`. It stands on ui, draw, sys and
+base ([the layers](design.md#the-layers)). Windows has a backend of its own - Win32, Direct3D 11, DirectWrite through
+draw's adapter, UI Automation - and Linux and macOS share SDL3's, with fenced Objective-C on macOS
+([the platforms](design.md#the-platforms)). Its target is `libdesktop-platform`, alias `libdesktop::platform`, which
+links those four layers publicly and `libdesktop::draw_native`, the system's text engines, privately. Each header's
+comments are its reference.
+
+## An application
+
+An application is its state and three callbacks, and its `main` hands them to `pf_run`
+([the run](../../dd/docs/apps.md#the-run) says what each is for). [examples/hello](../examples/hello/hello.c),
+abbreviated:
+
+```c
+static const ui_app_def hello_tables = {.name = DD_STR("Hello")};
+static hello_app app;
+
+static dd_status app_start(void* ctx, const pf_start* start)
+{
+	hello_app* a = (hello_app*)ctx;
+	const pf_window_desc desc = {.title = DD_STR("libdesktop hello"), .size = {640, 420}};
+	dd_status status = pf_window_open(WINDOW_MAIN, &desc);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	ui_window* w = pf_window_ui(WINDOW_MAIN);
+	ui_window_set_slots(w, (ui_slot_list){hello_slots, sizeof hello_slots / sizeof hello_slots[0]});
+	a->main.view.def = hello_def;
+	a->main.view.count = (uint32_t)(sizeof hello_def / sizeof hello_def[0]);
+	a->main.view.size = (uint32_t)sizeof a->main;
+	return ui_window_set_view(w, SLOT_MAIN, &a->main.view, hello_heard, a);
+}
+
+int main(void)
+{
+	const pf_config config = {.name = hello_tables.name, .ui = &hello_tables, .alloc = sys_heap_allocator()};
+	const pf_app callbacks = {.ctx = &app, .start = app_start};
+	return pf_run(&config, &callbacks);
+}
+```
+
+`pf_config` names the application and says how it runs. Zero is the default of every field but `alloc`, and the platform
+copies what it keeps.
+
+| Field | What it says |
+|---|---|
+| `name` | The name a person reads, at most `PF_NAME_MAX` (200) bytes, whose lower case is the stem of its files; with none the log has no file and the settings last the run |
+| `app_id` | Wayland's app_id, X11's `WM_CLASS`, Windows' application user model id; the stem where empty |
+| `args` | The command line, program first; the process's own where empty |
+| `alloc` | Required: the platform makes every block from it ([memory and results](#memory-and-results)) |
+| `ui`, `agent` | The ui's tables (`ui_app_def`); what the agent is told beyond the generic tools (`ui_agent_app`) |
+| `steps_per_second`, `render`, `keep_running` | A game's fixed step; how windows are drawn ([drawing](#drawing-and-presenting)); a run that outlives its last window |
+| `fonts`, `data_place`, `data_folder` | The faces ([text](#text)); where the files are kept ([the data folder](#the-log-the-settings-and-the-data-folder)) |
+| `crash_reports`, `crash_notify_only`, `build_id`, `crash_notify`, `crash_ctx` | sys's crash reports, to the data folder or to `crash_notify` alone; none for an agent session or a run with no name |
+
+- **`start`** opens the first window and starts the workers; anything but `DD_OK` ends the run without a loop, and
+  `pf_run` returns 1. `pf_start` carries the command line less the renderer's switches, the name, and `agent`, set for
+  `-mcp` or `-tool:`.
+- **`step`** runs at `steps_per_second`, at most five at once - a stall is dropped, not caught up - and then each canvas
+  that wants it hears `UI_EV_STEP`. `pf_step_rate` changes the rate from the loop's thread; 0 stops the steps.
+- **`stop`** is called once as the loop ends, before any window still open is closed, so the application saves what it
+  must - `pf_window_get`'s placement among it - and stops its workers.
+
+Each is called on the loop's thread, never inside another, and may be null; everything else reaches the application's
+views.
+
+## The loop
+
+`pf_run` is `pf_begin`, the loop and `pf_end`, whose exit code it returns, or 1 where `pf_begin` fails. On SDL the loop
+is SDL's main callbacks, each iteration `pf_pump(0)` and a timer armed for `pf_core_wait_ms()`; on Windows,
+`pf_pump(PF_WAIT_FOREVER)` until it answers false. The three are public for whatever else owns the thread: a test, a
+tool, a host. One run at a time, on the thread that called `pf_begin`: the loop's thread (`pf_is_ui_thread`).
+
+`pf_begin` refuses a second run (`DD_EXISTS`) and a configuration with no allocator (`DD_INVALID_ARGUMENT`). It reads
+the command line, opens the log and the crash reporter, reads the crash guard, begins the backend, sets the locale
+(`C.UTF-8` off Windows), makes the mailbox, the text engine, the rasteriser's threads (half the processors, at most
+eight), the textures and any agent session, and calls `start`, undoing everything where that fails. Each pass of
+`pf_pump`:
+
+```text
+events      the reports that waited for a callback to return, each to its window
+backend     its own work: a file dialog's answer posted, Windows' lost device recovered
+agent       the client's line, to the session
+mailbox     every post, to every window's ui; what assistive technology asked, to its window
+steps       the fixed steps that are due, then the canvases that want them
+windows     each window, then each popup: its ui ticked where it asked to be woken, a frame drawn where one is
+            owed, the accessibility tree told, the damage presented
+reap        the windows closed in the pass destroyed, each view hearing it
+menu        the system's menu bar told which window it serves, where the system has one
+```
+
+A report goes to its window as the backend takes it (`pf_core_event`) - input to its ui, a popup's to its owner's -
+unless one of the application's callbacks is running, when it waits for the callback to return. `pf_pump(timeout_ms)`
+returns at once inside a pass or a callback; otherwise it waits on the system for the shorter of `timeout_ms` and
+`pf_core_wait_ms()` - 0 while anything waits or a window wants a pass, else the soonest of the next step, the session's
+tick and each window's wake - then runs a pass. Nothing nests: a dialog is a surface or a thread of its own, and its
+answer an event. While Windows runs its own move, size or menu loop, a 16 ms timer (`WIN_TIMER_ITERATE`) runs the passes
+through `pf_core_iterate`.
+
+`pf_quit(code)` ends the loop after the pass it is in, from any thread; so do the system's quit and, unless
+`keep_running`, the last window's closing. `pf_end` calls `stop` while the windows are open, ends the session, closes
+every window, gives back what the run took, clears the GPU's crash marker and closes the log last.
+
+## Windows
+
+A window is the system's - a caption, a frame, a place on the screens - and one block of the platform's holding its
+`ui_window` (`pf_window_ui`), whose slots the application fills. The application names its windows by keys of its
+choosing: `pf_window_open(key, &desc)` answers `DD_EXISTS` for a key in use, `DD_NOT_FOUND` for an owner not open,
+`DD_INVALID_ARGUMENT` for a popup's kind or none, and `DD_LIMIT` at sixty-four windows and popups.
+
+- **Kinds.** `PF_WINDOW_APP` is a top-level window. `PF_WINDOW_DIALOG` stands over its owner - the first window where
+  `owner` is 0 - with no taskbar button, closes with it, and is modal where it says. `PF_WINDOW_PRESENTATION` is
+  borderless at the rectangle its placement gives and never takes the keyboard. `PF_WINDOW_POPUP` is the ui's alone
+  ([below](#popups-and-dialogs)).
+- **Flags** (`PF_WINDOW_*`): `DRAWN_CAPTION`, `FIXED_SIZE`, `MAXIMISED` (its placement is where it restores to),
+  `HIDDEN` (until `PF_CMD_SHOW`), `OFFSCREEN`, `SOFTWARE` or `GPU` (a dialog or a presentation is drawn on the CPU
+  unless it asks for the GPU), `NO_FOCUS`, `MODAL`, `ACCEPTS_DROPS`. A window is shown with its first frame, never
+  empty; it is 960 by 600 logical units where no size is given, and an application's window at least 640 by 320.
+- **Offscreen** is a real window the desktop never shows - cloaked on Windows, kept hidden on SDL - drawn, composed and
+  captured as any, with no keyboard, no taskbar button and no screen, so its popups stay inside it. Tests open every
+  window so, and an agent's session too unless the client asks to see them.
+- **Placement.** An application's window opens where `desc.placement` says, fitted to the work area of the screen
+  nearest it where it would reach no screen, be larger than that work area or show less of itself there than a caption's
+  width and height; with none, in the middle of the primary screen's work area, no larger than it. `pf_window_get`
+  reports where it is, for the application to save. Other windows are made where they are asked.
+- **Closing.** The user's close asks the window's views (`ui_window_may_close`); `pf_window_close` closes it outright.
+  Either closes it, its dialogs and its popups as the pass ends, each view hearing it, so a view may close its own
+  window.
+- **Requests** - the cursor, the pointer's capture, the input method's place - reach the system once for each change,
+  and `pf_window_requests` reads them back. The pointer is captured from the first button pressed in a window until the
+  last is released or the system takes it away, its points coming in the pressed surface's pixels.
+
+### What each window's ui is given
+
+The platform makes each window's `ui_window` over a `ui_host` it fills ([the host tables](design.md#the-host-tables)):
+
+| Host | What the platform does |
+|---|---|
+| `text`, `font` | The run's text cache, and the window's faces at its scale and zoom |
+| `now`, `invalidate`, `wake` | The clock; a frame owed; a wake at a time, which ticks the ui (`ui_window_tick`) |
+| `popup_open`, `popup_move`, `popup_close`, `work_area` | Popups and dialogs as native windows, kept in the work area |
+| `clipboard_set`, `clipboard_get`, `drag_out` | The system's clipboard; `pf_drag_start`, where the platform can drag out |
+| `cursor`, `ime` | The pointer's shape; the input method's place and whether it is active |
+| `access` | What the ui says changed, for the accessibility tree |
+| `format_time`, `spelled`, `suggest` | A time as the user's locale writes it; the system's spell checker, where there is one |
+| `texture_put`, `texture_drop` | The run's texture table (`pf_textures`) |
+| `window_command`, `window_state` | The drawn caption's minimise, maximise or restore, and close; whether the window is active, maximised, full screen |
+
+What the system reports goes to `ui_window_input`: the pointer, the wheel, keys and text, composition, focus, the size
+and the scale, drags and drops, the close. The theme follows the system's appearance, dark or light, unless the
+application's tables name one.
+
+### Popups and dialogs
+
+A menu, a list, a tooltip or a dialog of a window's ui is a surface of that window, which the platform makes a native
+window of its own (`PF_WINDOW_POPUP`): a menu or a dialog takes the keyboard and a tooltip never does, a layered surface
+has per-pixel alpha where the system has it (`PF_CAP_LAYERED`), and a popup takes its owner's offscreen and drawing
+flags. Its input goes to the owner's ui with the surface's number, in the surface's pixels; it is drawn from the owner's
+frame and closes with its owner.
+
+### The drawn caption
+
+A window opened `PF_WINDOW_DRAWN_CAPTION` has no system caption: its view draws one, and the platform answers the
+system's hit test with `pf_window_hit`. A restored, resizable window's edges come first - nine logical units inside its
+top and sides and six inside its bottom, the first and last twenty-four along each gripping its corners - then the ui's
+(`ui_window_hit`), whose caption moves the window and whose maximise button, `PF_HIT_MAXIMISE`, has Windows' snap
+layouts. `pf_window_titlebar_insets` says what the system draws over the client area: macOS's traffic lights.
+
+## Input
+
+A backend turns the system's messages into `pf_event`s for the loop (`pf_core_event`). Keys are Windows' virtual-key
+codes everywhere: SDL's are mapped by what a key types where that is a Latin letter, a digit or a mark, else by where it
+sits on a US keyboard. A double click is a press with `clicks` 2; the wheel is in notches of 48 logical pixels
+(`pf_wheel_pixels`); one finger is the pointer, and two pan and pinch as the wheel and the wheel with Ctrl; a mouse's
+side buttons are the browser's Back and Forward. A key the window took types nothing.
+
+`pf_window_input` gives a window input as a person's would be, by the same path - for tests and an agent's session - and
+says whether the window handled it (`PF_INPUT_HANDLED`) or it waits for the running callback (`PF_INPUT_DEFERRED`), at
+most 64 reports and 8 KiB of their text (`DD_LIMIT`). `pf_key_down` and `pf_modifiers` are the keyboard as the loop has
+seen it, for a game that reads its keys each step.
+
+### Drags and drops
+
+A drag from outside over a window opened `PF_WINDOW_ACCEPTS_DROPS` reaches its ui as it comes, moves and goes, with the
+effects the source allows - all three where the system does not say, as SDL does not - or the one the keys held ask for:
+Shift a move, Ctrl a copy, both a link. The ui says what a drop there would do (`ui_window_drop_effect`), which the
+pointer shows where the system lets it, as OLE does. A drop is one `pf_paths_block` - files, text or addresses - handed
+to the ui with its point, and the source is told the effect the ui chose; a source that allows none is refused first.
+`pf_drag_start` drags files, text or a picture out from the press that is down, where the system can
+(`PF_CAP_DRAG_OUT`), and the ui hears how it ended as `UI_IN_DRAG_DONE`.
+
+## The services
+
+Each answers `DD_UNSUPPORTED`, its capability bit clear (`pf_capabilities`), for what the system has not got - never a
+success it did not have.
+
+- **The clipboard** (`clipboard.h`): text, files - copied or cut - PNG, pixels and HTML, read back as packed results or
+  into the caller's pixels. A clipboard another program holds answers `DD_ACCESS_DENIED` after a few short retries,
+  never a wait. SDL's offscreen driver keeps a clipboard inside the process.
+- **File dialogs** (`dialogs.h`): `pf_file_dialog_show` shows an open, save or folder dialog over its window and returns
+  at once, one at a time (`DD_LIMIT`). The answer is posted to the view that asked, with its token and generation, as a
+  `pf_paths_block`: the paths and their filter (`PF_PATHS_FILES`), or `PF_PATHS_CANCELLED`. An answer the mailbox
+  refuses is offered again on the passes after; one refused for good, or on every one of those passes, is dropped and
+  the log says so. `pf_fatal` is the one message box that waits.
+- **The system's prompts**: the message boxes the system shows over the application, listed, asked after and answered
+  (`pf_system_prompts`, `pf_system_prompt_shown`, `pf_answer_system_prompt`) through MSAA on Windows, none on SDL;
+  `pf_shell_delete_items` deletes or recycles through the shell, so that they can appear.
+- **The shell** (`shell.h`): the taskbar button's progress and attention; a tray icon (`pf_tray_set`), whose click, menu
+  and balloon are posted to a view as a `pf_tray_event`; keeping the machine awake; the spell checker, Windows'
+  `ISpellChecker` and macOS's NSSpellChecker.
+- **Audio** (`audio.h`): an output in its device's mix format, with the clock of what it has played; sounds, mixed in
+  voices by fixed arithmetic that makes the same samples everywhere; streams of 16-bit blocks. WASAPI on Windows, SDL's
+  audio elsewhere.
+- **Images** (`image.h`, any thread): decoding within budgets, to a size or a thumbnail, turned upright, cancellable,
+  with progress; probes of the header alone; compound-document previews; the application's icon; PNG encoding. WIC on
+  Windows; elsewhere SDL's PNG and BMP, and JPEG through libjpeg-turbo on Linux and ImageIO on macOS.
+- **The system** (`system.h`): the appearance, high contrast, the screens with their work areas and scales, the refresh
+  rate, idle time, the caret's blink, a wall-clock date in the system's short form; the renderer's device for a video
+  decoder (`pf_gpu_device`, Direct3D 11 on Windows, none on SDL); and the session's reports (`PF_SYS_*`) - sleep, the
+  screen locked, the session ending, devices, screens, the appearance, a device lost - to the one listener
+  `pf_system_listen` names.
+
+## Drawing and presenting
+
+A window's ui draws each frame as a layer for each view (`ui_window_frame`), which the platform keeps, draws again over
+their damage on draw's rasteriser and composes as [drawing](design.md#drawing) says. Each surface - the window and each
+popup - is a short list of its layers' pictures, which the backend shows ([the platforms](design.md#the-platforms))
+through one device for every window, refusing a software one - WARP, llvmpipe, SwiftShader - since the rasteriser is
+faster. On Windows, shaders composite the layers - fills, circles, the glyph atlas's coverage, graded pictures,
+panoramas, planar video - and without a GPU a layered popup is shown by `UpdateLayeredWindowIndirect`. SDL_GPU blits the
+rasteriser's frame, so what is shown is its picture to the bit; without a GPU, as on SDL's offscreen and dummy drivers,
+the rasteriser draws into the window's surface.
+
+If recording or drawing a frame is refused, the window schedules a delayed retry that records its drawable layers
+whole. Ordinary frames still redraw only changed layers and do not postpone the retry.
+
+`PF_RENDER_SOFTWARE`, `PF_WINDOW_SOFTWARE` and every agent session draw on the CPU alone, for the same pixels on every
+machine. A window nobody can see takes no frame until it can be seen. Under `PF_RENDER_SOFTWARE_DEFAULT` the run takes
+[the renderer's switches](../../dd/docs/apps.md#rendering) before `--` out of `start`'s arguments, the last winning -
+`-gpu` or `--gpu` for `PF_RENDER_AUTO`, `-cpu` or `--cpu` for `PF_RENDER_SOFTWARE` - and they never override a software
+window, an agent session or the crash guard.
+
+A device lost is told to the application once (`PF_SYS_GRAPHICS_DEVICE_LOST`) and loses nothing shown, the layers'
+pixels being the platform's. Windows makes a new device at most twice in a run, five seconds apart at least; past that,
+as on SDL, the run goes on on the CPU.
+
+**The crash guard** (`pf_guard.c`) keeps a run that crashed in a driver from crashing the next: a marker in the
+settings - section `crash`, name `gpu_render_active` - is set before the GPU is first made and cleared by its first
+frame presented, and a device lost beyond use leaves it set. A start that finds it set draws on the CPU, says so in the
+log and clears it at a clean end. Hardware decoding's marker (`hw_decode_active`, through `sys_guard_*`) is a decode
+crash, never taken for the GPU's. An agent session reads and writes no marker.
+
+## Text
+
+One draw text cache and one glyph atlas serve the run (`pf_text.c`) over the system's engine - DirectWrite, Pango,
+CoreText - and `pf_text_cache` lends the cache to the application. Each window's faces are made at its scale and zoom
+from `pf_fonts.size` (16 pixels where it is 0): the body that size, the small 5/6 of it, the title 3/2, the largest 9/4,
+the code 4/5, the icons 11/10 and the small icons 11/16; the Markdown headings are the code face's size plus 12, 8 and 4
+logical units, in its family. A family is a CSS list, resolved once to the first the system has: `Calibri, Segoe UI`,
+`Consolas, Cascadia Mono` and `Segoe Fluent Icons, Segoe MDL2 Assets` on Windows; `Calibri, Carlito, Sans` and
+`Consolas, Monospace` on Linux; `Helvetica Neue` and `Menlo` on macOS. An icon font the application gives
+(`pf_fonts.icon_font`) must outlive the run.
+
+## Accessibility
+
+Once assistive technology asks for a window - UI Automation's `WM_GETOBJECT` on Windows - the loop hands its provider
+the window's snapshot (`ui_window_snapshot`) after each frame and each change the ui reports
+([accessibility and the agent](design.md#accessibility-and-the-agent)), and the provider raises what differs from its
+last generation as UI Automation's events. What a client asks - invoke, toggle, a value, focus - is posted
+(`pf_access_post`) as a `ui_action` and done at the next pass by `ui_window_act`, never inside the call. SDL has no
+provider, and `PF_CAP_ACCESSIBILITY` is clear there.
+
+## Agent mode
+
+Every application serves agent mode with no code of its own ([agent mode](../../dd/docs/apps.md#agent-mode));
+[mcp.md](mcp.md) has the switches and the session. `pf_begin` makes ui's session (`ui/agent.h`) before `start`, over a
+host table of the platform's (`pf_session.c`) - the windows and their input, screenshots, the pump, the log. The
+transport (`agent.h`, `pf_agent.c`) claims the standard streams: a thread reads the client's lines and wakes the loop,
+which hands each to `ui_agent_line`; standard output carries the protocol alone; the end of input is `ui_agent_ended`.
+The loop ticks the session after each pass and wakes for the tick it asks for next. Where `start` calls `pf_quit`,
+neither a session nor a `-tool:` call is served, and that exit code is kept.
+
+## The log, the settings and the data folder
+
+The platform owns what is named from the application, so everything in a run writes one log and reads one store.
+
+- **The log** (`pf_log()`, any thread), opened first and closed last: `<stem>.log`, the last run's kept as
+  `<stem>.previous.log`, beside the program where that is writable (not on macOS), else in the data folder; with no
+  name, no file. An agent's session hears every line, other threads' through a queue of 64.
+- **The settings** (`pf_settings()`, any thread): the registry key `Software\<name>` where it exists on Windows, else
+  `<stem>.ini` in the data folder; in memory for the run with no name or where the store cannot be opened. An agent's
+  session keeps what it sets in memory, so the user's next start finds nothing changed.
+- **Where they are kept** (`data_place`): the system's places (`PF_DATA_SYSTEM`); beside the program with no registry
+  (`PF_DATA_BESIDE_PROGRAM`, a portable application's); or in `data_folder`, an absolute path made with its parents
+  (`PF_DATA_FOLDER`). `pf_begin` refuses a place that is none, a folder missing or relative, or a folder given to
+  another place (`DD_INVALID_ARGUMENT`); a folder that cannot be made or written leaves the log without a file and the
+  settings in memory.
+- **The data folder** (`pf_app_data_folder`, any thread): sys's (`sys_app_data_folder`) - `%LOCALAPPDATA%\<name>` on
+  Windows, `<stem>` in `$XDG_DATA_HOME` or `~/.local/share` on Linux and in `~/Library/Application Support` on macOS -
+  or the folder `data_place` names; `DD_NOT_FOUND` with no name or no run, `DD_TOO_SMALL` for storage too short.
+
+## Memory and results
+
+The shapes are [memory.md](../../dd/docs/memory.md)'s. Everything the platform makes comes from the application's
+allocator (`pf_config.alloc`, which `pf_allocator()` lends during the run), which any thread may call
+([the run](../../dd/docs/apps.md#the-run)):
+
+| What | Where it lives |
+|---|---|
+| The run: windows, mailbox, pass arena, text cache, glyph atlas, textures | Made by `pf_begin`, given back by `pf_end` |
+| A window, a popup or a dialog | One block: the loop's record, the backend's (`pf_native_size`) and a window's `ui_window`, made as it opens and given back when it closes |
+| A view's layer, a surface's composite | Pixels kept between frames, given back when the view, the surface or the window goes |
+| A drop, a file dialog's answer | A `pf_paths_block`, the view's for the call |
+| A posted block | The poster's, then the platform's once posted ([posted work](#posted-work)) |
+| The clipboard's text, HTML, files and PNG; a decoded picture; an encoded PNG | The caller's `dd_pack` - its buffer, then its allocator - with its scratch arena |
+| The clipboard's pixels | The caller's memory, sized by `pf_clipboard_image_size` |
+| The system's prompts; an audio output, sound or stream | One block each, from the allocator the caller passes |
+| The agent's session, its arena, the transport's two line buffers | The run's allocator |
+
+The process heap holds what the system decides the end of, in four fenced files that say why
+([fenced files](../../dd/docs/c.md#the-operating-system-and-fenced-files)): OLE's drag objects (`drag_win.c`), the UI
+Automation elements clients release on threads of their own (`access_win.c`), a file dialog's job, which may be answered
+after the run (`dialogs_win.c`), and the audio probe (`audio_win.c`). No source calls the C runtime's allocator
+([the `alloc-sites` check](../../dd/docs/build.md#the-checks)).
+
+A key not open, or a call with no run, answers `DD_NOT_FOUND`; a service the system has not got, `DD_UNSUPPORTED`; a
+packed result too large for the caller's buffer and allocator, the pack's status
+([results](../../dd/docs/memory.md#results)).
+
+## Threads
+
+The rules are [threads.md](../../dd/docs/threads.md#the-rules)'s, and [design.md](design.md#threads) lists libdesktop's
+threads and how each hands over its work. The platform is for the loop's thread where a header does not say otherwise,
+and `pf_pump`, `pf_end`, `pf_window_open`, `pf_step_rate` and `pf_system_listen` check it (`LD_CHECK`). Any thread may
+call `pf_quit`, `pf_post`, `pf_post_block`, `pf_access_post`, `pf_log`, `pf_settings`, `pf_app_data_folder` and the
+image service; audio's calls are for the thread that opened the handle or feeds the output. Within the platform:
+
+- **A file dialog's answer**: Windows' dialog thread stores it in its job and wakes the loop; SDL's dialog callback
+  stores it likewise. The next pass packs it (`pf_paths_pack`) and posts it with `pf_post_block` (`win_dialogs_pass`,
+  `sdl_dialogs_pass`), and a refused post leaves it for the passes after.
+- **A drag out's end**: Windows runs `DoDragDrop` on its own thread. The loop's wait includes that thread's handle,
+  and the next pass ends the source window's press and reports the result without a posted message. Closing that
+  window discards its result; ending the run leaves any unfinished job to its thread.
+- **UI Automation's clients** call the provider on threads of their own; it reads its generation of the tree under a
+  lock and posts what they ask.
+
+### Posted work
+
+A worker never touches a view's block ([posting](../../dd/docs/threads.md#posting)): it posts the view a token, which
+says what the result is, and the generation the work is for - the view's `ui_view.generation` when it asked.
+
+- `pf_post(view, token, generation, payload)` copies up to `PF_POST_PAYLOAD` (64) bytes.
+- `pf_post_block(view, token, generation, block)` hands over a packed block whole - a listing, a decoded picture - made
+  from `pf_allocator()`. With `DD_OK` it is the platform's, given back on the loop's thread whether the view heard it or
+  not; with any other status it is still the caller's.
+
+Neither waits for the loop: the mail goes into the mailbox under its lock, and the loop is woken. The mailbox starts
+with room for 1024 posts and 256 KiB of payloads and grows, its arrays made outside the lock, while a long callback or a
+native dialog holds the loop up, to `PF_MAILBOX_MAX` (1048576) posts and 64 MiB: `DD_LIMIT` past that, `DD_NO_MEMORY`
+where the growth is refused, `DD_INVALID_ARGUMENT` for a null view or block or a payload too long, `DD_NOT_FOUND` with
+no run.
+
+Each pass takes everything posted (`pf_mailbox_drain`) and hands each post, in the order made, to every window's ui
+(`ui_window_post`). Each ui compares the address with the views it shows: the view shown hears `UI_EV_POSTED` with the
+token, the payload - a block's bytes - for the call, and the generation, which it compares with its own to drop the work
+of a showing since ended; anywhere else the post is dropped, so a view since closed, its block freed, is safe to name. A
+block is given back after, heard or not, and one still waiting when the run ends by `pf_end`.
+
+## The backends
+
+What a backend has is `pf_capabilities()`'s bits (`PF_CAP_*`). On SDL, `GPU`, `FILE_DIALOGS`, `TRAY` and
+`TASKBAR_PROGRESS` also need a video driver that is not headless.
+
+| Bit | Windows | SDL |
+|---|---|---|
+| `POPUPS`, `LAYERED`, `DRAWN_CAPTION`, `CLIPBOARD_FILES`, `CLIPBOARD_HTML` | Always | Always |
+| `DARK_CAPTION` | Always | macOS |
+| `GPU` | A hardware device made, where the GPU is allowed | The same, not lost |
+| `CLIPBOARD_IMAGES` | Always | Where SDL writes and reads PNG |
+| `DRAG_IN`, `DRAG_OUT` | Where COM started | In always; out on macOS |
+| `FILE_DIALOGS` | Where COM started | macOS; Linux where `zenity --version` answers |
+| `TRAY` | Always | macOS; Linux where GTK 3 and an app indicator library load |
+| `TASKBAR_PROGRESS` | Where `ITaskbarList3` is made | Always |
+| `NOTIFICATIONS`, `ACCESSIBILITY` | Always | Never |
+| `AUDIO` | Where the default output opens, asked once | Where SDL's audio opens |
+| `SPELLING` | Where `ISpellChecker` has the language or en-US | macOS |
+| `GLOBAL_MENU` | Never | macOS |
+
+### Linux
+
+`src/platform/linux/os_linux.c` gives SDL what is Linux's: the arguments from `/proc/self/cmdline`; Pango's text over
+fontconfig; SDL's `offscreen` driver for a session with no screen; the wheel turned back to its own direction where SDL
+follows the desktop's; copied and cut files in GNOME's, MATE's and KDE's types and as `text/uri-list`; the window's icon
+from the embedded `app-icon.bmp`; file dialogs through the desktop portal or zenity. X's `BadWindow` for a window SDL
+has destroyed is ignored. It has no dark caption, accent colour, high contrast, title bar insets or dragging out.
+
+### macOS
+
+`src/platform/macos/os_macos.c`, with the fenced Objective-C of `appkit_macos.m` and `image_macos.m`, gives SDL what is
+macOS's: the arguments from `_NSGetArgv`; CoreText's text; SDL's `dummy` driver for a session with no screen, its
+offscreen driver needing EGL; natural scrolling followed; the caption's appearance (NSAppearance), the accent colour and
+high contrast; the traffic lights as the title bar's insets; the tray as an NSStatusItem; dragging out through AppKit's
+dragging session; the system's menu bar, whose entries reach the loop as `PF_EV_MENU`; NSOpenPanel and NSSavePanel. A
+window has no icon of its own: the Dock shows the bundle's.
 
 ## Using it
 
-`libdesktop_add_app()` links it ([below](#libdesktop_add_app-and-embedded-resources));
-a console tool links `libdesktop::platform` itself. `libdesktop/platform.h`
-brings in core and every platform header except `platform/storage.h` and the
-semi-public `platform/win32.h` and `platform/posix.h`.
-
-On Linux:
-
-- SDL3 is built statically, at the pin in `cmake/dd-dependencies.json`, with
-  its PulseAudio, ALSA and PipeWire backends only where their development
-  packages are installed when it is configured.
-- The web client is the system's libcurl, 7.85 or later
-  (`libcurl4-openssl-dev` to build). JPEG decoding uses a caller-provided static
-  JPEG target when `LIBDESKTOP_JPEG_TARGET` is set (e.g. `libfiles::jpeg`,
-  bypassing `dlopen`/`dlsym`), or else the system's libjpeg-turbo
-  (`libjpeg-turbo8-dev`); the Flatpak runtime ships both.
-
-On Windows `LIBDESKTOP_STORE_PACKAGE` defines `WINSTORE` for a Store package,
-which updates itself: `download_and_verify` and `install` are left out, crash
-reports are not written, settings stay in the INI file and the cache moves to
-the package's LocalCache.
-
-## Headers
-
-Each header's comments are its reference.
-
-| Header | What it holds |
-|---|---|
-| `platform/app.h` | `platform::app`, `run`, zero-inheritance `run_app`, `quit`, `pump_events`, the frame delay, `run_ui`, modal loops, shutdown hooks |
-| `platform/tasks.h` | The worker pool (`run_async`) and `parallel_for`, `executor`, work queues and their workers, serial executors, worker threads, pumping UI tasks |
-| `platform/process.h` | Child processes, by line or as binary streams; `find_executable`, `quote_command_arg`; the console |
-| `platform/resources.h` | The data files `EMBED` compiled into the executable |
-| `platform/window.h` | `create_window`, `window_options`, `window_events`, `window`, placement and work areas |
-| `platform/input.h` | Strong `enum class platform::key : uint16_t`, `key_state`, keyboard accelerators (`primary` and `standard_shortcut`), `alt_activates_menu_bar`, cursors, the wheel |
-| `platform/file.h` | Known and local folders; opening, hashing and mapping files; moving, copying and deleting them, to the wastebasket where asked; atomic writers and how they publish, canonical and contained paths, `buffered_file`, `read_file` / `read_text_file` / `read_json_file` returning `core::expected`, and legacy whole-file helpers |
-| `platform/settings.h` | The settings store and its typed values, a folder of the application's, an overlay in memory, and the crash guards kept in it |
-| `platform/clipboard.h` | The clipboard and dragged files: text, files and pictures put on it and pasted, and the data a paste or a drop works from |
-| `platform/drives.h` | The drives a machine has, and ejecting them |
-| `platform/storage.h` | What kind of storage backs a path, before concurrent reads are scheduled on it |
-| `platform/threads.h` | `thread_init`, the UI thread, and waits on events |
-| `platform/system.h` | The system and the process: name and identity, memory, display refresh, the user, the environment, the session's lock, the command line, the caret's blink |
-| `platform/locale.h` | Local time, and numbers, sizes and dates as the user reads them |
-| `platform/messages.h` | The words the platform shows or reports, which the application translates and installs |
-| `platform/crash.h` | The crash reporter a run holds, so a crash leaves a report - on Windows with a minidump beside it; the reports a later start finds, reads and removes; the text and the work an application keeps for one |
-| `platform/crash_send.h` | What a start does with the reports earlier runs left: what a run tells its report, whether each is sent, dropped or kept, and the sending - zipped, to a host that takes crash reports as diffractor.com does |
-| `platform/dialogs.h` | Message boxes, choices, modal field dialogs and the file pickers |
-| `platform/shell.h` | The tray, single-instance locks, signals and requests, the spell checker, file drags; opening and running programs; shell metadata, properties and thumbnails; printing, scanning, mail, sharing and installers |
-| `platform/media.h` | Movie writing, the audio endpoint, sounds and streams, playback devices |
-| `platform/image.h` | Image decoding, trusted or bounded, probes and compound-document previews, and PNG encoding |
-| `platform/web.h` | The asynchronous HTTP session, `is_online`, the synchronous client and `fetch`, `data:` URLs, and `download_and_verify` |
-| `platform/text.h` | URLs, code pages and transcoding to UTF-8, UTF-16, Unicode normalisation |
-| `platform/environment.h` | The platform identity `environment()` reports, and its packed form |
-| `platform/win32.h` | Semi-public, including `<windows.h>`: the main window's `HWND`, conversions for shell APIs, COM helpers, the registry store, MAPI's result codes and test seams, for an application's own Windows code |
-| `platform/posix.h` | Semi-public, with no system header: the test seams of the SDL and POSIX backends (Linux and macOS) - file, settings and crash failures staged on purpose, the hooks before a copy, claim or replace, and the text clipboard a test installs |
-| `platform/test_support.h` | For tests, in `platform::test`: `temp_files`, the paths a test run makes, in a folder of the run's own that the run removes, and that the next run removes when a killed one could not |
-
-## The application
-
-The application owns `main` and returns `platform::run(app, argc, argv)`, which
-drives a `platform::app` on the UI thread. The application is the caller's - a
-local of `main` - so everything it makes goes before it does:
-
-1. Start the log, then `pre_init()`. Windows turns on per-monitor DPI awareness,
-   Winsock, COM and OLE; Linux sets the C.UTF-8 character locale. Crash handling
-   is in place by then: `run` holds a `crash_reporter`
-   ([crash reports](#crash-reports)), which stays until the log closes.
-2. `parse_command_line()` answering true selects a headless mode: `run` returns
-   `run_console_mode()`'s result once the worker pool has drained. Answering
-   false, an application whose `agent_server()` returns a `core::mcp::server`
-   is served to an agent on stdin and stdout
-   ([core.md](core.md#serving-an-agent)): `run` claims both before anything can
-   print - stdout output goes to stderr from then on - reads a line at a time
-   once `init()` returns, runs each tool on the UI thread and quits at the end
-   of input. A process with no stdin or stdout fails. `is_agent_session()` says
-   whether one is served; ui's agent host ([mcp.md](mcp.md)) makes the
-   server and its tools.
-3. Linux opens the display, failing without one. Then `load_settings()` with
-   `platform::settings()`, and `init()`, which makes the windows, shown once it
-   returns.
-4. The loop: `main_loop()` where `owns_loop()` is true, else `run`'s own, which
-   calls `idle()` and `frame_tick()`, reports `folder_changed`, `open_files`
-   (for Finder "Open With" and Dock drops on macOS, falling back to a window
-   drop when unhandled) and `system_event`, and runs what `run_ui` queued. Input
-   that keeps arriving - a drag, a held wheel - holds it on messages for at most
-   a frame before `idle()` runs, so queued UI work is not held for the whole
-   gesture. A request to end the session, and in a `ui` application closing the
-   main window, asks `can_exit()` first.
-5. `exit()`, then `final_exit()` and the shutdown hooks (the renderer's among
-   them); the log closes last. Windows tears COM down after the hooks; on Linux
-   the windows have closed and SDL has quit before `final_exit`.
-
-The frame delay is 200 ms until `set_frame_delay` changes it ([Time](#time)).
-A crash leaves a report, which the next start finds
-([crash reports](#crash-reports)). On Windows the application then hears
-`crash()`, from the reporter's thread while the thread that crashed waits, so
-what it does there must not wait on another thread or send to a window;
-`save_recovery_state()` and `restart_command_line()` serve Windows' recovery.
-
-Every event the platform hands the application - a window's message, a task
-`run_ui` queued, a tick, a system event - runs inside a `dispatch_scope`, and so
-does input given from outside (`ui::send_pointer` and its kin). An
-object derived from `deferred_deletion` - a window, and ui's elements,
-controllers, frames and hosts - that is deleted while one is open is destroyed
-once the outermost has returned, so a handler may let go of the object it is
-running in; it hears `released()` at once, so nothing finds it or is called back
-from it meanwhile. Deleted outside any event, it goes at once. What may outlive
-it is made safe through it: `guard(f)` is a callable that does nothing -
-answering a value-initialised result - once it has been let go of, and a
-`borrowed<T>` of it - a part a bar shows, a pane a split lays out - answers null
-from then on, so neither dangles. It is let go of as it is deleted, before any
-wait, or as it is destroyed in place, as a member is.
-
-`monitor_folders` names the folders whose changes reach `folder_changed`. A
-folder watched with its subfolders reports a change as the subfolder it is in,
-so an application showing the tree knows which folder to read again. Linux's
-inotify watches one directory at a time, so a tree is watched up to 4096
-folders.
-
-`platform::messages` is the platform's text, in English and naming no
-application; the application installs its translation with
-`platform::install_text`. On Windows the application also sets the C locale the
-narrow conversions (`utf8_to_a`) follow.
-
-A thread the application starts holds a `platform::thread_init` for its
-purpose: `thread_purpose::shell`, the single-threaded apartment the shell's
-functions ask; `worker`, the shared multithreaded one, for a thread without
-windows; `windows`, plus OLE, for a thread with windows that uses the clipboard
-or drag and drop. `ready()` says COM took the thread (it refuses one already in
-the other apartment); Linux needs no apartment. On both it readies the thread's
-stack for a crash report. Image decoding balances its own.
-
-`command_line_arguments()` is the process's arguments as the system gave them,
-in UTF-8, program first - Windows' UTF-16 command line split as
-`CommandLineToArgvW` splits it, Linux's `/proc/self/cmdline` - for code that
-reads them before or beside `run`. `environment_variable(name)` is a variable's
-UTF-8 value: empty where set to nothing, none where not set.
-
-`system_appearance()` is what the desktop's theme asks: dark rather than light
-(Windows' app colour setting; SDL's reading of the Linux desktop's preference)
-and high contrast (Windows' contrast themes; never on Linux). A high-contrast
-theme's colours are `system_color_value`'s - the window, its text, the desktop,
-a button's face and text, the highlight and its text, grey text and the
-scrollbar - and `options_changed` follows a change to either.
-`is_screen_locked()` says whether nothing the application shows can be seen:
-Windows' lock screen or a secure prompt over the desktop, or an X11 session's
-screen saver on Linux; false where the system cannot say. `system_event`
-brings `screen_locked` and `screen_unlocked`; Linux checks once a second.
-
-## Time
-
-There is one clock: `core::now()` in seconds, with `now_ms()` and `now_us()` in
-whole units of it - steady, from an arbitrary start. Everything that keeps time
-reads it, and every duration handed to the library is a `std::chrono` duration:
-
-- **Frame ticks.** `app::frame_tick` comes every `set_frame_delay`; zero stops
-  them.
-- **Frames asked for.** `request_frame(frame)` calls `frame` once at the
-  display's next refresh, whatever the frame delay; what animates asks again
-  while it still moves. ui's animations run on these
-  ([ui.md](ui.md#animations)). Outside `run`'s loop nothing is called, and
-  `request_frame` answers false.
-- **Window and pane ticks.** A window or dialog's host ticks five times a
-  second, a pane's at its `frame_style::timer` ([ui.md](ui.md#frames)).
-- **Steps.** `ui::step_pacer` paces a realtime application's fixed steps, from
-  the clock or an audio stream; its `wait()` says how long until the next
-  ([ui.md](ui.md#the-shell)).
-- **The user's activity.** `seconds_since_user_action()` is the time since a
-  key, a button, the pointer or a touch in one of the application's windows,
-  or input sent as the user's. `note_user_action()` counts input the platform
-  does not see.
-- **Waits and timers.** `pump_ui_tasks`, `wait_for`, a worker's `wait`,
-  `serial_executor::replace_after`, `run_modal_loop`, a dialog's
-  `wait_for_close`, an audio output's or stream's `wait_for_buffer` and
-  `send_instance_request` take `std::chrono` durations, where `max()` waits as
-  long as it takes; so do a window's `start_timer` and the caret's
-  `caret_timer`, which blinks at `caret_blink_time()`.
-- **The log.** Each line's time is milliseconds since the first line.
-
-## Names made from the application's name
-
-| What | Name |
-|---|---|
-| The log | `<stem>.log`, and the run before as `<stem>.previous.log`: beside the executable when that folder is writable on Windows and Linux, otherwise in app data (always in app data on macOS so signed `.app` bundles are never modified). Each line is flushed as it is written, so a process that is ended rather than closed leaves its log |
-| Settings | `<stem>.ini` in app data, or in the folder `use_settings_folder` names; on Windows the key `HKEY_CURRENT_USER\Software\<name>` instead of app data when it already exists, so existing users keep their settings (never in a Store package) |
-| App data and cache | `%LOCALAPPDATA%\<name>`; `$XDG_DATA_HOME/<stem>` and `$XDG_CACHE_HOME/<stem>` on Linux; `~/Library/Application Support/<stem>` and `~/Library/Caches/<stem>` on macOS. `known_path` makes each where it is missing, so the log opens there on a first run |
-| Temporary files (`temp_file`) | `<stem>_…` |
-| The window's application ID | `core::app_id()`: `<stem>` unless the application sets another with `core::set_app_id`; Linux's Wayland `app_id` and X11 `WM_CLASS` |
-| The startup scope | Windows: the mutex `Local\<name>StartupScope`; Linux: the lock `<name>StartupScope` |
-| An instance lock | Windows: the mutex `Global\pf.instance.<user SID>.<lock name>`, whose prefix lets a release find an older one running; Linux: `libdesktop-instance-<hash>.lock` in the runtime folder |
-| A crash report | `<stem>-crash-<yyyymmdd>-<hhmmss>-<pid>.txt` (UTC) in app data, `.part` until it is whole; on Windows its minidump beside it, `.dmp` |
-
-`<stem>` is `core::app_file_stem()`, the name in lower case.
-
-## Windows and input
-
-`create_window(options, events)` makes a native window - the application's, a
-dialog, a popup, a child or a presentation - or null when the system refuses
-one. The window is the caller's (`window_ptr`, a `std::unique_ptr`) and reports
-to `events`, which outlives it; a window refers to its parent by the parent's
-native handle, found again when it is needed. `window_options::client_size` and `minimum_client` are physical pixels;
-closing is the handler's decision. Windows gives a child window its own surface
-and SDL does not, so on Linux `child_windows()` answers false and a caller
-composes child regions into the parent's surface.
-
-A presentation is what an application shows on another screen: a borderless
-window owned by the application's window, over the bounds it is placed at - a
-monitor's - in that monitor's scale, with no taskbar button, never taking the
-keyboard. On Windows it is an owned popup the shell keeps off the taskbar,
-whose size the monitor's scale does not change; on Linux a borderless utility
-window SDL places at top level, since its parent's window would keep a popup.
-`monitors()` lists the screens the desktop spans, in screen coordinates with
-their work areas, primary first, each with an identity an application can
-remember it by from one run to the next - on Windows the path of the display
-plugged in, from the display configuration, on Linux what SDL calls it and its
-place among screens of that name - and the name the screen gives itself, where
-it gives one, for a person choosing among them. `other_monitor(bounds)` picks
-the first screen other than the one a window falls on most - none with a single
-screen - or, given a preferred identity, that screen wherever it is another.
-
-Restored, resizable windows that draw their own captions paint to the edge; the
-platform hit-tests a narrow band inside it for resizing, in physical client
-pixels scaled with the UI. Maximized, fullscreen and fixed-size windows have no
-band; a native caption keeps its own resize frame.
-
-`window_options::offscreen` keeps a real, drawable window from the desktop and
-refuses focus. On Windows it is cloaked - the shell never shows it and the
-pointer passes it by - yet drawn, composed and captured
-(`capture_window_surface`) as a window on the desktop is, with no taskbar
-button or Alt+Tab entry; its dialogs and popups are cloaked too. On Linux its
-SDL window stays hidden while offscreen paint passes run. To the application it
-is shown on both: once `show` or `set_bounds` has shown it, `is_visible` is
-true, so a frame over it is laid out, hit and drawn as on the desktop, and it
-has its bounds when `set_bounds` returns (SDL sizes a window once the display
-server answers, so Linux waits). SDL's offscreen video driver has no popup
-windows: there, and for a popup of an offscreen window wherever SDL cannot make
-one, a popup is a borderless window of its own, kept from the display as an
-offscreen window is (that driver gives a window it shows the keyboard) and
-placed where the popup would be - its parent's place plus the popup's offset.
-It is drawn, captured and given input as any window is and closes with its
-parent, so menus, context menus and tooltips open in an agent session that can
-reach no display.
-
-Native windows must be made on the registered UI thread: `platform::run`
-registers it, and a standalone host or test runner calls
-`platform::set_ui_thread()` at startup. COM initialisation with `thread_init`
-alone registers no UI thread.
-
-Key codes are the strong `enum class platform::key : uint16_t` throughout the
-window and modal-filter APIs (`platform::key::a` to `platform::key::z`,
-`platform::key::d0` to `platform::key::d9`, `platform::key::enter`,
-`platform::key::escape`, `platform::key::left_bracket`, etc.). They are never
-typed text and cannot be mixed with Unicode `char32_t` characters or
-case-folded; `platform::key_from_ascii` and `platform::key_to_ascii` convert
-explicitly where ASCII letters or digits are mapped.
-`platform::format_keyboard_accelerator` writes a shortcut's modifiers in order,
-and `platform::format_key` names a key in the platform's translatable words,
-and the same in every language the number pad (`num0` to `num9`, `num+`,
-`num-`, `num*`, `num/`, `num.`), punctuation, by what it types, `apps`,
-`pause`, `caps-lock`, `num-lock` and `scroll-lock`. Uncommitted IME and
-dead-key preedit arrives as `platform::window_text_editing_event`.
-
-On both systems `screen_to_client` undoes `client_to_screen`; `placement()` is
-where a window returns when restored - while maximized, minimized or full screen
-too - in screen coordinates, and whether it is maximized;
-`is_hidden_from_desktop()` is whether the system keeps it from the desktop as an
-offscreen window asks (Windows' cloak by the application, while it is not the
-foreground window; a hidden SDL window without the keyboard); and
-`set_dark_caption` draws the system's title bar dark or light where the system
-draws one. `post_key`, `post_pointer` and `post_focus` queue input on the window
-as the system queues a person's, so it arrives through the event loop between
-steps: on Windows as the messages a keyboard and mouse send, Alt's as system
-keys with the context bit; on Linux as SDL events. A posted key types no text on
-Linux, where text is SDL's own event, and on Windows only where the window's
-handler declines the key.
-
-`spawn_child_process` delivers stdout and stderr as separate lines on the UI
-thread; on normal exit the final lines come before the exit code, even if a
-descendant still has the pipe open. The binary process interface reads the
-streams to EOF or cancellation.
-
-## libdesktop_add_app and embedded resources
+An application builds libdesktop from the sibling checkout or the pin through dd's dependencies
+([dependencies](../../dd/docs/build.md#dependencies)), as potato does:
 
 ```cmake
-libdesktop_add_app(<target> [CONSOLE]
-    SOURCES <files> [ICON <file.ico>] [ICON_BITMAP <file.bmp>] [ICON_ICNS <file.icns>] [BUNDLE_ID <id>]
-    [DESCRIPTION "<text>"] [OUTPUT_NAME <name>] [VERSION <a.b.c>] [COMPANY "<text>"]
-    [MANIFEST <file> | NONE] [EMBED <files>])
+option(DD_SIBLINGS "Build a dependency from the sibling checkout its declaration names, where one exists" ON)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
+dd_dependency_arguments("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json" libdesktop acquisition)
+FetchContent_Declare(libdesktop ${acquisition})
+FetchContent_MakeAvailable(libdesktop)
 ```
 
-It makes a Windows-subsystem executable whose entry point is `main` (`CONSOLE`
-keeps the console), generates its version resource, manifest and icon (icon 1,
-which the shell and the windows show), and links `libdesktop::platform`. On
-macOS, GUI targets are built as `MACOSX_BUNDLE`s with a generated `Info.plist`
-(high-resolution capable, minimum macOS 12.0, `BUNDLE_ID` or
-`org.libdesktop.<target>`) and bundle `ICON_ICNS` (or `app-icon.icns` beside
-`ICON`) into `Contents/Resources/`. The manifest selects per-monitor-V2 DPI
-awareness, UTF-8 as the ANSI code page, long paths, the segment heap and Common
-Controls 6, which task dialogs need: without it `show_choice` answers 0. An
-application needs no resource script and includes none of libdesktop's: the
-cursors are compiled into platform, the shaders into render.
+Under another project the seven layers' targets are `EXCLUDE_FROM_ALL`, built as the application needs them, and
+libdesktop's tests are the top-level build's alone. The backend follows the system (`LIBDESKTOP_BACKEND`): `win` on
+Windows, `linux` and `macos` over SDL; any other system stops the configuration. CMake 3.21 at least.
 
-`EMBED` compiles each file into a generated translation unit that registers it
-before `main`; the application reads it back by name on every platform:
+### libdesktop_add_app
 
-```cpp
-const std::string_view css = platform::embedded_resource_text("master.css");  // null-terminated
-const std::span<const uint8_t> logo = platform::embedded_resource_data("logo.png");
+`cmake/libdesktop_add_app.cmake` declares an application, as potato's is:
+
+```cmake
+libdesktop_add_app(potato
+    SOURCES     ${pt_core_sources} src/pt_main.c
+    ICON        src/res/potato.ico
+    DESCRIPTION "Potato browser"
+    OUTPUT_NAME potato-64
+    EMBED       src/res/test.htm src/res/FluentSystemIcons-Resizable.ttf
+)
 ```
 
-### Reproducible application icons
+| Argument | What it gives |
+|---|---|
+| `SOURCES` | The application's sources; required |
+| `CONSOLE` | A console program: Windows' console subsystem, no macOS bundle |
+| `OUTPUT_NAME`, `DESCRIPTION` | The executable's name and description; the target's where not given |
+| `VERSION` | The version in the generated manifest, the version information and the bundle: `PROJECT_VERSION` where not given, else 0.0.0.0 |
+| `COMPANY` | The company in Windows' version information |
+| `ICON` | Windows' `.ico`, the program's icon; the folder it is in holds the artwork below |
+| `ICON_BITMAP` | The artwork, else the `app-icon.bmp` beside `ICON`, embedded as `app-icon.bmp` unless `EMBED` names one: what `pf_image_app_icon` decodes, and Linux's window icon |
+| `ICON_ICNS`, `BUNDLE_ID` | The bundle's icon, else the `app-icon.icns` beside `ICON`; its identifier, `org.libdesktop.<target>` where not given |
+| `MANIFEST` | Windows' manifest: made from `cmake/app.manifest.in` where not given, none for `NONE`, else the file named |
+| `EMBED` | Files compiled into the program, each read by its file name |
 
-`ICON` is the application's Windows icon, not a drawn UI glyph. The generated
-resource tracks the ICO as a build dependency; the Windows backend uses resource
-1 for the window class, small caption icon and large taskbar icon. The
-application's colour artwork is a 32-bit V4 BMP embedded as `app-icon.bmp` on
-every platform: on Linux SDL decodes its explicit alpha masks and sets the X11
-window icon, with no image-decoder dependency, and `platform::load_app_icon()`
-decodes it on every platform for a drawn title bar. `libdesktop_add_app`
-embeds `ICON_BITMAP` under that name, or else the `app-icon.bmp` the icon
-generator writes beside `ICON`, so an application names its icon once for every
-platform; one that embeds its own `app-icon.bmp` keeps it. Wayland takes its
-icon from a matching desktop launcher instead, and macOS bundles `ICON_ICNS`
-(or `app-icon.icns` beside `ICON`). The window's application ID - Wayland's
-`app_id`, X11's `WM_CLASS` - is `core::app_id()`, which the launcher's
-filename, less `.desktop`, must match.
+It links `libdesktop::platform`. On Windows it adds a resource script with the icon and the version information and,
+unless `CONSOLE`, makes a `WIN32` program entered at `mainCRTStartup`, so `main` serves both; on macOS, unless
+`CONSOLE`, a bundle from `cmake/Info.plist.in`. `EMBED`'s files are compiled into
+`generated/<target>/embedded_resources.c`, each followed by a NUL it does not count, and registered before `main` runs,
+so `sys_resource_bytes` and `sys_resource_text` read them on every backend; a file named and missing stops the
+configuration.
 
-`tools/iconlib.py` is a small Python vector rasteriser and PNG/BMP/ICO/ICNS
-writer using only the standard library. Application repositories keep a
-byte-identical copy beside their own `tools/generate_icon.py`, so a fresh clone
-regenerates its icons with no sibling source, font, Pillow or network; update
-the copies together. Generators draw each ICO frame at its own size (16, 20,
-24, 32, 40, 48, 64, 128 and 256) and write PNG-in-ICNS bundles across
-16..1024; `--output <file.png|file.icns> --size <pixels>` exports another
-format or size, and `--check` compares generated bytes without writing. Binary
-Git attributes preserve the artwork and the vendored helper exactly.
+`libdesktop_add_agent_test(target)` registers a test of an application's agent session ([tests](mcp.md#tests)).
+`tools/iconlib.py` draws and writes an application's icons - `.ico`, `.icns`, `.png`, `.bmp` - with Python's standard
+library alone.
 
-`python tools\test_iconlib.py` runs the renderer and file-format checks. On
-Windows, `python tools\check_ico.py <file.ico> ...` also decodes every frame
-with the native icon loader, without opening a window. Linux platform tests
-check V4 alpha decoding and malformed icon rejection without a display.
+### What a build needs
 
-## Files and settings
+- **Windows**: the Windows SDK, whose newest `fxc` compiles the twelve shaders in `src/platform/win/shaders/` - without
+  it the configuration stops - and the cursors in `src/platform/win/res/`, which become C arrays (`pf_cursor_<name>`).
+- **macOS**: AppKit, Foundation, ImageIO and CoreGraphics; the Objective-C compiles with ARC.
+- **SDL3** 3.4.22, off Windows: a release archive pinned by SHA-256 in `cmake/dd-dependencies.json`, built static by
+  `cmake/sdl3.cmake` with its GPU API and without the camera, haptics, HID, joysticks, sensors or power; a project that
+  has made `SDL3::SDL3-static` already gives that.
+- **JPEG**: `LIBDESKTOP_JPEG_TARGET` names a CMake target to link for it, defining `LIBDESKTOP_STATIC_JPEG` - Diffractor
+  and ImageWalker give `libfiles::jpeg`. Without it Linux compiles against the system's headers and loads libjpeg-turbo
+  at run time, and macOS decodes with ImageIO.
 
-Paths are core's. `to_file_system_path` makes the form an OS call or a
-third-party library takes - UTF-16 with the `\\?\` prefix a long path needs on
-Windows, the UTF-8 bytes on Linux - and `to_stream_path` the one `std::fstream`
-takes. The file services never guess: a failed query answers
-`file_presence::unknown`, not absence; a failed `file_op_result` carries a
-diagnostic and the backend's `std::error_code`; `move_file` never turns a
-permission or sharing failure into a copy; and an operation given an
-`open_file_lock` token acts on the object it pins, or fails where the backend
-cannot. Take the token before checking anything about the path;
-`open_file_lock_result` says why there is none - a file another holds open, one
-that is not there - with the system's error in a `file_op_result`. A token
-renamed by `move_file` goes on naming its file where it now is.
-`known_folder::home` is the user's own folder: the profile on Windows, `$HOME`
-on Linux.
+**Linux** needs the packages the CI installs on Ubuntu 24.04: SDL's video and audio, Pango, fontconfig and FreeType
+(found by pkg-config), web's libcurl (7.85 at least) and libjpeg-turbo's headers.
 
-A library that reads and writes through an interface of its own - libfiles'
-`stream` and `writable_stream` - reads a file the application opened through
-`platform::file_stream<Base>` and `writable_file_stream<Base>`, where `Base` is
-that interface: they answer its `size()` and `read(offset, data, size)`, and
-`write`, `resize` and `flush`, at offsets on the file, so the handle's position
-is shared with nothing. Platform names no such library; `Base` brings its
-shape.
+```sh
+sudo apt-get install -y ninja-build pkg-config libpango1.0-dev libfontconfig-dev libfreetype-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+  libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libgles-dev libdrm-dev \
+  libgbm-dev libdecor-0-dev libdbus-1-dev libudev-dev \
+  libpulse-dev libasound2-dev libpipewire-0.3-dev libcurl4-openssl-dev libjpeg-turbo8-dev
+```
 
-`storage_probe` (`platform/storage.h`) checks the volume backing a folder: yes
-only for a local device that reports no seek penalty on Windows, or
-non-rotating storage on Linux; never for a remote volume or a device that
-cannot report its medium. Reuse a probe on a worker for one pass only, so a
-drive changed between passes leaves no stale answer.
+## Writing a backend
 
-`platform::settings()` is the process's one store, for any thread. A setting is
-read and written as the application holds it - `get<T>(section, name)` answers
-an `std::optional`, `get(section, name, fallback)` the value or the fallback,
-`read` fills a value and says whether it did, `write` keeps one - for a flag, a
-whole number of up to 64 bits, an enumeration, a floating-point number, text, a
-list of texts, or bytes. Underneath, the registry and an INI file keep four
-kinds - 32-bit and 64-bit whole numbers, text and bytes - and each type is kept
-as one: a flag as 0 or 1, a signed number as its two's complement, a fraction as
-the shortest text that reads back as it, a list as a versioned JSON array (older
-quoted lists remain readable). A numeric read outside the requested type's range
-leaves the caller's default intact. A backend implements the four as protected
-`store_` and `load_` calls, which the typed calls are made of. A line break in
-an INI value survives as DLE and a letter (DLE itself as two), since a backslash
-could not escape values full of Windows paths.
+A backend is a folder of fenced files that defines what `backend.h` declares; the loop is shared, so that is the whole
+of a port, and the Windows files are the worked example.
 
-`use_settings_folder` keeps the process's settings in a folder the application
-chooses - a profile the user named, a portable install - instead of the
-default; an empty folder returns them there. Call it before anything keeps
-`settings()`. `overlay_settings` makes a store in memory over another: it reads
-what is beneath, keeps what is written, and writes nothing beneath. While `run`
-serves an agent session, `settings()` is such an overlay, so nothing an agent
-does changes what the user's next start finds. `create_ini_file_settings` and
-Windows' `create_registry_settings` are the backends themselves, for a test.
-
-The crash guards, kept in the store, record that a graphics subsystem was
-running, so the next launch can fall back.
-
-### Writing a file atomically
-
-`write_file_atomically(destination, bytes, commit)` publishes a complete buffer
-and returns the original file operation result. Use the staged writer for
-incremental writes, or for commits held to a reviewed destination. Either
-publishes a bare file name in the working folder, staging it there.
-
-`create_atomic_file_writer_result(destination, options)` stages a file beside
-its destination - a new file of a hidden name,
-`.libdesktop-stage-<pid>-<random>.tmp`, in the destination's folder, so
-publishing is a rename on one volume - and `commit` flushes the stage and
-publishes it. The stage is held open for the writer's life, on Windows shared
-with readers alone, and removed through that handle unless a commit publishes
-it; it is removed by name only once a `replace` has closed it, or where the
-handle cannot remove it and the name still holds it, so a file that has taken
-the stage's name is never removed in its place. `write` appends; `write_at`,
-`read_at` and `size` reach any part of the stage, for a writer that goes back -
-a muxer filling in an index - and reads back what it wrote, without moving where
-`write` appends. After a failed call the writer answers every later one with
-that failure, and a failed commit removes the stage.
-
-`atomic_file_writer_options::commit` says what becomes of a file already at the
-destination:
-
-- `replace`, the default, renames the stage over it by name, once the stage is
-  closed.
-- `no_replace` publishes only where nothing is there: a file there, even one
-  that arrives as the stage is renamed, refuses the commit with
-  `already_exists`. Windows renames the stage through the handle that holds it,
-  `SetFileInformationByHandle` with `FileRenameInfo` and no `ReplaceIfExists`;
-  POSIX renames it with the seam's rename that never replaces - Linux's
-  `renameat2` with `RENAME_NOREPLACE` - and, on a file system that cannot refuse
-  that way, links it to the destination with `linkat`, which also refuses a name
-  in use, before unlinking the stage's name.
-- `keep_original` moves the file there aside, to the first free name of
-  `<stem>-original<ext>`, `<stem>-original (2)<ext>` and on, up to 4096, and
-  keeps it there, naming it in the result's `original_path`. Stem and extension
-  are split as `std::filesystem` splits them: a name that starts with its only
-  dot is all stem, so a hidden file's copy is hidden too - `.bashrc-original`.
-  Each name is tried with a rename that never replaces, so no file is
-  overwritten to find one. If the stage then cannot be published, the file is
-  put back; only where that fails too does the failed result's `original_path`
-  say where it is. With nothing at the destination the commit publishes as
-  `no_replace` does; a folder or a link there refuses it.
-
-`expected_destination` holds a commit to the file a caller reviewed, as
-`file_attributes` answered for it. The commit pins the file at the destination
-with `open_file_lock` and compares what it reads through the pin - the identity
-where the expected attributes have one, the size, the modified and created times
-and the read-only flag - then asks `validate`, compares again, and only then
-moves it aside and publishes: never a check by name and a rename after it. A
-file that is gone or not the one expected refuses the commit with
-`already_exists`, before `validate` is asked; `validate` answering false refuses
-it with `cancelled`; either way nothing at the destination changes. `replace`
-held to a file moves it aside under a hidden name, renames the stage into its
-place without replacing, then deletes it through the pin; it refuses a
-read-only file, as Windows' rename over one does. A destination expected
-missing must still be missing, and the commit publishes as `no_replace` does;
-`no_replace` itself expects no file, and an expected destination whose presence
-was never read is refused when the writer is made.
-
-The pin is as strong as the system makes it. On Windows it is a handle that
-shares reading alone, so from the first comparison to the move aside no other
-process can write, rename or delete the file, and the move aside renames that
-handle; the identity is the volume's serial number and the file's ID, read as
-`file_attributes` reads them. On POSIX it is a descriptor opened without
-following a link, its identity the device and inode. Nothing there stops
-another process renaming the name, so each comparison also checks the name still
-holds the pinned file - a file renamed over the destination while the commit
-validates refuses it with `already_exists`, as does a link found there in place
-of the file expected - and each rename by the pin checks that the name still
-holds the pinned file and that the new name holds it afterwards, putting it back
-where another has taken its place. A rename between that check and the system
-call is the one race it cannot see.
-
-`copy_of` starts the stage as a copy of a file, which must be a plain file, not
-a folder or a link; `write` appends to it. Windows makes the copy with
-`CopyFileExW` while holding the source against writers, renames and deletes, so
-it has the source's streams, attributes and modified time, and claims only the
-file `CopyFileExW` made; a read-only copy stays read-only while the writer's
-handle goes on writing it. POSIX copies the bytes into a stage made with the
-source's permissions, then sets them with `fchmod`, and its access and modified
-times with `futimens`.
-
-`move_file(token, destination, options)` publishes a file or folder that an
-`open_file_lock` token pins as a commit publishes a stage, under the same
-options, by its own rename: a move within one volume, never a copy, leaving it
-in place where it fails. A `replace` held to nothing renames it over the
-destination through the token.
-
-## Tasks
-
-Work runs off the UI thread in five shapes:
-
-- `run_async` and `run_on_pool` submit work to the shared priority-aware,
-  idle-shrinking worker pool (capped near `hardware_concurrency`, retiring
-  idle threads automatically to zero). `parallel_for(count, body, max_threads)`
-  spreads one job over the same shared pool and the calling thread.
-- `start_strand(queues, options)` serves one or more `work_queue`s on the
-  shared pool with zero dedicated threads when idle, preserving serial ordering
-  (or bounded `max_concurrency`) and priority across queues.
-- `start_worker(queues, options)` dedicates OS thread(s) to queues when thread
-  affinity is required (such as a single-thread database connection).
-- A `serial_executor` is a dedicated queue and thread that can drain past
-  shutdown until `stop()`.
-- `start_thread` gives a long-running loop of the application's - an
-  emulator's, a player's - a thread.
-
-`read_files_async` reads a batch of files concurrently into memory (using
-`FILE_FLAG_OVERLAPPED` and an I/O completion port on a single loop on Windows,
-and the shared pool on POSIX) without spawning a thread per file.
-
-A `ui_scope` an object owns queues what should run only while the object is
-there: its `run_ui` queues as `platform::run_ui` does, from any thread, and
-`guard(f)` is a callable that does nothing - answering a value-initialised
-result - once the scope has gone, for a callback a worker, a shared command or a
-later event calls. So queued work may capture its owner by reference; the scope
-is made, destroyed and run on the UI thread. A `deferred_deletion` - in ui an
-element, controller, frame or host - needs none: its own `guard(f)` is the same,
-and `platform::run_ui(guard(f))` queues ([the application](#the-application)).
-
-Each answers whether it took the work (false for empty work, and once the
-process has closed) and logs what a piece throws. Outside `platform::run`'s
-loop - on another thread, or before the loop starts - `pump_ui_tasks()` runs
-what `run_ui` queued. When a GUI run ends, queued pool work is dropped and
-running jobs get five seconds before they are left to finish alone; queued UI
-tasks are discarded and later ones ignored. A headless run drains the pool.
-
-An `executor` pairs the two places work runs, `background` and `foreground`:
-`executor::process()` is `run_async` and `run_ui`; `executor::immediate()` runs
-each piece at once on the thread that hands it over. Code handed an executor,
-rather than calling those itself, runs under a test with the test's - work run
-inline, or held until the test pumps it to see production's order without
-threads. `ui::completion_box` takes one.
-
-`parallel_for` runs on its own pool - one worker fewer than the processors, up
-to 31 - and on the calling thread, which takes its share and returns once every
-index has run. A call from inside a body finishes, its caller taking what no
-worker is free for; the first exception a body throws reaches the caller once
-every other index has run.
-
-A `work_queue` runs work in the order posted. `replace` drops what waits, which
-a newer request has made moot, and adds this; `replace_after(delay, work)` does
-the same but holds the queue until the delay has passed with nothing newer, so
-a burst of requests settles once, and work posted meanwhile waits with it.
-Dropped work is destroyed outside the queue's lock; `size` counts what waits.
-`start_worker(queues, options)` serves one or more queues:
-
-- One thread takes what is due a batch at a time, from the first queue that has
-  any, so a long piece delays the queues before it by that piece alone.
-- `threads` greater than one share the queues, a piece each, side by side - a
-  pool of decoders.
-- `starting`, `after_batch` and `stopping` run on each thread: say, opening a
-  database connection only that thread may use, flushing after each batch, and
-  closing it.
-- A `work_observer` hears each batch and each piece - how long it waited after
-  it was due, and how long it ran - for the application's own counters.
-
-A worker's threads stop taking work when `stop` is called or the process closes,
-since what waits would then run against what is being torn down; its queues
-close, and what they hold is dropped.
-
-A `serial_executor` takes the same `post`, `replace` and `replace_after`, but
-runs until stopped, whether or not the process is closing, so the work that
-finishes a file still runs at shutdown. `stop(pending_work::run)` runs what
-waits first and `stop(pending_work::drop)` drops it - the first stop decides -
-and it joins the thread unless called by the work itself. A pool job may wait
-for a serial executor, never for more of the pool.
-
-`start_thread(name, loop, purpose)` runs `loop(worker_thread&)` on a thread
-made ready for its purpose. The loop asks `stopping()` and waits through
-`wait(timeout)`, which `wake()`, a stop or the process closing ends early. A
-loop that waits as the platform does instead - an audio output's or stream's
-`wait_for_buffer` - waits on `wake_event()`, which the same three set and only
-the loop's own `wait` clears: such a loop takes each wake with `wait({})`, or
-every later wait ends at once. Its owner's `stop`, or letting it go, asks the
-loop to end and joins the thread; `request_stop` asks without waiting.
-
-`wait_for(events, timeout)` answers which `core::thread_event` was set - none at
-the timeout - and ends at once when the process closes. On the UI thread, while
-`platform::run`'s loop runs, it goes on handling the window's events, the tasks
-`run_ui` queued, and `idle()` for work queued with `queue_idle`, because what it
-waits for is often set by work queued for that thread. On any other thread it
-waits plainly.
-
-## The shell, dialogs and the web
-
-- `try_lock_instance(name)` takes a per-user lock across login sessions without
-  waiting; the name is 1 to 128 ASCII letters, digits, `.`, `_` or `-`. Windows
-  holds a named mutex without owning it, so even a second attempt on the same
-  thread is refused; Linux locks a file in the runtime folder -
-  `$XDG_RUNTIME_DIR`, per user and login session, or under Flatpak the
-  `$XDG_RUNTIME_DIR/app/$FLATPAK_ID` every instance of an app shares, or else a
-  folder in `/tmp` only the user can use.
-- Instance request receivers own a separate per-user, per-login-session name on
-  their creating UI thread. On Windows a hidden window accepts bounded,
-  versioned file-path messages and acknowledges them; the sender waits only for
-  its configured timeout, including the receiver's startup, and grants the
-  receiver foreground permission. A handler only accepts and queues work, since
-  messages can arrive inside modal loops; destroying the receiver releases its
-  window and claim. On Linux a receiver claims its name with a lock in the
-  runtime folder and listens on a Unix socket beside it, on its own thread; each
-  request - a length-prefixed list of UTF-8 paths, bounded as on Windows - is
-  queued through `run_ui`, and the sender is answered once the handler returns.
-  Each end checks the other is the same user, a socket nothing answers is taken
-  over, and a request whose sender has given up is not handed on. Signals are a
-  datagram socket per registering process. No activation token is forwarded.
-- A window's activation system command restores it only if minimized, keeps
-  maximized placement and requests the foreground. Windows restrictions can
-  refuse that; the taskbar then flashes instead.
-- On Windows `message_box`, `show_choice`, `show_modal_dialog` and the file
-  pickers are the system's own, and a null owner is the application's window,
-  which keeps them modal to it; a frame names the window that owns what is
-  shown over it with `ui::native_window`. A choice is placed over its owner,
-  and a cancel - Escape, or its close button - answers 0, which names no
-  button, even where a button's own id is 2, Windows' own for a cancel.
-- Linux has no form dialog or pickers to call, and SDL's message boxes look
-  foreign and show nothing under SDL's offscreen driver or on a Wayland desktop
-  without zenity, so a layer above installs its own: `set_message_boxes` takes
-  a `message_boxes` (`message_box`, `show_choice`), `set_modal_dialog` a form
-  dialog and `set_file_pickers` a `file_pickers` (`browse_for_folder`,
-  `open_paths`, `save_path`); `ui::create_app_frame` installs drawn ones. Each
-  call hands the hook what it was given, a null owner where it had none, and a
-  picker's prompt leaves its paths as they were unless the picker answers true.
-  With none installed, a message box and a choice are SDL's
-  (`sdl/message_boxes.cpp`), the form dialog answers nullopt
-  (`posix/shell.cpp`) and each picker false (`posix/file_pickers.cpp`); a member
-  of `message_boxes` left empty leaves its prompt to SDL; a prompt already
-  showing finishes with the hook it began with. Windows has the setters and
-  ignores them.
-- A save picker offers the types its caller names - the application's, never a
-  set the library chooses - and opens on the type of its suggested name, so a
-  name ending `.png` is not offered as a JPEG.
-- In an agent session no prompt is shown, since nobody is there to answer: each
-  answers as cancelled - a message box `none`, a choice 0 - and the properties
-  sheet, the disc burner and the share sheet are not opened. Nor does a session
-  open another program, a folder or a web page - `open`, `run`,
-  `open_terminal`, `show_in_file_browser`, an Open with handler - which would
-  open on the user's desktop, beyond the session, until the application allows
-  it with `allow_agent_to_open`, as its client grants; each skipped is logged.
-- What the system puts up itself while a call into it waits - the shell's
-  confirmation, or an error such as a file another program holds - cannot be
-  skipped, since the call goes on only once it is answered. `system_prompts`
-  reads each - its title, text and buttons, as a screen reader reads them -
-  `system_prompt_shown` says cheaply whether one shows, and
-  `answer_system_prompt` presses a button by its text or cancels it, so an
-  agent session can show it to its client like the application's own dialogs.
-  On Linux the system puts up none.
-- `delete_items` takes a `delete_mode`: `recycle` lets Windows confirm before it
-  destroys what it cannot recycle; `recycle_where_possible`, for a delete the
-  application has already confirmed as permanent because `can_recycle` said so,
-  recycles what it can and destroys the rest without asking again;
-  `recycle_only` recycles and never destroys or asks - an item it cannot find
-  fails the call before anything has moved, and one it cannot recycle (held open
-  by another program, or on a drive with no Recycle Bin) is left in place and
-  fails it; `permanent` destroys without asking. On Linux there is no one to
-  ask, so `recycle` and `recycle_only` both leave what they cannot trash and
-  fail; the Recycle Bin is the [Trash](#the-trash). `wastebasket_name()` is what
-  to call it: "Recycle Bin" or "Trash".
-- `launch(exe, arguments)` starts a program with each argument as it is -
-  quoted for `CommandLineToArgvW` on Windows, passed as its own word on Linux -
-  where `run(exe, command_line)` passes a command line the platform splits as
-  it does its own.
-- `open_terminal(folder, command, title)` opens the system's console in a
-  folder: Windows Terminal, else PowerShell in a console window of its own, on
-  Windows; Terminal on macOS; on Linux `$TERMINAL`, else the first of
-  `x-terminal-emulator` and the desktops' consoles installed. A command runs in
-  PowerShell, given it encoded so that nothing in it is misquoted, or in `sh`,
-  which hands over to the user's shell once it ends, and the console stays
-  open; `plan_terminal` is the program and words it would start, for a test.
-- A picture put on the clipboard on Windows is offered as a bitmap and a
-  device-independent bitmap, made when a target asks, and - when its
-  `clipboard_image` offers one - in the registered `PNG` format browsers, Office
-  and the Snipping Tool use, which keeps the alpha a bitmap's target may drop.
-  Windows defines no clipboard format for more than eight bits a channel or for
-  HDR. A paste or drop takes an offered PNG before the bitmap, and saves it as it
-  came, through its IEND chunk. `clipboard_bitmap::image()` reads its pixels
-  instead: a top-down BGRA surface of straight alpha, the PNG's alpha included,
-  a bitmap's opaque.
-- `send_mail` puts the attachments in a new message of the system's mail
-  program - MAPI on Windows, where `can_send_mail` says one is set up - and
-  answers `mail_result::sent`, `canceled` or `failed`; Linux has none, and
-  fails.
-- `connect_to_host` and `send_request` are the synchronous client, which blocks
-  its thread, so a worker makes every call. The user agent is the application's
-  name unless a request's headers name another; redirects are followed, TLS is
-  checked against the system's trust, and the system's proxy applies. A host is
-  made without asking the network, and a transfer that fails or is cut short is
-  no response at all - status 0, no body, and what it downloaded removed. A
-  response's `url` is where the redirects led, so what it holds can be read
-  against the server's own address. `fetch` is a GET of a whole URL through the
-  same client: an http or https URL is split into its host, port and path, the
-  fragment left off and what a request line cannot carry percent-encoded; any
-  other scheme, or a URL with a user in it, is a failed transfer. `is_online`
-  answers without waiting on the network; callers skip their network work when
-  it is false.
-- The asynchronous session's `on_url` is called once, just before
-  `on_headers`, with the URL the response came from, on either system.
-- A `data:` URL is answered by both clients without the network, as a server
-  would answer a GET of it: status 200, its media type and its bytes - by
-  `fetch`, and by the asynchronous session on a worker, with `on_url` naming the
-  URL itself; one that cannot be read is a failed transfer, or `on_error`.
-  `parse_data_url` reads one as the WHATWG Fetch standard does: the media type,
-  `text/plain;charset=US-ASCII` where it names none or none that parses, its
-  type and parameter names in lower case; the bytes percent-decoded, then, where
-  the media type ends `;base64`, decoded by the standard's forgiving base64 -
-  whitespace and missing padding allowed, nothing outside the alphabet. The
-  fragment is no part of it.
-
-## Audio, movies and images
-
-`sound_buffer` and `audio_stream` are a mixer that plays through the default
-endpoint (`create_audio_output`) on its own thread, so a new system needs only
-the endpoint: WASAPI on Windows, SDL3's audio on Linux. A stream takes blocks of
-16-bit samples, as many as it was made to hold; a thread feeding one waits for
-room with its `wait_for_buffer`, as a thread feeding an output does.
-`create_movie_writer` writes H.264 and AAC in MP4.
-
-`load_image_file` and `load_image_memory` decode with what the system has: WIC
-on Windows; on Linux SDL3's PNG and BMP decoders and libjpeg-turbo
-([below](#the-unix-backends-linux-and-macos)). `encode_png` writes packed pixels, a
-`core::surface_view`, as a PNG - a bgrx8 view's picture opaque, whatever its
-fourth bytes hold - and is what an agent's screenshot is saved as
-([mcp.md](mcp.md#screenshots)): on Windows WIC, unfiltered or with its
-adaptive row filters, whichever comes out smaller, an opaque picture without
-its alpha; on Linux SDL3's PNG writer, which writes alpha whatever the picture
-and deflates quickly. Codec libraries are
-[libfiles'](https://github.com/ZacWalk/libfiles), not platform's.
-
-## The Windows backend
-
-`src/platform/win/` is written over a private service layer, `os.h` - UTF-8 and
-extended-path files, dialogs, the escaped INI store, WinINet and WinHTTP,
-clipboard text, known folders and the WASAPI endpoint - which asks nothing of
-an application ([AGENTS.md](../AGENTS.md#where-code-goes)).
-
-## The Unix backends (Linux and macOS)
-
-Linux and macOS build three of platform's backend folders, each over the one
-below:
-
-- `src/platform/sdl/` - what any SDL3 desktop shares: the event loop and the
-  windows (`app.cpp`, `window.cpp`), audio, the clipboard and dropped files,
-  message boxes, the image decoders, and the screen, the cursor and a thread's
-  initialisation (`desktop.cpp`);
-- `src/platform/posix/` - what any POSIX system shares: files and folders,
-  settings, child processes, single-instance locks and requests, starting and
-  opening programs, the web client and the asynchronous session over libcurl,
-  crash reports, and the stand-ins for what the desktop lacks (`desktop.cpp`);
-- `src/platform/linux/` - what only Linux has: the mount table and the drives
-  read from it, the freedesktop.org Trash, the file managers' clipboard formats,
-  X11's session lock and wake-up guard, and Linux's half of each seam;
-- `src/platform/macos/` - what only macOS has: AppKit/CoreServices desktop
-  integration (`desktop_services.mm`: Finder Trash via `NSFileManager`, native
-  file clipboard via `NSPasteboard` `NSURL`s, `NSOpenPanel`/`NSSavePanel` file
-  pickers, `NSStatusItem` tray, `NSSpellChecker`, Finder reveal / Open With /
-  eject via `NSWorkspace`, `NSSharingServicePicker`, the global `NSMenu` bar
-  with `NSMenuDelegate::menuNeedsUpdate:` and Application-menu hoisting,
-  `NSWindowStyleMaskFullSizeContentView` traffic-light insets,
-  `NSWindow.appearance` for `set_dark_caption`, and Dock reopen handling),
-  `FSEvents` folder watching (`folder_watcher.cpp`), Apple `ImageIO` JPEG
-  decoding (`image.mm`), `CGSessionCopyCurrentDictionary` screen-lock queries
-  (`session.mm`), `getfsstat`/`IOKit` mounts and storage probes (`mounts.cpp`,
-  `storage.cpp`), Mach-O `LC_UUID` crash identity (`crash.cpp`), and Darwin
-  seams (`system.cpp`).
-
-A seam is one small call the SDL and POSIX folders make where each Unix answers
-its own way - a wake event, a pipe or socket made close-on-exec as it is made, a
-rename that never replaces, a file's birth time, the user's folders, the
-session's runtime folder, the desktop's opener, a folder watcher, the
-wastebasket, the clipboard's file formats, native caption/appearance hooks,
-native pickers, and what a crash report reads of a thread and the program. Each
-is declared in `src/platform/posix/system.h` and implemented in both `linux/`
-and `macos/`; core's are in `src/core/posix/system.h`. On Linux a seam makes
-the atomic call: `pipe2`, `accept4` and `SOCK_CLOEXEC` make a descriptor
-close-on-exec in the call that makes it, so no fork on another thread takes it
-in between. CMake picks `win` on Windows, `sdl` + `posix` + `linux` on Linux,
-and `sdl` + `posix` + `macos` on macOS, and stops on any other system.
-
-Files: creation time comes from birth-time metadata where the file system has
-it, and an absent one stays absent; a directory move needs an atomic no-replace
-rename, not a check and then a rename; a read token pins its file without
-Windows' sharing exclusions; and a file opened `create_exclusive` is held with
-an exclusive lock before it is emptied, so a second writer in that mode is
-refused with a sharing error as on Windows, and a closed one can be replaced. A
-file's identity is its device and inode, from `statx` or `stat`; a name that is
-itself a link is `is_reparse`, as a Windows reparse point is, while the rest of
-what is described is what the link reaches. A move or a delete by the token
-that pins a file, which the kernel does not offer, checks the name still reaches
-what was pinned, renames it without replacing - by a hard link where the file
-system cannot rename that way, and aside to a hidden name first, for a delete -
-and checks again, putting it back where the second check fails; a rename that
-races between a check and the system call is the one case it cannot see. Dates
-are core's FILETIME units here too, and path identity and dates follow core's
-rules ([paths](core.md#paths), [dates](core.md#dates)).
-
-Done with what Linux has:
-
-- **The loop.** `platform::run`'s loop, and `pump_events`, which an application
-  that owns its loop - a game's `ui::shell` - turns, handle the events and
-  `run_ui` tasks that had arrived when they began, so a thread that posts work
-  as fast as it runs cannot hold the UI thread in them; `pump_events` then
-  fires the windows' timers and paints what was invalidated, as Windows'
-  message pump does through `WM_TIMER` and `WM_PAINT`. The screen saver runs
-  while an application does, as on Windows - SDL would hold it off from
-  `SDL_Init` - and `enable_screen_saver(false)` holds it off.
-- **Audio** plays through SDL3's audio API (`sdl/audio.cpp`). SDL's audio
-  subsystem starts on first use, and `platform::run` closes every output and
-  quits it before SDL quits, so an output still held when the loop ends answers
-  as a lost device. An output opens the default device or a listed one by its
-  id - the name SDL reports - starts stopped, and keeps a ring of the length
-  asked for or two device buffers, whichever is longer. `time()` is the frames
-  the device has taken less one device buffer, carried by the clock between
-  takes: it starts at zero at each `reset`, never runs backwards and stands
-  still while stopped; it does not count what the hardware holds beyond SDL's
-  buffer. A device SDL reports removed marks the outputs on it lost. Without a
-  backend or a device, `create_audio_output` answers null.
-- **The web client** is libcurl's (`posix/web.cpp`) and sends what the Windows
-  client sends, multipart boundary included. A host keeps a few idle handles,
-  so threads sharing it get connections of their own and requests in turn reuse
-  one. TLS is verified, 1.2 or later; the proxy is the environment's, except for
-  the machine's own addresses; an https host is never redirected to http.
-  Connecting is given 30 seconds, and a transfer that moves no data 30 seconds.
-  `is_online` is true when an interface other than the loopback is up with an
-  address other than a link-local one, and where interfaces cannot be listed.
-  `download_and_verify` has no signature to check: it takes the SHA-256 the
-  publisher serves as `<file_name>.sha256`, and renames the download into place
-  only once it matches.
-- **The asynchronous HTTP session** is libcurl's too (`posix/async_web.cpp`),
-  its GETs made under the web client's policy - TLS, proxy, redirects and
-  timeouts. The user agent is the one given, else `libdesktop/1.0` as on
-  Windows, and a compressed answer is inflated. A session has one worker
-  thread, which drives its transfers through a multi handle, waits in
-  `curl_multi_poll` and is woken by `curl_multi_wakeup`; every callback is made
-  there. A response gets `on_url` with libcurl's effective URL and `on_headers`
-  once - for the answer a redirect ends at, never an interim answer or the
-  redirect - then `on_data` for each piece of the body, then `on_complete`; a
-  transfer that fails gets `on_error`, alone or after those, as does an address
-  that is not an http or https URL with a host. A `data:` URL is answered on the
-  worker without libcurl. `cancel` returns at once: no callback not started by
-  then is made, and the worker drops the transfer and lets go of its callbacks.
-  `stop` cancels every request and, called on any thread but the worker, returns
-  once the worker has let them all go, so none of their callbacks is running or
-  still to come - the Windows session's `stop` does not wait. The session takes
-  requests again afterwards.
-- **Images** are decoded in `sdl/image.cpp`: PNG and BMP by SDL3, JPEG - CMYK
-  included - by libjpeg-turbo, into the surface WIC's decoding gives, top row
-  first in B, G, R, A with straight alpha, under the same limits: 100,000 pixels
-  a side for a bounded load, `max_pixels`, `max_decoded_bytes`, and cancellation
-  and progress at the same points. A target size reduces a picture by a half or
-  a quarter, and a thumbnail to fit, as on Windows; a JPEG is decoded at the
-  nearest of libjpeg's scales above it and area-averaged the rest of the way.
-  `apply_orientation` turns a JPEG upright by its EXIF orientation; a PNG's or
-  a BMP's is 1, as WIC reads them. SDL decodes into one buffer under 2 GiB, so
-  a larger PNG or BMP is `too_large`. A probe reads the header alone and answers
-  as WIC does: a PNG may have alpha, a JPEG and a BMP are said not to. Corrupt
-  data is `invalid_data`. A format none of them reads - GIF, TIFF, WebP and the
-  rest - is answered as WIC answers one it has no codec for: `invalid_data` from
-  memory, `io_error` from a file, as for a file that cannot be read;
-  `unavailable` is kept for a PNG where SDL was built without its decoder, and
-  for a JPEG where the system's libjpeg cannot be loaded.
-  `installed_image_extensions` names WIC's extensions for the three. libjpeg is
-  compiled against but loaded at run time, by the soname of the ABI its
-  `jpeglib.h` describes (`libjpeg.so.8` for libjpeg-turbo's jpeg8 one), and
-  kept to libdesktop, so a program that links a libjpeg of its own - libfiles'
-  static libjpeg-turbo, in Diffractor and ImageWalker - keeps it for its own
-  calls whatever its link order.
-- **Drives, programs and the machine:** `scan_drives` lists the root, a
-  separate home, media and what is mounted one level below `/mnt`, from the
-  [mount table](#the-mount-table), and asks the size (`statvfs`) of local disk
-  file systems only; a drive is `remote` exactly where `is_network_location` is
-  true of its folder. `open` hands a URL or a `file://` URL to `xdg-open`, and
-  `run` starts a program through `posix_spawn` - both detached, the command
-  line split by POSIX quoting with no expansion and no shell, its first word the
-  program's own name. `memory_usage` reads `/proc/self/status`;
-  `display_frequency` is SDL's primary display rate, or 60; the crash guards are
-  in the settings store, as on Windows; the startup scope is a lock.
-- **The clipboard and dropped files** are SDL3's (`sdl/clipboard.cpp`, and the
-  drop events in `sdl/window.cpp`), on the UI thread with a display open;
-  without either, `clipboard()` offers nothing and `set_clipboard` answers
-  false. Text goes to the clipboard with LF line breaks, the CRLF the ui
-  library joins copied lines with made LF. `set_clipboard` offers what the
-  desktop's file managers paste, in the formats the `sys::file_formats` seam
-  names - on Linux what Nautilus, Nemo, Caja, Dolphin and Thunar read
-  (`linux/clipboard_formats.cpp`): `x-special/gnome-copied-files` (and
-  `x-special/mate-copied-files`, which Caja asks for) holding `copy` or `cut`
-  and the `file://` URIs, `text/uri-list` with CRLF, Dolphin's
-  `application/x-kde-cutselection`, the paths as `text/plain;charset=utf-8`,
-  `text/plain` and `UTF8_STRING`, and `image/png`; folders come before files,
-  as on Windows. `clipboard()` reads the copied-files text, else the URI list,
-  and a picture offered as `image/png` or `image/bmp`, which `save_bitmap`
-  always saves as a PNG (SDL has no JPEG encoder). Pasting a cut moves, then
-  empties the clipboard as Nautilus does, only if it still holds what was
-  pasted. A window made with `accepts_drops` gets `drag_over` while a drag moves
-  over it - SDL names the files only at the drop, so the data offers none - and
-  one `drag_drop` with every file at the last position, with the keys SDL last
-  knew. SDL takes every drag as a copy and cannot be told what the window would
-  do, so the effect answered goes unreported; it has no switch for one window,
-  so drops are reported while any window accepts them.
-- **Crash reports** are the signal handler [below](#crash-reports)
-  (`posix/crash.cpp`, with what it reads of Linux in `linux/crash.cpp`).
-- **X11's wake-ups.** A thread that posts UI work makes SDL wake the event loop
-  with a message to its newest window - a menu's, a tooltip's or a dialog's -
-  and the X server answers BadWindow if the loop has closed it first; Xlib's
-  default handler ends the process on that, and SDL installs none for this
-  message. Once SDL's video has started under the x11 driver, `platform::run`
-  installs one (`sys::guard_display_wakeups`, in `linux/x11_guard.cpp`) that
-  ignores BadWindow for X_SendEvent and passes every other error to the handler
-  it found. libX11 is found by name, not linked; without its headers, which
-  SDL's X11 driver is built with, the guard is empty. A wake-up lost this way
-  costs the loop at most its next timer.
-
-Not implemented on Linux, and answered as failures or absences:
-
-- dragging files out of the application: SDL cannot start a drag, so
-  `begin_file_drag` answers false and `perform_drag` none;
-- compound-document previews: `load_compound_preview` answers `unavailable`;
-- movie writing;
-- the tray and the spell checker;
-- the Windows shell: associations, shell properties and tags and Explorer
-  thumbnails, none of which Linux has, taskbar progress, burning and
-  installers;
-- printing, the desktop background, the properties sheet, scanning, the share
-  sheet and mail: `can_print`, `can_set_desktop_wallpaper`,
-  `can_show_file_properties`, `can_scan`, `can_share_files` and
-  `can_send_mail` answer false, so an application offers none of them;
-- selecting an item in the file manager: `show_in_file_browser` opens its
-  folder in the desktop's handler for folders, with nothing selected;
-- eject: `scan_drives` lists removable drives, but `can_eject` answers false
-  and `eject` fails, so an application offers no Eject.
-
-The file pickers, the form dialog and the message boxes are the drawn ones ui
-installs ([above](#the-shell-dialogs-and-the-web)). A stand-in never reports
-success for what it did not do, and a capability query answers false, which
-keeps the commands that need it out of an application's interface.
-
-### The mount table
-
-`linux/mount_table.cpp` reads `/proc/self/mountinfo` for the Trash,
-`scan_drives` and `is_network_location`, so the three agree on every mount. A
-network is a network file system, an `autofs`, a WSL drive mounted from a UNC
-path, or a FUSE file system of a known remote client (sshfs, rclone, s3fs,
-gcsfuse, davfs2 and the like); any other FUSE file system is local, as systemd
-decides. Memory is `tmpfs`, `proc` and the kernel's own file systems. A path is
-on the mount whose mount point is its longest prefix, and of two at one point
-the later. The table is cached for two seconds; a delete and `scan_drives` read
-it afresh.
-
-### The Trash
-
-`delete_items` with `recycle` or `recycle_where_possible` moves each item to the
-freedesktop.org Trash ([specification 1.0](https://specifications.freedesktop.org/trash/latest/)),
-in `linux/trash.cpp`: a folder whole, by one rename, never by copying.
-
-- **Where.** The home trash, `$XDG_DATA_HOME/Trash` - in a Flatpak sandbox,
-  where that variable is the application's own, the host's
-  `$HOME/.local/share/Trash` - takes what is on its own mount. An item on
-  another mount goes to that mount's top directory: `$topdir/.Trash/$uid` where
-  an administrator made `$topdir/.Trash` sticky and no symbolic link, else
-  `$topdir/.Trash-$uid`, made `0700` and used only if it is the user's. Where
-  none can be made the item cannot be trashed.
-- **None** on a network file system (NFS, SMB, SSHFS and their like), on a
-  Windows drive under WSL (`drvfs`, or `9p` with `aname=drvfs`), where a
-  `.Trash-$uid` would litter the root of the drive, or on a memory or kernel
-  file system (`tmpfs`, `ramfs`, `proc` and the like), where nothing outlasts a
-  boot and the desktop's Trash view lists nothing made there. A home on any of
-  them trashes within itself. An item already in a Trash is deleted, not
-  trashed again.
-- **One item.** Its `info/<name>.trashinfo` is created exclusively, written and
-  synced first, then the item is renamed into `files/`; if the rename fails the
-  info file is removed and the item stays. A name taken gets a counter before
-  its extension (`photo.2.jpg`) and nothing in `files/` is replaced. `Path` is
-  percent-encoded - absolute in the home trash, relative to the top directory in
-  another - and `DeletionDate` is local time. The `directorysizes` cache is not
-  kept.
-- **The questions.** `can_recycle` and `is_network_location` read the mount
-  table and ask nothing of the item's own file system, which on a network mount
-  may never answer. `can_recycle` is true only if every item can be trashed,
-  and false where the table cannot be read.
-
-## Crash reports
-
-`platform::run` holds a `crash_reporter` (`platform/crash.h`; a host that does
-not call `run` holds its own), which writes a report into the application's
-data folder when the process crashes and then lets the crash end the process as
-it would have. The next start finds it, reads it, and sends or drops it. Each
-backend writes it its own way; `crash_reports.cpp` keeps what the application
-adds for the handler, and finds, reads, tidies and removes what a run left.
-
-A Linux process that dies of SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS or
-SIGTRAP (how AArch64 delivers a `__builtin_trap`) is reported by a signal
-handler (`posix/crash.cpp`). A fault returns and runs the instruction again
-under the default disposition, so the exit status and any core dump are the
-system's; a signal that was sent, or a trap, is sent again; a handler that was
-there before is put back first and so still gets it. A reporter that cannot
-write the folder installs nothing, and `crash_reporting()` says so.
-
-- **The handler** writes every strictly async-signal-safe section first -
-  reading static storage and using `open`, `read`, `write`, `close`, `rename`
-  and `prctl` - and flushes them before calling `backtrace` and
-  `backtrace_symbols_fd`. The installer calls both once first so libgcc is
-  loaded and nothing binds late, raw frame addresses are flushed before
-  `backtrace_symbols_fd`, and an alarm ends the process with the signal after
-  ten seconds, so a crash never leaves a frozen window even if glibc's loader
-  lock was held. One thread claims the report; a thread that faults meanwhile
-  waits for it, and one that faults in the handler itself ends the process at
-  once.
-- **Stack overflows** are reported because the handler runs on a stack of its
-  own: the main thread's from install, a thread's from its `thread_init`, and
-  every thread libdesktop starts - the worker pool, serial executors, the folder
-  watcher, instance listeners, child-process readers and the agent's reader -
-  has one. An overflow on an application thread with no `thread_init`, or on a
-  thread SDL started, ends the process unreported.
-
-A Windows process (`win/crash.cpp`) is reported for an unhandled exception and
-for what the C runtime ends it for - `abort`, and so `std::terminate`; an
-invalid parameter; a pure virtual call - unless the application set its own
-handler for those last two. Each is handed to a thread the reporter started for
-it, with the exception and the context of the thread that crashed, so a
-minidump is never written from a stack that has overflowed. The thread that
-crashed waits for it, twenty seconds at most, and then the process ends as it
-would have: the exception goes on to Windows Error Reporting, abort ends as the
-C runtime's `_set_abort_behavior` says, and an invalid parameter fast-fails as
-the C runtime's own handler does.
-
-- **The reporter** writes the report and then the minidump, with no lock and no
-  allocation until both are written: each file is created by its name alone,
-  relative to the data folder opened at install, since turning a path into the
-  kernel's form takes the heap's lock, which the thread that crashed may hold.
-  The minidump (`dbghelp`'s, loaded from System32 at install) has every
-  module's data, the handles, what the stacks point at, and the threads and
-  modules, and is `.dmp.part` until it is whole. Only then is the application
-  told, through `process_events::crash` with the thread that crashed and the
-  minidump, and that may wait on what the thread that crashed holds. One crash
-  is reported: a thread that crashes meanwhile waits for it, and one that
-  crashes again in its own handler, or the reporter's own, goes on at once.
-- **Stack overflows** are reported because a thread keeps 32 KiB of its stack
-  for handing the crash on (`SetThreadStackGuarantee`): the main thread's from
-  install, a thread's from its `thread_init`, and every thread libdesktop
-  starts.
-- **A Store package** writes no report: its crashes reach its publisher through
-  Windows Error Reporting. It still tells the application, which keeps what it
-  will of a crash; a reporter that cannot write the folder does the same, and
-  `crash_reporting()` is false for both.
-
-What both write:
-
-- **The report** is text, `libdesktop crash report 1`: header lines
-  (`application`, `executable`, `kernel` or `system`, `build-id`, on Windows
-  `image-key`, then `load-base`, `started`, `process`, `time`, `uptime`,
-  `signal`, `code`, `address`, `thread`, `thread-name`, `pc`, `sp`), then
-  sections, each a line `-- name` - `text`, `work`, `log`, and on Linux
-  `status`, `maps` and `backtrace` - and last `-- end`. The `build-id` names
-  the binary whose symbols resolve the addresses - the executable's GNU build
-  id on Linux, its PDB's GUID and age on Windows, with `image-key` the time
-  stamp and size a symbol server keeps the executable under - and `load-base`
-  and `pc` give the offset. On Windows `signal` is the exception's code in hex,
-  with its name (`SIGABRT` for abort, `PURE_VIRTUAL_CALL` for a pure call), and
-  for an access violation `code` is what the access was - 1 a read, 2 a write,
-  3 an execute - at `address`. `text` and each `work` are as long as their
-  heading says (`-- work <thread> <length>`), whatever they hold. `log` is the
-  last 16 KiB the log was given, kept by its sink, so the lines the file's
-  buffer lost with the process are there.
-- **What the application adds:** `set_crash_report_text` - a version and build,
-  at most 4 KiB, set early and again when something changes - and the work a
-  thread has in flight, with `add_crash_work` and `remove_crash_work`: at most
-  64 pieces of 1 KiB, each the calling thread's. Both are kept where the
-  handler reads them without a lock, behind a sequence lock, so neither is torn
-  into a report.
-- **The next start.** A reporter, as it starts, makes a report of each `.part`
-  file whose writer died more than a minute ago (it reads as not complete),
-  removes the oldest beyond the sixteen newest, and keeps the minidumps of the
-  four newest alone - one can be tens of megabytes, and an application that
-  never deals with its reports would otherwise keep sixteen - removing too a
-  minidump that has no report and one whose writer died. The
-  application finds them with `pending_crash_reports`, reads one with
-  `read_crash_report` - `crash_report::dump` is the minidump beside it - and
-  removes it, with its minidump, with `remove_crash_report`.
-  `crash_report::shareable` is what may be sent on: without the work, whose
-  paths are the user's, with only programs and libraries named in the memory
-  map, and with `core::scrub_user_identity` leaving the account name out of
-  `\users\`, `/users/` and `/home/` paths, the log's among them. The minidump
-  holds what the process had in memory, and is the application's to send or
-  not.
-- **Sending** (`platform/crash_send.h`, `crash_send.cpp`). An application
-  starts its text with `crash_run_text` - its release and build, and whether
-  the run sends reports at all - which `read_crashed_run` reads back.
-  `read_pending_crash_reports` reads what earlier runs left, and
-  `send_crash_reports` decides each (`decide_crash_report_fate`): a report of
-  a run that sends none, or one the user does not want sent, is removed; a run
-  that may not report, or is offline, keeps it; the rest are posted to the
-  destination's `/crash` as a form - the run's text, then what the report
-  knows of the crash and its work by type and stage alone - with a zip of the
-  shareable report, the minidump and the crashed run's log, where that is
-  still the previous log. Each file of the zip is stored, or deflated by the
-  application's compressor (`crash_report_destination::deflate`), libdesktop
-  linking none; a minidump that would take the zip past what the host takes
-  is left out. The newest goes first. A report the host took or refused is
-  removed; one it did not take - the transfer failed, or the host could not,
-  timed the request out or asked for fewer (408, 429) - is kept for the next
-  start, and so is every report still to go after it, which the host would
-  answer no differently. One instance deals with the reports at a time
-  (`try_lock_instance`): another started meanwhile leaves them to it, and does
-  not send one that it has dealt with. `test_crash_post` stands in for the
-  network.
+- **The run.** `pf_native_begin_run` fills `pf_native_begin` - the default families and the optional hooks: the PNG
+  encoder, the title bar's insets, the system's menu bar, its own work in each pass, the locale's times.
+  `pf_native_args` is needed before anything is begun, and `pf_native_wake` is called from any thread.
+  `pf_native_run_loop` runs a loop where the system calls the application, or answers `DD_UNSUPPORTED` for `pf_run`'s; a
+  loop of the system's own runs passes through `pf_core_iterate`.
+- **Windows** are made hidden in the window's block (`pf_native_size`), and told their title, bounds, commands, cursor,
+  capture, input method, dark caption and enabled state.
+- **Presenting**: `pf_native_present(native, frame, &presented)`, with `pf_frame_raster` the CPU path. A frame nobody
+  can see is no error: `*presented` is false, and `PF_EV_EXPOSE` follows once it can be seen.
+- **Reports** go to `pf_core_event` on the loop's thread; a drop comes with the effects the source allows (0 where the
+  system does not say) and is answered with the effect the ui chose. A drawn caption's hit test asks `pf_core_hit`.
+- **The GPU's guard**: `pf_core_gpu_arm` before the device is first made, `pf_core_gpu_confirm` at its first frame
+  presented, `pf_core_gpu_release` where the GPU is not used and nothing faulted, and `pf_core_gpu_fail` where the
+  device is lost beyond use; the backend reports a lost device once itself, as `PF_SYS_GRAPHICS_DEVICE_LOST`.
+- **The services** answer `DD_UNSUPPORTED`, their bits clear, until they are written; what fails out of the
+  application's sight is a line in `pf_log()` under the backend's own context.
 
 ## Tests
 
-`libdesktop_platform_tests`, in `tests/platform/`, under the CTest label
-`libdesktop-platform`, links platform alone and holds the resource lock
-`libdesktop-clipboard`. On both systems it covers the services, among them the
-names made from the application's and the stand-ins that answer unavailable;
-atomic writers and what a commit is held to - nothing replaced, the file
-expected, validation, an original kept under a free name and put back, a staged
-copy, a read-only one given up and removed, a stage written anywhere - and a
-file moved the same way; a child process's lines and exit code on the UI
-thread; image decoding's limits and probe; a surface encoded as a PNG and
-decoded again; web requests against a scripted server on 127.0.0.1
-(`loopback_http`, over Winsock or POSIX sockets) - the synchronous client,
-`fetch`, and where a response came from, redirected or not, by both clients,
-with `data:` URLs read and answered by both; crash reports' run text read
-back, and reports sent to a stand-in host - a zip read back for its files,
-stored or deflated, a log outside the crash's minutes and a minidump over the
-limit left out, each report kept, dropped or removed as the host and the policy
-answer, the newest first and the rest left for the next start once the host has
-not taken one, and left to the instance dealing with them; and, off Windows, the pickers and
-the form dialog answering unavailable with no hook and handing the hook what
-they were given, as the message boxes and choices do.
+`libdesktop_platform_tests` (`cmake/platform_tests.cmake`) is one C program on the dd runner
+([the runner](../../dd/docs/testing.md#the-runner)), from `tests/platform/` and its backend's folder, `win/` or `sdl/`.
+Each suite, `platform_<name>`, is a CTest test of its own, `libdesktop-platform-<name>` with `-` for `_`, labelled
+`libdesktop-platform` and `headless`, with five minutes to run. Every window is offscreen - on SDL, on the drivers CTest
+sets where `SDL_VIDEODRIVER` is not set already, with dummy audio and, on Linux, a session bus address that opens
+nothing - and a test waits for what is bound to happen by pumping the loop, at most a minute (`PT_PATIENCE_MS`), never
+for a fixed time. Files are made in a folder of the run's own (`tests/sys/sys_test_temp.h`), and the application's
+allocator is the test's tally, so a leak fails the test. The `services` and `agent` suites start the program again as a
+child, and `services` and `win` hold CTest's `libdesktop-clipboard` lock.
 
-The backends' own tests are in folders named as theirs are:
+| Suite | What it holds the platform to |
+|---|---|
+| `platform_loop` | The run and its misuse, the exit code, the renderer's switches, steps, the system's reports, the log, settings and data folder in each place, the crash guard, the insets, the menu bar |
+| `platform_post` | Posts from other threads, to a view not shown, with the generation, in order with input; blocks handed over, unheard and refused; the mailbox's growth |
+| `platform_data` | Text, bytes and paths packed into a buffer and from the allocator, too small, each allocation refused |
+| `platform_window` | Commands, full screen, placement, the least size, a dialog's owner, a presentation, several windows, the dark caption, popups |
+| `platform_ui` | The wiring through a minimal view: input, the input method, the cursor, drags and drops, capture lost, timers, steps, the theme, the host, the drawn caption, accessibility's actions |
+| `platform_present` | The pixels against the rasteriser, blending, damage, resizes, a window nobody sees, screenshots, textures |
+| `platform_services` | The clipboard's formats and another process's clipboard, the taskbar, the tray, dragging out, spelling, a file dialog's answer the mailbox refuses, keeping awake, every call outside a run |
+| `platform_audio` | The mixer against its golden data in every format; the devices, an output's format, clock and room, a stream, bad input |
+| `platform_image` | PNG with alpha and a colour key, BMP's alpha, JPEG turned upright, probes, reductions, damaged files, encoding, the icon, workers, each allocation refused |
+| `platform_agent` | The transport's lines, standard output kept to the protocol, the client's end, one session at a time, a `-tool:` call |
+| `platform_guard` | The marker left set, a decode crash, a run that asks for the CPU, an agent session, the GPU released |
+| `platform_win`, `platform_sdl` | The system's messages or events: input, the hit test, scale, commands, cloaking, the window's icon, the clipboard's bytes, the file dialogs |
+| `platform_win_gpu`, `platform_sdl_gpu` | The GPU's pictures against the rasteriser, a software device refused, a device lost, Windows' recovery, the guard end to end |
+| `platform_win_image`, `platform_sdl_image` | WIC's TIFF, GIF and compound previews, COM apartments; SDL's refusals, CMYK JPEG, damaged files |
+| `platform_win_uia`, `platform_sdl_access` | UI Automation's tree, its actions, focus and stale elements; SDL's answer that it has no provider |
 
-- `tests/platform/sdl/` and `tests/platform/posix/` hold what the SDL and
-  POSIX backends do wherever they are built. The SDL tests cover an audio
-  endpoint played to SDL's dummy driver (`SDL_AUDIO_DRIVER` in the environment
-  runs them against a real device); images decoded from bytes the tests hold -
-  a PNG's straight alpha, a BMP's alpha mask, JPEG within its tolerance in every
-  EXIF orientation and in CMYK, probes, reductions and limits, and what is
-  corrupt, in a format nothing decodes, or missing; the display a rectangle of
-  pixels is on; an offscreen application window over SDL's offscreen video
-  driver, shown to the application and never to a display, with its menu and
-  tooltip popups, which that driver makes as windows of their own, placed in
-  screen coordinates, painted and given posted input; and the file and image
-  clipboard and dropped files - the paths a clipboard lists, files, a cut and a
-  picture put on SDL's clipboard and pasted back, and synthetic SDL drop events
-  delivered to windows made with and without `accepts_drops`. They run on SDL's
-  offscreen video driver, which keeps the clipboard inside the process and says
-  so once a run; `SDL_VIDEODRIVER=x11` or `wayland`, with a display, runs them
-  against the desktop's own clipboard, and a driver that will not start fails
-  the run rather than skipping a test. The POSIX tests cover instance requests
-  and signals, in one process and across processes, and the descriptors they
-  leave; starting programs; the crash guards; a file's identity, moves and
-  deletes held to the file a token pinned, commits that replace nothing where
-  renames always replace, and commits refused where another file has been
-  renamed over the destination they hold or a link put in its place, with a
-  stage whose name another file took left to that file; and the connectivity
-  check, connection reuse, the proxy, digest-held downloads and the
-  asynchronous session against the same server - its callbacks and their order,
-  an error status, a redirect, what cannot be reached, a large body and a
-  compressed one, cancelling before a request starts and part way through, and
-  stopping with requests in flight and a callback running.
-- `tests/platform/linux/` holds what only Linux has: the mount table - where
-  the drive list and `is_network_location` agree on every mount - the Trash,
-  phones and cameras over a fake device, the runtime folder instance sockets
-  and locks live in, what `/proc` shows of a program started, what `xdg-open`
-  is handed and what a console `open_terminal` starts is given, the
-  freedesktop clipboard formats as pure functions and as SDL's clipboard holds
-  them, a download's folder from `$XDG_DOWNLOAD_DIR`,
-  and crash reports: child processes of the test program that fault for real (a
-  null write, an abort, an illegal instruction, a division, a sent signal, a
-  fault on a worker, stack overflows on the main thread, a `thread_init`
-  thread, a serial executor and a pool worker, several threads at once, a
-  handler that was there before and one that never finishes), read for the
-  signal, the exit status, the text, the work, the build id and the parts a
-  person reads, with the reports' reading, tidying and removal.
-- `tests/platform/win/` holds the Windows backend's, under a manifest like an
-  application's (`tests/tests.manifest`) - among them a prompt of the system's
-  class, put up cloaked and off the screen, read and answered as an agent
-  session answers one, a commit's destination held against writers and
-  renames as it validates, and crash reports: child processes of the test
-  program that crash for real (an access violation on the main thread and on a
-  worker, an abort, an invalid parameter, a pure virtual call, stack overflows
-  on the main thread and a `thread_init` thread, and several threads at once),
-  read for the exception, the exit code, the text, the work, the thread's name,
-  the PDB and image the report names, the minidump beside it and what the
-  application was told, on which thread; with the minidumps' tidying.
+Beside them, `libdesktop-platform-embed` runs `libdesktop_platform_embed_tests`, a `CONSOLE` program of
+`libdesktop_add_app`'s that reads back what it embeds from `tests/platform/embed/`, and `libdesktop-icon-tools` runs
+`tools/test_iconlib.py`; the agent's tests over examples/hello are [mcp.md's](mcp.md#tests). One suite runs alone as:
 
-Under the same label:
+```powershell
+.\build\debug\libdesktop_platform_tests.exe "platform_post.*"
+```
 
-- `libdesktop-platform-smoke`, on Windows, is a program declared with
-  `libdesktop_add_app` that reads back its `EMBED` file;
-  `libdesktop-platform-ui-pump` runs it through `platform::run`, where a
-  console mode's worker queues UI work and runs it with `pump_ui_tasks` while
-  the UI thread waits for it.
-- `libdesktop-platform-agent` serves an agent session from it over real pipes:
-  `server/discover`, a tool run on the UI thread and one answered from a
-  worker, nothing but the protocol on stdout, no other program opened until the
-  application allows it, and the end of input ending the process.
-- `libdesktop-platform-ui-wait`, on both systems, runs it through
-  `platform::run`; the UI thread waits on an event that a task queued for it
-  sets, and on one that the application's idle work sets.
-- On Linux, `libdesktop-platform-audio` holds an audio output past the end of
-  `platform::run`, to check it is closed before SDL quits;
-  `libdesktop-platform-crash` crashes inside `platform::run` and finds the
-  application's text and the log's last line in the report; and
-  `libdesktop-platform-x11-guard` has the X server answer BadWindow to a message
-  for a window that has gone, as SDL's wake-up can, and the process lives - it
-  is skipped where no X server answers.
+A test that would change the machine beyond the run's folder runs only where its variable is set, to anything but empty,
+`0` included ([what a test may touch](../../dd/docs/testing.md#what-a-test-may-touch)):
 
-## Known gaps
+- `LD_TEST_CLIPBOARD_TAKEOVER`: the live clipboard's round trips, which put back what it held; without it they use a
+  clipboard of the process's own.
+- `LD_TEST_FILE_DIALOGS`: the file dialogs shown and answered; the common dialog keeps its size in the user's registry.
+- `LD_TEST_TRAY_ICON`: the tray icon, with its balloon.
+- `LD_TEST_SPELLING_USER_DICTIONARY`: a word added to the user's dictionary and taken back out.
 
-- Some desktop integration is missing on Linux (and `begin_file_drag`,
-  `movie_writer`, `can_print`, `can_show_file_properties` and `can_send_mail`
-  are unavailable on macOS too): the stand-ins
-  [above](#the-unix-backends-linux-and-macos) answer as failures or absences.
-- Linux decodes PNG, JPEG and BMP alone, where WIC also decodes GIF, TIFF and
-  ICO among others.
-- Menus and completion popups are untried on a desktop Wayland compositor,
-  which places popups itself and may give a tooltip popup no input.
-- Instance requests carry no activation token, so a Wayland compositor may
-  refuse the focus a forwarded launch asks for.
-- On Linux, audio latency beyond SDL's own buffer is not counted in an output's
-  `time()`, and SDL reports nothing when the last device goes with no
-  replacement.
-- A Linux crash report has the faulting thread's backtrace alone.
-- On Windows, what fast-fails - a `/GS` stack-cookie failure, a Control Flow
-  Guard violation, heap corruption the heap itself detects - ends the process
-  before any handler runs, so only Windows Error Reporting records it. A crash
-  that holds a lock the minidump needs - the loader's, or the heap's - leaves
-  its report without one once the twenty seconds pass.
-- The system's libjpeg, which Linux JPEG decoding loads privately, still calls
-  its own functions through the program's dynamic symbols: a program that
-  exports a libjpeg of its own there - linked with `-rdynamic`, or with a shared
-  library that calls libjpeg - takes those calls, and its JPEGs then decode
-  unreliably. Diffractor and ImageWalker export none.
-- On Linux a message box or a choice asked off the UI thread, or once the
-  application has no window left to show it over, answers as unavailable -
-  `none`, 0 - and is logged, where Windows shows its own; one asked before the
-  first application window is made is SDL's.
-- Windows' `is_screen_locked` says locked in a session with no input desktop of
-  its own to open, such as a service's or a disconnected remote one's.
-- A key `post_key` queues on Linux types no text, as SDL's text is an event of
-  its own.
-- The Windows backend's `#pragma comment(lib)` directives name several
-  libraries it does not use.
+The backends' seams for tests are in `win_internal.h`, `sdl_internal.h`, `services_sdl.h` and `backend.h`. Under
+LeakSanitizer on Linux, `tests/platform/sdl/lsan.supp` and `os_linux.c`'s `__lsan_default_suppressions` name the two
+leaks that are not the platform's: fontconfig's state, and the block PulseAudio's thread leaves.
+
+## Where this lives
+
+- **Headers**: `include/libdesktop/platform.h` and `include/libdesktop/platform/`, whose `backend.h` is the seam a
+  backend implements.
+- **The loop**, in `src/platform/`: the run (`pf_core.c`), windows (`pf_window.c`), reports (`pf_event.c`), the mailbox
+  (`pf_mail.c`), each window's ui and host (`pf_ui.c`), presenting (`pf_present.c`), text (`pf_text.c`), the log and the
+  settings (`pf_log.c`), the crash guard (`pf_guard.c`), the agent (`pf_session.c`, `pf_agent.c`), packed results, the
+  menu bar, images and the mixer (`pf_data.c`, `pf_menu.c`, `pf_image.c`, `pf_audio_mix.c`), and the loop's state
+  (`pf_internal.h`).
+- **Windows**: `src/platform/win/` - the run (`win_core.c`), windows (`win_window.c`, `win_wndproc.c`), Direct3D
+  (`win_d3d.c`, `win_present.c`), UI Automation (`access_win.c`, `uia_provider_win.c`), a file for each service,
+  `shaders/` and `res/`.
+- **SDL**: `src/platform/sdl/` - the run (`sdl_core.c`), events (`sdl_events.c`), windows (`sdl_window.c`), SDL_GPU
+  (`sdl_gpu.c`, `sdl_present.c`) and a file for each service - with each system's own in `src/platform/linux/` and
+  `src/platform/macos/`.
+- **Build**: `cmake/platform.cmake`, `sdl3.cmake`, `libdesktop_add_app.cmake`, `embed_resources.cmake`,
+  `app.manifest.in` and `Info.plist.in`; `tools/iconlib.py` and `tools/agent_smoke.py`.
+- **Tests**: `cmake/platform_tests.cmake` and `tests/platform/`.

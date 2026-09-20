@@ -1,250 +1,213 @@
-// This file is part of libdesktop, a C++20 platform layer for desktop applications
+// This file is part of libdesktop, a platform layer for desktop applications
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: UI commands, edit and toolbar styles, and chrome icons.
+// Purpose: the application's static tables - its strings by id, its commands, its menus - and its commands' state, an
+// array it owns and updates. Menus, the menu bar, command bars, buttons, keys and chords, macOS's global menu and the
+// agent all read the same tables, and running a command from any of them is the one event, UI_EV_COMMAND. C17 that
+// also compiles as C++.
 
-#pragma once
+#ifndef LIBDESKTOP_UI_COMMAND_H
+#define LIBDESKTOP_UI_COMMAND_H
 
-#include "libdesktop/render.h"
-#include "libdesktop/ui/fwd.h"
+#include "libdesktop/ui/types.h"
+#include "libdesktop/ui/theme.h"
 
-namespace ui
+#ifdef __cplusplus
+extern "C"
 {
-	// The dictionary an edit control checks its words against. The application supplies it, so the
-	// control knows nothing of which spell checker that is.
-	class spelling_dictionary
-	{
-	public:
-		virtual ~spelling_dictionary() = default;
-		virtual void queue_load() = 0;
-		virtual bool is_word_valid(std::string_view word) const = 0;
-		virtual std::vector<std::string> suggest(std::string_view word) const = 0;
-		// done runs once the word is added, or adding it has failed, on whichever thread finished.
-		virtual void add_word(std::string_view word, std::function<void()> done) = 0;
-	};
+#endif
 
-	// What completes the word being typed in an edit: where the word starts, as a byte offset into its text, and what
-	// may replace it, from there to the caret, in the order offered. Nothing offered drops no list.
-	struct word_completions
-	{
-		size_t start = 0;
-		std::vector<std::string> offers{};
-	};
+/* ---- Commands ------------------------------------------------------------------------------------------------- */
 
-	// How an edit behaves. Each member has an initializer, so a designated initializer naming only some leaves GCC's
-	// -Wextra quiet.
-	struct edit_styles
-	{
-		bool align_center = false;
-		bool number = false;
-		bool password = false;
-		bool multi_line = false;
-		// Words are checked against this while it is set; it outlives the control.
-		spelling_dictionary* spelling = nullptr;
-		// A multi-line edit takes Return as a line break, rather than leaving it to the dialog.
-		bool want_return = false;
-		bool file_system_auto_complete = false;
-		bool rounded_corners = false;
-		bool select_all_on_focus = false;
-		render::font_face font = render::font_face::dialog;
-		std::function<bool(platform::key k, platform::key_state keys)> capture_key_down{};
-		std::vector<std::string> auto_complete_list{};
-		std::string cue{};
-		// Keys the edit's owner works something of its own with - a list of suggestions it shows - which the edit
-		// takes before the application, as it does those of the list it drops down itself: Escape, Tab, Return, Up
-		// and Down. Its capture_key_down is then given them.
-		std::function<bool(platform::key k, platform::key_state keys)> claims_key{};
-		// A key the edit has no use for - an application's shortcut - is offered to the application after the edit,
-		// outside a dialog.
-		bool forwards_unhandled_keys = false;
-		// Completes the word before the caret, in an edit of one line or many: asked as text is typed, given the text
-		// and the caret's offset, it answers where the word starts and what may replace it, which the edit drops down
-		// under the caret's line as it does auto_complete_list's. The one chosen replaces the word; until one is chosen
-		// with the keys, Return is the owner's. Moving the caret any other way closes the list.
-		std::function<word_completions(std::string_view text, size_t caret)> complete_word{};
-	};
+enum
+{
+	UI_COMMAND_KEYS = 4 /* the keys one command is run by */
+};
 
-	struct toolbar_styles
-	{
-		// Buttons that do not fit the width go on to another row.
-		bool wrap = false;
-		core::sizei button_extent = {0, 0};
-	};
+/* ui_command.flags: what the table says of a command. */
+enum
+{
+	UI_COMMAND_CHECKABLE = 0x0001, /* a menu row and a button show whether it is checked */
+	UI_COMMAND_RADIO = 0x0003,     /* one of a run of choices, its check a dot: test (flags & RADIO) == RADIO */
+	UI_COMMAND_HIGHLIGHT = 0x0004, /* a command bar draws its button in the accent */
+	UI_COMMAND_NO_REPEAT = 0x0008, /* its key held down does not run it again */
+	UI_COMMAND_TEXT = 0x0010,      /* a command bar shows its text beside its icon */
+	UI_COMMAND_OVERFLOW = 0x0020   /* a command bar puts it under "More" first */
+};
 
-	// Which of the window's own buttons a command is: drawn with the chrome's glyph for it or, where the application
-	// gave none, as a shape.
-	enum class caption_glyph : uint8_t
-	{
-		none,
-		minimize,
-		maximize,
-		restore,
-		close,
-	};
+/* What the application's state array says of a command now, a byte each: zero is enabled, unchecked and shown. */
+enum
+{
+	UI_COMMAND_DISABLED = 0x01, /* dimmed, and its keys do nothing; why comes by UI_Q_WHY */
+	UI_COMMAND_CHECKED = 0x02,
+	UI_COMMAND_HIDDEN = 0x04 /* left out of menus and bars, and its keys do nothing */
+};
 
-	// Something the user can run - from a menu, a toolbar, a key or an agent - and how it shows. An aggregate: name the
-	// members it sets, in their order, as ui::command{.id = "file_open", .text = "&Open...", .invoke = open}.
-	class command
-	{
-	public:
-		// What names the command wherever its text does not - an agent's command_run, a test, a key binding - in lower
-		// case with _ between words, the same in every language: "file_open". Empty for a row that only opens a menu,
-		// or one made for a single showing of a menu.
-		std::string id{};
-		std::string text{};
-		std::string toolbar_text{};
-		std::string tooltip_text{};
-		// Why the command is dimmed right now; empty while it is enabled.
-		std::string disabled_reason{};
-		// The keys a menu shows for it where they are not its accelerators - "Ctrl+Wheel" - or empty for those
-		// (accelerator_text).
-		std::string accelerator_text{};
-		std::vector<platform::keyboard_accelerator_t> accelerators{};
-		// The first of two keys pressed one after the other - Ctrl+K of Ctrl+K Ctrl+O, as VS Code's chords are - whose
-		// second is in accelerators: a command with one is reached by no key alone (command_set).
-		platform::keyboard_accelerator_t chord{};
+/* The role a command plays in macOS's application menu, whatever its text says. */
+typedef enum ui_command_role
+{
+	UI_COMMAND_ROLE_NONE = 0,
+	UI_COMMAND_ROLE_QUIT,
+	UI_COMMAND_ROLE_ABOUT,
+	UI_COMMAND_ROLE_SETTINGS
+} ui_command_role;
 
-		bool visible = true;
-		bool enable = true;
-		bool checked = false;
-		bool checkable = false;
-		// Paints the toolbar button with the accent fill so it reads as the one thing asking to be pressed.
-		bool highlight = false;
-		// The window's own button it is, which a toolbar draws as a shape where its icon is none. A toolbar button for
-		// maximize or restore is the frame's maximize caption button, the one Windows 11 offers snap layouts over.
-		caption_glyph caption = caption_glyph::none;
-		// Standard application-menu role (About, Settings, Quit) hoisted into the macOS Application menu regardless of
-		// localized label text. When left none, publish_app_menu_bar infers common English ids/titles.
-		platform::app_menu_role role = platform::app_menu_role::none;
+/* One command. A table of them is static data. Zero is the default of every field. */
+typedef struct ui_command
+{
+	uint32_t id;    /* the application's, below UI_CMD_FIRST; a built-in UI_CMD_* to word or key one */
+	uint32_t label; /* a string id of its text; 0: text */
+	dd_string text; /* "&Open...": & marks the letter that runs it from its menu; && is one & */
+	dd_string name; /* "file_open": what the agent and tests call it, lower case with _ */
+	uint32_t tip;   /* a string id of what its tooltip says; 0: tooltip */
+	uint32_t icon;  /* a code point of the icon font; 0: none */
+	dd_string tooltip;
+	uint16_t keys[UI_COMMAND_KEYS]; /* the chords that run it: UI_MOD_CTRL | 'O'; 0 ends them */
+	uint16_t chord;                 /* the first of two chords pressed in turn - Ctrl+K of Ctrl+K Ctrl+O - whose
+	                                   second is in keys */
+	uint16_t flags;                 /* UI_COMMAND_* */
+	uint32_t group;                 /* the command group it is in: what a UI_COMMANDS bar of that group shows */
+	uint8_t tier;                   /* what the agent needs to run it: a ui_agent_tier (agent.h) */
+	uint8_t role;                   /* ui_command_role */
+	uint16_t reserved;
+} ui_command;
 
-		bool text_can_change = false;
-		bool icon_can_change = false;
+/* ui's own commands, which the focused control runs - Copy in an edit, Find in a document - and which the application
+   may list in its table, by these ids, to word them, key them or put them in its menus. A table that does not list one
+   keeps its standard keys and words. Every id the application uses is below UI_CMD_FIRST. */
+enum
+{
+	UI_CMD_FIRST = 0x7FFF0000,
+	UI_CMD_CUT = UI_CMD_FIRST,
+	UI_CMD_COPY,
+	UI_CMD_PASTE,
+	UI_CMD_DELETE,
+	UI_CMD_SELECT_ALL,
+	UI_CMD_UNDO,
+	UI_CMD_REDO,
+	UI_CMD_FIND,
+	UI_CMD_FIND_NEXT,
+	UI_CMD_FIND_PREVIOUS,
+	UI_CMD_REPLACE,
+	UI_CMD_RENAME,
+	UI_CMD_ZOOM_IN,
+	UI_CMD_ZOOM_OUT,
+	UI_CMD_ZOOM_RESET,
+	UI_CMD_CONTEXT_MENU,
+	UI_CMD_NEXT_VIEW, /* F6: the keyboard to the next view in the window */
+	UI_CMD_MINIMISE,  /* a drawn caption's buttons: the host does them (ui_host.window_command) */
+	UI_CMD_MAXIMISE,  /* maximises, or restores a window that is maximised */
+	UI_CMD_CLOSE,     /* asks the window to close: its views and its ui_window_fn are asked UI_Q_CLOSE */
+	UI_CMD_MORE,      /* a command bar's overflow */
+	UI_CMD_LAST = UI_CMD_MORE
+};
 
-		// Value-initialized, which is icon_index::none: the UI knows the type and the application
-		// its values.
-		icon_index icon{};
-		// Tints the row's text in a menu; 0 for none.
-		core::color32 color = 0;
+/* ---- Menus ---------------------------------------------------------------------------------------------------- */
 
-		std::function<void()> invoke{};
-		// Brings the command's state up to date - enable, checked, visible, its text and why it is dimmed - just before
-		// a menu shows it, a key runs it or an agent reads it; none for a command whose owner keeps it up to date.
-		std::function<void(command&)> update{};
-		std::function<std::vector<command_ptr>()> menu{};
+typedef enum ui_menu_entry_kind
+{
+	UI_MENU_COMMAND = 0, /* a row running `command` */
+	UI_MENU_SEPARATOR,   /* a rule */
+	UI_MENU_SUBMENU,     /* a row opening the menu `menu`, which it is worded by */
+	UI_MENU_DYNAMIC,     /* rows the view answers UI_Q_MENU with, `command` the section's id: recent files */
+	UI_MENU_HEADING      /* a title over the rows after it, worded by label or text */
+} ui_menu_entry_kind;
 
-		// In a menu, the commands shown side by side, each name under its icon, as one row of buttons in
-		// place of this one - as cut, copy and paste are along the top of a context menu - each chosen like
-		// an item.
-		std::vector<command_ptr> buttons{};
-		// In a menu, an element shown in place of this command's row - a heading, a preview, more about
-		// what the menu acts on - which is shown, not chosen.
-		element_ptr content{};
-	};
+/* One entry of a menu. A row is worded, iconed and keyed by its command unless label or text says otherwise. */
+typedef struct ui_menu_entry
+{
+	uint16_t kind;    /* ui_menu_entry_kind */
+	uint16_t flags;   /* reserved */
+	uint32_t command; /* UI_MENU_COMMAND: the command; UI_MENU_DYNAMIC: the section's id */
+	uint32_t menu;    /* UI_MENU_SUBMENU: the menu it opens */
+	uint32_t label;   /* a string id; 0: text, or the command's */
+	dd_string text;
+} ui_menu_entry;
 
-	// The keys a command is pressed with: its accelerator_text, or else its chord and its first accelerator - "ctrl+K
-	// ctrl+O" - or every accelerator as platform::format_keyboard_accelerator writes them, as a keyboard reference
-	// lists them.
-	std::string accelerator_text(const command& c);
-	// The keys a menu row and a bubble show: as accelerator_text, but the first accelerator alone, where it has several.
-	std::string primary_accelerator_text(const command& c);
+/* A menu: a context menu, a menu button's, a menu bar's title, or a menu bar itself - whose entries are submenus. A
+   table of them is static data. */
+typedef struct ui_menu
+{
+	uint32_t id;
+	uint32_t label; /* a string id of its title; 0: text */
+	dd_string text; /* "&File" */
+	const ui_menu_entry* entries;
+	uint32_t entry_count;
+	uint32_t reserved;
+} ui_menu;
 
-	// Whether the command is the window's maximize or restore button: a toolbar's button for it answers as the frame's
-	// caption button.
-	inline bool is_maximize_caption(const command& c)
-	{
-		return c.caption == caption_glyph::maximize || c.caption == caption_glyph::restore;
-	}
+/* ---- The application's tables --------------------------------------------------------------------------------- */
 
-	// Brings a command's state up to date through its update, where it has one.
-	inline void update_command(command& c)
-	{
-		if (c.update) c.update(c);
-	}
+/* What every window of the application reads: static data the application gives platform once, which hands it to
+   each window it makes (ui_window_config.tables). Everything outlives the windows; command_states is the
+   application's to write. */
+typedef struct ui_app_def
+{
+	dd_string name;           /* the application's name, as a person reads it */
+	const dd_string* strings; /* strings[id] is string id; id 0 is none */
+	uint32_t string_count;
+	uint32_t command_count;
+	const ui_command* commands;
+	uint8_t* command_states; /* command_count bytes, UI_COMMAND_DISABLED and the rest, in the order of commands:
+	                            written by the application, announced with ui_commands_changed. Null: all zero */
+	const ui_menu* menus;
+	uint32_t menu_count;
+	uint32_t menu_bar;     /* the menu that is the menu bar, which macOS's global menu shows too; 0: none */
+	const ui_theme* theme; /* null: the dark theme's defaults */
+} ui_app_def;
 
-	enum class command_outcome
-	{
-		ran,
-		not_run,
-		failed,
-	};
+/* String id of the tables; empty for 0 and for an id past the table. */
+dd_string ui_app_string(const ui_app_def* tables, uint32_t id);
 
-	struct command_result
-	{
-		command_outcome outcome = command_outcome::not_run;
-		std::string diagnostic;
-		explicit operator bool() const { return outcome == command_outcome::ran; }
-	};
+/* The command of this id, or null. */
+const ui_command* ui_app_command(const ui_app_def* tables, uint32_t id);
 
-	// Refreshes and invokes an enabled command. An exception is logged and returned as a failure.
-	// Whether input was handled is independent of whether the action succeeded.
-	command_result run_command(command_ptr c);
-	// Told after each command run_command runs, on the UI thread: for an application that brings what it shows up to date
-	// once a command has run. One listener; an empty one stops the telling.
-	void on_command_run(std::function<void(const command&)> listener);
-	// Told just before each command run_command runs is invoked, on the UI thread: for a log line that says what was being
-	// run should it never return. One listener; an empty one stops the telling.
-	void on_command_start(std::function<void(const command&)> listener);
+/* The state byte of command id: what its states array says, 0 where there is none. */
+uint8_t ui_app_command_state(const ui_app_def* tables, uint32_t id);
 
-	// The glyphs the platform's own chrome draws - a menu's check mark, check boxes, radio buttons, the caption
-	// buttons, and the parts of an address - from the icon font, whose code points the application's icon_index
-	// names. The application defines it; each it leaves none is drawn as a shape or a character instead.
-	struct chrome_icon_set
-	{
-		icon_index check{};
-		icon_index checkbox_off{};
-		icon_index checkbox_on{};
-		icon_index radio_off{};
-		icon_index radio_on{};
-		icon_index close{};
-		icon_index maximize{};
-		icon_index minimize{};
-		icon_index restore{};
-		// Between the parts of an address, pointing on to the next.
-		icon_index chevron{};
-		// In place of what gave way for want of room.
-		icon_index more{};
-		// Where typing searches.
-		icon_index search{};
-	};
+/* The menu of this id, or null. */
+const ui_menu* ui_app_menu(const ui_app_def* tables, uint32_t id);
 
-	void set_chrome_icons(const chrome_icon_set& icons);
-	const chrome_icon_set& chrome_icons();
+/* The application wrote its command states: the window draws what shows them again, and keys follow them. */
+void ui_commands_changed(ui_window* w);
 
-	// An icon drawn mirrored left to right - an arrow to the screen on the left from a font whose glyph points right.
-	// The mark rides on the icon itself, so whatever carries one - a command, a toolbar's button, a menu's row - draws
-	// it the way it was given.
-	constexpr uint32_t icon_mirrored_flag = 0x40000000u;
+/* Runs command id as its menu row or its key would, for the focused view and then the window: the same UI_EV_COMMAND,
+   via says how it came, item the record it is for. DD_NOT_FOUND for no such command, DD_ACCESS_DENIED for one that is
+   disabled or hidden. */
+dd_status ui_command_run(ui_window* w, uint32_t id, uint64_t item, uint16_t via);
 
-	constexpr icon_index mirrored(const icon_index i)
-	{
-		return static_cast<icon_index>(static_cast<uint32_t>(i) | icon_mirrored_flag);
-	}
+/* Opens menu as a context menu at `at` - in the view's dips - for control id and record item: its rows' commands go to
+   view as UI_EV_COMMAND with that item. DD_NOT_FOUND for no such menu, DD_LIMIT when the window's popups are all open,
+   DD_INVALID_ARGUMENT for a view not shown. */
+dd_status ui_menu_show(ui_view* view, uint32_t menu, uint32_t id, uint64_t item, ld_pointf at);
 
-	constexpr bool is_mirrored(const icon_index i)
-	{
-		return (static_cast<uint32_t>(i) & icon_mirrored_flag) != 0;
-	}
+/* ---- Keys and words ------------------------------------------------------------------------------------------- */
 
-	// The text that draws an icon: its code point in the icon font, as UTF-8, repeated where asked. A mirrored icon's
-	// text is its glyph's, drawn the font's way round.
-	inline std::string icon_to_utf8(const icon_index i)
-	{
-		std::string result;
-		core::char32_to_utf8(std::back_inserter(result), static_cast<uint32_t>(i) & ~icon_mirrored_flag);
-		return result;
-	}
+/* One chord as `ctrl+shift+O`, written into storage and returned from it, cut where it does not fit. */
+dd_string ui_key_text(uint16_t chord, dd_slice_u8 storage);
 
-	inline std::string icon_to_utf8(const icon_index i, const size_t repeat)
-	{
-		const auto single = icon_to_utf8(i);
-		std::string text;
-		text.reserve(single.size() * repeat);
-		for (size_t n = 0; n < repeat; ++n) text += single;
-		return text;
-	}
+/* The keys a command shows - its chord and first key as `ctrl+K ctrl+O`, else its first key - written into storage. */
+dd_string ui_command_keys_text(const ui_command* command, dd_slice_u8 storage);
 
+/* A label read for its mnemonic: its text without the & that marks one, the key that runs it (an upper-case letter or
+   a digit; 0 where none is marked), and where the marked character starts in the text, for the line under it. */
+typedef struct ui_mnemonic
+{
+	dd_string text;
+	uint16_t key;
+	uint16_t reserved;
+	uint32_t offset;
+} ui_mnemonic;
+
+/* The text is written into storage, cut where it does not fit. */
+ui_mnemonic ui_mnemonic_parse(dd_string label, dd_slice_u8 storage);
+
+#ifdef __cplusplus
 }
+#endif
+
+#endif

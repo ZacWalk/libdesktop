@@ -1,5 +1,6 @@
-# SDL3 is shared by the platform and render SDL backends. Keep the acquisition here so the
-# UI target does not own an operating-system window dependency.
+# SDL3, which the platform's SDL backend (Linux and macOS) is written over, fetched at the pin in
+# cmake/dd-dependencies.json. Its acquisition is here, beside the platform, the one layer that calls the window system.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
 if(NOT TARGET SDL3::SDL3-static)
     dd_dependency_arguments("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json" sdl3
         libdesktop_sdl3_acquisition)
