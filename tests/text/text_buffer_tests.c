@@ -470,6 +470,26 @@ static void text_is_edited_and_undone(dd_test* t)
 	buffer_free(t, b);
 }
 
+static void undo_tracks_the_saved_branch(dd_test* t)
+{
+	txt_buffer* b = buffer_new(t);
+	if (b == NULL) return;
+	txt_location at = {0};
+	buffer_insert(t, b, at, "saved");
+	txt_buffer_mark_saved(b);
+	DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
+	DD_EXPECT(t, txt_buffer_is_modified(b));
+	DD_EXPECT_OK(t, txt_buffer_redo(b, &at));
+	DD_EXPECT(t, !txt_buffer_is_modified(b));
+	DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
+	buffer_insert(t, b, at, "different");
+	buffer_insert(t, b, txt_buffer_end(b), "!");
+	DD_EXPECT_OK(t, txt_buffer_undo(b, &at));
+	DD_EXPECT_STR(t, "different", buffer_document(b));
+	DD_EXPECT(t, txt_buffer_is_modified(b));
+	buffer_free(t, b);
+}
+
 static void lines_split_and_join_and_the_caret_moves_by_utf8(dd_test* t)
 {
 	txt_buffer* b = buffer_new(t);
@@ -1640,6 +1660,7 @@ static const dd_test_case buffer_cases[] = {
 	{"edits_record_the_requests_they_make", edits_record_the_requests_they_make},
 	{"a_full_log_reports_overflow", a_full_log_reports_overflow},
 	{"text_is_edited_and_undone", text_is_edited_and_undone},
+	{"undo_tracks_the_saved_branch", undo_tracks_the_saved_branch},
 	{"lines_split_and_join_and_the_caret_moves_by_utf8", lines_split_and_join_and_the_caret_moves_by_utf8},
 	{"the_caret_lands_on_a_character_start", the_caret_lands_on_a_character_start},
 	{"positions_are_clamped_after_a_replacement", positions_are_clamped_after_a_replacement},

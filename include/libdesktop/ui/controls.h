@@ -19,19 +19,17 @@
 //   UI_LABEL                             ui_label_state       UI_LIST          ui_list_state
 //   UI_MARKDOWN                          ui_markdown_state    UI_TABLE         ui_table_state
 //   UI_ICON                              ui_icon_state        UI_TILES         ui_tiles_state
-//   UI_PICTURE                           ui_picture_state     UI_TREE          ui_tree_state
-//   UI_SEPARATOR                         ui_separator_state   UI_PROPERTIES    ui_properties_state
-//   UI_SPACER                            ui_spacer_state      UI_TRANSCRIPT    ui_transcript_state
-//   UI_BUTTON                            ui_button_state      UI_CODE          ui_code_state
-//   UI_CHECK                             ui_check_state       UI_DIFF          ui_diff_state
-//   UI_RADIO                             ui_radio_state       UI_HEX           ui_hex_state
-//   UI_ONOFF                             ui_onoff_state       UI_CELLS         ui_cells_state
-//   UI_SLIDER                            ui_slider_state      UI_VIEWER        ui_viewer_state
-//   UI_PROGRESS                          ui_progress_state    UI_VIDEO         ui_video_state
-//   UI_EDIT                              ui_edit_state        UI_FRAMEBUFFER   ui_framebuffer_state
-//   UI_TEXT_AREA                         ui_text_area_state   UI_CHART         ui_chart_state
-//   UI_NUMBER                            ui_number_state      UI_FORM          ui_form_state
-//   UI_DROPDOWN                          ui_dropdown_state    UI_CANVAS        ui_canvas_state
+//   UI_PICTURE                           ui_picture_state     UI_PROPERTIES    ui_properties_state
+//   UI_SEPARATOR                         ui_separator_state   UI_CODE          ui_code_state
+//   UI_SPACER                            ui_spacer_state      UI_DIFF          ui_diff_state
+//   UI_BUTTON                            ui_button_state      UI_HEX           ui_hex_state
+//   UI_CHECK                             ui_check_state       UI_VIEWER        ui_viewer_state
+//   UI_RADIO                             ui_radio_state       UI_CHART         ui_chart_state
+//   UI_SLIDER                            ui_slider_state      UI_FORM          ui_form_state
+//   UI_PROGRESS                          ui_progress_state    UI_CANVAS        ui_canvas_state
+//   UI_EDIT                              ui_edit_state
+//   UI_NUMBER                            ui_number_state
+//   UI_DROPDOWN                          ui_dropdown_state
 //   UI_COLOR                             ui_color_state
 //
 // Every byte of state a kind keeps is a field named here: none is kept in a reserved or padding byte, which stays 0.
@@ -294,13 +292,24 @@ enum
 typedef struct ui_picture_state
 {
 	ui_control control;
-	draw_texture_ref texture; /* the application's; generation 0: asked for by UI_Q_PICTURE */
+	draw_texture_ref texture; /* the application's; generation 0: asked for by UI_Q_PICTURE (unless video/bound) */
+	ui_pixels pixels;         /* pixels bound with ui_bind_pixels, uploaded to texture when generation moves */
 	ld_size size;             /* its pixels */
+	float aspect;             /* a pixel's width over its height; 0: square */
 	uint32_t fit;             /* UI_FIT_* */
 	float radius;             /* its corners, in dips */
-	uint8_t pending;          /* the view answered pending: its ground shows until ui_changed */
+	uint32_t frames;          /* update / upload count: tells damage of frames replaced in place */
+	uint32_t uploaded;        /* the pixel generation texture holds */
+	uint8_t pending;          /* the view answered pending, or video has no frame yet */
 	uint8_t asked;
-	uint8_t reserved[6];
+	uint8_t smooth;      /* bound pixels: bilinear where scaled; point by default */
+	uint8_t upload_due;  /* ui's: bound pixels changed in place and are to be uploaded again */
+	bool overlay;        /* ask the view for UI_EV_PAINT over the fitted picture */
+	uint8_t own_texture; /* ui's: texture was uploaded from bound pixels and is dropped on unbind/close */
+	uint8_t reserved[2];
+	ld_size laid_size; /* ui's: size, aspect and fit as the last update found them */
+	float laid_aspect;
+	uint32_t laid_fit;
 } ui_picture_state;
 
 typedef struct ui_separator_state
@@ -334,6 +343,13 @@ typedef struct ui_button_state
 	uint32_t icon; /* the application's icon override; zero uses the definition or command */
 } ui_button_state;
 
+/* UI_CHECK's style. */
+enum
+{
+	UI_CHECK_BOX = 0,
+	UI_CHECK_SWITCH = 1 /* an on/off toggle switch with an animated knob */
+};
+
 /* A check's value. */
 enum
 {
@@ -346,7 +362,9 @@ typedef struct ui_check_state
 {
 	ui_control control;
 	uint8_t value; /* UI_CHECK_*: the application's, and ui's when toggled */
-	uint8_t reserved[7];
+	uint8_t reserved[3];
+	float knob;      /* UI_CHECK_SWITCH: where the knob is drawn, from 0 to 1, as it moves */
+	double moved_at; /* UI_CHECK_SWITCH: when value last changed, on the window's clock */
 } ui_check_state;
 
 /* UI_RADIO's style: its choices one above another, or side by side. */
@@ -364,15 +382,6 @@ typedef struct ui_radio_state
 	uint32_t focus; /* the choice the keyboard's ring is on */
 	uint32_t reserved;
 } ui_radio_state;
-
-typedef struct ui_onoff_state
-{
-	ui_control control;
-	uint8_t value; /* 0 or 1: the application's, and ui's when toggled */
-	uint8_t reserved[3];
-	float knob;      /* where the knob is drawn, from 0 to 1, as it moves */
-	double moved_at; /* when value last changed, on the window's clock: the knob travels from then; 0: it is there */
-} ui_onoff_state;
 
 /* UI_SLIDER's style. */
 enum
@@ -419,8 +428,9 @@ typedef struct ui_progress_state
 enum
 {
 	UI_EDIT_PLAIN = 0,
-	UI_EDIT_SEARCH, /* a magnifier and a button that clears it */
-	UI_EDIT_PATH    /* completions asked for as it is typed */
+	UI_EDIT_SEARCH,   /* a magnifier and a button that clears it */
+	UI_EDIT_PATH,     /* completions asked for as it is typed */
+	UI_EDIT_MULTILINE /* wrapped, scrollable lines separated by LF; Ctrl+Enter commits */
 };
 
 /* UI_EDIT: its text in its buffer, its undo in its extra buffer (none: no undo). */
@@ -428,24 +438,15 @@ typedef struct ui_edit_state
 {
 	ui_control control;
 	ui_line line;
+	ui_scroller scroll;  /* UI_EDIT_MULTILINE */
 	uint32_t completion; /* the completion row the keyboard is on + 1 */
-	uint32_t text_hash;  /* ui's: the hash of its text as it last held it, which an update compares */
+	uint32_t lines;      /* UI_EDIT_MULTILINE: lines as last laid out */
+	uint64_t text_hash;  /* ui's: the hash of its text as it last held it, which an update compares */
 	double asked_at;     /* when completions were last asked for */
+	uint64_t laid_key;   /* UI_EDIT_MULTILINE: what the text was last measured for; 0: not yet */
+	float laid_width;    /* UI_EDIT_MULTILINE: the width the text was last wrapped at, in dips */
+	float laid_content;  /* UI_EDIT_MULTILINE: the text's height at laid_width, as last measured */
 } ui_edit_state;
-
-/* UI_TEXT_AREA: lines of text in its buffer, separated by LF; its undo in its extra buffer. */
-typedef struct ui_text_area_state
-{
-	ui_control control;
-	ui_line line;
-	ui_scroller scroll;
-	uint32_t lines;     /* as last laid out */
-	float laid_content; /* the text's height at laid_width, as last measured */
-	uint64_t text_hash; /* the hash of its text as it last held it: an update that finds another reads the
-	                       buffer again, caret and history reset */
-	uint64_t laid_key;  /* what the text was last measured for - its text, its bounds, its face; 0: not yet */
-	float laid_width;   /* the width the text was last wrapped at, in dips */
-} ui_text_area_state;
 
 /* UI_NUMBER's style. */
 enum
@@ -629,8 +630,8 @@ typedef struct ui_list_state
 {
 	ui_control control;
 	ui_items items;
-	float row; /* a row's height as laid out, in dips */
-	uint32_t reserved;
+	float row;            /* a row's height as laid out, in dips */
+	uint32_t depth;       /* the deepest record that shows when bound as a tree, as laid out */
 	ld_rectf split_rail;  /* the leading pane's divider when this list shares its scrollbar */
 	float content_height; /* natural extent for UI_SCROLL_CONTENT */
 	float measured_row;
@@ -744,22 +745,12 @@ typedef struct ui_tiles_state
 	bool details_fit_valid;
 } ui_tiles_state;
 
-typedef struct ui_tree_state
-{
-	ui_control control;
-	ui_items items;
-	uint32_t depth; /* the deepest record that shows, as laid out */
-	uint32_t reserved;
-	ld_rectf split_rail; /* the leading slot's shared rail, in view dips; width 0: none */
-} ui_tree_state;
-
 /* UI_PROPERTIES's style. */
 enum
 {
 	UI_PROPERTIES_TABLE = 0,
-	UI_PROPERTIES_COMPACT, /* icon-led facts, measured to their content */
-	UI_PROPERTIES_INLINE   /* bullets share lines; one is a run of equal nonzero U32 UI_USE_GROUP, or a record alone,
-	                          and wraps under its own text */
+	UI_PROPERTIES_INLINE /* bullets share lines; one is a run of equal nonzero U32 UI_USE_GROUP, or a record alone,
+	                        and wraps under its own text */
 };
 
 typedef struct ui_properties_state
@@ -772,19 +763,6 @@ typedef struct ui_properties_state
 	uint8_t resizing;   /* the names' edge is being dragged */
 	uint8_t padding[3];
 } ui_properties_state;
-
-typedef struct ui_transcript_state
-{
-	ui_control control;
-	ui_items items;
-	float height;   /* its content's height as laid out, in dips */
-	uint8_t follow; /* the newest turn stays in view as turns are added: until the user scrolls up */
-	uint8_t reserved[3];
-	uint32_t hot_link; /* the link under the pointer in the turn under it + 1 */
-	float tail;        /* the last turn's height as laid out: a reply streaming in is measured again alone */
-	uint8_t tail_only; /* only the last turn changed since it was laid out */
-	uint8_t padding[3];
-} ui_transcript_state;
 
 /* ---- Documents ------------------------------------------------------------------------------------------------ */
 
@@ -851,7 +829,8 @@ typedef struct ui_diff_state
 	uint32_t first_row;
 	float split;     /* side by side: the left column's share, 0 to 1; 0: half */
 	uint8_t unified; /* the application's: one column, removed lines above added ones */
-	uint8_t reserved[3];
+	uint8_t minimap; /* the application's: show a draggable overview of both sides */
+	uint8_t reserved[2];
 	uint32_t rows;       /* its content's rows as laid out */
 	uint32_t caret_row;  /* the row the keyboard is on */
 	uint32_t anchor_row; /* where a selection of rows extends from to the caret's */
@@ -862,7 +841,7 @@ typedef struct ui_diff_state
 	uint8_t side;  /* the side the selection is on: 0 the left, 1 the right */
 	uint8_t selecting;
 	uint8_t split_drag; /* the bar between the sides is being dragged */
-	uint8_t padding;
+	uint8_t minimap_drag;
 } ui_diff_state;
 
 typedef struct ui_hex_state
@@ -889,22 +868,6 @@ typedef struct ui_hex_state
 	float cell_width;    /* a column's width and a row's height in the code face, in dips, as laid out */
 	float row_height;
 } ui_hex_state;
-
-typedef struct ui_cells_state
-{
-	ui_control control;
-	ui_cells cells; /* what is bound */
-	ld_sizef cell;  /* a cell's size as laid out, in dips */
-	double blink;
-	uint32_t select_from; /* cell indices; equal: no selection */
-	uint32_t select_to;
-	uint32_t fit; /* UI_FIT_*: UI_FIT_INTEGER by default where its pixels allow */
-	uint8_t selecting;
-	uint8_t reserved[3];
-	ld_pointf origin; /* the first cell's top-left corner, in the view's dips, as laid out */
-	uint32_t zoom;    /* the code face's zoom its cells are drawn at, in percent, as laid out */
-	uint32_t padding;
-} ui_cells_state;
 
 /* ---- Pictures ------------------------------------------------------------------------------------------------- */
 
@@ -1000,33 +963,6 @@ typedef struct ui_viewer_state
 	                               the pointer move there */
 	bool hold_hot;              /* ui's: the pointer was over hold as it last moved */
 } ui_viewer_state;
-
-typedef struct ui_video_state
-{
-	ui_control control;
-	draw_texture_ref frame; /* the application's: the frame to show */
-	ld_size size;           /* the application's: its pixels */
-	float aspect;           /* the application's: a pixel's width over its height; 0: square */
-	uint32_t fit;           /* UI_FIT_* */
-	uint8_t pending;        /* no frame yet: its ground shows */
-	uint32_t frames;        /* the times it was updated: what tells damage of a frame replaced in place */
-	bool overlay;           /* ask the view for UI_EV_PAINT over the fitted picture */
-	ld_size laid_size;      /* ui's: size, aspect and fit as the last update found them */
-	float laid_aspect;
-	uint32_t laid_fit;
-} ui_video_state;
-
-typedef struct ui_framebuffer_state
-{
-	ui_control control;
-	ui_pixels pixels;         /* what is bound */
-	draw_texture_ref texture; /* what the host made of them */
-	uint32_t uploaded;        /* the generation it holds */
-	uint32_t fit;             /* UI_FIT_*: the application's */
-	uint8_t smooth;           /* the application's: bilinear where it is scaled; point by default */
-	uint8_t upload_due;       /* ui's: the pixels changed in place and are to be uploaded again */
-	uint32_t uploads;         /* its uploads: what tells damage of pixels replaced in place */
-} ui_framebuffer_state;
 
 /* ---- Charts, forms and the canvas ----------------------------------------------------------------------------- */
 

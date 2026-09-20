@@ -561,6 +561,30 @@ static void test_a_views_timer_is_the_windows(dd_test* t)
 	close_main(t, &f);
 }
 
+static void test_a_views_timer_runs_while_the_window_is_hidden(dd_test* t)
+{
+	pt_fixture f;
+	uint32_t three = 3;
+	pt_init(&f, t);
+	DD_EXPECT_OK(t, pt_begin(&f, NULL));
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(320, 200)));
+	f.on_event = start_a_timer;
+	pt_view* v = pt_view_of(&f, PT_MAIN);
+	DD_EXPECT_OK(t, ui_view_timer(&v->view, 11, 20));
+	DD_EXPECT_OK(t, pf_window_command(PT_MAIN, PF_CMD_MINIMISE));
+	const uint64_t frames = pt_frames(PT_MAIN);
+	DD_EXPECT(t, pt_pump_until(&f, timers_reach, &three, PT_PATIENCE_MS));
+	pf_window_info hidden;
+	DD_EXPECT_OK(t, pf_window_get(PT_MAIN, &hidden));
+	DD_EXPECT(t, hidden.minimised);
+	DD_EXPECT_EQ_U64(t, frames, pt_frames(PT_MAIN));
+	DD_EXPECT_OK(t, ui_view_timer(&v->view, 11, 0));
+	DD_EXPECT_OK(t, pf_window_command(PT_MAIN, PF_CMD_RESTORE));
+	ui_update(&v->view, PT_ID_CANVAS);
+	DD_EXPECT(t, pt_wait_frames(&f, PT_MAIN, frames + 1));
+	close_main(t, &f);
+}
+
 static void test_the_step_reaches_a_canvas(dd_test* t)
 {
 	pt_fixture f;
@@ -951,6 +975,7 @@ static const dd_test_case cases[] = {
 	{"drop_effect_told", test_the_source_is_told_what_the_drop_did},
 	{"capture_lost", test_a_press_the_system_takes_is_not_performed},
 	{"view_timer", test_a_views_timer_is_the_windows},
+	{"hidden_view_timer", test_a_views_timer_runs_while_the_window_is_hidden},
 	{"step", test_the_step_reaches_a_canvas},
 	{"appearance", test_the_appearance_reaches_the_theme},
 	{"tables_theme", test_the_tables_theme_is_kept},

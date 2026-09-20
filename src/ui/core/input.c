@@ -1910,7 +1910,6 @@ static bool mnemonic_in(ui_window* w, ui_view* view, uint16_t key, uint16_t via)
 		{
 		case UI_BUTTON: return press_target(w, &m.t, (uint32_t)UI_DO_PRESS, -1.0, via);
 		case UI_CHECK:
-		case UI_ONOFF:
 			ui_core_focus(w, m.t.view, m.t.row, m.t.element);
 			return press_target(w, &m.t, (uint32_t)UI_DO_TOGGLE, -1.0, via);
 		default: break;

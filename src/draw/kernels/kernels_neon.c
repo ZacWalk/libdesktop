@@ -371,28 +371,24 @@ static uint8x8_t neon_yuv_channel(const float32x4_t y_lo, const float32x4_t y_hi
 	return vqmovun_s16(vcombine_s16(lo, hi));
 }
 
-// Eight pixels: luma as two quads and the four chroma pairs they share, each already widened to 32 bits.
-static void neon_yuv8(uint32_t* dst, const uint32x4_t y_lo, const uint32x4_t y_hi, const uint16x4_t u4,
-                      const uint16x4_t v4, const float* m, float norm)
+// Eight pixels: luma as two quads, widened to 32 bits, and their eight u and v pairs.
+static void neon_yuv8(uint32_t* dst, const uint32x4_t y_lo, const uint32x4_t y_hi, const float* chroma, const float* m,
+                      float norm)
 {
-	const uint16x4x2_t u_pairs = vzip_u16(u4, u4);
-	const uint16x4x2_t v_pairs = vzip_u16(v4, v4);
+	const float32x4x2_t lo = vld2q_f32(chroma);
+	const float32x4x2_t hi = vld2q_f32(chroma + 8);
 	const float32x4_t yl = vmulq_n_f32(vcvtq_f32_u32(y_lo), norm);
 	const float32x4_t yh = vmulq_n_f32(vcvtq_f32_u32(y_hi), norm);
-	const float32x4_t ul = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(u_pairs.val[0])), norm);
-	const float32x4_t uh = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(u_pairs.val[1])), norm);
-	const float32x4_t vl = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(v_pairs.val[0])), norm);
-	const float32x4_t vh = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(v_pairs.val[1])), norm);
 
 	uint8x8x4_t pixels;
-	pixels.val[0] = neon_yuv_channel(yl, yh, ul, uh, vl, vh, m + 8);
-	pixels.val[1] = neon_yuv_channel(yl, yh, ul, uh, vl, vh, m + 4);
-	pixels.val[2] = neon_yuv_channel(yl, yh, ul, uh, vl, vh, m + 0);
+	pixels.val[0] = neon_yuv_channel(yl, yh, lo.val[0], hi.val[0], lo.val[1], hi.val[1], m + 8);
+	pixels.val[1] = neon_yuv_channel(yl, yh, lo.val[0], hi.val[0], lo.val[1], hi.val[1], m + 4);
+	pixels.val[2] = neon_yuv_channel(yl, yh, lo.val[0], hi.val[0], lo.val[1], hi.val[1], m + 0);
 	pixels.val[3] = vdup_n_u8(255);
 	vst4_u8((uint8_t*)dst, pixels);
 }
 
-static void neon_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma, const uint8_t* restrict chroma,
+static void neon_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma, const float* restrict chroma,
                             size_t count, const float* restrict m, float norm)
 {
 	const size_t octets = count / 8;
@@ -401,9 +397,7 @@ static void neon_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma
 	{
 		const size_t x = o * 8;
 		const uint16x8_t y16 = vmovl_u8(vld1_u8(luma + x));
-		const uint8x8x2_t split = vuzp_u8(vld1_u8(chroma + x), vld1_u8(chroma + x));
-		neon_yuv8(dst + x, vmovl_u16(vget_low_u16(y16)), vmovl_u16(vget_high_u16(y16)),
-		          vget_low_u16(vmovl_u8(split.val[0])), vget_low_u16(vmovl_u8(split.val[1])), m, norm);
+		neon_yuv8(dst + x, vmovl_u16(vget_low_u16(y16)), vmovl_u16(vget_high_u16(y16)), chroma + x * 2, m, norm);
 	}
 
 	const size_t done = octets * 8;
@@ -411,11 +405,11 @@ static void neon_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma
 	{
 		draw_kernels_plain()->nv12_row(ld_slice_u32_make(dst + done, count - done),
 		                               ld_view_u8_make(luma + done, count - done),
-		                               ld_view_u8_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+		                               ld_view_f32_make(chroma + done * 2, (count - done) * 2), m, norm);
 	}
 }
 
-static void neon_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict luma, const uint16_t* restrict chroma,
+static void neon_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict luma, const float* restrict chroma,
                             size_t count, const float* restrict m, float norm)
 {
 	const size_t octets = count / 8;
@@ -424,9 +418,7 @@ static void neon_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict lum
 	{
 		const size_t x = o * 8;
 		const uint16x8_t y16 = vld1q_u16(luma + x);
-		const uint16x8x2_t split = vuzpq_u16(vld1q_u16(chroma + x), vld1q_u16(chroma + x));
-		neon_yuv8(dst + x, vmovl_u16(vget_low_u16(y16)), vmovl_u16(vget_high_u16(y16)), vget_low_u16(split.val[0]),
-		          vget_low_u16(split.val[1]), m, norm);
+		neon_yuv8(dst + x, vmovl_u16(vget_low_u16(y16)), vmovl_u16(vget_high_u16(y16)), chroma + x * 2, m, norm);
 	}
 
 	const size_t done = octets * 8;
@@ -434,7 +426,91 @@ static void neon_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict lum
 	{
 		draw_kernels_plain()->p010_row(ld_slice_u32_make(dst + done, count - done),
 		                               ld_view_u16_make(luma + done, count - done),
-		                               ld_view_u16_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+		                               ld_view_f32_make(chroma + done * 2, (count - done) * 2), m, norm);
+	}
+}
+
+static float32x4_t neon_lerp(const float32x4_t a, const float32x4_t c, const float32x4_t t)
+{
+	return vaddq_f32(a, vmulq_f32(vsubq_f32(c, a), t));
+}
+
+// The four RGBA samples of one corner of a cube cell, as floats.
+static float32x4_t neon_cube_sample(const uint16_t* p)
+{
+	return vcvtq_f32_u32(vmovl_u16(vld1_u16(p)));
+}
+
+// One axis of four pixels located in the cube, as the plain set locates it: the sample below each signal, held below
+// the last, and how far the signal lies towards the next.
+static float32x4_t neon_locate_in_cube(const uint16_t* s, const size_t step, const float32x4_t scale,
+                                       const int32x4_t top, int32_t* index)
+{
+	const uint32_t signal[4] = {s[0], s[step], s[step * 2], s[step * 3]};
+	const float32x4_t x = vmulq_f32(vcvtq_f32_u32(vld1q_u32(signal)), scale);
+	const int32x4_t held = vminq_s32(vcvtq_s32_f32(x), top);
+	vst1q_s32(index, held);
+	return vsubq_f32(x, vcvtq_f32_s32(held));
+}
+
+// Four pixels a step, as the SSE2 set takes them: each pixel's three channels and its fourth are blended together in
+// one vector, the fourth is dropped, and a sum, never negative, is held at 255 by the saturating narrows.
+static void neon_tone_map_row_n(uint32_t* restrict dst, const uint16_t* restrict rgb, size_t step,
+                                const uint16_t* restrict cube, int32_t size, size_t count)
+{
+	static const uint8_t to_bgr[16] = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
+	const int32_t last = size - 1;
+	const float32x4_t scale = vdupq_n_f32((float)last / 65535.0f);
+	const float32x4_t to_byte = vdupq_n_f32(255.0f / 65535.0f);
+	const float32x4_t half = vdupq_n_f32(0.5f);
+	const int32x4_t top = vdupq_n_s32(last - 1);
+	const uint8x16_t order = vld1q_u8(to_bgr);
+	const size_t step_g = (size_t)size * 4;
+	const size_t step_b = step_g * (size_t)size;
+	const size_t quads = count / 4;
+
+	for (size_t q = 0; q < quads; ++q)
+	{
+		const uint16_t* const s = rgb + q * 4 * step;
+		int32_t ir[4];
+		int32_t ig[4];
+		int32_t ib[4];
+		float wr[4];
+		float wg[4];
+		float wb[4];
+		vst1q_f32(wr, neon_locate_in_cube(s, step, scale, top, ir));
+		vst1q_f32(wg, neon_locate_in_cube(s + 1, step, scale, top, ig));
+		vst1q_f32(wb, neon_locate_in_cube(s + 2, step, scale, top, ib));
+
+		uint32x4_t channels[4];
+		for (size_t k = 0; k < 4; ++k)
+		{
+			const uint16_t* const c = cube + ((size_t)ib[k] * step_b + (size_t)ig[k] * step_g + (size_t)ir[k] * 4);
+			const float32x4_t r = vdupq_n_f32(wr[k]);
+			const float32x4_t g = vdupq_n_f32(wg[k]);
+			const float32x4_t x00 = neon_lerp(neon_cube_sample(c), neon_cube_sample(c + 4), r);
+			const float32x4_t x10 = neon_lerp(neon_cube_sample(c + step_g), neon_cube_sample(c + step_g + 4), r);
+			const float32x4_t x01 = neon_lerp(neon_cube_sample(c + step_b), neon_cube_sample(c + step_b + 4), r);
+			const float32x4_t x11 = neon_lerp(neon_cube_sample(c + step_b + step_g),
+			                                  neon_cube_sample(c + step_b + step_g + 4), r);
+			const float32x4_t v = neon_lerp(neon_lerp(x00, x10, g), neon_lerp(x01, x11, g), vdupq_n_f32(wb[k]));
+			channels[k] = vcvtq_u32_f32(vaddq_f32(vmulq_f32(v, to_byte), half));
+		}
+
+		// RGBA bytes a pixel, turned to BGR with an opaque fourth.
+		const uint16x8_t lo = vcombine_u16(vqmovn_u32(channels[0]), vqmovn_u32(channels[1]));
+		const uint16x8_t hi = vcombine_u16(vqmovn_u32(channels[2]), vqmovn_u32(channels[3]));
+		const uint8x16_t bgr = vqtbl1q_u8(vcombine_u8(vqmovn_u16(lo), vqmovn_u16(hi)), order);
+		vst1q_u32(dst + q * 4, vorrq_u32(vreinterpretq_u32_u8(bgr), vdupq_n_u32(0xff000000u)));
+	}
+
+	const size_t done = quads * 4;
+	if (done < count)
+	{
+		draw_kernels_plain()->tone_map_row(ld_slice_u32_make(dst + done, count - done),
+		                                   ld_view_u16_make(rgb + done * step, (count - done) * step), step,
+		                                   ld_view_u16_make(cube, (size_t)size * (size_t)size * (size_t)size * 4),
+		                                   size);
 	}
 }
 
@@ -711,15 +787,15 @@ static void neon_filter_column(dd_slice_u32 out, dd_slice_u16 alpha, draw_kernel
 	neon_filter_column_n(out.p, alpha.p, rows.p, weights.p, (int32_t)rows.len, out.len, scale, has_alpha);
 }
 
-static void neon_nv12_row(dd_slice_u32 dst, dd_view_u8 luma, dd_view_u8 chroma, const float* matrix, float norm)
+static void neon_nv12_row(dd_slice_u32 dst, dd_view_u8 luma, dd_view_f32 chroma, const float* matrix, float norm)
 {
-	LD_CHECK(luma.len >= dst.len && chroma.len >= (dst.len + 1) / 2 * 2);
+	LD_CHECK(luma.len >= dst.len && chroma.len / 2 >= dst.len);
 	neon_nv12_row_n(dst.p, luma.p, chroma.p, dst.len, matrix, norm);
 }
 
-static void neon_p010_row(dd_slice_u32 dst, dd_view_u16 luma, dd_view_u16 chroma, const float* matrix, float norm)
+static void neon_p010_row(dd_slice_u32 dst, dd_view_u16 luma, dd_view_f32 chroma, const float* matrix, float norm)
 {
-	LD_CHECK(luma.len >= dst.len && chroma.len >= (dst.len + 1) / 2 * 2);
+	LD_CHECK(luma.len >= dst.len && chroma.len / 2 >= dst.len);
 	neon_p010_row_n(dst.p, luma.p, chroma.p, dst.len, matrix, norm);
 }
 
@@ -752,6 +828,12 @@ static void neon_over_pixels(dd_slice_u32 dst, dd_view_u32 src, dd_view_u16 alph
 	neon_over_pixels_n(dst.p, src.p, alpha.p, dst.len);
 }
 
+static void neon_tone_map_row(dd_slice_u32 dst, dd_view_u16 rgb, size_t step, dd_view_u16 cube, int32_t size)
+{
+	draw_kernels_check_tone_map(dst.len, rgb.len, step, cube.len, size);
+	neon_tone_map_row_n(dst.p, rgb.p, step, cube.p, size, dst.len);
+}
+
 static const draw_kernels neon_kernels = {
 	.name = "NEON",
 	.blend_solid = neon_blend_solid,
@@ -764,6 +846,7 @@ static const draw_kernels neon_kernels = {
 	.filter_column = neon_filter_column,
 	.nv12_row = neon_nv12_row,
 	.p010_row = neon_p010_row,
+	.tone_map_row = neon_tone_map_row,
 	.interpolate = neon_interpolate,
 	.blend_constant = neon_blend_constant,
 	.over_colour = neon_over_colour,

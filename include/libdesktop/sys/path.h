@@ -53,36 +53,6 @@ dd_status sys_dir_remove(dd_string path, dd_error* error);
 
 // ---- Listing a folder ------------------------------------------------------------------------------------------------
 
-// One entry of a listing: its name, a string in the listing's block, and its information. Records hold only fixed-width
-// integers and refs, as a packed result requires, so a listing is position-independent and can be copied whole.
-typedef struct sys_dir_record
-{
-	uint64_t size;
-	int64_t created;
-	int64_t modified;
-	int64_t accessed;
-	dd_ref name;
-	uint32_t kind;       // sys_kind
-	uint32_t attributes; // sys_attribute bits
-} sys_dir_record;
-
-// The magic and layout version of a listing's block, for dd_block_check of one read back from a cache.
-enum
-{
-	SYS_DIR_LIST_MAGIC = 0x53594c53, // "SYLS"
-	SYS_DIR_LIST_VERSION = 1
-};
-
-// Lists a whole folder as one packed block: every entry, in the order the system gives them, with "." and ".." left out.
-// The draft is built in scratch, which is given back before the call returns. A path that is not a folder answers
-// DD_NOT_DIRECTORY. The block goes where pack says: into its buffer, or from its allocator, to be freed with
-// dd_block_free; a buffer too small with no allocator answers DD_TOO_SMALL with pack->needed set. Writes *out.
-dd_status sys_dir_list(dd_string path, dd_arena* scratch, dd_pack* pack, const dd_block** out, dd_error* error);
-
-// The entries of a listing from sys_dir_list, and their number in *count; null, with *count 0, for a block that is not
-// a listing. A record's name is dd_block_string(listing, record->name).
-const sys_dir_record* sys_dir_list_entries(const dd_block* listing, size_t* count);
-
 // The words of a listing's state: opaque, sized for the largest system's own iterator.
 enum
 {

@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: the tests of the bound collections - UI_LIST, UI_TABLE, UI_TILES, UI_TREE, UI_PROPERTIES and UI_TRANSCRIPT,
+// Purpose: the tests of the bound collections - UI_LIST (rows and trees), UI_TABLE, UI_TILES, and UI_PROPERTIES,
 // over the engine of src/ui/controls/items.c - on the offscreen ui of ui_test_support.h: bindings checked, a hundred
 // thousand records laid out and scrolled while only what shows is drawn, the selection and its anchors through a
 // sort, the keyboard, a band, renaming in place, drops, sections and the minimap's proportions, pictures pending and
@@ -196,12 +196,12 @@ static const ui_def table_def[] = {
 typedef struct tree_view
 {
 	ui_view view;
-	ui_tree_state tree;
+	ui_list_state tree;
 } tree_view;
 
 static const ui_def tree_def[] = {
 	{.kind = UI_COLUMN, .children = 1},
-	{.kind = UI_TREE, .id = ID_ITEMS, .grow = 1, .state = offsetof(tree_view, tree)},
+	{.kind = UI_LIST, .id = ID_ITEMS, .style = UI_LIST_TREE, .grow = 1, .state = offsetof(tree_view, tree)},
 };
 
 typedef struct props_view
@@ -213,17 +213,6 @@ typedef struct props_view
 static const ui_def props_def[] = {
 	{.kind = UI_COLUMN, .children = 1},
 	{.kind = UI_PROPERTIES, .id = ID_ITEMS, .grow = 1, .state = offsetof(props_view, props)},
-};
-
-typedef struct transcript_view
-{
-	ui_view view;
-	ui_transcript_state chat;
-} transcript_view;
-
-static const ui_def transcript_def[] = {
-	{.kind = UI_COLUMN, .children = 1},
-	{.kind = UI_TRANSCRIPT, .id = ID_ITEMS, .grow = 1, .state = offsetof(transcript_view, chat)},
 };
 
 /* A view's definition: its rows, and how many. */
@@ -1438,8 +1427,8 @@ typedef struct tree_rail_view
 	ui_view view;
 	ui_box_state root;
 	ui_switch_state pages;
-	ui_tree_state long_page;
-	ui_tree_state short_page;
+	ui_list_state long_page;
+	ui_list_state short_page;
 } tree_rail_view;
 
 static void tree_shares_the_slot_rail(dd_test* t)
@@ -1449,9 +1438,14 @@ static void tree_shares_the_slot_rail(dd_test* t)
 		{.kind = UI_COLUMN, .children = 2, .state = offsetof(tree_rail_view, root)},
 		{.kind = UI_SPACER, .height = 40},
 		{.kind = UI_SWITCH, .children = 2, .id = ID_RAIL_PAGES, .grow = 1, .state = offsetof(tree_rail_view, pages)},
-		{.kind = UI_TREE, .id = ID_ITEMS, .flags = UI_SCROLL_SPLIT_RAIL, .state = offsetof(tree_rail_view, long_page)},
-		{.kind = UI_TREE,
+		{.kind = UI_LIST,
+	     .id = ID_ITEMS,
+	     .style = UI_LIST_TREE,
+	     .flags = UI_SCROLL_SPLIT_RAIL,
+	     .state = offsetof(tree_rail_view, long_page)},
+		{.kind = UI_LIST,
 	     .id = ID_ITEMS + 1,
+	     .style = UI_LIST_TREE,
 	     .flags = UI_SCROLL_SPLIT_RAIL,
 	     .state = offsetof(tree_rail_view, short_page)},
 	};
@@ -1495,7 +1489,11 @@ static void tree_value_expanding(dd_test* t)
 {
 	static const ui_def defs[] = {
 		{.kind = UI_COLUMN, .children = 1},
-		{.kind = UI_TREE, .id = ID_ITEMS, .flags = UI_WRAP | UI_SCROLL_CONTENT, .state = offsetof(tree_view, tree)},
+		{.kind = UI_LIST,
+	     .id = ID_ITEMS,
+	     .style = UI_LIST_TREE,
+	     .flags = UI_WRAP | UI_SCROLL_CONTENT,
+	     .state = offsetof(tree_view, tree)},
 	};
 	static const ui_field fields[] = {
 		{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = offsetof(tree_rec, key)},
@@ -2159,58 +2157,6 @@ static void properties_packed(dd_test* t)
 	ui_test_end(fx);
 }
 
-static void properties_compact(dd_test* t)
-{
-	static const ui_def def[] = {
-		{.kind = UI_COLUMN, .children = 1, .align = UI_JUSTIFY_CENTRE},
-		{.kind = UI_PROPERTIES, .id = ID_ITEMS, .style = UI_PROPERTIES_COMPACT, .state = offsetof(props_view, props)},
-	};
-	typedef struct fact
-	{
-		uint64_t key;
-		dd_string name;
-		dd_string value;
-		uint32_t icon;
-		uint8_t state;
-	} fact;
-	static const ui_field fields[] = {
-		{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = offsetof(fact, key)},
-		{.use = UI_USE_TITLE, .type = UI_TYPE_STRING, .at = offsetof(fact, name)},
-		{.use = UI_USE_BODY, .type = UI_TYPE_STRING, .at = offsetof(fact, value)},
-		{.use = UI_USE_ICON, .type = UI_TYPE_U32, .at = offsetof(fact, icon)},
-		{.use = UI_USE_STATE, .type = UI_TYPE_U8, .at = offsetof(fact, state)},
-	};
-	fact facts[] = {{.key = 1, .name = DD_STR("Width"), .value = DD_STR("1280"), .icon = '*'},
-	                {.key = 2, .name = DD_STR("Height"), .value = DD_STR("800"), .icon = '*'}};
-	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(640, 480), 1.0f);
-	if (fx == NULL)
-	{
-		return;
-	}
-	props_view v = {0};
-	view_init(&v.view, (def_list){def, 2}, (uint32_t)sizeof v, "facts");
-	(void)ui_test_show(fx, &v.view);
-	ui_test_activate(&fx->window, true);
-	ui_binding b = {.fields = fields, .field_count = 5, .records = facts, .count = 2, .stride = sizeof(fact)};
-	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, b));
-	(void)ui_test_frame(&fx->window);
-	const ld_rectf two = v.props.control.bounds;
-	DD_EXPECT(t, two.height > 0.0f && two.height < 80.0f);
-	DD_EXPECT_NEAR(t, 240.0, (double)(two.y + two.height * 0.5f), 1.0);
-	DD_EXPECT_EQ_U64(t, 2, v.props.items.shown);
-	(void)ui_test_click(&fx->window, 100.0f, two.y + two.height * 0.25f);
-	(void)ui_test_chord(&fx->window, "ctrl+C");
-	DD_EXPECT_STR(t, "Width: 1280", dd_string_make(fx->host.clipboard, fx->host.clipboard_len));
-	b.count = 1;
-	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, b));
-	(void)ui_test_frame(&fx->window);
-	DD_EXPECT_NEAR(t, (double)(two.height * 0.5f), (double)v.props.control.bounds.height, 0.01);
-	ui_unbind(&v.view, ID_ITEMS);
-	(void)ui_test_frame(&fx->window);
-	DD_EXPECT_NEAR(t, 0.0, (double)v.props.control.bounds.height, 0.01);
-	ui_test_end(fx);
-}
-
 /* The inline facts' cells, in the window's pixels; found is false when any is missing. */
 typedef struct inline_cells
 {
@@ -2563,149 +2509,6 @@ static void list_links(dd_test* t)
 	}
 	ui_test_end(fx);
 	free_items(t, items);
-}
-
-/* ---- The transcript ------------------------------------------------------------------------------------------- */
-
-typedef struct turn_rec
-{
-	uint64_t key;
-	dd_string body;
-	uint32_t who; /* 0: the user */
-	uint8_t state;
-	uint8_t pad[3];
-} turn_rec;
-
-static const ui_field turn_fields[] = {
-	{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = offsetof(turn_rec, key)},
-	{.use = UI_USE_BODY, .type = UI_TYPE_STRING, .at = offsetof(turn_rec, body)},
-	{.use = UI_USE_GROUP, .type = UI_TYPE_U32, .at = offsetof(turn_rec, who)},
-	{.use = UI_USE_STATE, .type = UI_TYPE_U8, .at = offsetof(turn_rec, state)},
-};
-
-/* A conversation's turns, and how many of them it binds. */
-typedef struct turn_rec_slice
-{
-	turn_rec* p;
-	size_t len;
-} turn_rec_slice;
-
-static ui_binding bind_turns(turn_rec_slice turns)
-{
-	ui_binding b;
-	LD_CHECK(turns.len <= UINT32_MAX);
-	memset(&b, 0, sizeof b);
-	b.fields = turn_fields;
-	b.field_count = (uint32_t)(sizeof turn_fields / sizeof turn_fields[0]);
-	b.records = turns.p;
-	b.count = (uint32_t)turns.len;
-	b.stride = (uint32_t)sizeof(turn_rec);
-	return b;
-}
-
-/* A conversation's turns in Markdown: read out by the agent, the newest kept in view as a reply streams in, a link
-   followed with a press. A binding with no message field is refused, and lets go of the turns bound before. */
-static void transcript_turns(dd_test* t)
-{
-	static const char* const long_reply =
-		"Here is a longer reply that streams in, word after word, until it runs over many lines of the transcript, "
-		"so that the newest turn would scroll out of view unless the transcript follows it to the end. It goes on, "
-		"and on, and on, a line at a time, longer than the window is tall, to be sure it does. And more besides, so "
-		"that there is no doubt at all. And more. And more. And more. And more. And more. And more. And more. And "
-		"more. And more. And more. And more. And more. And more. And more. And more. And more. And more. And more.";
-	turn_rec turns[3];
-	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(480, 240), 1.0f);
-	transcript_view v;
-	ui_binding b;
-	const ui_snapshot* s;
-	const ui_test_heard* h;
-	ld_rectf link_turn;
-	double before;
-	if (fx == NULL)
-	{
-		return;
-	}
-	memset(turns, 0, sizeof turns);
-	memset(&link_turn, 0, sizeof link_turn);
-	turns[0].key = 1;
-	turns[0].body = dd_string_cstr("Hello");
-	turns[0].who = 0;
-	turns[1].key = 2;
-	turns[1].body = dd_string_cstr("See [the docs](https://example.com/docs) for more.");
-	turns[1].who = 1;
-	turns[2].key = 3;
-	turns[2].body = dd_string_cstr("Thanks");
-	turns[2].who = 0;
-	memset(&v, 0, sizeof v);
-	view_init(&v.view, (def_list){transcript_def, 2}, (uint32_t)sizeof v, "chat");
-	(void)ui_test_show(fx, &v.view);
-	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, bind_turns((turn_rec_slice){turns, 3})));
-	b = bind_turns((turn_rec_slice){turns, 3});
-	b.field_count = 1;
-	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, ui_bind(&v.view, ID_ITEMS, b));
-	DD_EXPECT(t, v.chat.items.binding.records == NULL);
-	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, bind_turns((turn_rec_slice){turns, 3})));
-	(void)ui_test_frame(&fx->window);
-	DD_EXPECT_EQ_U64(t, 1, v.chat.follow);
-	s = ui_test_snapshot(&fx->window);
-	if (s != NULL)
-	{
-		const ui_snapshot_node_list nodes = ui_snapshot_nodes(s);
-		size_t i;
-		bool hello = false;
-		for (i = 0; i < nodes.len; ++i)
-		{
-			if (nodes.p[i].role == UI_ROLE_LIST_ITEM && nodes.p[i].key == 1)
-			{
-				hello = dd_string_eq(ui_snapshot_string(s, nodes.p[i].text), dd_string_cstr("Hello"));
-			}
-			if (nodes.p[i].role == UI_ROLE_LIST_ITEM && nodes.p[i].key == 2)
-			{
-				link_turn.x = (float)nodes.p[i].x;
-				link_turn.y = (float)nodes.p[i].y;
-				link_turn.width = (float)nodes.p[i].width;
-				link_turn.height = (float)nodes.p[i].height;
-			}
-		}
-		DD_EXPECT(t, hello);
-		dd_block_free(&s->block, t->alloc);
-	}
-	ui_test_recorder_clear(&fx->heard);
-	{
-		float y;
-		float x;
-		bool found = false;
-		for (y = link_turn.y; y < link_turn.y + link_turn.height && !found; y += 3.0f)
-		{
-			for (x = link_turn.x; x < link_turn.x + link_turn.width && !found; x += 3.0f)
-			{
-				(void)ui_test_move(&fx->window, x, y);
-				if (fx->host.cursor == (uint32_t)UI_CURSOR_LINK)
-				{
-					(void)ui_test_click(&fx->window, x, y);
-					found = true;
-				}
-			}
-		}
-		DD_EXPECT(t, found);
-	}
-	h = ui_test_last(&fx->heard, UI_EV_LINK);
-	if (DD_EXPECT(t, h != NULL))
-	{
-		DD_EXPECT_STR(t, "https://example.com/docs", h->text);
-		DD_EXPECT_EQ_U64(t, 2, h->item);
-	}
-	before = v.chat.items.scroll.content.height;
-	turns[2].body = dd_string_cstr(long_reply);
-	ui_changed(&v.view, ID_ITEMS, 3);
-	(void)ui_test_frame(&fx->window);
-	DD_EXPECT(t, v.chat.items.scroll.content.height > before + 40.0);
-	DD_EXPECT(t, v.chat.items.scroll.content.height > (double)v.chat.items.scroll.viewport.height);
-	DD_EXPECT_NEAR(t, (double)(v.chat.items.scroll.content.height - (double)v.chat.items.scroll.viewport.height),
-	               (double)v.chat.items.scroll.offset.y, 1.0);
-	(void)ui_test_wheel(&fx->window, 100.0f, 100.0f, 0.0f, -60.0f);
-	DD_EXPECT_EQ_U64(t, 0, v.chat.follow);
-	ui_test_end(fx);
 }
 
 /* ---- The snapshot and the agent ------------------------------------------------------------------------------- */
@@ -4093,6 +3896,150 @@ static void tiles_picture_fallback(dd_test* t)
 	ui_test_end(fx);
 }
 
+static uint32_t answer_stack(void* ctx, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	(void)view;
+	if (e->type != UI_Q_PICTURE)
+	{
+		return UI_DEFAULT;
+	}
+	picture_fallback_reply* r = ctx;
+	r->queries = r->queries * 10 + e->in.stack.index + 1;
+	r->wanted = e->in.stack.pixels;
+	r->item = e->item;
+	ui_reply_picture(reply, r->thumbnail, window_size(40, 40));
+	return UI_ANSWERED;
+}
+
+static void list_picture_stack(dd_test* t)
+{
+	static const ui_def rows[] = {
+		{.kind = UI_ROW, .children = 2, .pad = 4, .gap = 8, .align = UI_ALIGN_CENTRE},
+		{.kind = UI_PICTURE, .style = UI_PICTURE_STACK, .field = 3, .height = 40},
+		{.kind = UI_LABEL, .field = 2, .grow = 1},
+	};
+	static const ui_template tpl = {rows, 3, 0, 48};
+	static const ui_field fields[] = {
+		{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = offsetof(test_item, key)},
+		{.use = UI_USE_TITLE, .type = UI_TYPE_CHARS, .at = offsetof(test_item, name), .size = 24},
+		{.use = UI_USE_VALUE, .type = UI_TYPE_U32, .at = offsetof(test_item, width)},
+	};
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(208, 180), 1.0f);
+	if (fx == NULL)
+	{
+		return;
+	}
+	list_view v;
+	list_view_init(&v);
+	picture_fallback_reply reply = {.thumbnail = ui_test_texture(&fx->host, 40, 40, 0xFF005500u)};
+	fx->heard.answer = answer_stack;
+	fx->heard.answer_ctx = &reply;
+	ui_def defs[sizeof list_def / sizeof list_def[0]];
+	memcpy(defs, list_def, sizeof defs);
+	defs[1].style = UI_LIST_ROUNDED;
+	v.view.def = defs;
+	test_item item = {.key = 17, .name = "A very long sample name"};
+	ui_binding b = bind_items((test_item_slice){&item, 1}, no_order);
+	b.fields = fields;
+	b.field_count = 3;
+	b.templates = &tpl;
+	b.template_count = 1;
+	DD_EXPECT_OK(t, ui_test_show(fx, &v.view));
+	for (uint32_t n = 0; n <= 4; ++n)
+	{
+		item.width = n;
+		reply.queries = 0;
+		DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, b));
+		DD_EXPECT(t, ui_test_frame(&fx->window));
+		DD_EXPECT_EQ_U64(t, n == 0 ? 0 : n == 1 ? 1 : n == 2 ? 12 : 123, reply.queries);
+		if (n > 0)
+		{
+			DD_EXPECT_EQ_U64(t, 17, reply.item);
+			DD_EXPECT_EQ_I64(t, 40, reply.wanted.width);
+			DD_EXPECT_EQ_I64(t, 40, reply.wanted.height);
+		}
+		int32_t images = 0;
+		bool ellipsis = false;
+		for (size_t i = 0; i < fx->window.last.layer_count; ++i)
+		{
+			const draw_cmd_view cmds = draw_list_commands(fx->window.last.layers[i].list);
+			for (size_t j = 0; j < cmds.len; ++j)
+			{
+				if (cmds.p[j].op == DRAW_OP_IMAGE)
+				{
+					const draw_image_op image = cmds.p[j].p.image;
+					DD_EXPECT_EQ_I64(t, 4 + images * 20, image.dst.left);
+					DD_EXPECT_EQ_I64(t, 40, image.dst.right - image.dst.left);
+					DD_EXPECT_EQ_I64(t, 6, image.radius);
+					++images;
+				}
+				else if (cmds.p[j].op == DRAW_OP_TEXT)
+				{
+					const draw_list* list = fx->window.last.layers[i].list;
+					const draw_text_layout* layout = draw_text_layouts_get(&list->texts, cmds.p[j].p.text.layout);
+					ellipsis = layout != NULL && layout->glyphs.len != 0 &&
+					           layout->glyphs.p[layout->glyphs.len - 1].glyph == 0x2026;
+				}
+			}
+		}
+		DD_EXPECT_EQ_I64(t, n > 3 ? 3 : (int32_t)n, images);
+		if (n == 3)
+		{
+			DD_EXPECT(t, ellipsis);
+		}
+	}
+	ui_test_end(fx);
+}
+
+static void list_disclosure(dd_test* t)
+{
+	static const ui_field fields[] = {
+		{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = offsetof(test_item, key)},
+		{.use = UI_USE_TITLE, .type = UI_TYPE_CHARS, .at = offsetof(test_item, name), .size = 24},
+		{.use = UI_USE_ICON, .type = UI_TYPE_U32, .at = offsetof(test_item, width)},
+		{.use = UI_USE_HAS_CHILDREN, .type = UI_TYPE_BOOL, .at = offsetof(test_item, done)},
+		{.use = UI_USE_STATE, .type = UI_TYPE_U8, .at = offsetof(test_item, state)},
+	};
+	static const ui_def rows[] = {
+		{.kind = UI_ROW, .children = 2, .pad_x = 4, .gap = 8},
+		{.kind = UI_ICON, .field = 3},
+		{.kind = UI_LABEL, .field = 2, .grow = 1},
+	};
+	static const ui_template tpl = {rows, 3, 0, 32};
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(208, 180), 1.0f);
+	if (fx == NULL)
+	{
+		return;
+	}
+	list_view v;
+	list_view_init(&v);
+	ui_def defs[sizeof list_def / sizeof list_def[0]];
+	memcpy(defs, list_def, sizeof defs);
+	defs[1].style = UI_LIST_ROUNDED | UI_LIST_DISCLOSURE;
+	v.view.def = defs;
+	test_item item = {.key = 17, .name = "Family", .width = 0xE101u, .done = 1, .state = UI_ITEM_EXPANDED};
+	ui_binding b = bind_items((test_item_slice){&item, 1}, no_order);
+	b.fields = fields;
+	b.field_count = sizeof fields / sizeof fields[0];
+	b.templates = &tpl;
+	b.template_count = 1;
+	DD_EXPECT_OK(t, ui_test_show(fx, &v.view));
+	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, b));
+	DD_EXPECT(t, ui_test_frame(&fx->window));
+	(void)ui_test_click(&fx->window, 12, 16);
+	const ui_test_heard* collapse = ui_test_last(&fx->heard, UI_EV_COLLAPSE);
+	DD_EXPECT(t, collapse != NULL && collapse->item == item.key);
+	item.state = 0;
+	ui_changed(&v.view, ID_ITEMS, item.key);
+	(void)ui_test_click(&fx->window, 12, 16);
+	const ui_test_heard* expand = ui_test_last(&fx->heard, UI_EV_EXPAND);
+	DD_EXPECT(t, expand != NULL && expand->item == item.key);
+	DD_EXPECT(t, ui_test_last(&fx->heard, UI_EV_SELECT) == NULL);
+	(void)ui_test_click(&fx->window, 60, 16);
+	DD_EXPECT(t, (item.state & UI_ITEM_SELECTED) != 0);
+	ui_test_end(fx);
+}
+
 static void tiles_overlay_captions(dd_test* t)
 {
 	static const ui_def picture_rows[] = {
@@ -4515,13 +4462,17 @@ static void tree_scrolls_with_its_parent(dd_test* t)
 	{
 		ui_view view;
 		ui_scroll_state scroll;
-		ui_tree_state tree;
+		ui_list_state tree;
 	} nested_tree_view;
 	static const ui_def def[] = {
 		{.kind = UI_SCROLL, .children = 1, .state = offsetof(nested_tree_view, scroll)},
 		{.kind = UI_COLUMN, .children = 3},
 		{.kind = UI_SPACER, .height = 40},
-		{.kind = UI_TREE, .id = ID_ITEMS, .flags = UI_SCROLL_CONTENT, .state = offsetof(nested_tree_view, tree)},
+		{.kind = UI_LIST,
+	     .id = ID_ITEMS,
+	     .style = UI_LIST_TREE,
+	     .flags = UI_SCROLL_CONTENT,
+	     .state = offsetof(nested_tree_view, tree)},
 		{.kind = UI_SPACER, .height = 60},
 	};
 	nested_tree_view v = {0};
@@ -4573,16 +4524,16 @@ static const dd_test_case rows_cases[] = {
 	{"table_tree", table_tree},
 	{"tree_shares_the_slot_rail", tree_shares_the_slot_rail},
 	{"properties_packed", properties_packed},
-	{"properties_compact", properties_compact},
 	{"properties_inline", properties_inline},
 	{"list_templates", list_templates},
+	{"list_picture_stack", list_picture_stack},
+	{"list_disclosure", list_disclosure},
 	{"list_template_auto_height", list_template_auto_height},
 	{"list_links", list_links},
 	{"list_shared_rail", list_shared_rail},
 	{"table_and_history_rails", table_and_history_rails},
 	{"list_scrolls_with_its_parent", list_scrolls_with_its_parent},
 	{"tree_scrolls_with_its_parent", tree_scrolls_with_its_parent},
-	{"transcript_turns", transcript_turns},
 };
 
 static const dd_test_suite items_suite = {"collections", items_cases, sizeof items_cases / sizeof items_cases[0]};

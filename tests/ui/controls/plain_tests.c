@@ -9,6 +9,7 @@
 // list ui_tests_main.c gathers them by. This file holds the plain kinds that show: labels and their links, selection
 // and link style, icons, pictures asked of the view, separators and progress.
 
+#include "ui_popup.h"
 #include "ui_tests.h"
 
 #include <stddef.h>
@@ -585,6 +586,35 @@ static void test_progress_indeterminate_moves(dd_test* t)
 	ui_test_end(fx);
 }
 
+static void test_a_hidden_animation_asks_for_no_wake(dd_test* t)
+{
+	basic_view v;
+	ui_test_fixture* fx;
+	uint32_t wakes;
+	basic_init(&v);
+	v.progress.indeterminate = 1;
+	fx = basic_begin(t, NULL, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_test_advance(&fx->window, 0.1);
+	wakes = fx->host.wakes;
+	fx->host.now += 0.1;
+	DD_EXPECT(t, ui_window_tick_hidden(fx->window.w, fx->host.now));
+	DD_EXPECT_EQ_U64(t, wakes, fx->host.wakes);
+	/* A timer still wakes it, at the timer's time and no sooner. */
+	DD_EXPECT_OK(t, ui_view_timer(&v.view, 7, 500));
+	fx->host.now += 0.1;
+	DD_EXPECT(t, ui_window_tick_hidden(fx->window.w, fx->host.now));
+	DD_EXPECT(t, fx->host.wake_at > fx->host.now + 0.3);
+	DD_EXPECT_OK(t, ui_view_timer(&v.view, 7, 0));
+	/* Seen again, the animation goes on and asks for its next frame. */
+	ui_test_advance(&fx->window, 0.1);
+	DD_EXPECT_NEAR(t, fx->host.now + 1.0 / 60.0, fx->host.wake_at, 0.001);
+	ui_test_end(fx);
+}
+
 static void test_progress_ring_and_golden(dd_test* t)
 {
 	basic_view v;
@@ -619,6 +649,7 @@ static const dd_test_case basic_cases[] = {
 	{"separator_draws_a_line", test_separator_draws_a_line},
 	{"progress_fills_to_its_value", test_progress_fills_to_its_value},
 	{"progress_indeterminate_moves", test_progress_indeterminate_moves},
+	{"a_hidden_animation_asks_for_no_wake", test_a_hidden_animation_asks_for_no_wake},
 	{"progress_ring_and_golden", test_progress_ring_and_golden},
 };
 

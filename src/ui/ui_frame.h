@@ -13,4 +13,6 @@
 /* Like ui_window_frame, but record drawable layers whole even when the UI has not changed. */
 bool ui_window_record_frame(ui_window* w, dd_arena* frame, ui_frame* out, bool redraw_all);
 
+uint64_t ui_core_hash_span(uint64_t seed, const draw_list* list, draw_span span);
+
 #endif

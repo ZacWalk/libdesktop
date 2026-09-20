@@ -115,11 +115,16 @@ typedef struct draw_kernels
 	void (*filter_column)(dd_slice_u32 out, dd_slice_u16 alpha, draw_kernel_rows rows, dd_view_f32 weights, float scale,
 	                      bool has_alpha);
 
-	// One row of a 4:2:0 picture to opaque BGRA: each pixel's luma with the chroma pair of its column pair, through the
-	// affine matrix of twelve (draw_yuv_params' rgb), each sample scaled by norm first. chroma holds a pair for every
-	// two pixels, the last rounded up.
-	void (*nv12_row)(dd_slice_u32 dst, dd_view_u8 luma, dd_view_u8 chroma, const float* matrix, float norm);
-	void (*p010_row)(dd_slice_u32 dst, dd_view_u16 luma, dd_view_u16 chroma, const float* matrix, float norm);
+	// One row of a 4:2:0 picture to opaque BGRA: each pixel's luma, scaled by norm, with its own chroma, through the
+	// affine matrix of twelve (draw_yuv_params' rgb). chroma holds a u and a v for every pixel, already sited and
+	// scaled, so the kernel only multiplies.
+	void (*nv12_row)(dd_slice_u32 dst, dd_view_u8 luma, dd_view_f32 chroma, const float* matrix, float norm);
+	void (*p010_row)(dd_slice_u32 dst, dd_view_u16 luma, dd_view_f32 chroma, const float* matrix, float norm);
+	// Each pixel of R'G'B' signal through a tone-mapping cube into opaque BGRX: the eight samples around the signal,
+	// blended along red, then green, then blue, and each channel rounded to a byte. rgb holds a red, a green and a blue
+	// sample at the start of each step of samples, one step a pixel; cube holds size by size by size RGBA samples, red
+	// varying fastest, and size is at least two.
+	void (*tone_map_row)(dd_slice_u32 dst, dd_view_u16 rgb, size_t step, dd_view_u16 cube, int32_t size);
 
 	// destination = first + (second - first) * fraction / 256, per channel; fraction is 0 to 256.
 	void (*interpolate)(dd_slice_u32 destination, dd_view_u32 first, dd_view_u32 second, uint32_t fraction);
@@ -179,6 +184,18 @@ static inline void draw_kernels_check_filter_row(size_t out_len, dd_view_i32 off
 	LD_CHECK(least >= 0 && row_len >= 4 && (size_t)most <= row_len - 4);
 }
 
+// Traps unless rgb holds a step of at least three samples for each of dst's pixels and cube holds a whole cube of size
+// samples a side.
+static inline void draw_kernels_check_tone_map(size_t dst_len, size_t rgb_len, size_t step, size_t cube_len,
+                                               int32_t size)
+{
+	size_t need;
+	size_t samples;
+	LD_CHECK(step >= 3 && dd_mul_size(dst_len, step, &need) && rgb_len >= need);
+	LD_CHECK(size >= 2 && dd_mul_size((size_t)size, (size_t)size, &samples) &&
+	         dd_mul_size(samples, (size_t)size, &samples) && dd_mul_size(samples, 4, &samples) && cube_len >= samples);
+}
+
 // The plain kernels, which every processor runs and every other set is held to.
 const draw_kernels* draw_kernels_plain(void);
 // The SIMD sets, each null where this build has none: SSE2 and AVX2 are built for x64, NEON for arm64.
@@ -189,6 +206,9 @@ const draw_kernels* draw_kernels_neon(void);
 // The kernels a frame draws with: the best the cpu bits allow, or the level forced, which falls back to plain where the
 // build or the processor lacks it.
 const draw_kernels* draw_kernels_select(uint32_t cpu, draw_kernels_level level);
+
+// The set every processor this build runs on has, for work given no cpu bits: SSE2 on x64, NEON on arm64, else plain.
+const draw_kernels* draw_kernels_baseline(void);
 
 #ifdef __cplusplus
 }

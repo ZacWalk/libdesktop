@@ -76,13 +76,6 @@ ui_color ui_button_ink(const ui_ctx* c, ui_color ground, ui_color ink, bool disa
 	return target;
 }
 
-static void buttons_live(ui_control* control, uint32_t bits, bool on)
-{
-	uint32_t live = control->live;
-	live = on ? (live | bits) : (live & ~bits);
-	control->live = (uint16_t)live;
-}
-
 static bool buttons_pressed(const ui_ctx* c, const ui_control* control)
 {
 	return (ui_ctx_pressed(c) || (control->live & UI_PRESSED) != 0) && ui_ctx_hot(c);
@@ -108,24 +101,6 @@ static dd_string buttons_label(const ui_ctx* c, const ui_def* d, dd_slice_u8 sto
 static dd_string buttons_keep(const ui_ctx* c, dd_string text)
 {
 	return dd_arena_string(c->scratch, text);
-}
-
-static float buttons_text_width(ui_ctx* c, dd_string text)
-{
-	return text.len != 0 ? ui_text_size(c, UI_FACE_BODY, text, INFINITY, false).width : 0.0f;
-}
-
-/* Text in the body face on one line, centred across box's height. */
-static void buttons_text(ui_paint* p, ld_rectf box, dd_string text, ui_color color, uint32_t justify)
-{
-	ui_ctx* c = ui_paint_base(p);
-	float line = ui_text_line_height(c, UI_FACE_BODY);
-	if (text.len == 0 || box.width <= 0.0f)
-	{
-		return;
-	}
-	(void)ui_paint_text(p, ui_rectf(box.x, box.y + (box.height - line) * 0.5f, box.width, line), UI_FACE_BODY, text,
-	                    color, justify, false);
 }
 
 /* A row of a kind a template may hold, with no state there and one everywhere else. */
@@ -235,7 +210,7 @@ static void button_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef 
 	uint8_t storage[BUTTON_TEXT];
 	dd_string text = compact ? dd_string_make(NULL, 0) : buttons_label(c, d, dd_slice_u8_make(storage, sizeof storage));
 	uint32_t icon = button_icon(c, d, state);
-	float text_w = buttons_text_width(c, text);
+	float text_w = ui_ctrl_text_width(c, text);
 	float icon_w = icon != 0 ? (float)m->icon : 0.0f;
 	float width;
 	(void)avail;
@@ -268,14 +243,15 @@ static void button_content(ui_paint* p, ld_rectf area, uint32_t icon, ui_face fa
 	const ui_metrics* m = &c->theme->metrics;
 	float icon_w = icon != 0 ? (float)m->icon : 0.0f;
 	float gap = icon != 0 && text.len != 0 ? (float)m->gap : 0.0f;
-	float text_w = buttons_text_width(c, text);
+	float text_w = ui_ctrl_text_width(c, text);
 	float x = ui_maxf(area.x, area.x + (area.width - icon_w - gap - text_w) * 0.5f);
 	if (icon != 0)
 	{
 		ui_paint_icon(p, ui_rectf(x, area.y, icon_w, area.height), icon, face, color);
 		x += icon_w + gap;
 	}
-	buttons_text(p, ui_rectf(x, area.y, area.x + area.width - x, area.height), text, color, UI_JUSTIFY_START);
+	ui_ctrl_paint_line_text(p, ui_rectf(x, area.y, area.x + area.width - x, area.height), text, color,
+	                        UI_JUSTIFY_START);
 }
 
 static void button_paint(ui_paint* p, const ui_def* d, void* state)
@@ -315,11 +291,11 @@ static void button_paint(ui_paint* p, const ui_def* d, void* state)
 	if (d->style == UI_BUTTON_LINK)
 	{
 		ink = ui_button_ink(c, 0, disabled ? t->text_disabled : t->link, disabled);
-		buttons_text(p, b, text, ink, UI_JUSTIFY_START);
+		ui_ctrl_paint_line_text(p, b, text, ink, UI_JUSTIFY_START);
 		if (hot)
 		{
 			float y = b.y + b.height * 0.5f + ui_text_line_height(c, UI_FACE_BODY) * 0.5f;
-			float w = ui_minf(b.width, buttons_text_width(c, text));
+			float w = ui_minf(b.width, ui_ctrl_text_width(c, text));
 			ui_paint_line(p, ui_pointf(b.x, y), ui_pointf(b.x + w, y), 1.0f, ink);
 		}
 		ui_paint_focus_ring(p, b, radius);
@@ -465,7 +441,7 @@ static bool button_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 		/* A split button's menu, open as its body is pressed, closes. */
 		ui_popup_close(c);
 		ui_input_capture(ic);
-		buttons_live(&s->control, UI_PRESSED, true);
+		ui_ctrl_live(&s->control, UI_PRESSED, true);
 		ui_ctx_dirty(c);
 		return true;
 	case UI_IN_POINTER_UP:
@@ -476,7 +452,7 @@ static bool button_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 			return false;
 		}
 		ui_input_release(ic);
-		buttons_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		if (inside && !disabled)
 		{
@@ -485,7 +461,7 @@ static bool button_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 		return true;
 	}
 	case UI_IN_CAPTURE_LOST:
-		buttons_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		return true;
 	case UI_IN_KEY_DOWN:
@@ -648,6 +624,20 @@ const ui_kind_ops* ui_ops_button(void)
 
 /* ---- UI_CHECK ----------------------------------------------------------------------------------------------- */
 
+static const double check_switch_travel = 0.15; /* seconds the switch knob takes from one end to the other */
+
+static bool check_is_switch(const ui_def* d)
+{
+	return d->style == UI_CHECK_SWITCH;
+}
+
+static ld_rectf check_switch_track(const ui_ctx* c, ld_rectf b)
+{
+	float w = ui_minf((float)c->theme->metrics.onoff_width, b.width);
+	float h = ui_minf((float)c->theme->metrics.onoff_height, b.height);
+	return ui_rectf(b.x, b.y + (b.height - h) * 0.5f, w, h);
+}
+
 static uint8_t check_value(const ui_ctx* c, const ui_def* d, const ui_check_state* s)
 {
 	if (d->command != 0)
@@ -663,23 +653,64 @@ static bool check_disabled(ui_ctx* c, const ui_def* d)
 	return ui_ctx_disabled(c) || (d->command != 0 && !ui_ctx_command_enabled(c, d->command));
 }
 
-static ld_rectf check_box(const ui_ctx* c, ld_rectf b)
+static ld_sizef choice_size(ui_ctx* c, dd_string text, float width)
 {
-	float size = ui_minf((float)c->theme->metrics.check, b.height);
-	return ui_rectf(b.x, b.y + (b.height - size) * 0.5f, size, size);
+	const float side = (float)c->theme->metrics.check;
+	const float indent = side + (text.len == 0 ? 0.0f : (float)c->theme->metrics.gap);
+	const ld_sizef caption = ui_text_size(c, UI_FACE_BODY, text, ui_maxf(1.0f, width - indent), true);
+	return ui_sizef(ui_minf(width, indent + caption.width),
+	                ui_maxf(side, ui_maxf(caption.height, ui_text_line_height(c, UI_FACE_BODY))));
+}
+
+static ld_rectf choice_caption(ui_paint* p, ld_rectf cell, dd_string text, ui_color color, bool wrap)
+{
+	ui_ctx* c = ui_paint_base(p);
+	const float side = ui_minf((float)c->theme->metrics.check, cell.height);
+	const float indent = side + (float)c->theme->metrics.gap;
+	const float width = cell.width - indent;
+	const float line = ui_text_line_height(c, UI_FACE_BODY);
+	float height = line;
+	if (text.len != 0 && width > 0.0f && wrap)
+	{
+		height = ui_maxf(line, ui_text_size(c, UI_FACE_BODY, text, width, true).height);
+	}
+	const float top = cell.y + ui_maxf(0.0f, (cell.height - height) * 0.5f);
+	if (text.len != 0 && width > 0.0f)
+	{
+		ui_paint_text(p, ui_rectf(cell.x + indent, top, width, ui_minf(height, cell.height)), UI_FACE_BODY, text, color,
+		              UI_JUSTIFY_START, wrap);
+	}
+	return ui_rectf(cell.x, top + (line - side) * 0.5f, side, side);
 }
 
 static const char* check_check(const ui_check* k)
 {
+	const ui_def* d = &k->defs[k->row];
+	if (d->style > UI_CHECK_SWITCH)
+	{
+		return "a check's style is UI_CHECK_BOX or UI_CHECK_SWITCH";
+	}
 	return buttons_check_state(k, "a check needs a state");
 }
 
 static void check_init(ui_ctx* c, const ui_def* d, void* state)
 {
 	ui_check_state* s = (ui_check_state*)state;
-	(void)c;
-	(void)d;
-	if (s != NULL && s->value > UI_CHECK_MIXED)
+	if (s == NULL)
+	{
+		return;
+	}
+	if (check_is_switch(d))
+	{
+		if (s->value > UI_CHECK_ON)
+		{
+			s->value = UI_CHECK_ON;
+		}
+		s->knob = (float)s->value;
+		s->moved_at = 0.0;
+		ui_ctx_dirty(c);
+	}
+	else if (s->value > UI_CHECK_MIXED)
 	{
 		s->value = UI_CHECK_ON;
 	}
@@ -695,70 +726,109 @@ static void check_update(ui_ctx* c, const ui_def* d, void* state)
 static void check_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
 {
 	ui_ctx* c = ui_layout_base(l);
-	const ui_metrics* m = &c->theme->metrics;
 	uint8_t storage[BUTTON_TEXT];
 	dd_string text = buttons_label(c, d, dd_slice_u8_make(storage, sizeof storage));
-	float box = (float)m->check;
 	(void)state;
-	(void)avail;
-	*out = ui_sizef(box + (text.len != 0 ? (float)m->gap + buttons_text_width(c, text) : 0.0f),
-	                ui_maxf(box, ui_text_line_height(c, UI_FACE_BODY)));
+	if (check_is_switch(d))
+	{
+		const ui_metrics* m = &c->theme->metrics;
+		*out = ui_sizef((float)m->onoff_width + (text.len != 0 ? (float)m->gap + ui_ctrl_text_width(c, text) : 0.0f),
+		                ui_maxf((float)m->onoff_height, ui_text_line_height(c, UI_FACE_BODY)));
+		return;
+	}
+	*out = choice_size(c, text, avail.width);
 }
 
 static void check_paint(ui_paint* p, const ui_def* d, void* state)
 {
 	ui_ctx* c = ui_paint_base(p);
 	const ui_theme* t = c->theme;
-	const ui_check_state* s = (const ui_check_state*)state;
+	ui_check_state* s = (ui_check_state*)state;
 	uint8_t storage[BUTTON_TEXT];
 	dd_string text;
 	ld_rectf b;
-	ld_rectf box;
 	bool disabled;
 	bool hot;
 	uint8_t value;
-	float radius;
 	if (s == NULL)
 	{
 		return;
 	}
 	b = s->control.bounds;
-	box = check_box(c, b);
 	text = buttons_label(c, d, dd_slice_u8_make(storage, sizeof storage));
 	disabled = check_disabled(c, d);
 	hot = ui_ctx_hot(c) && !disabled;
 	value = check_value(c, d, s);
-	radius = ui_minf((float)t->metrics.radius, box.width * 0.25f);
-	if (value == UI_CHECK_OFF)
+	if (check_is_switch(d))
 	{
-		ui_paint_round(p, box, radius, disabled ? ui_ctrl_color_fade(t->edit, 0.5f) : t->edit);
-		ui_paint_border(p, box, (float)t->metrics.border, radius,
-		                disabled ? t->text_disabled : (hot ? t->border_hover : t->border));
-	}
-	else
-	{
-		ui_color ground = hot ? t->accent_hover : t->accent;
-		ui_color mark = disabled ? t->text_disabled : t->accent_text;
-		ld_rectf inner = ui_rectf_inset(box, box.width * 0.2f);
-		ui_paint_round(p, box, radius, disabled ? ui_ctrl_color_fade(ground, 0.4f) : ground);
-		if (value == UI_CHECK_MIXED)
+		ld_rectf track = check_switch_track(c, b);
+		float along = ui_transition_at(c, s->moved_at, check_switch_travel, UI_CURVE_EASE_OUT);
+		ui_color ground;
+		ui_color mark;
+		float inset;
+		float size;
+		ld_rectf knob;
+		s->knob = value != 0 ? along : 1.0f - along;
+		if (along < 1.0f)
 		{
-			float y = box.y + box.height * 0.5f;
-			ui_paint_line(p, ui_pointf(inner.x, y), ui_pointf(inner.x + inner.width, y),
-			              ui_maxf(1.5f, box.height / 8.0f), mark);
+			ui_paint_want(p, c->now + 1.0 / 60.0);
 		}
-		else
+		ground = buttons_mix(t->edit, hot ? t->accent_hover : t->accent, s->knob);
+		mark = buttons_mix(hot ? t->text : t->text_muted, t->accent_text, s->knob);
+		if (disabled)
 		{
-			ui_paint_tick(p, inner, mark);
+			ground = ui_ctrl_color_fade(ground, 0.4f);
+			mark = t->text_disabled;
 		}
+		ui_paint_round(p, track, track.height * 0.5f, ground);
+		if (s->knob < 1.0f)
+		{
+			ui_paint_border(p, track, (float)t->metrics.border, track.height * 0.5f,
+			                ui_ctrl_color_fade(hot ? t->border_hover : t->border, 1.0f - s->knob));
+		}
+		inset = ui_maxf(2.0f, track.height * 0.2f);
+		size = track.height - 2.0f * inset;
+		knob = ui_rectf(track.x + inset + (track.width - 2.0f * inset - size) * s->knob, track.y + inset, size, size);
+		ui_paint_ellipse(p, knob, mark);
+		if (text.len != 0)
+		{
+			float x = track.x + track.width + (float)t->metrics.gap;
+			ui_ctrl_paint_line_text(p, ui_rectf(x, b.y, b.x + b.width - x, b.height), text,
+			                        disabled ? t->text_disabled : t->text, UI_JUSTIFY_START);
+		}
+		ui_paint_focus_ring(p, track, track.height * 0.5f);
+		return;
 	}
-	if (text.len != 0)
 	{
-		float x = box.x + box.width + (float)t->metrics.gap;
-		buttons_text(p, ui_rectf(x, b.y, b.x + b.width - x, b.height), text, disabled ? t->text_disabled : t->text,
-		             UI_JUSTIFY_START);
+		ld_rectf box = choice_caption(p, b, text, disabled ? t->text_disabled : t->text, true);
+		float radius = ui_minf((float)t->metrics.radius, box.width * 0.25f);
+		ui_ctrl_paint_check_box(p, box, value, disabled, hot);
+		ui_paint_focus_ring(p, b, radius);
 	}
-	ui_paint_focus_ring(p, b, radius);
+}
+
+static void check_set(ui_input_ctx* ic, const ui_def* d, ui_check_state* s, uint8_t value)
+{
+	ui_ctx* c = ui_input_base(ic);
+	if (d->command != 0)
+	{
+		if (value != check_value(c, d, s))
+		{
+			ui_emit_command(ic, d->command, 0);
+		}
+		return;
+	}
+	if (s->value == value)
+	{
+		return;
+	}
+	s->value = value;
+	if (check_is_switch(d))
+	{
+		s->moved_at = c->now;
+	}
+	ui_ctx_dirty(c);
+	(void)ui_emit_value(ic, UI_EV_TOGGLE, 0, s->value);
 }
 
 static void check_toggle(ui_input_ctx* ic, const ui_def* d, ui_check_state* s)
@@ -768,9 +838,7 @@ static void check_toggle(ui_input_ctx* ic, const ui_def* d, ui_check_state* s)
 		ui_emit_command(ic, d->command, 0);
 		return;
 	}
-	s->value = s->value == UI_CHECK_ON ? (uint8_t)UI_CHECK_OFF : (uint8_t)UI_CHECK_ON;
-	ui_ctx_dirty(ui_input_base(ic));
-	(void)ui_emit_value(ic, UI_EV_TOGGLE, 0, s->value);
+	check_set(ic, d, s, s->value == UI_CHECK_ON ? (uint8_t)UI_CHECK_OFF : (uint8_t)UI_CHECK_ON);
 }
 
 static bool check_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
@@ -793,7 +861,7 @@ static bool check_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 			ui_input_focus(ic);
 		}
 		ui_input_capture(ic);
-		buttons_live(&s->control, UI_PRESSED, true);
+		ui_ctrl_live(&s->control, UI_PRESSED, true);
 		ui_ctx_dirty(c);
 		return true;
 	case UI_IN_POINTER_UP:
@@ -804,7 +872,7 @@ static bool check_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 			return false;
 		}
 		ui_input_release(ic);
-		buttons_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		if (inside)
 		{
@@ -813,16 +881,25 @@ static bool check_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 		return true;
 	}
 	case UI_IN_CAPTURE_LOST:
-		buttons_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		return true;
 	case UI_IN_KEY_DOWN:
-		if (ui_key_plain(in) && in->key == UI_KEY_SPACE)
+		if (!ui_key_plain(in))
+		{
+			return false;
+		}
+		if (in->key == UI_KEY_SPACE || (check_is_switch(d) && in->key == UI_KEY_ENTER))
 		{
 			if ((in->mods & UI_MOD_REPEAT) == 0)
 			{
 				check_toggle(ic, d, s);
 			}
+			return true;
+		}
+		if (check_is_switch(d) && (in->key == UI_KEY_LEFT || in->key == UI_KEY_RIGHT))
+		{
+			check_set(ic, d, s, (uint8_t)(in->key == UI_KEY_RIGHT ? UI_CHECK_ON : UI_CHECK_OFF));
 			return true;
 		}
 		return false;
@@ -842,6 +919,10 @@ static void check_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui
 		return;
 	}
 	value = check_value(c, d, s);
+	if (check_is_switch(d))
+	{
+		node->role = UI_ROLE_SWITCH;
+	}
 	if (text.len != 0)
 	{
 		node->name = buttons_keep(c, text);
@@ -862,7 +943,7 @@ static void check_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui
 	}
 	node->value = (double)value;
 	node->min = 0.0;
-	node->max = 2.0;
+	node->max = check_is_switch(d) ? 1.0 : 2.0;
 	node->actions |= UI_CAN_TOGGLE | UI_CAN_PRESS;
 }
 
@@ -891,24 +972,20 @@ static dd_status check_act(ui_input_ctx* ic, const ui_def* d, void* state, const
 			check_toggle(ic, d, s);
 			return DD_OK;
 		}
-		if (!(action->number <= 2.0))
+		if (check_is_switch(d))
 		{
-			return DD_INVALID_ARGUMENT;
+			want = action->number >= 0.5 ? (uint8_t)UI_CHECK_ON : (uint8_t)UI_CHECK_OFF;
 		}
-		want = action->number >= 1.5 ? (uint8_t)UI_CHECK_MIXED
-		                             : (action->number >= 0.5 ? (uint8_t)UI_CHECK_ON : (uint8_t)UI_CHECK_OFF);
-		if (want == check_value(c, d, s))
+		else
 		{
-			return DD_OK;
+			if (!(action->number <= 2.0))
+			{
+				return DD_INVALID_ARGUMENT;
+			}
+			want = action->number >= 1.5 ? (uint8_t)UI_CHECK_MIXED
+			                             : (action->number >= 0.5 ? (uint8_t)UI_CHECK_ON : (uint8_t)UI_CHECK_OFF);
 		}
-		if (d->command != 0)
-		{
-			ui_emit_command(ic, d->command, 0);
-			return DD_OK;
-		}
-		s->value = want;
-		ui_ctx_dirty(c);
-		(void)ui_emit_value(ic, UI_EV_TOGGLE, 0, s->value);
+		check_set(ic, d, s, want);
 		return DD_OK;
 	}
 	return DD_UNSUPPORTED;
@@ -968,17 +1045,16 @@ static void radio_lay(ui_ctx* c, const ui_def* d, ld_rectf b, radio_layout* out)
 		uint32_t r = ui_def_child(ui_def_list_make(c->defs, c->count), c->row, n);
 		uint8_t storage[BUTTON_TEXT];
 		dd_string text;
-		float w;
 		if (r >= c->count)
 		{
 			break;
 		}
 		text = buttons_label(c, &c->defs[r], dd_slice_u8_make(storage, sizeof storage));
-		w = (float)m->check + (text.len != 0 ? (float)m->gap + buttons_text_width(c, text) : 0.0f);
 		out->ids[out->count] = c->defs[r].id;
 		out->rows[out->count] = r;
 		if (d->style == UI_RADIO_ROW)
 		{
+			const float w = (float)m->check + (text.len != 0 ? (float)m->gap + ui_ctrl_text_width(c, text) : 0.0f);
 			if (out->count != 0)
 			{
 				x += 3.0f * (float)m->gap;
@@ -990,9 +1066,11 @@ static void radio_lay(ui_ctx* c, const ui_def* d, ld_rectf b, radio_layout* out)
 		}
 		else
 		{
-			out->cells[out->count] = ui_rectf(x, y, ui_maxf(w, b.width), row);
-			y += row;
-			out->width = ui_maxf(out->width, w);
+			const ld_sizef choice = choice_size(c, text, b.width);
+			const float height = choice.height + (float)m->unit;
+			out->cells[out->count] = ui_rectf(x, y, b.width, height);
+			y += height;
+			out->width = ui_maxf(out->width, choice.width);
 			out->height = y - b.y;
 		}
 		++out->count;
@@ -1059,8 +1137,7 @@ static void radio_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef a
 	ui_ctx* c = ui_layout_base(l);
 	radio_layout lay;
 	(void)state;
-	(void)avail;
-	radio_lay(c, d, ui_rectf(0.0f, 0.0f, 0.0f, 0.0f), &lay);
+	radio_lay(c, d, ui_rectf(0.0f, 0.0f, avail.width, 0.0f), &lay);
 	*out = ui_sizef(lay.width, lay.height);
 }
 
@@ -1080,28 +1157,24 @@ static void radio_paint(ui_paint* p, const ui_def* d, void* state)
 	for (uint32_t i = 0; i < lay.count; ++i)
 	{
 		ld_rectf cell = lay.cells[i];
-		float size = ui_minf((float)t->metrics.check, cell.height);
-		ld_rectf dot = ui_rectf(cell.x, cell.y + (cell.height - size) * 0.5f, size, size);
 		bool off = disabled || radio_choice_disabled(c, &lay, i);
 		bool hot = !off && ui_ctx_hot(c) && s->hot == lay.ids[i];
 		bool chosen = s->value == lay.ids[i];
 		uint8_t storage[BUTTON_TEXT];
 		dd_string text = buttons_label(c, &c->defs[lay.rows[i]], dd_slice_u8_make(storage, sizeof storage));
-		float x = dot.x + dot.width + (float)t->metrics.gap;
 		ui_paint_part(p, (uint64_t)i + 1, cell);
+		const ld_rectf dot = choice_caption(p, cell, text, off ? t->text_disabled : t->text, d->style != UI_RADIO_ROW);
 		if (chosen)
 		{
 			ui_color ground = hot ? t->accent_hover : t->accent;
 			ui_paint_ellipse(p, dot, off ? ui_ctrl_color_fade(ground, 0.4f) : ground);
-			ui_paint_dot(p, ui_rectf_inset(dot, size * 0.3f), off ? t->text_disabled : t->accent_text);
+			ui_paint_dot(p, ui_rectf_inset(dot, dot.width * 0.3f), off ? t->text_disabled : t->accent_text);
 		}
 		else
 		{
 			ui_paint_ellipse(p, dot, off ? t->text_disabled : (hot ? t->border_hover : t->border));
 			ui_paint_ellipse(p, ui_rectf_inset(dot, (float)t->metrics.border), t->edit);
 		}
-		buttons_text(p, ui_rectf(x, cell.y, cell.x + cell.width - x, cell.height), text,
-		             off ? t->text_disabled : t->text, UI_JUSTIFY_START);
 		if (s->focus == lay.ids[i] || (s->focus == 0 && (chosen || (s->value == 0 && i == 0))))
 		{
 			ui_paint_focus_ring(p, cell, (float)t->metrics.radius);
@@ -1150,7 +1223,7 @@ static bool radio_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 	}
 	if (in->kind == UI_IN_CAPTURE_LOST)
 	{
-		buttons_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		return true;
 	}
@@ -1182,7 +1255,7 @@ static bool radio_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 		s->hot = lay.ids[i];
 		s->focus = lay.ids[i];
 		ui_input_capture(ic);
-		buttons_live(&s->control, UI_PRESSED, true);
+		ui_ctrl_live(&s->control, UI_PRESSED, true);
 		ui_ctx_dirty(c);
 		return true;
 	}
@@ -1194,7 +1267,7 @@ static bool radio_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 			return false;
 		}
 		ui_input_release(ic);
-		buttons_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		if (i < lay.count && lay.ids[i] == s->focus && !radio_choice_disabled(c, &lay, i))
 		{
@@ -1323,252 +1396,6 @@ static const ui_kind_ops radio_ops = {
 const ui_kind_ops* ui_ops_radio(void)
 {
 	return &radio_ops;
-}
-
-/* ---- UI_ONOFF ----------------------------------------------------------------------------------------------- */
-
-static const double onoff_travel = 0.15; /* seconds the knob takes from one end to the other */
-
-static ld_rectf onoff_track(const ui_ctx* c, ld_rectf b)
-{
-	float w = ui_minf((float)c->theme->metrics.onoff_width, b.width);
-	float h = ui_minf((float)c->theme->metrics.onoff_height, b.height);
-	return ui_rectf(b.x, b.y + (b.height - h) * 0.5f, w, h);
-}
-
-static void onoff_init(ui_ctx* c, const ui_def* d, void* state)
-{
-	ui_onoff_state* s = (ui_onoff_state*)state;
-	(void)d;
-	if (s->value > 1)
-	{
-		s->value = 1;
-	}
-	s->knob = (float)s->value;
-	s->moved_at = 0.0;
-	ui_ctx_dirty(c);
-}
-
-static void onoff_update(ui_ctx* c, const ui_def* d, void* state)
-{
-	onoff_init(c, d, state);
-	ui_ctx_relayout(c);
-}
-
-static void onoff_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
-{
-	ui_ctx* c = ui_layout_base(l);
-	const ui_metrics* m = &c->theme->metrics;
-	uint8_t storage[BUTTON_TEXT];
-	dd_string text = buttons_label(c, d, dd_slice_u8_make(storage, sizeof storage));
-	(void)state;
-	(void)avail;
-	*out = ui_sizef((float)m->onoff_width + (text.len != 0 ? (float)m->gap + buttons_text_width(c, text) : 0.0f),
-	                ui_maxf((float)m->onoff_height, ui_text_line_height(c, UI_FACE_BODY)));
-}
-
-static void onoff_paint(ui_paint* p, const ui_def* d, void* state)
-{
-	ui_ctx* c = ui_paint_base(p);
-	const ui_theme* t = c->theme;
-	ui_onoff_state* s = (ui_onoff_state*)state;
-	uint8_t storage[BUTTON_TEXT];
-	dd_string text;
-	ld_rectf track;
-	ld_rectf knob;
-	float along;
-	float inset;
-	float size;
-	bool disabled;
-	bool hot;
-	ui_color ground;
-	ui_color mark;
-	if (s == NULL)
-	{
-		return;
-	}
-	disabled = ui_ctx_disabled(c);
-	hot = ui_ctx_hot(c) && !disabled;
-	track = onoff_track(c, s->control.bounds);
-	along = ui_transition_at(c, s->moved_at, onoff_travel, UI_CURVE_EASE_OUT);
-	s->knob = s->value != 0 ? along : 1.0f - along;
-	if (along < 1.0f)
-	{
-		ui_paint_want(p, c->now + 1.0 / 60.0);
-	}
-	ground = buttons_mix(t->edit, hot ? t->accent_hover : t->accent, s->knob);
-	mark = buttons_mix(hot ? t->text : t->text_muted, t->accent_text, s->knob);
-	if (disabled)
-	{
-		ground = ui_ctrl_color_fade(ground, 0.4f);
-		mark = t->text_disabled;
-	}
-	ui_paint_round(p, track, track.height * 0.5f, ground);
-	if (s->knob < 1.0f)
-	{
-		ui_paint_border(p, track, (float)t->metrics.border, track.height * 0.5f,
-		                ui_ctrl_color_fade(hot ? t->border_hover : t->border, 1.0f - s->knob));
-	}
-	inset = ui_maxf(2.0f, track.height * 0.2f);
-	size = track.height - 2.0f * inset;
-	knob = ui_rectf(track.x + inset + (track.width - 2.0f * inset - size) * s->knob, track.y + inset, size, size);
-	ui_paint_ellipse(p, knob, mark);
-	text = buttons_label(c, d, dd_slice_u8_make(storage, sizeof storage));
-	if (text.len != 0)
-	{
-		ld_rectf b = s->control.bounds;
-		float x = track.x + track.width + (float)t->metrics.gap;
-		buttons_text(p, ui_rectf(x, b.y, b.x + b.width - x, b.height), text, disabled ? t->text_disabled : t->text,
-		             UI_JUSTIFY_START);
-	}
-	ui_paint_focus_ring(p, track, track.height * 0.5f);
-}
-
-static void onoff_set(ui_input_ctx* ic, ui_onoff_state* s, uint8_t value)
-{
-	ui_ctx* c = ui_input_base(ic);
-	if (s->value == value)
-	{
-		return;
-	}
-	s->value = value;
-	s->moved_at = c->now;
-	ui_ctx_dirty(c);
-	(void)ui_emit_value(ic, UI_EV_TOGGLE, 0, value);
-}
-
-static bool onoff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
-{
-	ui_ctx* c = ui_input_base(ic);
-	ui_onoff_state* s = (ui_onoff_state*)state;
-	(void)d;
-	if (ui_ctx_disabled(c) && in->kind != UI_IN_CAPTURE_LOST)
-	{
-		return false;
-	}
-	switch (in->kind)
-	{
-	case UI_IN_POINTER_DOWN:
-		if (in->button != UI_POINTER_LEFT)
-		{
-			return false;
-		}
-		if ((s->control.flags & UI_NO_FOCUS) == 0)
-		{
-			ui_input_focus(ic);
-		}
-		ui_input_capture(ic);
-		buttons_live(&s->control, UI_PRESSED, true);
-		ui_ctx_dirty(c);
-		return true;
-	case UI_IN_POINTER_UP:
-	{
-		bool inside = ui_ctx_contains(c, in->at);
-		if (in->button != UI_POINTER_LEFT || !ui_input_captured(ic))
-		{
-			return false;
-		}
-		ui_input_release(ic);
-		buttons_live(&s->control, UI_PRESSED, false);
-		ui_ctx_dirty(c);
-		if (inside)
-		{
-			onoff_set(ic, s, (uint8_t)(s->value != 0 ? 0 : 1));
-		}
-		return true;
-	}
-	case UI_IN_CAPTURE_LOST:
-		buttons_live(&s->control, UI_PRESSED, false);
-		ui_ctx_dirty(c);
-		return true;
-	case UI_IN_KEY_DOWN:
-		if (!ui_key_plain(in))
-		{
-			return false;
-		}
-		if (in->key == UI_KEY_SPACE || in->key == UI_KEY_ENTER)
-		{
-			if ((in->mods & UI_MOD_REPEAT) == 0)
-			{
-				onoff_set(ic, s, (uint8_t)(s->value != 0 ? 0 : 1));
-			}
-			return true;
-		}
-		if (in->key == UI_KEY_LEFT || in->key == UI_KEY_RIGHT)
-		{
-			onoff_set(ic, s, (uint8_t)(in->key == UI_KEY_RIGHT ? 1 : 0));
-			return true;
-		}
-		return false;
-	default: return false;
-	}
-}
-
-static void onoff_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_snapshot_entry* node)
-{
-	ui_ctx* c = ui_snapshot_base(sc);
-	const ui_onoff_state* s = (const ui_onoff_state*)state;
-	uint8_t storage[BUTTON_TEXT];
-	dd_string text = buttons_label(c, d, dd_slice_u8_make(storage, sizeof storage));
-	if (text.len != 0)
-	{
-		node->name = buttons_keep(c, text);
-	}
-	node->state |= UI_STATE_CHECKABLE;
-	if (s->value != 0)
-	{
-		node->state |= UI_STATE_CHECKED;
-	}
-	node->value = (double)s->value;
-	node->min = 0.0;
-	node->max = 1.0;
-	node->actions |= UI_CAN_TOGGLE | UI_CAN_PRESS;
-}
-
-static dd_status onoff_act(ui_input_ctx* ic, const ui_def* d, void* state, const ui_action* action)
-{
-	ui_onoff_state* s = (ui_onoff_state*)state;
-	(void)d;
-	if (action->kind == UI_DO_PRESS)
-	{
-		onoff_set(ic, s, (uint8_t)(s->value != 0 ? 0 : 1));
-		return DD_OK;
-	}
-	if (action->kind == UI_DO_TOGGLE)
-	{
-		if (!isfinite(action->number))
-		{
-			return DD_INVALID_ARGUMENT;
-		}
-		if (action->number < 0.0)
-		{
-			onoff_set(ic, s, (uint8_t)(s->value != 0 ? 0 : 1));
-			return DD_OK;
-		}
-		onoff_set(ic, s, (uint8_t)(action->number >= 0.5 ? 1 : 0));
-		return DD_OK;
-	}
-	return DD_UNSUPPORTED;
-}
-
-static const ui_kind_ops onoff_ops = {
-	.kind = UI_ONOFF,
-	.state_size = sizeof(ui_onoff_state),
-	.state_align = _Alignof(ui_onoff_state),
-	.flags = UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_HOVER | UI_KIND_PRESS,
-	.role = UI_ROLE_SWITCH,
-	.init = onoff_init,
-	.update = onoff_update,
-	.measure = onoff_measure,
-	.paint = onoff_paint,
-	.input = onoff_input,
-	.snapshot = onoff_snapshot,
-	.act = onoff_act,
-};
-
-const ui_kind_ops* ui_ops_onoff(void)
-{
-	return &onoff_ops;
 }
 
 /* ---- UI_SLIDER ---------------------------------------------------------------------------------------------- */

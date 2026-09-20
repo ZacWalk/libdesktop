@@ -15,6 +15,8 @@
 #define LIBDESKTOP_PLATFORM_IMAGE_H
 
 #include "libdesktop/base.h"
+#include "libdesktop/draw/surface.h"
+#include "libdesktop/draw/textures.h"
 #include "libdesktop/platform/data.h"
 
 #include <stdbool.h>
@@ -25,6 +27,48 @@
 extern "C"
 {
 #endif
+
+/* A worker's GPU converter. Calls on one instance are serial, independent of the window and its device.
+   The allocator outlives the instance. DD_UNSUPPORTED without a compute device. Destroy accepts null. */
+typedef struct pf_tone_mapper pf_tone_mapper;
+dd_status pf_tone_mapper_create(const dd_allocator* alloc, pf_tone_mapper** out);
+void pf_tone_mapper_destroy(pf_tone_mapper* mapper);
+
+/* A converted, immutable frame. texture is a decoder's D3D11 NV12 or P010 texture array; width and height
+   exclude padding. The slice and optional colour cube are borrowed only for the call. The decoder device
+   must allow multithread protection, which this enables. DD_UNSUPPORTED where unavailable. The thread-safe
+   allocator outlives the surface. Destroy accepts null and follows the last use on every thread. */
+typedef struct pf_video_surface pf_video_surface;
+dd_status pf_video_surface_create(const dd_allocator* alloc, void* texture, uint32_t slice, int32_t width,
+                                  int32_t height, dd_yuv_matrix matrix, dd_chroma_siting siting, bool limited_range,
+                                  const draw_tone_map* map, pf_video_surface** out);
+void pf_video_surface_destroy(pf_video_surface* surface);
+/* Reads back on first demand only. The BGRX8 view is valid until destroy; null on failure. */
+const dd_image_view* pf_video_surface_read(pf_video_surface* surface);
+
+/* A progressive 4:2:0 frame the size of dst. Y followed by interleaved CbCr (v null: NV12 or P010),
+   or separate Cb and Cr (ten-bit samples then occupy the low bits). Strides are positive bytes. */
+typedef struct pf_video_planes
+{
+	const uint8_t* y;
+	const uint8_t* u;
+	const uint8_t* v;
+	ptrdiff_t y_stride, u_stride, v_stride;
+	dd_yuv_matrix matrix;
+	dd_chroma_siting siting;
+	bool limited_range;
+	bool ten_bit;
+} pf_video_planes;
+
+/* Converts the signal through map (2 to 65 samples per axis) to opaque BGRX8 or BGRA8. All pixels and cube
+   samples are borrowed only during this call. On failure use the software path for this frame. */
+dd_status pf_tone_mapper_apply(pf_tone_mapper* mapper, const pf_video_planes* src, const draw_tone_map* map,
+                               dd_image_slice dst);
+
+/* On the texture table's thread. As draw_textures_set_frame, with owner keeping the device picture alive.
+   Pass the visible size given to create. Only software consumers read the picture back. */
+dd_status pf_video_surface_set_frame(draw_textures* textures, pf_video_surface* surface, int32_t width, int32_t height,
+                                     const void* owner, void (*release)(const void*), draw_texture_ref* ref);
 
 /* Why a load made no picture. PF_IMAGE_NONE is a picture made. */
 typedef enum pf_image_error

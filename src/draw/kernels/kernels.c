@@ -62,3 +62,12 @@ const draw_kernels* draw_kernels_select(uint32_t cpu, draw_kernels_level level)
 	}
 	return chosen != NULL ? chosen : draw_kernels_plain();
 }
+
+const draw_kernels* draw_kernels_baseline(void)
+{
+	if (draw_kernels_sse2() != NULL)
+	{
+		return draw_kernels_sse2();
+	}
+	return draw_kernels_neon() != NULL ? draw_kernels_neon() : draw_kernels_plain();
+}

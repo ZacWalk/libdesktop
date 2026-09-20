@@ -35,50 +35,15 @@ static const double number_repeat = 0.05; /* seconds between its repeats */
 
 /* ---- Shared ------------------------------------------------------------------------------------------------- */
 
-static dd_string entry_empty(void)
-{
-	return dd_string_make(NULL, 0);
-}
-
-static void entry_live(ui_control* control, uint32_t bits, bool on)
-{
-	uint32_t live = control->live;
-	live = on ? (live | bits) : (live & ~bits);
-	control->live = (uint16_t)live;
-}
-
 /* An entry's ground and border: the accent's where it has the keyboard, the error's where its value was refused. */
 static void entry_frame_theme(ui_paint* p, const ui_theme* t, ld_rectf b, bool ground_of_button)
 {
 	ui_ctx* c = ui_paint_base(p);
 	const ui_control* control = ui_ctx_control(c);
-	bool disabled = ui_ctx_disabled(c);
-	bool focused = ui_ctx_focused(c);
-	bool hot = ui_ctx_hot(c) && !disabled;
-	bool invalid = control != NULL && (control->live & UI_INVALID) != 0;
-	float radius = (float)t->metrics.radius;
-	ui_color ground = ground_of_button ? (hot ? t->button_hover : t->button) : t->edit;
-	ui_color border = t->border;
-	if (invalid)
-	{
-		border = t->error;
-	}
-	else if (focused)
-	{
-		border = t->accent;
-	}
-	else if (hot)
-	{
-		border = t->border_hover;
-	}
-	ui_paint_round(p, b, radius, disabled ? ui_ctrl_color_fade(ground, 0.5f) : ground);
-	ui_paint_border(p, b, (float)t->metrics.border, radius, disabled ? ui_ctrl_color_fade(border, 0.5f) : border);
-	if ((focused || invalid) && !disabled)
-	{
-		float line = 2.0f * (float)t->metrics.border;
-		ui_paint_rect(p, ui_rectf(b.x + radius, b.y + b.height - line, ui_maxf(0.0f, b.width - 2.0f * radius), line),
-		              border);
-	}
+	const bool disabled = ui_ctx_disabled(c);
+	const bool invalid = control != NULL && (control->live & UI_INVALID) != 0;
+	ui_ctrl_paint_entry_frame(p, t, b, ground_of_button, disabled, ui_ctx_focused(c), ui_ctx_hot(c) && !disabled,
+	                          invalid, true);
 }
 
 static void entry_frame(ui_paint* p, ld_rectf b, bool ground_of_button)
@@ -129,10 +94,15 @@ static dd_string entry_keep(const ui_ctx* c, dd_string text)
 
 /* ---- UI_EDIT ------------------------------------------------------------------------------------------------ */
 
-static uint32_t edit_line_flags(const ui_control* control)
+static bool edit_is_multiline(const ui_def* d)
 {
-	uint32_t flags = 0;
-	if ((control->flags & UI_PASSWORD) != 0)
+	return d->style == UI_EDIT_MULTILINE;
+}
+
+static uint32_t edit_line_flags(const ui_def* d, const ui_control* control)
+{
+	uint32_t flags = edit_is_multiline(d) ? (uint32_t)UI_LINE_MULTILINE : 0u;
+	if ((control->flags & UI_PASSWORD) != 0 && !edit_is_multiline(d))
 	{
 		flags |= UI_LINE_PASSWORD;
 	}
@@ -146,6 +116,103 @@ static uint32_t edit_line_flags(const ui_control* control)
 static dd_string edit_text(const ui_ctx* c, const ui_def* d, const ui_edit_state* s)
 {
 	return ui_line_text(&s->line, ui_def_buffer(c, d));
+}
+
+typedef struct edit_ml_geo
+{
+	ld_rectf viewport;
+	ld_rectf box;
+	float content;
+} edit_ml_geo;
+
+static float edit_ml_pad_x(const ui_ctx* c, const ui_def* d)
+{
+	return (float)c->theme->metrics.pad_x + (float)d->pad + (float)d->pad_x;
+}
+
+static float edit_ml_pad_y(const ui_ctx* c, const ui_def* d)
+{
+	return (float)c->theme->metrics.pad_y + (float)d->pad + (float)d->pad_y;
+}
+
+static edit_ml_geo edit_ml_geometry(ui_ctx* c, const ui_def* d, ui_edit_state* s, ld_rectf bounds, bool set)
+{
+	const dd_slice_u8 buffer = ui_def_buffer(c, d);
+	const uint32_t flags = edit_line_flags(d, &s->control);
+	const float px = edit_ml_pad_x(c, d);
+	const float py = edit_ml_pad_y(c, d);
+	const float line = ui_text_line_height(c, UI_FACE_BODY);
+	float width = ui_maxf(1.0f, bounds.width - 2.0f * px);
+	const float height = ui_maxf(0.0f, bounds.height - 2.0f * py);
+	const float bar = (float)c->theme->metrics.scroll_bar;
+	ld_sizef content;
+	edit_ml_geo g;
+	uint64_t key = ui_hash_bytes(s->text_hash, dd_view_of(&width, sizeof width));
+	key = ui_hash_bytes(key, dd_view_of(&height, sizeof height));
+	key = ui_hash_bytes(key, dd_view_of(&bar, sizeof bar));
+	{
+		const uint64_t more[4] = {s->line.revision, s->line.len, ui_font(c, UI_FACE_BODY), flags};
+		key = ui_hash_bytes(key, dd_view_of(more, sizeof more)) | 1u;
+	}
+	if (s->laid_key == key)
+	{
+		width = s->laid_width;
+		content = ui_sizef(width, s->laid_content);
+	}
+	else
+	{
+		content = ui_line_measure(c, &s->line, buffer, UI_FACE_BODY, flags, width);
+		if (content.height > height)
+		{
+			width = ui_maxf(1.0f, width - bar);
+			content = ui_line_measure(c, &s->line, buffer, UI_FACE_BODY, flags, width);
+		}
+		s->laid_key = key;
+		s->laid_width = width;
+		s->laid_content = content.height;
+	}
+	g.viewport = ui_rectf(bounds.x + px, bounds.y + py, width, height);
+	g.content = content.height;
+	if (set)
+	{
+		ui_scroller_set(&s->scroll, ui_sizef(width, content.height), ui_sizef(width, height), (uint8_t)UI_AXIS_Y);
+		s->lines = line > 0.0f ? (uint32_t)(content.height / line + 0.5f) : 0;
+	}
+	g.box = ui_rectf(g.viewport.x, g.viewport.y - (float)s->scroll.offset.y, width, ui_maxf(content.height, height));
+	return g;
+}
+
+static ld_rectf edit_ml_caret(ui_ctx* c, const ui_edit_state* s, dd_slice_u8 buffer, float width, float content)
+{
+	const dd_string text = ui_line_text(&s->line, buffer);
+	const float line = ui_text_line_height(c, UI_FACE_BODY);
+	const float scale = c->scale > 0.0f ? c->scale : 1.0f;
+	const bool after_break = s->line.caret == text.len && text.len != 0 && text.p[text.len - 1] == '\n';
+	if (text.len != 0 && !after_break)
+	{
+		const draw_text_layout* layout = ui_text_layout(c, UI_FACE_BODY, text, width, 0.0f, (uint32_t)UI_JUSTIFY_START,
+		                                                true);
+		float x = 0.0f;
+		float top = 0.0f;
+		float height = 0.0f;
+		if (layout != NULL && ui_text_caret(layout, s->line.caret, &x, &top, &height))
+		{
+			return ui_rectf(x / scale, top / scale, 1.0f, height / scale);
+		}
+	}
+	return ui_rectf(0.0f, ui_maxf(0.0f, (text.len != 0 ? content : line) - line), 1.0f, line);
+}
+
+static bool edit_ml_reveal_caret(ui_ctx* c, const ui_def* d, ui_edit_state* s)
+{
+	const edit_ml_geo g = edit_ml_geometry(c, d, s, s->control.bounds, true);
+	const ld_rectf caret = edit_ml_caret(c, s, ui_def_buffer(c, d), g.viewport.width, g.content);
+	if (ui_scroller_reveal(&s->scroll, caret))
+	{
+		ui_ctx_dirty(c);
+		return true;
+	}
+	return false;
 }
 
 /* The search style's magnifier, at the left, and its button that clears it, at the right while it holds text. */
@@ -190,189 +257,25 @@ static ld_rectf edit_box(ui_ctx* c, const ui_def* d, const ui_edit_state* s)
 static const char* edit_check(const ui_check* k)
 {
 	const ui_def* d = &k->defs[k->row];
-	if (d->style > UI_EDIT_PATH)
+	if (d->style > UI_EDIT_MULTILINE)
 	{
 		return "an edit's style is a UI_EDIT_*";
+	}
+	if (edit_is_multiline(d) && d->capacity < 2)
+	{
+		return "a multiline edit's buffer holds its text and a zero after it: two bytes at least";
 	}
 	return NULL;
 }
 
-static uint32_t edit_text_hash(dd_string text)
+static uint64_t edit_text_hash(dd_string text)
 {
-	const uint64_t h = ui_hash_bytes(0, dd_string_bytes(text));
-	return (uint32_t)(h ^ (h >> 32));
+	return ui_hash_bytes(0, dd_string_bytes(text));
 }
 
 static void edit_remember_text(const ui_ctx* c, const ui_def* d, ui_edit_state* s)
 {
 	s->text_hash = edit_text_hash(edit_text(c, d, s));
-}
-
-static uint32_t edit_shown_offset(dd_string raw, uint32_t byte_offset, uint32_t flags)
-{
-	if ((flags & UI_LINE_PASSWORD) == 0)
-	{
-		return byte_offset < raw.len ? byte_offset : (uint32_t)raw.len;
-	}
-	const size_t limit = byte_offset < raw.len ? byte_offset : raw.len;
-	size_t at = 0;
-	uint32_t chars = 0;
-	while (at < limit)
-	{
-		const size_t next = txt_utf8_next(raw, at);
-		at = next > at ? next : at + 1u;
-		++chars;
-	}
-	return chars * 3u;
-}
-
-static dd_string edit_shown_text(const ui_ctx* c, dd_string raw, uint32_t flags)
-{
-	if ((flags & UI_LINE_PASSWORD) == 0 || raw.len == 0)
-	{
-		return raw;
-	}
-	const uint32_t shown_len = edit_shown_offset(raw, (uint32_t)raw.len, flags);
-	uint8_t* out = (uint8_t*)dd_arena_alloc(c->scratch, shown_len, 1);
-	if (out == NULL)
-	{
-		return entry_empty();
-	}
-	for (uint32_t i = 0; i < shown_len; i += 3u)
-	{
-		out[i] = 0xE2u;
-		out[i + 1u] = 0x80u;
-		out[i + 2u] = 0xA2u;
-	}
-	return dd_string_make(out, shown_len);
-}
-
-/* Paints a single-line UI_EDIT using an explicit theme (for UI_EDIT_LIGHT) without mutating c->theme. */
-static void edit_paint_line_theme(ui_paint* p, const ui_theme* t, ui_line* line, dd_slice_u8 buffer, ld_rectf box,
-                                  uint32_t flags, ui_color color, dd_string cue)
-{
-	ui_ctx* c = ui_paint_base(p);
-	const float scale = c->scale > 0.0f ? c->scale : 1.0f;
-	const bool focused = ui_ctx_focused(c) && ui_ctx_window_active(c);
-	const float caret_w = (float)(t->metrics.caret != 0 ? t->metrics.caret : 1);
-	const float line_h = ui_text_line_height(c, UI_FACE_BODY);
-	const uint32_t cap = buffer.len > 0 ? (uint32_t)(buffer.len - 1u) : 0u;
-	if (line->len > cap)
-	{
-		ui_line_reset(line, buffer);
-	}
-	const bool clip = ui_paint_clip_push(p, box);
-	const dd_string raw = ui_line_text(line, buffer);
-	const dd_string shown = edit_shown_text(c, raw, flags);
-	const draw_text_layout* layout = shown.len != 0 ? ui_text_layout(c, UI_FACE_BODY, shown, INFINITY, box.height,
-	                                                                 UI_JUSTIFY_START, false)
-	                                                : NULL;
-	float cx = 0.0f;
-	float ct = 0.0f;
-	float ch = line_h;
-	if (layout != NULL)
-	{
-		float px = 0.0f;
-		float pt = 0.0f;
-		float ph = 0.0f;
-		if (ui_text_caret(layout, edit_shown_offset(raw, line->caret, flags), &px, &pt, &ph))
-		{
-			cx = px / scale;
-			ct = pt / scale;
-			ch = ph / scale;
-		}
-	}
-	{
-		const float content = layout != NULL ? (float)layout->extent.width / scale : 0.0f;
-		if (content + caret_w <= box.width)
-		{
-			line->scroll = 0.0f;
-		}
-		else
-		{
-			if (cx - line->scroll > box.width - caret_w)
-			{
-				line->scroll = cx - box.width + caret_w;
-			}
-			if (cx < line->scroll)
-			{
-				line->scroll = cx;
-			}
-			if (line->scroll < 0.0f)
-			{
-				line->scroll = 0.0f;
-			}
-		}
-	}
-	const ld_pointf origin = ui_pointf(box.x - line->scroll, box.y);
-	if (shown.len == 0)
-	{
-		if (cue.len != 0)
-		{
-			(void)ui_paint_text(p, ui_rectf(origin.x, origin.y, ui_maxf(1.0f, box.width), line_h), UI_FACE_BODY, cue,
-			                    t->placeholder, UI_JUSTIFY_START, false);
-		}
-	}
-	else if (layout != NULL)
-	{
-		draw_text_highlight highlight;
-		draw_highlight_view highlights = {NULL, 0};
-		if (line->caret != line->anchor)
-		{
-			const uint32_t sel_lo = line->caret < line->anchor ? line->caret : line->anchor;
-			const uint32_t sel_hi = line->caret < line->anchor ? line->anchor : line->caret;
-			const uint32_t from = edit_shown_offset(raw, sel_lo, flags);
-			const uint32_t to = edit_shown_offset(raw, sel_hi, flags);
-			float xa = 0.0f;
-			float xb = (float)layout->extent.width;
-			float top = 0.0f;
-			float h = line_h * scale;
-			(void)ui_text_caret(layout, from, &xa, &top, &h);
-			(void)ui_text_caret(layout, to, &xb, &top, &h);
-			ui_paint_rect(p,
-			              ui_rectf(origin.x + xa / scale, origin.y + top / scale, ui_maxf(0.0f, (xb - xa) / scale),
-			                       h / scale),
-			              focused ? t->selection : t->selection_inactive);
-			if (focused && t->selection_text != 0)
-			{
-				highlight.offset = from;
-				highlight.length = to - from;
-				highlight.colour = ui_color_draw(t->selection_text);
-				highlights.p = &highlight;
-				highlights.len = 1;
-			}
-		}
-		ui_paint_layout(p, layout, origin, color, highlights);
-		if (line->compose_len != 0)
-		{
-			float xa = 0.0f;
-			float xb = 0.0f;
-			float top = 0.0f;
-			float h = line_h * scale;
-			(void)ui_text_caret(layout, edit_shown_offset(raw, line->compose, flags), &xa, &top, &h);
-			(void)ui_text_caret(layout, edit_shown_offset(raw, line->compose + line->compose_len, flags), &xb, &top,
-			                    &h);
-			const float y = origin.y + (top + h) / scale - 1.0f;
-			ui_paint_line(p, ui_pointf(origin.x + xa / scale, y), ui_pointf(origin.x + xb / scale, y), 1.0f, color);
-		}
-	}
-	if (focused)
-	{
-		double next_at = 0.0;
-		const bool visible = ui_ctrl_caret_blink(c, line->blink, &next_at);
-		if (next_at > 0.0)
-		{
-			ui_paint_want(p, next_at);
-		}
-		if (visible)
-		{
-			ui_paint_rect(p, ui_rectf(origin.x + cx, origin.y + ct, caret_w, ch > 0.0f ? ch : line_h), t->caret);
-		}
-	}
-	if (clip)
-	{
-		ui_paint_clip_pop(p);
-	}
 }
 
 static void edit_init(ui_ctx* c, const ui_def* d, void* state)
@@ -392,18 +295,39 @@ static void edit_update(ui_ctx* c, const ui_def* d, void* state)
 	{
 		ui_line_reset(&s->line, ui_def_buffer(c, d));
 		edit_remember_text(c, d, s);
+		if (edit_is_multiline(d))
+		{
+			ui_ctx_relayout(c);
+		}
 	}
-	entry_live(&s->control, UI_INVALID, false);
+	ui_ctrl_live(&s->control, UI_INVALID, false);
 	ui_ctx_dirty(c);
 }
 
 static void edit_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
 {
 	ui_ctx* c = ui_layout_base(l);
-	(void)d;
-	(void)state;
-	(void)avail;
+	const ui_edit_state* s = (const ui_edit_state*)state;
+	if (edit_is_multiline(d))
+	{
+		const float px = edit_ml_pad_x(c, d);
+		const float py = edit_ml_pad_y(c, d);
+		const float line = ui_text_line_height(c, UI_FACE_BODY);
+		const float width = isfinite(avail.width) ? ui_maxf(1.0f, avail.width - 2.0f * px) : 20.0f * line;
+		const ld_sizef content = ui_line_measure(c, &s->line, ui_def_buffer(c, d), UI_FACE_BODY,
+		                                         edit_line_flags(d, &s->control), width);
+		*out = ui_sizef(width + 2.0f * px, ui_maxf(content.height, 3.0f * line) + 2.0f * py);
+		return;
+	}
 	*out = ui_sizef((float)c->theme->metrics.control * 7.0f, (float)c->theme->metrics.control);
+}
+
+static void edit_arrange(ui_layout* l, const ui_def* d, void* state, ld_rectf bounds)
+{
+	if (edit_is_multiline(d))
+	{
+		(void)edit_ml_geometry(ui_layout_base(l), d, (ui_edit_state*)state, bounds, true);
+	}
 }
 
 static void edit_paint(ui_paint* p, const ui_def* d, void* state)
@@ -413,16 +337,35 @@ static void edit_paint(ui_paint* p, const ui_def* d, void* state)
 	const ui_theme* t = theme;
 	ui_theme light;
 	const bool force_light = (d->flags & UI_EDIT_LIGHT) != 0 && theme->dark != 0;
+	ui_edit_state* s = (ui_edit_state*)state;
+	ld_rectf b = s->control.bounds;
+	bool disabled = ui_ctx_disabled(c);
+	ui_color ink;
+	if (edit_is_multiline(d))
+	{
+		const edit_ml_geo g = edit_ml_geometry(c, d, s, b, false);
+		const ui_color border = ui_ctx_focused(c) ? theme->accent
+		                                          : (ui_ctx_hot(c) ? theme->border_hover : theme->border);
+		ui_paint_round(p, b, 0.0f, theme->edit);
+		ui_paint_border(p, b, (float)theme->metrics.border, 0.0f, border);
+		if (ui_paint_clip_push(p, g.viewport))
+		{
+			s->line.scroll = 0.0f;
+			ui_line_paint(p, &s->line, ui_def_buffer(c, d), g.box, UI_FACE_BODY, edit_line_flags(d, &s->control),
+			              disabled ? theme->text_disabled : theme->edit_text, ui_def_label(c, d));
+			ui_paint_clip_pop(p);
+		}
+		ui_scroller_paint(p, &s->scroll, ui_rectf_inset(b, (float)theme->metrics.border));
+		ui_paint_focus_ring(p, b, 0.0f);
+		return;
+	}
 	if (force_light)
 	{
 		ui_theme_defaults(false, &light);
 		light.metrics = theme->metrics;
 		t = &light;
 	}
-	ui_edit_state* s = (ui_edit_state*)state;
-	ld_rectf b = s->control.bounds;
-	bool disabled = ui_ctx_disabled(c);
-	ui_color ink = disabled ? t->text_disabled : t->edit_text;
+	ink = disabled ? t->text_disabled : t->edit_text;
 	entry_frame_theme(p, t, b, false);
 	if (d->style == UI_EDIT_SEARCH)
 	{
@@ -445,16 +388,8 @@ static void edit_paint(ui_paint* p, const ui_def* d, void* state)
 			ui_paint_cross(p, ui_rectf_inset(edit_clear(c, b), (float)t->metrics.unit), muted);
 		}
 	}
-	if (force_light)
-	{
-		edit_paint_line_theme(p, t, &s->line, ui_def_buffer(c, d), edit_box(c, d, s), edit_line_flags(&s->control), ink,
-		                      ui_def_label(c, d));
-	}
-	else
-	{
-		ui_line_paint(p, &s->line, ui_def_buffer(c, d), edit_box(c, d, s), UI_FACE_BODY, edit_line_flags(&s->control),
-		              ink, ui_def_label(c, d));
-	}
+	ui_line_paint_theme(p, t, &s->line, ui_def_buffer(c, d), edit_box(c, d, s), UI_FACE_BODY,
+	                    edit_line_flags(d, &s->control), ink, ui_def_label(c, d));
 }
 
 /* Whether the view takes text: not where it is required and empty, nor where UI_Q_VALIDATE refuses it. */
@@ -529,7 +464,7 @@ static void edit_changed(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s)
 	dd_string text = edit_text(c, d, s);
 	if ((s->control.live & UI_INVALID) != 0 && edit_valid(c, s, text))
 	{
-		entry_live(&s->control, UI_INVALID, false);
+		ui_ctrl_live(&s->control, UI_INVALID, false);
 	}
 	ui_ctx_dirty(c);
 	(void)ui_emit_text(ic, UI_EV_CHANGE, 0, edit_text(c, d, s));
@@ -548,10 +483,10 @@ static bool edit_commit(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s)
 	ui_ctx_dirty(c);
 	if (!edit_valid(c, s, text))
 	{
-		entry_live(&s->control, UI_INVALID, true);
+		ui_ctrl_live(&s->control, UI_INVALID, true);
 		return false;
 	}
-	entry_live(&s->control, UI_INVALID, false);
+	ui_ctrl_live(&s->control, UI_INVALID, false);
 	s->line.modified = 0;
 	(void)ui_emit_text(ic, UI_EV_COMMIT, 0, edit_text(c, d, s));
 	return true;
@@ -593,13 +528,126 @@ static bool edit_list_key(ui_input_ctx* ic, ui_edit_state* s, const ui_input* in
 	}
 }
 
+static bool edit_ml_after(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s, uint32_t did)
+{
+	ui_ctx* c = ui_input_base(ic);
+	if ((did & (uint32_t)UI_LINE_CHANGED) != 0)
+	{
+		edit_remember_text(c, d, s);
+		s->line.modified = 1;
+		ui_ctx_relayout(c);
+		(void)ui_emit_text(ic, (uint16_t)UI_EV_CHANGE, 0, edit_text(c, d, s));
+	}
+	if ((did & ((uint32_t)UI_LINE_CHANGED | (uint32_t)UI_LINE_MOVED)) != 0)
+	{
+		s->line.blink = c->now;
+		if (edit_ml_reveal_caret(c, d, s) && (edit_line_flags(d, &s->control) & (uint32_t)UI_LINE_READ_ONLY) == 0)
+		{
+			const edit_ml_geo g = edit_ml_geometry(c, d, s, s->control.bounds, false);
+			ui_line_ime(ic, &s->line, ui_def_buffer(c, d), g.box, UI_FACE_BODY, edit_line_flags(d, &s->control));
+		}
+		ui_ctx_dirty(c);
+	}
+	if ((did & (uint32_t)UI_LINE_COMMIT) != 0)
+	{
+		s->line.modified = 0;
+		(void)ui_emit_text(ic, (uint16_t)UI_EV_COMMIT, 0, edit_text(c, d, s));
+	}
+	if ((did & (uint32_t)UI_LINE_CANCEL) != 0)
+	{
+		(void)ui_emit(ic, (uint16_t)UI_EV_CANCEL, 0);
+	}
+	return (did & (uint32_t)UI_LINE_TAKEN) != 0;
+}
+
 static bool edit_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_edit_state* s = (ui_edit_state*)state;
-	uint32_t flags = edit_line_flags(&s->control);
+	uint32_t flags = edit_line_flags(d, &s->control);
 	uint32_t did;
 	if (ui_ctx_disabled(c))
+	{
+		return false;
+	}
+	if (edit_is_multiline(d))
+	{
+		const ld_rectf bars = ui_rectf_inset(s->control.bounds, (float)c->theme->metrics.border);
+		const edit_ml_geo g = edit_ml_geometry(c, d, s, s->control.bounds, true);
+		const uint16_t mods = (uint16_t)(in->mods & UI_MOD_MASK);
+		switch (in->kind)
+		{
+		case UI_IN_WHEEL:
+		case UI_IN_POINTER_DOWN:
+		case UI_IN_POINTER_MOVE:
+		case UI_IN_POINTER_UP:
+			if (ui_scroller_input(ic, &s->scroll, bars, in))
+			{
+				ui_ctx_dirty(c);
+				return true;
+			}
+			if (in->kind == (uint16_t)UI_IN_WHEEL)
+			{
+				return false;
+			}
+			if (in->kind == (uint16_t)UI_IN_POINTER_MOVE)
+			{
+				ui_input_cursor(ic, UI_CURSOR_TEXT);
+			}
+			if (in->kind == (uint16_t)UI_IN_POINTER_DOWN)
+			{
+				ui_input_focus(ic);
+			}
+			break;
+		case UI_IN_CAPTURE_LOST:
+			if (ui_scroller_input(ic, &s->scroll, bars, in))
+			{
+				ui_ctx_dirty(c);
+			}
+			break;
+		case UI_IN_FOCUS:
+			if (in->value == 0 && s->line.modified != 0)
+			{
+				s->line.modified = 0;
+				(void)ui_emit_text(ic, (uint16_t)UI_EV_COMMIT, 0, edit_text(c, d, s));
+			}
+			if (in->value != 0)
+			{
+				(void)edit_ml_reveal_caret(c, d, s);
+				if ((flags & (uint32_t)UI_LINE_READ_ONLY) == 0)
+				{
+					const edit_ml_geo revealed = edit_ml_geometry(c, d, s, s->control.bounds, false);
+					ui_line_ime(ic, &s->line, ui_def_buffer(c, d), revealed.box, UI_FACE_BODY, flags);
+				}
+			}
+			s->line.blink = c->now;
+			ui_ctx_dirty(c);
+			return false;
+		case UI_IN_KEY_DOWN:
+			if (in->key == (uint16_t)UI_KEY_ENTER && (mods == (uint16_t)UI_MOD_CTRL || mods == (uint16_t)UI_MOD_META))
+			{
+				s->line.modified = 0;
+				(void)ui_emit_text(ic, (uint16_t)UI_EV_COMMIT, 0, edit_text(c, d, s));
+				return true;
+			}
+			break;
+		default: break;
+		}
+		did = ui_line_input(ic, &s->line, ui_def_buffer(c, d), ui_def_extra(c, d), g.box, UI_FACE_BODY, flags, in);
+		if (edit_ml_after(ic, d, s, did))
+		{
+			return true;
+		}
+		if (in->kind == (uint16_t)UI_IN_KEY_DOWN &&
+		    (in->key == (uint16_t)UI_KEY_PAGE_UP || in->key == (uint16_t)UI_KEY_PAGE_DOWN) && ui_key_plain(in) &&
+		    ui_scroller_input(ic, &s->scroll, bars, in))
+		{
+			ui_ctx_dirty(c);
+			return true;
+		}
+		return false;
+	}
+	if (in->kind == UI_IN_WHEEL)
 	{
 		return false;
 	}
@@ -634,7 +682,7 @@ static bool edit_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		    ld_rectf_contains(edit_clear(c, s->control.bounds), in->at))
 		{
 			ui_input_focus(ic);
-			edit_replace(ic, d, s, entry_empty());
+			edit_replace(ic, d, s, ui_ctrl_empty());
 			return true;
 		}
 		ui_input_focus(ic);
@@ -695,22 +743,36 @@ static bool edit_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32_
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_edit_state* s = (ui_edit_state*)state;
-	uint32_t did = ui_line_command(ic, &s->line, ui_def_buffer(c, d), ui_def_extra(c, d), edit_line_flags(&s->control),
-	                               command, run);
-	if (run)
+	uint32_t did = ui_line_command(ic, &s->line, ui_def_buffer(c, d), ui_def_extra(c, d),
+	                               edit_line_flags(d, &s->control), command, run);
+	if (!run)
 	{
-		if ((did & UI_LINE_CHANGED) != 0)
-		{
-			edit_remember_text(c, d, s);
-			s->line.modified = 1;
-			edit_changed(ic, d, s);
-		}
-		if ((did & (UI_LINE_CHANGED | UI_LINE_MOVED)) != 0)
-		{
-			ui_ctx_dirty(c);
-		}
+		return did != 0;
+	}
+	if (edit_is_multiline(d))
+	{
+		return edit_ml_after(ic, d, s, did | (did != 0 ? (uint32_t)UI_LINE_TAKEN : 0u));
+	}
+	if ((did & UI_LINE_CHANGED) != 0)
+	{
+		edit_remember_text(c, d, s);
+		s->line.modified = 1;
+		edit_changed(ic, d, s);
+	}
+	if ((did & (UI_LINE_CHANGED | UI_LINE_MOVED)) != 0)
+	{
+		ui_ctx_dirty(c);
 	}
 	return did != 0;
+}
+
+static void edit_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
+{
+	(void)key;
+	if (edit_is_multiline(d))
+	{
+		(void)edit_ml_reveal_caret(c, d, (ui_edit_state*)state);
+	}
 }
 
 static void edit_popup(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t news, uint32_t row,
@@ -754,13 +816,22 @@ static void edit_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_
 	ui_ctx* c = ui_snapshot_base(sc);
 	const ui_edit_state* s = (const ui_edit_state*)state;
 	const uint64_t flags = s->control.flags;
-	if ((flags & UI_PASSWORD) != 0)
+	if ((flags & UI_PASSWORD) != 0 && !edit_is_multiline(d))
 	{
 		node->state |= UI_STATE_PASSWORD;
 	}
 	else
 	{
 		node->text = edit_text(c, d, s);
+	}
+	if (edit_is_multiline(d))
+	{
+		node->state |= UI_STATE_MULTILINE;
+		if (s->scroll.content.height > (double)s->scroll.viewport.height)
+		{
+			node->state |= UI_STATE_SCROLLABLE;
+			node->actions |= UI_CAN_SCROLL;
+		}
 	}
 	if ((flags & UI_READ_ONLY) != 0)
 	{
@@ -798,6 +869,20 @@ static dd_status edit_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_edit_state* s = (ui_edit_state*)state;
+	if (action->kind == UI_DO_FOCUS)
+	{
+		ui_input_focus(ic);
+		return DD_OK;
+	}
+	if (edit_is_multiline(d) && action->kind == UI_DO_SCROLL)
+	{
+		(void)edit_ml_geometry(c, d, s, s->control.bounds, true);
+		if (ui_scroller_by(&s->scroll, action->delta))
+		{
+			ui_ctx_dirty(c);
+		}
+		return DD_OK;
+	}
 	if (action->kind != UI_DO_SET_TEXT)
 	{
 		return DD_UNSUPPORTED;
@@ -809,6 +894,20 @@ static dd_status edit_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 	if (!txt_utf8_valid(action->text))
 	{
 		return DD_INVALID_ARGUMENT;
+	}
+	if (edit_is_multiline(d))
+	{
+		const dd_slice_u8 buffer = ui_def_buffer(c, d);
+		dd_string text;
+		ui_line_set(&s->line, buffer, ui_def_extra(c, d), action->text);
+		text = ui_line_text(&s->line, buffer);
+		s->text_hash = edit_text_hash(text);
+		ui_ctx_relayout(c);
+		ui_ctx_dirty(c);
+		(void)ui_emit_text(ic, (uint16_t)UI_EV_CHANGE, 0, text);
+		s->line.modified = 0;
+		(void)ui_emit_text(ic, (uint16_t)UI_EV_COMMIT, 0, text);
+		return DD_OK;
 	}
 	edit_replace(ic, d, s, action->text);
 	return edit_commit(ic, d, s) ? DD_OK : DD_INVALID_ARGUMENT;
@@ -825,16 +924,18 @@ static const ui_kind_ops edit_ops = {
 	.kind = UI_EDIT,
 	.state_size = sizeof(ui_edit_state),
 	.state_align = _Alignof(ui_edit_state),
-	.flags = UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_BUFFER | UI_KIND_HOVER | UI_KIND_TEXT_INPUT,
+	.flags = UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_BUFFER | UI_KIND_HOVER | UI_KIND_WHEEL | UI_KIND_TEXT_INPUT,
 	.role = UI_ROLE_EDIT,
 	.check = edit_check,
 	.init = edit_init,
 	.update = edit_update,
 	.measure = edit_measure,
+	.arrange = edit_arrange,
 	.paint = edit_paint,
 	.input = edit_input,
 	.command = edit_command,
 	.popup = edit_popup,
+	.reveal = edit_reveal,
 	.snapshot = edit_snapshot,
 	.act = edit_act,
 	.close = edit_close,
@@ -897,11 +998,11 @@ static dd_slice_u8 number_buffer(ui_number_state* s)
 static void number_show(ui_number_state* s, const ui_def* d)
 {
 	uint8_t storage[TXT_NUMBER_DOUBLE_TEXT_MAX];
-	dd_string text = entry_empty();
+	dd_string text = ui_ctrl_empty();
 	size_t n;
 	if (txt_number_double_text(s->value, number_digits(d), dd_slice_u8_make(storage, sizeof storage), &text) != DD_OK)
 	{
-		text = entry_empty();
+		text = ui_ctrl_empty();
 	}
 	n = text.len < sizeof s->text - 1 ? text.len : sizeof s->text - 1;
 	if (n != 0)
@@ -911,7 +1012,7 @@ static void number_show(ui_number_state* s, const ui_def* d)
 	s->text[n] = '\0';
 	ui_line_reset(&s->line, number_buffer(s));
 	s->editing = 0;
-	entry_live(&s->control, UI_INVALID, false);
+	ui_ctrl_live(&s->control, UI_INVALID, false);
 }
 
 /* The number text names, white space round it and a plus sign before it allowed. */
@@ -1057,7 +1158,7 @@ static bool number_commit(ui_input_ctx* ic, const ui_def* d, ui_number_state* s)
 	double value;
 	if (!number_parse(ui_line_text(&s->line, number_buffer(s)), &value))
 	{
-		entry_live(&s->control, UI_INVALID, true);
+		ui_ctrl_live(&s->control, UI_INVALID, true);
 		ui_ctx_dirty(c);
 		return false;
 	}
@@ -1364,17 +1465,17 @@ static dd_string dropdown_choice(const ui_ctx* c, const ui_def* d, const ui_drop
 		const uint8_t* record;
 		if (i >= ui_binding_count(&s->binding))
 		{
-			return entry_empty();
+			return ui_ctrl_empty();
 		}
 		record = ui_binding_at(&s->binding, ui_binding_record(&s->binding, i));
 		*key = ui_record_key(&s->binding, record);
-		return title != NULL ? ui_field_string(c, &s->binding, title, record) : entry_empty();
+		return title != NULL ? ui_field_string(c, &s->binding, title, record) : ui_ctrl_empty();
 	}
 	{
 		uint32_t row = ui_def_child(ui_def_list_make(c->defs, c->count), c->row, i);
 		if (row >= c->count)
 		{
-			return entry_empty();
+			return ui_ctrl_empty();
 		}
 		*key = c->defs[row].id;
 		*enabled = (c->defs[row].flags & UI_DISABLED) == 0;
@@ -1466,7 +1567,7 @@ static void dropdown_paint(ui_paint* p, const ui_def* d, void* state)
 	bool disabled = ui_ctx_disabled(c);
 	uint32_t at = dropdown_index(c, d, s);
 	uint8_t storage[ENTRY_LABEL];
-	dd_string text = entry_empty();
+	dd_string text;
 	ui_color ink = disabled ? t->text_disabled : t->button_text;
 	uint64_t key;
 	bool enabled;
@@ -1810,7 +1911,6 @@ static dd_status dropdown_bind(ui_ctx* c, const ui_def* d, void* state, const ui
 	case UI_BOUND_DOCUMENT:
 	case UI_BOUND_DIFF:
 	case UI_BOUND_BYTES:
-	case UI_BOUND_CELLS:
 	case UI_BOUND_PIXELS:
 	case UI_BOUND_FORM: return DD_INVALID_ARGUMENT;
 	}

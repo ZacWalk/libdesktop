@@ -14,10 +14,12 @@
 
 #include "canvas.h"
 #include "kernels.h"
+#include "yuv.h"
 
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum
@@ -26,7 +28,7 @@ enum
 	KERNEL_OFFSETS = 4,    /* pointers misaligned by 0 to 3 elements */
 	KERNEL_TRIALS = 9,     /* trials per count and offset */
 	KERNEL_GUARD = 8,      /* elements past a case's last pixel, so a write beyond the count changes what is compared */
-	KERNEL_COUNT = 15,
+	KERNEL_COUNT = 16,
 	KERNEL_GOLDEN = 12, /* the kernels the earlier implementation had, which the golden digests hold */
 	KERNEL_OUT = 4096   /* the most bytes one case writes */
 };
@@ -35,7 +37,8 @@ static const char* const kernel_names[KERNEL_COUNT] = {"blend_solid", "blend_mas
                                                        "blend_alpha", "blend_pixels",  "blend_image",
                                                        "filter_row",  "filter_column", "nv12_row",
                                                        "p010_row",    "interpolate",   "blend_constant",
-                                                       "over_colour", "over_image",    "over_pixels"};
+                                                       "over_colour", "over_image",    "over_pixels",
+                                                       "tone_map_row"};
 
 /* One case: the kernel, its pixel count, its misalignment in elements and its trial. */
 typedef struct kernel_key
@@ -354,12 +357,12 @@ static void case_nv12_row(const kernel_run* run, const kernel_key* c, draw_test_
 {
 	const size_t n = c->offset + c->count + KERNEL_GUARD;
 	const uint8_t* luma = kernel_bytes(run->arena, n, s);
-	const uint8_t* chroma = kernel_bytes(run->arena, n, s);
+	const float* chroma = kernel_floats(run->arena, n * 2, s, -0.25f, 1.25f);
 	uint32_t* dst = kernel_pixels(run->arena, n, s);
 	const float* matrix = kernel_floats(run->arena, 12, s, -1.5f, 1.5f);
 	const float norm = draw_test_rng_between(s, 0.001f, 1.5f);
 	run->k->nv12_row(ld_slice_u32_make(dst + c->offset, c->count), ld_view_u8_make(luma + c->offset, n - c->offset),
-	                 ld_view_u8_make(chroma + c->offset, n - c->offset), matrix, norm);
+	                 ld_view_f32_make(chroma + c->offset * 2, (n - c->offset) * 2), matrix, norm);
 	kernel_append(out, dst, n * sizeof(uint32_t));
 }
 
@@ -367,12 +370,12 @@ static void case_p010_row(const kernel_run* run, const kernel_key* c, draw_test_
 {
 	const size_t n = c->offset + c->count + KERNEL_GUARD;
 	const uint16_t* luma = kernel_shorts(run->arena, n, s);
-	const uint16_t* chroma = kernel_shorts(run->arena, n, s);
+	const float* chroma = kernel_floats(run->arena, n * 2, s, -0.25f, 1.25f);
 	uint32_t* dst = kernel_pixels(run->arena, n, s);
 	const float* matrix = kernel_floats(run->arena, 12, s, -1.5f, 1.5f);
 	const float norm = draw_test_rng_between(s, 0.001f, 1.5f);
 	run->k->p010_row(ld_slice_u32_make(dst + c->offset, c->count), ld_view_u16_make(luma + c->offset, n - c->offset),
-	                 ld_view_u16_make(chroma + c->offset, n - c->offset), matrix, norm);
+	                 ld_view_f32_make(chroma + c->offset * 2, (n - c->offset) * 2), matrix, norm);
 	kernel_append(out, dst, n * sizeof(uint32_t));
 }
 
@@ -471,13 +474,43 @@ static void case_over_pixels(const kernel_run* run, const kernel_key* c, draw_te
 	kernel_append(out, dst, n * sizeof(uint32_t));
 }
 
+/* A cube of two to five samples a side, or seventeen, and signals that are often black or white, three a pixel or with a
+   fourth beside them as a wide picture has. */
+static void case_tone_map_row(const kernel_run* run, const kernel_key* c, draw_test_rng* s, kernel_out* out)
+{
+	const size_t n = c->offset + c->count + KERNEL_GUARD;
+	const int32_t size = c->trial == KERNEL_TRIALS - 1 ? 17 : 2 + (int32_t)(c->trial % 4);
+	const size_t step = c->trial % 2 == 0 ? 3 : 4;
+	const size_t cube_len = (size_t)size * (size_t)size * (size_t)size * 4;
+	const uint16_t* cube = kernel_shorts(run->arena, cube_len, s);
+	uint16_t* rgb = kernel_shorts(run->arena, n * step, s);
+	uint32_t* dst = kernel_pixels(run->arena, n, s);
+	for (size_t i = 0; i < n * step; ++i)
+	{
+		const uint32_t pick = draw_test_rng_below(s, 10);
+		if (pick == 0)
+		{
+			rgb[i] = 0;
+		}
+		else if (pick == 1)
+		{
+			rgb[i] = 0xffffu;
+		}
+	}
+	run->k->tone_map_row(ld_slice_u32_make(dst + c->offset, c->count),
+	                     ld_view_u16_make(rgb + c->offset * step, (n - c->offset) * step), step,
+	                     ld_view_u16_make(cube, cube_len), size);
+	kernel_append(out, dst, n * sizeof(uint32_t));
+}
+
 typedef void kernel_case_fn(const kernel_run* run, const kernel_key* c, draw_test_rng* s, kernel_out* out);
 
 static kernel_case_fn* const kernel_cases[KERNEL_COUNT] = {case_blend_solid, case_blend_mask,    case_blend_mask_rect,
                                                            case_blend_alpha, case_blend_pixels,  case_blend_image,
                                                            case_filter_row,  case_filter_column, case_nv12_row,
                                                            case_p010_row,    case_interpolate,   case_blend_constant,
-                                                           case_over_colour, case_over_image,    case_over_pixels};
+                                                           case_over_colour, case_over_image,    case_over_pixels,
+                                                           case_tone_map_row};
 
 /* Runs one case with a fresh generator from its key, its inputs in the arena, which is given back. */
 static void kernel_run_case(const kernel_run* run, const kernel_key* c, kernel_out* out)
@@ -880,6 +913,149 @@ static void alpha_and_solid_hold_to_render(dd_test* t)
 	draw_test_expect_golden_digest(t, "kernels.digest", "make_solid", solid_digest);
 }
 
+/* ---- Planar pictures ---------------------------------------------------------------------------------------- */
+
+/* The conversion as it was first written, one pixel at a time: each chroma pair interpolated across, then down. */
+static float yuv_reference_sample(const uint8_t* row, size_t index, bool wide)
+{
+	uint16_t value;
+	if (!wide)
+	{
+		return (float)row[index] / 255.0f;
+	}
+	memcpy(&value, row + index * 2, sizeof value);
+	return (float)value / 65535.0f;
+}
+
+static void yuv_reference_at(size_t pixel, size_t last, float shift, size_t* first, size_t* second, float* t)
+{
+	float part = (pixel % 2 != 0 ? 0.25f : -0.25f) + shift * 0.5f;
+	*first = pixel / 2;
+	if (part < 0.0f)
+	{
+		if (*first == 0)
+		{
+			*second = 0;
+			*t = 0.0f;
+			return;
+		}
+		--*first;
+		part += 1.0f;
+	}
+	*second = *first < last ? *first + 1 : *first;
+	*t = part;
+}
+
+static int yuv_reference_byte(const float m[4], float y, float u, float v)
+{
+	const float f = m[0] * y + m[1] * u + m[2] * v + m[3];
+	return f <= 0.0f ? 0 : f >= 1.0f ? 255 : (int)(f * 255.0f + 0.5f);
+}
+
+/* The largest difference, over every channel, between the conversion and the reference. */
+static int yuv_reference_distance(const dd_image_view* view, const dd_image_view* got)
+{
+	const draw_yuv_params params = draw_yuv_params_of(view);
+	const bool wide = view->format == DD_PIXEL_P010;
+	const size_t w = (size_t)view->width;
+	const size_t h = (size_t)view->height;
+	int worst = 0;
+	for (size_t row = 0; row < h; ++row)
+	{
+		size_t ya;
+		size_t yb;
+		float ty;
+		yuv_reference_at(row, (h - 1) / 2, params.chroma_y, &ya, &yb, &ty);
+		const uint8_t* ua = view->chroma + ya * (size_t)view->chroma_stride;
+		const uint8_t* ub = view->chroma + yb * (size_t)view->chroma_stride;
+		for (size_t x = 0; x < w; ++x)
+		{
+			size_t xa;
+			size_t xb;
+			float tx;
+			float uv[2];
+			yuv_reference_at(x, (w - 1) / 2, params.chroma_x, &xa, &xb, &tx);
+			for (size_t i = 0; i < 2; ++i)
+			{
+				const float a0 = yuv_reference_sample(ua, xa * 2 + i, wide);
+				const float a1 = yuv_reference_sample(ua, xb * 2 + i, wide);
+				const float b0 = yuv_reference_sample(ub, xa * 2 + i, wide);
+				const float b1 = yuv_reference_sample(ub, xb * 2 + i, wide);
+				const float top = a0 + (a1 - a0) * tx;
+				const float bottom = b0 + (b1 - b0) * tx;
+				uv[i] = top + (bottom - top) * ty;
+			}
+			const float y = yuv_reference_sample(view->pixels + row * (size_t)view->stride, x, wide);
+			const uint8_t* pixel = got->pixels + row * (size_t)got->stride + x * 4;
+			const int want[3] = {yuv_reference_byte(params.rgb[2], y, uv[0], uv[1]),
+			                     yuv_reference_byte(params.rgb[1], y, uv[0], uv[1]),
+			                     yuv_reference_byte(params.rgb[0], y, uv[0], uv[1])};
+			for (size_t c = 0; c < 3; ++c)
+			{
+				const int d = abs(want[c] - (int)pixel[c]);
+				worst = d > worst ? d : worst;
+			}
+			worst = pixel[3] != 255 ? 256 : worst;
+		}
+	}
+	return worst;
+}
+
+static void yuv_planar_case(dd_test* t, dd_arena* arena, dd_pixel_format format, int32_t width, int32_t height)
+{
+	static const dd_chroma_siting sitings[] = {DD_CHROMA_CENTRE, DD_CHROMA_LEFT,        DD_CHROMA_TOP_LEFT,
+	                                           DD_CHROMA_TOP,    DD_CHROMA_BOTTOM_LEFT, DD_CHROMA_BOTTOM};
+	draw_test_rng s = draw_test_rng_make(0x9e3a7u + (uint32_t)width);
+	const size_t sample = format == DD_PIXEL_P010 ? 2 : 1;
+	const size_t stride = (size_t)width * sample + 6;
+	const size_t chroma_stride = ((size_t)width + 1) / 2 * 2 * sample + 4;
+	const size_t chroma_rows = ((size_t)height + 1) / 2;
+	uint8_t* luma = kernel_bytes(arena, stride * (size_t)height, &s);
+	uint8_t* chroma = kernel_bytes(arena, chroma_stride * chroma_rows, &s);
+	const draw_kernels* best = draw_kernels_select(draw_test_cpu(), DRAW_KERNELS_BEST);
+	char words[160];
+	for (size_t i = 0; i < sizeof sitings / sizeof sitings[0]; ++i)
+	{
+		const dd_image_view view = {.pixels = luma,
+		                            .stride = (ptrdiff_t)stride,
+		                            .width = width,
+		                            .height = height,
+		                            .format = format,
+		                            .matrix = i % 2 == 0 ? DD_YUV_BT709 : DD_YUV_BT601,
+		                            .limited_range = i % 3 != 0,
+		                            .siting = sitings[i],
+		                            .chroma = chroma,
+		                            .chroma_stride = (ptrdiff_t)chroma_stride};
+		draw_test_dispatch d;
+		dd_image_view plain;
+		dd_image_view banded;
+		draw_test_dispatch_init(&d, 3, DRAW_TEST_SCRAMBLED);
+		if (!DD_EXPECT_OK(t, draw_yuv_bgrx(&view, draw_kernels_plain(), NULL, arena, &plain)) ||
+		    !DD_EXPECT_OK(t, draw_yuv_bgrx(&view, best, &d.dispatch, arena, &banded)))
+		{
+			return;
+		}
+		const int distance = yuv_reference_distance(&view, &plain);
+		(void)snprintf(words, sizeof words, "%s %dx%d siting %d: %d levels from the reference",
+		               format == DD_PIXEL_P010 ? "P010" : "NV12", (int)width, (int)height, (int)sitings[i], distance);
+		dd_test_expect(t, distance <= 1, words, __FILE__, __LINE__);
+		DD_EXPECT(t, height <= 16 || d.tasks > 1); /* a band is 16 rows */
+		draw_test_expect_same_pixels(t, plain, banded, words);
+	}
+}
+
+/* Rows longer than a chunk, of odd width and height, cut into bands that run in any order: every siting stays within
+   a level of the per-pixel reference, and every kernel set and dispatch writes the same bytes. */
+static void planar_conversion_holds_to_the_reference(dd_test* t)
+{
+	dd_arena arena;
+	dd_arena_init_growable(&arena, t->alloc, 0);
+	yuv_planar_case(t, &arena, DD_PIXEL_NV12, 301, 37);
+	yuv_planar_case(t, &arena, DD_PIXEL_P010, 263, 19);
+	yuv_planar_case(t, &arena, DD_PIXEL_NV12, 1, 1);
+	dd_arena_free(&arena);
+}
+
 static const dd_test_case kernel_cases_list[] = {
 	{"selection_follows_bits_and_level", selection_follows_bits_and_level},
 	{"alpha_rounds_and_holds", alpha_rounds_and_holds},
@@ -890,6 +1066,7 @@ static const dd_test_case kernel_cases_list[] = {
 	{"sse2_holds_to_plain", sse2_holds_to_plain},
 	{"avx2_holds_to_plain", avx2_holds_to_plain},
 	{"neon_holds_to_plain", neon_holds_to_plain},
+	{"planar_conversion_holds_to_the_reference", planar_conversion_holds_to_the_reference},
 };
 
 const dd_test_suite draw_kernel_suite = {"draw.kernels", kernel_cases_list,

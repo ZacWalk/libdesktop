@@ -103,6 +103,7 @@ typedef struct canvas_app
 	uint32_t steps;
 	ui_step step;
 	bool describe; /* answers UI_Q_SNAPSHOT with canvas_parts */
+	int32_t corner_size;
 } canvas_app;
 
 static uint32_t canvas_app_paint(canvas_app* a, const ui_event* e)
@@ -119,8 +120,13 @@ static uint32_t canvas_app_paint(canvas_app* a, const ui_event* e)
 	}
 	else
 	{
-		const ld_rect corner = {px.left, px.top, px.left + 10, px.top + 10};
+		const int32_t side = a->corner_size > 0 ? a->corner_size : 10;
+		const ld_rect corner = {px.left, px.top, px.left + side, px.top + side};
 		draw_list_fill_rect(e->in.paint.rec, px, draw_color_rgba8(0, 255, 0, 255));
+		if (a->corner_size != 0)
+		{
+			ui_canvas_part(&e->in.paint, 1, corner);
+		}
 		draw_list_fill_rect(e->in.paint.rec, corner, draw_color_rgba8(255, 0, 0, 255));
 	}
 	return UI_DONE;
@@ -267,6 +273,30 @@ static void canvas_fits_width(dd_test* t)
 }
 
 /* The view paints into the canvas's pixels - below the spacer, across the window - and again when it is updated. */
+static void canvas_part_damage(dd_test* t)
+{
+	canvas_view v;
+	canvas_app a;
+	ui_test_fixture* fx = canvas_begin(t, &v, &a, 0, false);
+	if (fx == NULL)
+	{
+		return;
+	}
+	a.corner_size = 20;
+	ui_update(&v.view, ID_CANVAS);
+	(void)ui_test_frame(&fx->window);
+	a.corner_size = 5;
+	ui_update(&v.view, ID_CANVAS);
+	(void)ui_test_frame(&fx->window);
+	const ld_rect r = fx->window.last.damage;
+	DD_EXPECT(t, r.left == 0 && r.top == CANVAS_TOP && r.right == 20 && r.bottom == CANVAS_TOP + 20);
+	DD_EXPECT_EQ_U64(t, canvas_green, ui_test_pixel(&fx->window, 0, 10, CANVAS_TOP + 10));
+	ui_update(&v.view, ID_CANVAS);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, ld_rect_is_empty(fx->window.last.damage));
+	ui_test_end(fx);
+}
+
 static void canvas_paints(dd_test* t)
 {
 	canvas_view v;
@@ -638,6 +668,7 @@ static void canvas_snapshot_and_agent(dd_test* t)
 static const dd_test_case canvas_cases[] = {
 	{"fits_width", canvas_fits_width},
 	{"paints", canvas_paints},
+	{"part_damage", canvas_part_damage},
 	{"decorative_hit_through", canvas_decorative_hit_through},
 	{"texture_in_place", canvas_texture_in_place},
 	{"pointer", canvas_pointer},

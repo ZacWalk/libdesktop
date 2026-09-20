@@ -183,7 +183,7 @@ typedef struct buttons_view
 	ui_button_state link;
 	ui_check_state check;
 	ui_radio_state radio;
-	ui_onoff_state onoff;
+	ui_check_state onoff;
 	ui_slider_state slider;
 	ui_slider_state stepped;
 } buttons_view;
@@ -254,8 +254,9 @@ static const ui_def buttons_defs[] = {
 	{.kind = UI_LABEL, .id = ID_ONE, .text = DD_STR("One")},
 	{.kind = UI_LABEL, .id = ID_TWO, .text = DD_STR("Two"), .flags = UI_DISABLED},
 	{.kind = UI_LABEL, .id = ID_THREE, .text = DD_STR("&Three")},
-	{.kind = UI_ONOFF,
+	{.kind = UI_CHECK,
      .id = ID_ONOFF,
+     .style = UI_CHECK_SWITCH,
      .state = offsetof(buttons_view, onoff),
      .align = UI_ALIGN_START,
      .text = DD_STR("&Wi-Fi")},
@@ -624,6 +625,41 @@ static void test_button_roles(dd_test* t)
 }
 
 /* ---- Checks, radios and switches ------------------------------------------------------------------------------ */
+
+static void test_wrapped_choices(dd_test* t)
+{
+	static const ui_def defs[] = {
+		{.kind = UI_COLUMN, .children = 2, .gap = 4},
+		{.kind = UI_CHECK,
+	     .id = ID_CHECK,
+	     .max_width = 110,
+	     .state = offsetof(buttons_view, check),
+	     .text = DD_STR("Remember this choice when opening another folder")},
+		{.kind = UI_RADIO, .id = ID_RADIO, .max_width = 110, .children = 2, .state = offsetof(buttons_view, radio)},
+		{.kind = UI_LABEL, .id = ID_ONE, .text = DD_STR("Remember this choice when opening another folder")},
+		{.kind = UI_LABEL, .id = ID_TWO, .text = DD_STR("Never")},
+	};
+	buttons_view v;
+	buttons_init(&v);
+	v.view.def = defs;
+	v.view.count = (uint32_t)(sizeof defs / sizeof defs[0]);
+	ui_test_fixture* fx = buttons_begin(t, NULL, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	(void)ui_test_frame(&fx->window);
+	const ld_rectf check = v.check.control.bounds;
+	const ld_rectf radio = v.radio.control.bounds;
+	DD_EXPECT(t, check.height > 32.0f && radio.height > check.height);
+	(void)ui_test_click(&fx->window, check.x + 40.0f, check.y + check.height - 2.0f);
+	DD_EXPECT_EQ_U64(t, UI_CHECK_ON, v.check.value);
+	const buttons_node last = buttons_find(fx, &v.view, 0, UI_ROLE_RADIO, "Never");
+	DD_EXPECT(t, last.found && (float)last.node.y >= radio.y + check.height);
+	DD_EXPECT(t, buttons_click_node(fx, &last));
+	DD_EXPECT_EQ_U64(t, ID_TWO, v.radio.value);
+	ui_test_end(fx);
+}
 
 static void test_check_toggles(dd_test* t)
 {
@@ -1052,6 +1088,7 @@ static const dd_test_case buttons_cases[] = {
 	{"button_roles", test_button_roles},
 	{"button_icon_override", test_button_icon_override},
 	{"caption_button_follows_window_state", test_caption_button_follows_window_state},
+	{"wrapped_choices", test_wrapped_choices},
 	{"check_toggles", test_check_toggles},
 	{"check_by_the_agent", test_check_by_the_agent},
 	{"radio_chooses", test_radio_chooses},

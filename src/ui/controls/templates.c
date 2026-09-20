@@ -13,7 +13,9 @@
 // whose field the binding lacks takes no room, so one built-in serves every binding. Which template draws a record is
 // its template field's choice.
 
+#include "controls_internal.h"
 #include "items.h"
+#include "libdesktop/text/table.h"
 
 #include <math.h>
 #include <string.h>
@@ -152,6 +154,14 @@ bool ui_template_valid(const ui_template* t, const ui_binding* b)
 		{
 			return false;
 		}
+		if (d->kind == UI_PICTURE && d->style == UI_PICTURE_STACK)
+		{
+			const ui_field* count = row_field(b, d->field);
+			if (d->height <= 0 || count == NULL || (count->type != UI_TYPE_U32 && count->type != UI_TYPE_U8))
+			{
+				return false;
+			}
+		}
 		if (d->field != 0 && (d->field & UI_TEMPLATE_BY_USE) == 0 && (uint32_t)d->field - 1u >= b->field_count)
 		{
 			return false;
@@ -205,14 +215,7 @@ static dd_string label_text(const tpl_layout* L, const ui_def* d, const ui_field
 	{
 		return ui_def_label(L->c, d);
 	}
-	switch (f->type)
-	{
-	case UI_TYPE_REF:
-	case UI_TYPE_STRING:
-	case UI_TYPE_CHARS:
-	case UI_TYPE_TEXT_ID: return ui_field_string(L->c, L->b, f, L->record);
-	default: ui_field_format(L->c, L->b, f, L->record, L->key, room); return ld_string_buf_text(room);
-	}
+	return ui_items_field_text(L->c, L->b, f, L->record, L->key, room);
 }
 
 static uint32_t icon_of(const tpl_layout* L, const ui_def* d, const ui_field* f)
@@ -280,6 +283,17 @@ static uint32_t first_child(const tpl_layout* L, uint32_t row)
 static uint32_t next_child(const tpl_layout* L, uint32_t child)
 {
 	return ui_def_next(ui_def_list_make(L->t->def, L->t->count), child);
+}
+
+static uint32_t stack_count(const tpl_layout* L, const tpl_row* r)
+{
+	const uint64_t n = ui_field_u64(r->field, L->record);
+	return n > 3 ? 3u : (uint32_t)n;
+}
+
+static float stack_span(uint32_t count)
+{
+	return count > 1 ? 0.5f * (float)(count + 1) : 1.0f;
 }
 
 /* Pass one, leaves up: what each row asks across, and which take no room. */
@@ -352,6 +366,12 @@ static void ask_widths(tpl_layout* L, bool fitting)
 			case UI_ICON:
 				r->empty = icon_of(L, d, r->field) == 0;
 				w = (float)m->icon * (float)icon_count(L, d);
+				break;
+			case UI_PICTURE:
+				if (d->style == UI_PICTURE_STACK)
+				{
+					w = (float)d->height * stack_span(stack_count(L, r));
+				}
 				break;
 			case UI_CHECK: w = (float)m->check; break;
 			case UI_SEPARATOR: w = 1.0f; break;
@@ -833,6 +853,57 @@ static void paint_picture(ui_paint* p, const tpl_layout* L, const tpl_row* r, ld
 	ui_paint_rect(p, shape, answer == UI_PICTURE_PENDING ? ui_items_fade(t->raised, 0.6f) : t->raised);
 }
 
+static void paint_stack(ui_paint* p, const tpl_layout* L, const tpl_row* r, ld_rectf box, uint8_t state)
+{
+	const uint32_t count = stack_count(L, r);
+	const float side = ui_minf(box.height, box.width / stack_span(count));
+	if (side <= 0.0f)
+	{
+		return;
+	}
+	const float radius = ui_minf(6.0f, side * 0.5f);
+	const int32_t pixels = (int32_t)ceilf(side * L->c->scale);
+	ui_event q = {.type = UI_Q_PICTURE, .item = L->key, .in.stack.pixels = {pixels, pixels}};
+	ld_rectf square = ui_rectf(box.x, box.y + (box.height - side) * 0.5f, side, side);
+	if (count == 0)
+	{
+		ui_paint_round(p, square, radius, L->c->theme->raised);
+	}
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		q.in.stack.index = i;
+		const ui_reply* reply = NULL;
+		draw_texture_ref texture;
+		ld_size size;
+		if (ui_query(L->c, &q, &reply) == UI_ANSWERED && ui_answer_picture(reply, &texture, &size) &&
+		    texture.generation != 0 && size.width > 0 && size.height > 0)
+		{
+			const int32_t edge = size.width < size.height ? size.width : size.height;
+			const int32_t x = (size.width - edge) / 2;
+			const int32_t y = (size.height - edge) / 2;
+			ui_paint_image(p, texture, square, (ld_rect){x, y, x + edge, y + edge}, radius,
+			               (state & UI_ITEM_CUT) != 0 ? 0.45f : 1.0f, DRAW_SAMPLER_BILINEAR);
+		}
+		else
+		{
+			ui_paint_round(p, square, radius, L->c->theme->raised);
+		}
+		square.x += side * 0.5f;
+	}
+}
+
+typedef struct tpl_measure
+{
+	ui_ctx* c;
+	ui_face face;
+} tpl_measure;
+
+static int32_t label_width(void* ctx, dd_string text)
+{
+	const tpl_measure* m = ctx;
+	return (int32_t)ceilf(ui_text_size(m->c, m->face, text, INFINITY, false).width);
+}
+
 static void paint_row(ui_paint* p, const tpl_layout* L, uint32_t i, uint8_t state)
 {
 	const ui_def* d = &L->t->def[i];
@@ -858,30 +929,32 @@ static void paint_row(ui_paint* p, const tpl_layout* L, uint32_t i, uint8_t stat
 		}
 		if (d->style == UI_TEXT_BADGE && text.len != 0)
 		{
-			const float w = ui_minf(inner.width, ui_text_size(L->c, face, text, INFINITY, false).width + 8.0f);
-			const float h = ui_minf(inner.height, ui_text_line_height(L->c, face) + 2.0f);
-			const float share = justify == UI_JUSTIFY_END ? 1.0f : (justify == UI_JUSTIFY_CENTRE ? 0.5f : 0.0f);
-			const float x = inner.x + (inner.width - w) * share;
-			const ld_rectf badge = ui_rectf(x, inner.y + (inner.height - h) * 0.5f, w, h);
 			const ui_field* color_field = ui_binding_field(L->b, UI_USE_COLOR, 0);
 			const ui_color tint = color_field != NULL ? (uint32_t)ui_field_u64(color_field, L->record) : 0;
 			const ui_color fill = tint != 0 ? ui_items_fade(tint, 0.22f) : t->badge;
+			const ui_color border = tint != 0 ? ui_items_fade(tint, 0.45f) : 0;
 			const ui_color ink = tint != 0
 			                         ? draw_color_to_color32(draw_color_lerp(draw_color_from_color32(tint),
 			                                                                 draw_color_from_color32(t->text), 0.25f))
 			                         : t->badge_text;
-			ui_paint_round(p, badge, h * 0.5f, fill);
-			if (tint != 0)
-			{
-				ui_paint_border(p, badge, 1.0f, h * 0.5f, ui_items_fade(tint, 0.45f));
-			}
-			ui_items_paint_line(p, badge, face, text, ink, UI_JUSTIFY_CENTRE);
+			ui_ctrl_paint_badge(p, inner, face, text, justify, 4.0f, fill, border, ink);
 			break;
 		}
 		color = state_color(L, color, state);
 		if ((d->flags & UI_WRAP) != 0)
 		{
 			(void)ui_paint_text(p, inner, face, text, color, justify, true);
+		}
+		else if (L->c->defs[L->c->row].kind == UI_LIST && (L->c->defs[L->c->row].style & UI_LIST_ROUNDED) != 0)
+		{
+			tpl_measure m = {L->c, face};
+			const txt_measure measure = {.ctx = &m, .width = label_width};
+			uint8_t fitted[TEXT_ROOM * 4];
+			dd_string line;
+			const dd_status status = txt_fit_text(&measure, text, (int32_t)inner.width,
+			                                      dd_slice_u8_make(fitted, sizeof fitted), &line);
+			/* An exceptionally long prefix that exceeds scratch still clips at the row's edge. */
+			ui_items_paint_line(p, inner, face, status == DD_OK ? line : text, color, justify);
 		}
 		else
 		{
@@ -916,19 +989,23 @@ static void paint_row(ui_paint* p, const tpl_layout* L, uint32_t i, uint8_t stat
 		}
 		break;
 	}
-	case UI_PICTURE: paint_picture(p, L, r, inner, state, d->style == UI_PICTURE_ICON_FALLBACK); break;
+	case UI_PICTURE:
+		if (d->style == UI_PICTURE_STACK)
+		{
+			paint_stack(p, L, r, inner, state);
+		}
+		else
+		{
+			paint_picture(p, L, r, inner, state, d->style == UI_PICTURE_ICON_FALLBACK);
+		}
+		break;
 	case UI_CHECK:
 	{
 		const float side = ui_minf((float)t->metrics.check, ui_minf(inner.width, inner.height));
 		const ld_rectf box = ui_rectf(inner.x + (inner.width - side) * 0.5f, inner.y + (inner.height - side) * 0.5f,
 		                              side, side);
-		const bool on = r->field != NULL && ui_field_u64(r->field, L->record) != 0;
-		ui_paint_round(p, box, 3.0f, on ? t->accent : t->edit);
-		ui_paint_border(p, box, (float)t->metrics.border, 3.0f, on ? t->accent : t->border);
-		if (on)
-		{
-			ui_paint_tick(p, box, t->check);
-		}
+		const uint8_t value = (r->field != NULL && ui_field_u64(r->field, L->record) != 0) ? UI_CHECK_ON : UI_CHECK_OFF;
+		ui_ctrl_paint_check_box(p, box, value, false, false);
 		break;
 	}
 	case UI_PROGRESS:
@@ -937,9 +1014,7 @@ static void paint_row(ui_paint* p, const tpl_layout* L, uint32_t i, uint8_t stat
 		const ld_rectf track = ui_rectf(inner.x, inner.y + (inner.height - h) * 0.5f, inner.width, h);
 		double v = r->field != NULL ? ui_field_f64(r->field, L->record) : 0.0;
 		double share = d->max > d->min ? (v - d->min) / (d->max - d->min) : v;
-		share = ui_clampd(share, 0.0, 1.0);
-		ui_paint_round(p, track, h * 0.5f, t->track);
-		ui_paint_round(p, ui_rectf(track.x, track.y, track.width * (float)share, track.height), h * 0.5f, t->fill);
+		ui_ctrl_paint_bar(p, track, (float)share, t->fill);
 		break;
 	}
 	case UI_SEPARATOR:

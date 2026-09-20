@@ -14,6 +14,8 @@
 
 #include "surface_internal.h"
 
+#include "kernels.h"
+
 #include <math.h>
 #include <string.h>
 
@@ -972,6 +974,12 @@ dd_status draw_surface_to_16_bit(dd_image_view src, dd_image_slice dst)
 
 // ---- Tone mapping ---------------------------------------------------------------------------------------------------
 
+// The pixels a wide row is mapped by at a time.
+enum
+{
+	TONE_MAP_RUN = 256
+};
+
 // Whether map holds a whole cube: at least two samples a side, and every sample of it.
 static bool tone_map_complete(const draw_tone_map* map)
 {
@@ -988,57 +996,6 @@ static bool tone_map_complete(const draw_tone_map* map)
 	return map->samples.len >= samples;
 }
 
-// A signal located on one axis of the cube: the sample below it, and how far it lies towards the next.
-typedef struct draw_cube_axis
-{
-	int32_t index;
-	float weight;
-} draw_cube_axis;
-
-static draw_cube_axis locate_in_cube(uint16_t signal, int32_t last, float scale)
-{
-	const float x = (float)signal * scale;
-	draw_cube_axis axis;
-	axis.index = min_i32((int32_t)x, last - 1);
-	axis.weight = x - (float)axis.index;
-	return axis;
-}
-
-static float lerp_f(float a, float c, float t)
-{
-	return a + (c - a) * t;
-}
-
-// One pixel of R'G'B' signal through a whole cube: the eight samples around the signal, blended by distance, and each
-// channel rounded to a byte. The fourth byte is 0xff.
-static uint32_t tone_map_pixel(const draw_tone_map* map, uint16_t red, uint16_t green, uint16_t blue)
-{
-	const int32_t last = map->size - 1;
-	const float scale = (float)last / 65535.0f;
-	const float to_byte = 255.0f / 65535.0f;
-	const size_t step_g = (size_t)map->size * 4;
-	const size_t step_b = step_g * (size_t)map->size;
-	const draw_cube_axis r = locate_in_cube(red, last, scale);
-	const draw_cube_axis g = locate_in_cube(green, last, scale);
-	const draw_cube_axis b = locate_in_cube(blue, last, scale);
-	const uint16_t* const c = map->samples.p +
-	                          ((size_t)b.index * step_b + (size_t)g.index * step_g + (size_t)r.index * 4);
-	uint32_t pixel = 0xffu << 24;
-	for (size_t channel = 0; channel < 3; ++channel)
-	{
-		const float x00 = lerp_f((float)c[channel], (float)c[4 + channel], r.weight);
-		const float x10 = lerp_f((float)c[step_g + channel], (float)c[step_g + 4 + channel], r.weight);
-		const float x01 = lerp_f((float)c[step_b + channel], (float)c[step_b + 4 + channel], r.weight);
-		const float x11 = lerp_f((float)c[step_b + step_g + channel], (float)c[step_b + step_g + 4 + channel],
-		                         r.weight);
-		const float v = lerp_f(lerp_f(x00, x10, g.weight), lerp_f(x01, x11, g.weight), b.weight);
-		const uint32_t rounded = (uint32_t)(v * to_byte + 0.5f);
-		const uint32_t byte = rounded < 255u ? rounded : 255u;
-		pixel |= byte << (16 - 8 * channel);
-	}
-	return pixel;
-}
-
 dd_status draw_tone_map_apply(const draw_tone_map* map, dd_view_u16 rgb48, dd_slice_u32 out)
 {
 	size_t samples;
@@ -1051,10 +1008,7 @@ dd_status draw_tone_map_apply(const draw_tone_map* map, dd_view_u16 rgb48, dd_sl
 		ld_slice_u32_fill(out, 0);
 		return DD_OK;
 	}
-	for (size_t i = 0; i < out.len; ++i)
-	{
-		out.p[i] = tone_map_pixel(map, rgb48.p[3 * i], rgb48.p[3 * i + 1], rgb48.p[3 * i + 2]);
-	}
+	draw_kernels_baseline()->tone_map_row(out, rgb48, 3, map->samples, map->size);
 	return DD_OK;
 }
 
@@ -1075,14 +1029,22 @@ dd_status draw_surface_tone_map(const draw_tone_map* map, dd_image_view src, dd_
 		}
 		return DD_OK;
 	}
+	// A row need not lie on a sample's boundary, so it is taken through aligned runs.
+	const draw_kernels* const kernels = draw_kernels_baseline();
+	uint16_t signal[TONE_MAP_RUN * 4];
+	uint32_t mapped[TONE_MAP_RUN];
 	for (int32_t y = 0; y < dst.height; ++y)
 	{
 		const uint8_t* const from = view_row(&src, y);
 		uint8_t* const to = slice_row(&dst, y);
-		for (int32_t x = 0; x < dst.width; ++x)
+		for (size_t x = 0; x < (size_t)dst.width; x += TONE_MAP_RUN)
 		{
-			const uint8_t* const in = from + (size_t)x * 8;
-			store32(to + (size_t)x * 4, tone_map_pixel(map, load16(in), load16(in + 2), load16(in + 4)));
+			const size_t left = (size_t)dst.width - x;
+			const size_t n = left < TONE_MAP_RUN ? left : TONE_MAP_RUN;
+			memcpy(signal, from + x * 8, n * 8);
+			kernels->tone_map_row(ld_slice_u32_make(mapped, n), ld_view_u16_make(signal, n * 4), 4, map->samples,
+			                      map->size);
+			memcpy(to + x * 4, mapped, n * 4);
 		}
 	}
 	return DD_OK;

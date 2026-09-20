@@ -218,7 +218,8 @@ answers an error that says to wait until idle first.
 | `facts`, `counters` | What `diagnostics` reports of the application: facts as names and values, and counters as members of its JSON |
 | `image_types`, `encode` | The types `screenshot` saves as beside PNG, by extension, and the encoder that makes each |
 
-A tool reads its arguments - which have passed its input schema - through `ui_agent_arg_*`, answers through the call's
+A tool reads its arguments - which have passed its input schema, including nested object and array rules, required
+members, string and item limits, numeric ranges and union types - through `ui_agent_arg_*`, answers through the call's
 result (`ui_agent_result_say`, `_json`, `_fail`: an error the model can act on says what failed, why and what to do),
 and runs long work as a job (`ui_agent_job_start`, `ui_agent_call_wait`, `ui_agent_job_complete` from the loop's thread
 once a worker has posted its result) or waits for a condition (`ui_agent_call_answer_when`). A schema that cannot be

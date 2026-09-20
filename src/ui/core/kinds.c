@@ -34,11 +34,9 @@ const ui_kind_ops* ui_kind_ops_of(ui_kind kind)
 	case UI_BUTTON: return ui_ops_button();
 	case UI_CHECK: return ui_ops_check();
 	case UI_RADIO: return ui_ops_radio();
-	case UI_ONOFF: return ui_ops_onoff();
 	case UI_SLIDER: return ui_ops_slider();
 	case UI_PROGRESS: return ui_ops_progress();
 	case UI_EDIT: return ui_ops_edit();
-	case UI_TEXT_AREA: return ui_ops_text_area();
 	case UI_NUMBER: return ui_ops_number();
 	case UI_DROPDOWN: return ui_ops_dropdown();
 	case UI_COLOR: return ui_ops_color();
@@ -50,16 +48,11 @@ const ui_kind_ops* ui_kind_ops_of(ui_kind kind)
 	case UI_LIST: return ui_ops_list();
 	case UI_TABLE: return ui_ops_table();
 	case UI_TILES: return ui_ops_tiles();
-	case UI_TREE: return ui_ops_tree();
 	case UI_PROPERTIES: return ui_ops_properties();
-	case UI_TRANSCRIPT: return ui_ops_transcript();
 	case UI_CODE: return ui_ops_code();
 	case UI_DIFF: return ui_ops_diff();
 	case UI_HEX: return ui_ops_hex();
-	case UI_CELLS: return ui_ops_cells();
 	case UI_VIEWER: return ui_ops_viewer();
-	case UI_VIDEO: return ui_ops_video();
-	case UI_FRAMEBUFFER: return ui_ops_framebuffer();
 	case UI_CHART: return ui_ops_chart();
 	case UI_FORM: return ui_ops_form();
 	case UI_CANVAS: return ui_ops_canvas();

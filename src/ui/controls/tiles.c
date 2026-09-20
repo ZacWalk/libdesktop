@@ -88,11 +88,6 @@ static float detail_band_height(const ui_ctx* c, const ui_tiles_details* spec)
 	return (float)(spec->height != 0 ? spec->height : c->theme->metrics.row);
 }
 
-static dd_string detail_label(ui_ctx* c, const ui_field* field)
-{
-	return field->label != 0 ? ui_ctx_string(c, field->label) : field->text;
-}
-
 static bool detail_fit_alloc_needed(const ui_section* sec)
 {
 	return sec->details != NULL && (sec->details->flags & UI_TILES_DETAILS_WEIGHTED) == 0 && sec->count != 0;
@@ -124,7 +119,7 @@ static void detail_fit(ui_ctx* c, const ui_binding* b, const ui_section* sec, co
 		widths[i] = 0.0f;
 		if (col->width == 0 && (col->flags & UI_TILES_DETAIL_FILL) == 0)
 		{
-			const dd_string label = detail_label(c, &b->fields[col->field - 1]);
+			const dd_string label = ui_items_field_label(c, &b->fields[col->field - 1]);
 			const float arrow = (col->flags & UI_TILES_DETAIL_SORT) != 0 ? (float)c->theme->metrics.icon : 0.0f;
 			widths[i] = ui_text_size(c, UI_FACE_BODY, label, INFINITY, false).width + arrow + (float)t->def[0].gap;
 			measure = true;
@@ -1748,7 +1743,6 @@ static bool paint_details(void* ctx, const detail_columns* cols)
 	const ui_tiles_details* spec = cols->section->details;
 	const ui_binding* b = w->k->geo.binding;
 	const ui_theme* theme = w->k->c->theme;
-	const float icon = (float)theme->metrics.icon;
 	const ui_tiles_state* s = w->k->self;
 	float x = cols->x;
 	uint32_t left = UINT32_MAX;
@@ -1767,21 +1761,13 @@ static bool paint_details(void* ctx, const detail_columns* cols)
 		const ld_rectf clip = ld_rectf_intersect(cell, cols->visible);
 		if (clip.width > 0.0f && clip.height > 0.0f && ui_paint_clip_push(w->p, clip))
 		{
-			const bool sorted = spec->sort_field == col->field;
-			ld_rectf text = ui_rectf(cell.x + cols->pad, cell.y, ui_maxf(0.0f, cell.width - 2.0f * cols->pad),
-			                         cell.height);
 			if (!s->details_resizing && s->details_pressed == col->key)
 			{
 				ui_paint_rect(w->p, clip, theme->button_hover);
 			}
-			if (sorted && text.width > icon)
-			{
-				text.width -= icon;
-				ui_paint_chevron(w->p, ui_rectf(text.x + text.width, text.y + (text.height - icon) * 0.5f, icon, icon),
-				                 spec->descending != 0 ? UI_BOTTOM : UI_TOP, theme->header_text);
-			}
-			ui_items_paint_line(w->p, text, UI_FACE_BODY, detail_label(w->k->c, field), theme->header_text,
-			                    (field->flags & UI_FIELD_RIGHT) != 0 ? UI_JUSTIFY_END : UI_JUSTIFY_START);
+			ui_items_paint_column_header(w->p, cell, cols->pad, ui_items_field_label(w->k->c, field),
+			                             (field->flags & UI_FIELD_RIGHT) != 0, spec->sort_field == col->field,
+			                             spec->descending != 0);
 			if (left != UINT32_MAX)
 			{
 				const uint32_t divider = detail_divider(cols, left, i);
@@ -2483,7 +2469,7 @@ static bool snapshot_details(void* ctx, const detail_columns* cols)
 			const ui_snapshot_entry e = {
 				.key = col->key,
 				.role = UI_ROLE_COLUMN_HEADER,
-				.name = detail_label(snap->k->c, &b->fields[col->field - 1]),
+				.name = ui_items_field_label(snap->k->c, &b->fields[col->field - 1]),
 				.bounds = r,
 				.value = (double)col->field,
 				.state = spec->sort_field == col->field ? UI_STATE_SELECTED : 0,

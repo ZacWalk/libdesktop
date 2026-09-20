@@ -59,21 +59,7 @@ typedef struct sys_draft_vars
 	size_t len;
 } sys_draft_vars;
 
-// One entry of a listing: its name and information, the name in scratch memory.
-typedef struct sys_draft_entry
-{
-	dd_string name;
-	sys_file_info info;
-} sys_draft_entry;
-
-typedef struct sys_draft_entries
-{
-	const sys_draft_entry* p;
-	size_t len;
-} sys_draft_entries;
-
 // The packed results (results.c), packed through pack as sys_pack_result packs.
-dd_status sys_pack_listing(sys_draft_entries entries, dd_pack* pack, const dd_block** out, dd_error* error);
 dd_status sys_pack_environment(sys_draft_vars vars, dd_pack* pack, const dd_block** out, dd_error* error);
 dd_status sys_pack_capture(uint32_t exit_code, dd_view_u8 out, dd_view_u8 err, dd_pack* pack, const dd_block** block,
                            dd_error* error);

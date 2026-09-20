@@ -207,7 +207,7 @@ static ui_form settings_form(settings* s)
 }
 
 /* A window showing the form bound to s; null with the test failed. */
-static ui_test_fixture* form_begin(dd_test* t, form_view* v, settings* s, ui_app_def* tables)
+static ui_test_fixture* form_begin_def(dd_test* t, form_view* v, settings* s, ui_app_def* tables, const ui_def* def)
 {
 	ld_size size = {640, 480};
 	ui_test_fixture* fx;
@@ -216,7 +216,7 @@ static ui_test_fixture* form_begin(dd_test* t, form_view* v, settings* s, ui_app
 	tables->strings = form_strings;
 	tables->string_count = (uint32_t)(sizeof form_strings / sizeof form_strings[0]);
 	memset(v, 0, sizeof *v);
-	v->view.def = form_def;
+	v->view.def = def;
 	v->view.count = 1;
 	v->view.size = sizeof *v;
 	settings_init(s);
@@ -234,6 +234,11 @@ static ui_test_fixture* form_begin(dd_test* t, form_view* v, settings* s, ui_app
 	}
 	(void)ui_test_frame(&fx->window);
 	return fx;
+}
+
+static ui_test_fixture* form_begin(dd_test* t, form_view* v, settings* s, ui_app_def* tables)
+{
+	return form_begin_def(t, v, s, tables, form_def);
 }
 
 static dd_status form_do(ui_test_fixture* fx, const ui_view* view, uint32_t kind, uint64_t key, double number,
@@ -491,6 +496,16 @@ static void form_pointer(dd_test* t)
 		DD_EXPECT_NEAR(t, 0.5, s.level, 0.0);
 		(void)ui_test_drag(&fx->window, from, to, 4);
 		DD_EXPECT_NEAR(t, 1.0, s.level, 0.0);
+
+		/* The value at the right is an editable number, separate from the track. */
+		(void)ui_test_click(&fx->window, (float)node.node.x + (float)node.node.width - 28.0f, y);
+		DD_EXPECT_EQ_U64(t, 10, v.form.editing);
+		(void)ui_test_key(&fx->window, (uint16_t)'A', (uint16_t)UI_MOD_CTRL);
+		(void)ui_test_type(&fx->window, "0.25");
+		DD_EXPECT_NEAR(t, 0.25, s.level, 0.0);
+		(void)ui_test_click(&fx->window, (float)node.node.x + track * 0.5f, y);
+		DD_EXPECT_EQ_U64(t, 0, v.form.editing);
+		DD_EXPECT_NEAR(t, 0.5, s.level, 0.0);
 	}
 	DD_EXPECT(t, settings_untouched(&s));
 	ui_test_end(fx);
@@ -637,7 +652,46 @@ static void form_snapshot_fields(dd_test* t)
 	ui_test_end(fx);
 }
 
+static void form_wrapped_check(dd_test* t)
+{
+	form_view v;
+	settings s;
+	ui_app_def tables;
+	ui_form_field fields[] = {settings_fields[0], settings_fields[1]};
+	ui_def def = form_def[0];
+	def.gap = 8;
+	ui_test_fixture* fx = form_begin_def(t, &v, &s, &tables, &def);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_form form = settings_form(&s);
+	fields[0].text = dd_string_cstr("Keep the original\nwhen replacing a file\nwith an edited copy");
+	form.fields = fields;
+	form.field_count = 2;
+	DD_EXPECT_OK(t, ui_bind_form(&v.view, ID_FORM, form));
+	(void)ui_test_frame(&fx->window);
+	const form_node check = form_field_node(fx, &v.view, 1);
+	const form_node number = form_field_node(fx, &v.view, 2);
+	DD_EXPECT(t, check.found && number.found && check.node.height > number.node.height);
+	DD_EXPECT(t, number.node.y == check.node.y + check.node.height + def.gap);
+	(void)ui_test_click(&fx->window, (float)check.node.x + 6.0f, (float)(check.node.y + check.node.height) - 3.0f);
+	DD_EXPECT_EQ_U64(t, 1, s.show_hidden);
+	const float scales[] = {1.25f, 1.5f, 2.0f};
+	for (size_t i = 0; i < sizeof scales / sizeof scales[0]; ++i)
+	{
+		ui_test_resize(&fx->window, (ld_size){640, 480}, scales[i]);
+		(void)ui_test_frame(&fx->window);
+		const form_node first = form_field_node(fx, &v.view, 1);
+		const form_node second = form_field_node(fx, &v.view, 2);
+		DD_EXPECT(t, first.found && second.found);
+		DD_EXPECT(t, second.node.y - first.node.y - first.node.height == (int32_t)(def.gap * scales[i]));
+	}
+	ui_test_end(fx);
+}
+
 static const dd_test_case form_cases[] = {
+	{"wrapped_check", form_wrapped_check},
 	{"writes_inside_fields", form_writes_inside_fields},
 	{"view_refuses", form_view_refuses},
 	{"typing", form_typing},

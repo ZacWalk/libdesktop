@@ -258,6 +258,8 @@ dd_status txt_buffer_edit_redo(txt_buffer* buffer);
 
 bool txt_buffer_is_modified(const txt_buffer* buffer);
 void txt_buffer_set_modified(txt_buffer* buffer, bool modified);
+/* After a successful save, outside an edit group, clear modified and remember this position for undo and redo. */
+void txt_buffer_mark_saved(txt_buffer* buffer);
 bool txt_buffer_is_read_only(const txt_buffer* buffer);
 void txt_buffer_set_read_only(txt_buffer* buffer, bool read_only);
 bool txt_buffer_query_editable(const txt_buffer* buffer);

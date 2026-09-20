@@ -272,7 +272,7 @@ static void file_listing(dd_test* t)
 	dd_arena scratch;
 	dd_pack pack = dd_pack_alloc(t->alloc);
 	const dd_block* listing = NULL;
-	const sys_dir_record* records;
+	const sys_entry* records;
 	sys_dir_iter it;
 	dd_error error;
 	size_t count = 0;
@@ -286,16 +286,16 @@ static void file_listing(dd_test* t)
 	memset(&error, 0, sizeof error);
 	memset(&it, 0, sizeof it);
 	dd_arena_init_growable(&scratch, t->alloc, 0);
-	if (DD_EXPECT_OK(t, sys_dir_list(folder, &scratch, &pack, &listing, &error)))
+	if (DD_EXPECT_OK(t, sys_listing_list(folder, true, &scratch, &pack, &listing, &error)))
 	{
 		DD_EXPECT(t, pack.allocated);
-		records = sys_dir_list_entries(listing, &count);
+		records = sys_listing_entries(listing, &count);
 		DD_EXPECT_EQ_U64(t, 3, count);
 		for (size_t i = 0; i < count; ++i)
 		{
 			total += records[i].size;
-			saw_folder = saw_folder || (records[i].kind == SYS_KIND_DIRECTORY &&
-			                            dd_string_eq(dd_block_string(listing, records[i].name), dd_string_cstr("sub")));
+			saw_folder = saw_folder || ((records[i].flags & SYS_STATE_DIRECTORY) != 0 &&
+			                            dd_string_eq(sys_listing_name(listing, &records[i]), dd_string_cstr("sub")));
 		}
 		DD_EXPECT_EQ_U64(t, 6, total);
 		DD_EXPECT(t, saw_folder);

@@ -20,4 +20,8 @@ typedef enum ui_dialog_hit
 /* Hits a popup in the owner's UI at a pixel of that surface, without running layout or calling the view. */
 ui_dialog_hit ui_window_dialog_hit(const ui_window* w, uint32_t surface, ld_point pixel);
 
+/* ui_window_tick for a window nothing of which can be seen: its timers run and its animations are carried forward, but
+   an animation asks for no wake of its own. True when one is still moving, so the window is owed a tick once seen. */
+bool ui_window_tick_hidden(ui_window* w, double now);
+
 #endif

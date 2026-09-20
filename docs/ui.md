@@ -94,10 +94,10 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
 | Family | Kinds | Files |
 | --- | --- | --- |
 | Layout | `UI_ROW`, `UI_COLUMN`, `UI_GRID`, `UI_DOCK`, `UI_SPLIT`, `UI_SWITCH`, `UI_SCROLL`, `UI_REPEAT` | `core/layout.c` |
-| Plain, entry and navigation | `UI_LABEL`, `UI_ICON`, `UI_PICTURE`, `UI_SEPARATOR`, `UI_SPACER`, `UI_PROGRESS`; `UI_BUTTON` (push, icon, toggle, split, menu, flat, link), `UI_CHECK`, `UI_RADIO`, `UI_ONOFF`, `UI_SLIDER`; `UI_EDIT`, `UI_NUMBER`, `UI_DROPDOWN`, `UI_COLOR`; `UI_TABS`, `UI_BREADCRUMB`, `UI_COMMANDS`, `UI_MENU_BAR`; `UI_MENU`, the rows of every popup ui shows | `plain.c`, `buttons.c`, `entry.c`, `navigation.c`, `menu.c` |
-| Collections | `UI_LIST`, `UI_TABLE`, `UI_TILES` (`UI_TILES_GRID`, `UI_TILES_JUSTIFIED` for aspect-preserving rows, sections and a minimap), `UI_TREE`, `UI_PROPERTIES` (a table, compact, inline), `UI_TRANSCRIPT`, over one engine of virtualisation, selection, the keyboard, bands, rename in place and drops | `items.c`, `list.c`, `tiles.c`, `transcript.c`, `templates.c` |
-| Documents | `UI_MARKDOWN`, `UI_TEXT_AREA`, `UI_CODE` (gutters, decorations, a minimap, find, completion), `UI_DIFF`, `UI_HEX`, `UI_CELLS` | `markdown.c`, `text_area.c`, `code.c`, `diff.c`, `hex.c`, `cells.c` |
-| Pictures, charts, forms and the canvas | `UI_VIEWER` (zoom, pan, compare, panoramas), `UI_VIDEO`, `UI_FRAMEBUFFER`, `UI_CHART` (line, area, bar, candle, pie, histogram, timeline, spectrum; `UI_CHART_HIDE_AXES` gives the plot the axes' space), `UI_FORM`, `UI_CANVAS` | `viewer.c`, `video.c`, `chart.c`, `form.c`, `canvas.c` |
+| Plain, entry and navigation | `UI_LABEL`, `UI_ICON`, `UI_PICTURE` (image, `UI_PICTURE_VIDEO`, pixels via `ui_bind_pixels`), `UI_SEPARATOR`, `UI_SPACER`, `UI_PROGRESS`; `UI_BUTTON` (push, icon, toggle, split, menu, flat, link), `UI_CHECK` (box, `UI_CHECK_SWITCH`), `UI_RADIO`, `UI_SLIDER`; `UI_EDIT` (single-line, `UI_EDIT_MULTILINE`), `UI_NUMBER`, `UI_DROPDOWN`, `UI_COLOR`; `UI_TABS`, `UI_BREADCRUMB`, `UI_COMMANDS`, `UI_MENU_BAR`; `UI_MENU`, the rows of every popup ui shows | `plain.c`, `buttons.c`, `entry.c`, `navigation.c`, `menu.c` |
+| Collections | `UI_LIST` (plain, `UI_LIST_LINKS`, `UI_LIST_TREE`), `UI_TABLE`, `UI_TILES` (`UI_TILES_GRID`, `UI_TILES_JUSTIFIED` for aspect-preserving rows, sections and a minimap), `UI_PROPERTIES` (a table, inline), over one engine of virtualisation, selection, the keyboard, bands, rename in place and drops | `items.c`, `list.c`, `tiles.c`, `templates.c` |
+| Documents | `UI_MARKDOWN`, `UI_CODE` (gutters, decorations, a minimap, find, completion), `UI_DIFF`, `UI_HEX` | `markdown.c`, `code.c`, `diff.c`, `hex.c` |
+| Pictures, charts, forms and the canvas | `UI_VIEWER` (zoom, pan, compare, panoramas), `UI_CHART` (line, area, bar, candle, pie, histogram, timeline, spectrum; `UI_CHART_HIDE_AXES` gives the plot the axes' space), `UI_FORM`, `UI_CANVAS` | `viewer.c`, `chart.c`, `form.c`, `canvas.c` |
 
 - **Code links**: `UI_CODE` binds `UI_RANGE_LINK` ranges or, with `UI_DOC_NAVIGATE` and `UI_DOC_QUERY_LINKS`, asks
   `UI_Q_CODE_LINK` for the span holding a UTF-8 byte offset; `UI_EV_CODE_LINK_HOVER` says the pointer entered or left
@@ -122,18 +122,24 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
   `UI_VIEWER_WHEEL_ZOOM` the wheel steps the zoom about the pointer without Control, and a tilt pans; with
   `UI_VIEWER_WHEEL_PASS` the vertical wheel without Control is the view's, magnified or not, unless inspecting;
   otherwise the wheel pans a magnified picture and is declined at Fit, so the view can use it.
+- **Form rows** use the `UI_FORM` definition's `gap` in DIPs, or the theme gap when zero. The theme still sets
+  the horizontal space between labels and controls.
+- **Checks and vertical radio choices** wrap beside the mark. In a form a check uses the whole row, not just
+  the value column. Group headings and field labels wrap too. The extra lines belong to the same hit target.
 - **Buttons and command bars** check their ink against the fill over the enclosing panel, chrome or window.
   Below 3:1 contrast they use a contrasting shade, muted where disabled.
 - **A drawn caption's buttons** use the small icon face when `UI_BUTTON_ICON` takes its icon from `UI_CMD_MINIMISE`,
   `UI_CMD_MAXIMISE` or `UI_CMD_CLOSE`. An explicit button icon keeps the regular size. Set `restore_icon` on the
   maximise button to follow the window's state at the same size.
+- **A diff** with `ui_diff_state.minimap` set shows both sides in one overview. Press or drag it to scroll
+  without changing the selection. It follows the displayed rows in both unified and side-by-side layouts.
 - **A timeline slider** (`UI_SLIDER_TIMELINE`) seeks by the wheel, draws two tracks on one time axis for two positive
   `track_fraction`s, and reports the pointer by `UI_EV_POINTER`; with `UI_TOOLTIP`, its view may answer with the time at
   `pointer_at` and a preview.
 - **Link lists** (`UI_LIST_LINKS`) emit `UI_EV_OPEN` for a click, Enter or Space on a row, keeping the application's
   current row marked; an untitled section draws a rule unless it is `UI_SECTION_NO_HEADING`.
 - **A table's tree**: a `UI_TABLE` whose records have a `UI_USE_PARENT` or `UI_USE_DEPTH` field shows only what is open,
-  as a `UI_TREE` does, its first column indented by depth after a chevron where a record opens. Right, Left, + and -
+  as `UI_LIST` with `UI_LIST_TREE` does, its first column indented by depth after a chevron where a record opens. Right, Left, + and -
   open, close and move as in a tree, the chevron opens, the view hears `UI_EV_EXPAND` and `UI_EV_COLLAPSE`, and an agent
   may `UI_DO_EXPAND` and `UI_DO_COLLAPSE`. The binding needs `UI_USE_STATE` for the open bit, and its sections are not
   shown. The headings still sort and size: the view sorts siblings among themselves and binds again.
@@ -147,7 +153,7 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
   needed. Rebind after changing the descriptor, or notify the whole collection when fitted record text changes.
   A sort or completed resize names the section in the event, and the application updates its order or widths and
   rebinds. Escape cancels a drag; double-click asks to fit. Photo and collapsed groups have no column band.
-- **A `UI_TREE` with `UI_WRAP`** shows a text `UI_USE_COLUMN` beside the title. A text leaf offers expansion
+- **A `UI_LIST` with `UI_LIST_TREE` and `UI_WRAP`** shows a text `UI_USE_COLUMN` beside the title. A text leaf offers expansion
   only if wrapping reveals another line of content. Surrounding whitespace does not count.
   A nonzero `UI_USE_ASPECT` opens a picture; a `UI_USE_BODY` of type `UI_TYPE_U32` counts virtual lines
   (`UI_Q_LINE` with the line index in `item` and the record key in `in.value`).
@@ -168,6 +174,10 @@ input. With `height_per_width` it measures its height from its width. `pf_text_c
 outside a paint. The scratch holds the recorder's storage, so a canvas never restores a mark of it: the commands live
 until the frame is consumed.
 
+`ui_canvas_part` groups commands by stable, nonzero keys and their pixel bounds. Zero returns to the background.
+An update then damages the union of old and new bounds of changed parts, not the whole canvas. Use it only
+where command changes describe every visual change. Canvases with textures replaced in place keep the default.
+
 ## Layout
 
 Layout runs before every input and every frame, for each view whose state asks for it.
@@ -176,7 +186,9 @@ Layout runs before every input and every frame, for each view whose state asks f
   `width` and `height`, or what its content asks, within its limits; `grow` shares what is left, and `align` places it
   across the axis - stretched in a column, centred in a row unless it says. `UI_JUSTIFY_*` places the children along the
   axis, and with `UI_WRAP` a row wraps onto lines each justified on its own, `UI_JUSTIFY_BETWEEN` leaving a lone child
-  at the start.
+  at the start. A growing child with `min_width` and no fixed width fits on a line by its minimum width.
+  Growing children share the spare width by weight, then measure their height at that width. This lets
+  independent stacks of controls sit side by side or take a full line each on a narrow screen.
 - **A grid** lays its children in rows of `columns` cells; **a dock** gives each child the edge its `dock` names, in
   order, and its fill children what is left. A dock's `UI_OVER` child lies over all of its room and takes none of it,
   so showing it moves nothing; it draws over the children before it and the pointer finds it first, so a stateless
@@ -193,7 +205,7 @@ Layout runs before every input and every frame, for each view whose state asks f
   scroll at their natural height outside that budget.
 - **`UI_SCROLL_SPLIT_RAIL`** shares the divider between a scrollbar and a splitter, without shortening the viewport.
   Use it on a vertical `UI_SCROLL`, a `UI_TABLE` or the last `UI_LIST` in a column in a horizontal split's leading
-  pane, or on a vertical `UI_SCROLL`, `UI_LIST` or `UI_TREE` at the edge of a resizable left slot. The top 40%
+  pane, or on a vertical `UI_SCROLL` or `UI_LIST` at the edge of a resizable left slot. The top 40%
   resizes and the bottom 60% scrolls. The 3% gaps at the ends and between the two marks remain active. When the
   content fits, the whole rail resizes. Three dots mark the resize grip on shared and standalone dividers.
   The dots and shared thumb are an odd number of physical pixels wide (at least three), centred on the one-pixel line.
@@ -351,6 +363,12 @@ shows, and draws each from a template.
   may choose one for each record.
   A template picture styled `UI_PICTURE_ICON_FALLBACK` can use an icon-font glyph supplied with its `UI_Q_PICTURE`
   reply. A ready texture still wins; no glyph keeps the usual empty or pending placeholder.
+  `UI_PICTURE_STACK` takes a `UI_TYPE_U8` or `UI_TYPE_U32` count field and a square side in `height`. Up to three
+  rounded pictures overlap by half, with one empty square for zero. Answer `UI_Q_PICTURE` by record key and
+  `in.stack.index` (zero first), at `in.stack.pixels`. A `UI_LIST_ROUNDED` list rounds each row's highlight
+  and ends single-line labels too wide for the row with an ellipsis.
+  With `UI_LIST_DISCLOSURE`, pressing a parent row's icon emits expand or collapse without selecting the row;
+  bind `UI_USE_HAS_CHILDREN` and set `UI_ITEM_EXPANDED` on open parents.
 - **Tiles**: `UI_TILE_CAPTIONS`, with picture-only templates, lays the title on a photo pointed at, selected or focused,
   and always where a record has no picture dimensions. Headings bind a title link and icon buttons, named and pressed by
   their action keys, which Alt+Down cycles; a justified section may choose its own template, `UI_TILE_TITLE_HEADINGS`
@@ -374,10 +392,9 @@ shows, and draws each from a template.
   `selection_pin_icon` draws a badge whose press emits `UI_EV_PRESS`
   with the pinned key.
 - **Documents and the rest bind what they show**: a text buffer and its ranges, gutter marks and annotations
-  (`ui_bind_document`), two buffers and their hunks (`ui_bind_diff`), bytes (`ui_bind_bytes`), a grid of character cells
-  (`ui_bind_cells`), pixels for a framebuffer or a viewer (`ui_bind_pixels`), a struct's fields for a form
-  (`ui_bind_form`), and a long text for a label or Markdown (`ui_bind_text`). Huge virtual text comes line by line by
-  `UI_Q_LINE`.
+  (`ui_bind_document`), two buffers and their hunks (`ui_bind_diff`), bytes (`ui_bind_bytes`), pixels for a picture or a
+  viewer (`ui_bind_pixels`), a struct's fields for a form (`ui_bind_form`), and a long text for a label or Markdown
+  (`ui_bind_text`). Huge virtual text comes line by line by `UI_Q_LINE`.
 
 ## Drawing
 

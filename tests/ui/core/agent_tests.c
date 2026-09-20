@@ -395,13 +395,15 @@ static void test_options_and_command_line(dd_test* t)
 
 static void test_tool_arguments_json(dd_test* t)
 {
-	static const dd_string pairs[] = {DD_STR("id=3"), DD_STR("name=Save as"), DD_STR("keys=ctrl+s, enter"),
-	                                  DD_STR("flag=yes"), DD_STR("where={\"x\":1}")};
+	static const dd_string pairs[] = {DD_STR("id=3"),        DD_STR("name=Save as"),    DD_STR("keys=ctrl+s, enter"),
+	                                  DD_STR("flag=yes"),    DD_STR("where={\"x\":1}"), DD_STR("target=$1234"),
+	                                  DD_STR("probes=1,$02")};
 	static const dd_string bad_number[] = {DD_STR("id=three")};
 	static const dd_string no_equals[] = {DD_STR("oops")};
 	const char* schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"name\":{\"type\":"
 						 "\"string\"},\"keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"flag\":{"
-						 "\"type\":\"boolean\"},\"where\":{\"type\":\"object\"}}}";
+						 "\"type\":\"boolean\"},\"where\":{\"type\":\"object\"},\"target\":{\"type\":[\"integer\","
+						 "\"string\"]},\"probes\":{\"type\":\"array\",\"items\":{\"type\":[\"integer\",\"string\"]}}}}";
 	dd_arena scratch;
 	uint8_t storage[512];
 	uint8_t tiny[8];
@@ -409,11 +411,13 @@ static void test_tool_arguments_json(dd_test* t)
 	dd_error error;
 	dd_arena_init_growable(&scratch, t->alloc, 64u * 1024u);
 	memset(&error, 0, sizeof error);
-	if (DD_EXPECT_OK(t, ui_agent_tool_arguments_json(dd_string_cstr(schema), ld_view_string_make(pairs, 5), &scratch,
+	if (DD_EXPECT_OK(t, ui_agent_tool_arguments_json(dd_string_cstr(schema), ld_view_string_make(pairs, 7), &scratch,
 	                                                 dd_slice_u8_make(storage, sizeof storage), &json, &error)))
 	{
 		DD_EXPECT_STR(
-			t, "{\"id\":3,\"name\":\"Save as\",\"keys\":[\"ctrl+s\",\"enter\"],\"flag\":true,\"where\":{\"x\":1}}",
+			t,
+			"{\"id\":3,\"name\":\"Save as\",\"keys\":[\"ctrl+s\",\"enter\"],\"flag\":true,\"where\":{\"x\":1},"
+			"\"target\":\"$1234\",\"probes\":[1,\"$02\"]}",
 			json);
 	}
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
@@ -507,6 +511,9 @@ static void test_read_press_and_set(dd_test* t)
 	              "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_windows\"}}"));
 	DD_EXPECT(t, heard(&f, "Agent test"));
 	DD_EXPECT(t, heard(&f, "\"isError\":false"));
+	DD_EXPECT(t, say(&f, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":"
+	                     "{\"name\":\"list_windows\",\"arguments\":[]}}"));
+	DD_EXPECT(t, heard(&f, "the arguments are an object"));
 	DD_EXPECT(t, say(&f, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\","
 	                     "\"arguments\":{}}}"));
 	DD_EXPECT(t, heard(&f, "\"role\":\"button\",\"name\":\"Save\""));
@@ -918,6 +925,44 @@ static void test_unreadable_schema_refuses_the_call(dd_test* t)
 	agent_end(&f);
 }
 
+static void test_recursive_schema_refuses_bad_values(dd_test* t)
+{
+	agent_fixture f;
+	ui_agent_tool nested;
+	memset(&nested, 0, sizeof nested);
+	nested.name = dd_string_cstr("nested");
+	nested.input_schema = dd_string_cstr(
+		"{\"type\":\"object\",\"properties\":{\"rows\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":2,\"items\":{"
+		"\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"target\":{"
+		"\"type\":[\"integer\",\"string\"]},\"tag\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":4}},"
+		"\"required\":[\"n\",\"target\"],\"additionalProperties\":false}}},\"additionalProperties\":false}");
+	nested.tier = UI_AGENT_TIER_READ;
+	nested.run = counted_tool;
+	nested.ctx = &f;
+	if (!agent_begin(t, &f, "", NULL, false))
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, ui_agent_add_tool(f.agent, &nested));
+	DD_EXPECT(t, say(&f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nested\","
+	                     "\"arguments\":{\"rows\":[{\"n\":2,\"target\":\"$1234\",\"tag\":\"ok\"}]}}}"));
+	DD_EXPECT(t, heard(&f, "\"isError\":false"));
+	DD_EXPECT(t, say(&f, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"nested\","
+	                     "\"arguments\":{\"rows\":[]}}}"));
+	DD_EXPECT(t, heard(&f, "\"isError\":true") && heard(&f, "allowed item count"));
+	DD_EXPECT(t, say(&f, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"nested\","
+	                     "\"arguments\":{\"rows\":[{\"n\":0,\"target\":1}]}}}"));
+	DD_EXPECT(t, heard(&f, "\"isError\":true") && heard(&f, "minimum"));
+	DD_EXPECT(t, say(&f, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"nested\","
+	                     "\"arguments\":{\"rows\":[{\"n\":1,\"target\":true}]}}}"));
+	DD_EXPECT(t, heard(&f, "\"isError\":true") && heard(&f, "wrong type"));
+	DD_EXPECT(t, say(&f, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"nested\","
+	                     "\"arguments\":{\"rows\":[{\"n\":1,\"target\":2,\"tag\":\"x\",\"extra\":4}]}}}"));
+	DD_EXPECT(t, heard(&f, "\"isError\":true"));
+	DD_EXPECT_EQ_U64(t, 1, f.runs);
+	agent_end(&f);
+}
+
 static void fake_cancel(void* ctx)
 {
 	((agent_fixture*)ctx)->cancels += 1;
@@ -992,6 +1037,7 @@ static const dd_test_case agent_cases[] = {
 	{"app_tools_and_jobs", test_app_tools_and_jobs},
 	{"job_kept_and_cut", test_job_kept_and_cut},
 	{"unreadable_schema", test_unreadable_schema_refuses_the_call},
+	{"recursive_schema", test_recursive_schema_refuses_bad_values},
 	{"tool_from_command_line", test_tool_from_command_line},
 	{"input_ended", test_input_ended},
 };

@@ -1005,25 +1005,6 @@ dd_status ui_bind_bytes(ui_view* view, uint32_t id, ui_bytes bytes)
 	return ui_core_bind(view, id, &bound);
 }
 
-dd_status ui_bind_cells(ui_view* view, uint32_t id, ui_cells cells)
-{
-	ui_bound bound;
-	size_t need;
-	if (ui_core_find(view, id) >= view->count)
-	{
-		return DD_NOT_FOUND;
-	}
-	if (!dd_mul_size((size_t)cells.columns * 2u, cells.rows, &need) || cells.cells.len < need ||
-	    (cells.palette.len != 0 && cells.palette.len < 16))
-	{
-		return refused(view, id, DD_INVALID_ARGUMENT);
-	}
-	memset(&bound, 0, sizeof bound);
-	bound.kind = UI_BOUND_CELLS;
-	bound.as.cells = cells;
-	return ui_core_bind(view, id, &bound);
-}
-
 dd_status ui_bind_pixels(ui_view* view, uint32_t id, ui_pixels pixels)
 {
 	ui_bound bound;

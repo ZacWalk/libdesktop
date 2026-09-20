@@ -101,6 +101,7 @@ static void picture_layouts_are_sized_and_checked(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 8 * 6, size);
 	DD_EXPECT(t, dd_image_layout(DD_PIXEL_RGBA16, 1, 1, &stride, &size) && size == 8);
 	DD_EXPECT(t, !dd_image_layout(DD_PIXEL_GRAY8, 0, 4, &stride, &size));
+	DD_EXPECT(t, !dd_image_layout((dd_pixel_format)99, 1, 1, &stride, &size));
 	DD_EXPECT(t, !dd_image_layout(DD_PIXEL_BGRX8, INT32_MAX, INT32_MAX, &stride, &size) || sizeof(size_t) > 4);
 }
 

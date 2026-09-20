@@ -79,6 +79,12 @@ dd_status draw_textures_put(draw_textures* textures, dd_image_view view, draw_te
    table with no allocator borrows. */
 dd_status draw_textures_borrow(draw_textures* textures, dd_image_view view, draw_texture_ref* out);
 
+/* Borrows an immutable frame, replacing *ref or filling a zero or stale ref. On success the table takes one
+   reference to owner and calls release(owner) once when the frame is replaced, removed or cleared. release must
+   not reenter the table. A size or format change gives a new generation. Failure leaves both owners unchanged. */
+dd_status draw_textures_set_frame(draw_textures* textures, dd_image_view view, const void* owner,
+                                  void (*release)(const void*), draw_texture_ref* ref);
+
 /* The texture's pixels replaced by view's, which is the texture's size and format: copied into its copy, or held in
    place of the borrowed view, whose old pixels the caller may release once this returns. Its version rises, and levels
    kept for drawing it as a panorama are given back, so a backend that keeps an upload sends it again. DD_NOT_FOUND for a
@@ -97,8 +103,10 @@ void draw_textures_remove(draw_textures* textures, draw_texture_ref ref);
    stale. */
 void draw_textures_clear(draw_textures* textures);
 
-/* The view of the texture a ref names, valid until it is replaced or removed; null when the ref is stale or out of
-   range. */
+/* Size and format without reading a device picture back. Its pixels can be null. Null for a stale ref. */
+const dd_image_view* draw_textures_info(const draw_textures* textures, draw_texture_ref ref);
+
+/* The CPU view, valid until replacement or removal. Null for a stale ref or a failed device readback. */
 const dd_image_view* draw_textures_get(const draw_textures* textures, draw_texture_ref ref);
 
 /* How many times the texture's pixels were replaced since it was put: zero at first. Zero for a stale ref. */

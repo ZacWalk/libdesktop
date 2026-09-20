@@ -11,6 +11,7 @@
 // place on the screen means the same on every screen. It is fenced: it calls the system.
 
 #include "sdl_internal.h"
+#include "libdesktop/platform/image.h"
 
 #include "libdesktop/text/date.h"
 
@@ -525,6 +526,56 @@ void* pf_gpu_device(void)
 {
 	/* SDL's renderer keeps its device to itself: decoders make their own. */
 	return NULL;
+}
+
+dd_status pf_video_surface_create(const dd_allocator* alloc, void* texture, uint32_t slice, int32_t width,
+                                  int32_t height, dd_yuv_matrix matrix, dd_chroma_siting siting, bool limited_range,
+                                  const draw_tone_map* map, pf_video_surface** out)
+{
+	(void)alloc;
+	(void)texture;
+	(void)slice;
+	(void)width;
+	(void)height;
+	(void)matrix;
+	(void)siting;
+	(void)limited_range;
+	(void)map;
+	(void)out;
+	return DD_UNSUPPORTED;
+}
+
+void pf_video_surface_destroy(pf_video_surface* surface)
+{
+	(void)surface;
+}
+
+const dd_image_view* pf_video_surface_read(pf_video_surface* surface)
+{
+	(void)surface;
+	return NULL;
+}
+
+dd_status pf_tone_mapper_create(const dd_allocator* alloc, pf_tone_mapper** out)
+{
+	(void)alloc;
+	(void)out;
+	return DD_UNSUPPORTED;
+}
+
+void pf_tone_mapper_destroy(pf_tone_mapper* mapper)
+{
+	(void)mapper;
+}
+
+dd_status pf_tone_mapper_apply(pf_tone_mapper* mapper, const pf_video_planes* src, const draw_tone_map* map,
+                               dd_image_slice dst)
+{
+	(void)mapper;
+	(void)src;
+	(void)map;
+	(void)dst;
+	return DD_UNSUPPORTED;
 }
 
 static void add_megabytes(pf_fact_fn add, void* ctx, const char* name, uint64_t bytes)

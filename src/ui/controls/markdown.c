@@ -5,12 +5,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: UI_MARKDOWN, and the Markdown drawing UI_TRANSCRIPT and tooltips share (ui_md_* in ui_internal.h). Source
-// is read a line at a time by text's parser and laid out as items: a paragraph, a heading in its face, a list's item
-// beside its bullet or number, a quote beside its bar, a fenced block's lines on a panel in the code face, a rule, and
-// a pipe table's rows as a grid whose columns share the room. Inline spans keep their meaning by colour - bold, italic,
-// links - and code spans by the code face. Nothing is kept between calls: measure, paint and hit each lay the source
-// out again in the scratch arena, so the three always agree, and the host's text cache keeps it cheap. A link is
+// Purpose: UI_MARKDOWN. Source is read a line at a time by text's parser and laid out as items: a paragraph, a heading
+// in its face, a list's item beside its bullet or number, a quote beside its bar, a fenced block's lines on a panel in
+// the code face, a rule, and a pipe table's rows as a grid whose columns share the room. Inline spans keep their
+// meaning by colour - bold, italic, links - and code spans by the code face. Nothing is kept between calls: measure,
+// paint and hit each lay the source out again in the scratch arena, so the three always agree, and the host's text
+// cache keeps it cheap. A link is
 // numbered by its place among the source's links, from 1: UI_EV_LINK's item as it is followed, and UI_Q_TOOLTIP's as
 // the pointer rests on it.
 
@@ -1155,9 +1155,9 @@ static uint32_t md_hit_item(const md_walk* w, const md_item* item, ld_pointf at,
 	return item->source_from;
 }
 
-/* ---- What the kinds call -------------------------------------------------------------------------------------- */
+/* ---- Measure, paint and hit ----------------------------------------------------------------------------------- */
 
-ld_sizef ui_md_measure(ui_ctx* c, dd_string source, float width)
+static ld_sizef ui_md_measure(ui_ctx* c, dd_string source, float width)
 {
 	md_walk w;
 	md_item item;
@@ -1177,7 +1177,7 @@ ld_sizef ui_md_measure(ui_ctx* c, dd_string source, float width)
 	return ui_sizef(ceilf(used), ceilf(w.y));
 }
 
-void ui_md_paint(ui_paint* p, dd_string source, ld_rectf box, uint32_t hot_link, uint32_t anchor, uint32_t caret)
+static void ui_md_paint(ui_paint* p, dd_string source, ld_rectf box, uint32_t hot_link, uint32_t anchor, uint32_t caret)
 {
 	ui_ctx* c = ui_paint_base(p);
 	md_walk w;
@@ -1215,7 +1215,7 @@ void ui_md_paint(ui_paint* p, dd_string source, ld_rectf box, uint32_t hot_link,
 	}
 }
 
-uint32_t ui_md_hit(ui_ctx* c, dd_string source, ld_rectf box, ld_pointf at, uint32_t* link, dd_string* target)
+static uint32_t ui_md_hit(ui_ctx* c, dd_string source, ld_rectf box, ld_pointf at, uint32_t* link, dd_string* target)
 {
 	md_walk w;
 	md_item item;

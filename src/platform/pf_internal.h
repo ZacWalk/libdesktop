@@ -212,6 +212,10 @@ typedef struct pf_layer
 	uint8_t* pixels;  /* BGRA8, straight alpha, held.width * 4 bytes a row, from the run's allocator */
 	size_t bytes;
 	draw_texture_ref texture;
+	draw_image_op video;
+	ld_rect video_clip;
+	draw_sampler video_sampler;
+	uint64_t overlay_hash;
 	ld_rect
 		placed; /* where it was composited last, in its surface's pixels: its bounds through its transform, clipped */
 	ld_rect bounds; /* its bounds and how it is composited, as the last frame listed it */
@@ -264,6 +268,7 @@ typedef struct pf_window
 	ui_host host;
 	dd_arena ui_scratch;     /* ui's working memory for a call, restored by each */
 	uint64_t ui_wake_ns;     /* ui asked to be ticked then (ui_host.wake); 0: not */
+	bool ui_moving;          /* ui was animating when last ticked unseen, and is ticked again once it can be seen */
 	bool access_dirty;       /* the snapshot is to be handed to the backend again */
 	pf_ui_texture* textures; /* PF_UI_TEXTURES, from the run's allocator where it has any */
 	uint32_t texture_count;

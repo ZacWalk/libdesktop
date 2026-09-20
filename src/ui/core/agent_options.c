@@ -323,50 +323,53 @@ void ui_agent_command_line_options(const ui_agent_command_line* line, ui_agent_o
 
 /* ---- A -tool: call's arguments -------------------------------------------------------------------------------- */
 
-/* The type the schema gives a property: its "type", or "string"; and an array's items' type. */
-static dd_string property_type(const txt_json* schema, dd_string name, dd_string* items)
+static bool typed_ok(dd_string type, dd_string value);
+
+/* The property's schema rule, which a -tool call uses to choose a type for one textual value. */
+static txt_json_node property_rule(const txt_json* schema, dd_string name)
 {
 	txt_json_node root = txt_json_root(schema);
 	txt_json_node props;
-	txt_json_node prop;
-	txt_json_node type;
-	*items = dd_string_cstr("string");
 	if (root == TXT_JSON_NONE || txt_json_kind_of(schema, root) != TXT_JSON_OBJECT)
 	{
-		return dd_string_cstr("string");
+		return TXT_JSON_NONE;
 	}
 	props = txt_json_find(schema, root, dd_string_cstr("properties"));
 	if (props == TXT_JSON_NONE || txt_json_kind_of(schema, props) != TXT_JSON_OBJECT)
 	{
-		return dd_string_cstr("string");
+		return TXT_JSON_NONE;
 	}
-	prop = txt_json_find(schema, props, name);
-	if (prop == TXT_JSON_NONE || txt_json_kind_of(schema, prop) != TXT_JSON_OBJECT)
+	return txt_json_find(schema, props, name);
+}
+
+static dd_string rule_type_for(const txt_json* schema, txt_json_node rule, dd_string value)
+{
+	const txt_json_node type = txt_json_find(schema, rule, dd_string_cstr("type"));
+	dd_string fallback = dd_string_cstr("string");
+	if (txt_json_kind_of(schema, type) == TXT_JSON_STRING)
 	{
-		return dd_string_cstr("string");
+		return txt_json_string(schema, type);
 	}
-	type = txt_json_find(schema, prop, dd_string_cstr("type"));
-	if (type != TXT_JSON_NONE && txt_json_kind_of(schema, type) == TXT_JSON_ARRAY &&
-	    txt_json_element_count(schema, type) != 0)
+	if (txt_json_kind_of(schema, type) == TXT_JSON_ARRAY)
 	{
-		type = txt_json_element(schema, type, 0);
-	}
-	{
-		txt_json_node it = txt_json_find(schema, prop, dd_string_cstr("items"));
-		if (it != TXT_JSON_NONE && txt_json_kind_of(schema, it) == TXT_JSON_OBJECT)
+		for (size_t i = 0; i < txt_json_element_count(schema, type); ++i)
 		{
-			txt_json_node itype = txt_json_find(schema, it, dd_string_cstr("type"));
-			if (itype != TXT_JSON_NONE && txt_json_kind_of(schema, itype) == TXT_JSON_STRING)
+			const txt_json_node option = txt_json_element(schema, type, i);
+			if (txt_json_kind_of(schema, option) == TXT_JSON_STRING)
 			{
-				*items = txt_json_string(schema, itype);
+				const dd_string candidate = txt_json_string(schema, option);
+				if (i == 0)
+				{
+					fallback = candidate;
+				}
+				if (typed_ok(candidate, value))
+				{
+					return candidate;
+				}
 			}
 		}
 	}
-	if (type == TXT_JSON_NONE || txt_json_kind_of(schema, type) != TXT_JSON_STRING)
-	{
-		return dd_string_cstr("string");
-	}
-	return txt_json_string(schema, type);
+	return fallback;
 }
 
 static bool number_text(dd_string s, bool integer_only)
@@ -512,7 +515,7 @@ dd_status ui_agent_tool_arguments_json(dd_string input_schema, dd_view_string pa
 		dd_string name;
 		dd_string value;
 		dd_string type = dd_string_cstr("string");
-		dd_string items = dd_string_cstr("string");
+		txt_json_node rule = TXT_JSON_NONE;
 		if (eq == NULL || eq == pair.p)
 		{
 			dd_arena_restore(scratch, mark);
@@ -522,13 +525,15 @@ dd_status ui_agent_tool_arguments_json(dd_string input_schema, dd_view_string pa
 		value = dd_string_make(eq + 1, pair.len - name.len - 1);
 		if (schema != NULL)
 		{
-			type = property_type(schema, name, &items);
+			rule = property_rule(schema, name);
+			type = rule_type_for(schema, rule, value);
 		}
 		txt_json_writer_key(jw, name);
 		if (same(type, "array"))
 		{
 			size_t start = 0;
 			size_t k;
+			const txt_json_node item_rule = txt_json_find(schema, rule, dd_string_cstr("items"));
 			txt_json_writer_array(jw);
 			for (k = 0; k <= value.len; ++k)
 			{
@@ -540,12 +545,14 @@ dd_status ui_agent_tool_arguments_json(dd_string input_schema, dd_view_string pa
 					{
 						continue;
 					}
-					if (!typed_ok(items, part))
+					const dd_string item_type = item_rule == TXT_JSON_NONE ? dd_string_cstr("string")
+					                                                       : rule_type_for(schema, item_rule, part);
+					if (!typed_ok(item_type, part))
 					{
 						dd_arena_restore(scratch, mark);
 						return dd_fail(error, DD_INVALID_ARGUMENT, dd_string_cstr("a list's item is not its type"));
 					}
-					write_typed(jw, items, part);
+					write_typed(jw, item_type, part);
 				}
 			}
 			txt_json_writer_end_array(jw);

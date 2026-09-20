@@ -398,23 +398,7 @@ enum
 
 dd_status ui_bind_bytes(ui_view* view, uint32_t id, ui_bytes bytes);
 
-/* A character-cell grid bound to a UI_CELLS: a PC's text screen, two bytes a cell - a character of code page 437 and
-   an attribute, its foreground in the low four bits and its background in the next three, blinking in the top. */
-typedef struct ui_cells
-{
-	dd_view_u8 cells; /* columns * rows cells, a row after another */
-	uint32_t columns;
-	uint32_t rows;
-	dd_view_u32 palette; /* sixteen ui_colors; empty: the VGA palette */
-	int32_t cursor_x;    /* -1: no cursor */
-	int32_t cursor_y;
-	uint32_t generation;
-	uint32_t reserved;
-} ui_cells;
-
-dd_status ui_bind_cells(ui_view* view, uint32_t id, ui_cells cells);
-
-/* Pixels bound to a UI_FRAMEBUFFER - or to a UI_VIEWER, which shows them as its picture - the application's, uploaded
+/* Pixels bound to a UI_PICTURE - or to a UI_VIEWER, which shows them as its picture - the application's, uploaded
    through the host when its generation changes. */
 typedef struct ui_pixels
 {

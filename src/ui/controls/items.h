@@ -5,8 +5,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: the collection engine the bound kinds share - UI_LIST, UI_TABLE, UI_TILES, UI_TREE, UI_PROPERTIES and
-// UI_TRANSCRIPT - private to their family (items.c, list.c, tiles.c, transcript.c, templates.c). Records are read in
+// Purpose: the collection engine the bound kinds share - UI_LIST (including trees), UI_TABLE, UI_TILES, and
+// UI_PROPERTIES - private to their family (items.c, list.c, tiles.c, templates.c). Records are read in
 // place through the binding's field table, and a collection's control state is a byte in each record: the selection,
 // the keyboard's cursor, a tree's open records, what a drag is over. Where records lie is a geometry the kind describes
 // for each call: a grid of cells under the binding's section headings (tiles, and lists whose rows are one height), or
@@ -375,6 +375,17 @@ void ui_items_paint_band(ui_paint* p, const ui_items_call* k);
 
 /* One line of text in a face, centred down box (view dips), as justify lays it across. */
 void ui_items_paint_line(ui_paint* p, ld_rectf box, ui_face face, dd_string text, ui_color color, uint32_t justify);
+
+/* A field's header label (resolved label text ID or literal text). */
+dd_string ui_items_field_label(ui_ctx* c, const ui_field* f);
+
+/* A field's display text: direct string when text-typed, else formatted into room. */
+dd_string ui_items_field_text(ui_ctx* c, const ui_binding* b, const ui_field* f, const uint8_t* record, uint64_t key,
+                              ld_string_buf* room);
+
+/* A column header cell: padded label and optional sort chevron (UI_TABLE and UI_TILES detail headers). */
+void ui_items_paint_column_header(ui_paint* p, ld_rectf cell, float pad, dd_string label, bool right, bool sorted,
+                                  bool descending);
 
 /* A colour at a share of its alpha. */
 ui_color ui_items_fade(ui_color color, float share);

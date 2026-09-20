@@ -475,29 +475,43 @@ static uint32_t redo_step(ui_ctx* c, ui_line* line, dd_slice_u8 buffer, dd_slice
 
 /* ---- Laying the text out -------------------------------------------------------------------------------------- */
 
+dd_string ui_password_dots(dd_string text, dd_slice_u8 room)
+{
+	if (text.len == 0 || room.p == NULL || room.len < 3u)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	const size_t max_chars = room.len / 3u;
+	size_t count = txt_utf8_count(text);
+	if (count > max_chars)
+	{
+		count = max_chars;
+	}
+	for (size_t i = 0; i < count; ++i)
+	{
+		room.p[i * 3u] = 0xE2u;
+		room.p[i * 3u + 1u] = 0x80u;
+		room.p[i * 3u + 2u] = 0xA2u;
+	}
+	return dd_string_make(room.p, count * 3u);
+}
+
 /* The text as shown: a dot for each character of a password. Into scratch. */
 static dd_string shown_text(ui_ctx* c, dd_string text, uint32_t flags)
 {
 	size_t count;
-	size_t i;
 	uint8_t* out;
 	if ((flags & UI_LINE_PASSWORD) == 0 || text.len == 0 || c->scratch == NULL)
 	{
 		return text;
 	}
 	count = txt_utf8_count(text);
-	out = (uint8_t*)dd_arena_alloc(c->scratch, count * 3, 1);
+	out = (uint8_t*)dd_arena_alloc(c->scratch, count * 3u, 1);
 	if (out == NULL)
 	{
 		return dd_string_make(NULL, 0);
 	}
-	for (i = 0; i < count; ++i)
-	{
-		out[i * 3] = 0xE2;
-		out[i * 3 + 1] = 0x80;
-		out[i * 3 + 2] = 0xA2;
-	}
-	return dd_string_make(out, count * 3);
+	return ui_password_dots(text, dd_slice_u8_make(out, count * 3u));
 }
 
 static uint32_t to_shown(dd_string text, uint32_t offset, uint32_t flags)
@@ -1059,11 +1073,10 @@ static void follow_caret(const ui_ctx* c, ui_line* line, const line_place* lp, f
 	}
 }
 
-void ui_line_paint(ui_paint* p, ui_line* line, dd_slice_u8 buffer, ld_rectf box, ui_face face, uint32_t flags,
-                   ui_color color, dd_string cue)
+void ui_line_paint_theme(ui_paint* p, const ui_theme* t, ui_line* line, dd_slice_u8 buffer, ld_rectf box, ui_face face,
+                         uint32_t flags, ui_color color, dd_string cue)
 {
 	ui_ctx* c = ui_paint_base(p);
-	const ui_theme* t = c->theme;
 	float s = c->scale > 0.0f ? c->scale : 1.0f;
 	bool focused = ui_ctx_focused(c) && ui_ctx_window_active(c);
 	bool multi = (flags & UI_LINE_MULTILINE) != 0;
@@ -1190,6 +1203,12 @@ void ui_line_paint(ui_paint* p, ui_line* line, dd_slice_u8 buffer, ld_rectf box,
 	{
 		ui_paint_clip_pop(p);
 	}
+}
+
+void ui_line_paint(ui_paint* p, ui_line* line, dd_slice_u8 buffer, ld_rectf box, ui_face face, uint32_t flags,
+                   ui_color color, dd_string cue)
+{
+	ui_line_paint_theme(p, ui_paint_base(p)->theme, line, buffer, box, face, flags, color, cue);
 }
 
 ld_sizef ui_line_measure(ui_ctx* c, const ui_line* line, dd_slice_u8 buffer, ui_face face, uint32_t flags, float width)

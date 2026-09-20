@@ -205,6 +205,99 @@ static void test_wrapped_lines_justify_between(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* A wrapped labelled-control row keeps the controls together: beside the label while they fit, then on a full-width
+   line below it. A growing child takes the line's remaining width in either layout. */
+static void test_wrapped_line_grows_control_group(dd_test* t)
+{
+	static const ui_def def[] = {
+		{.kind = UI_COLUMN, .children = 1, .state = offsetof(core_view, root)},
+		{.kind = UI_ROW, .children = 2, .id = ID_ROW, .gap = 10, .flags = UI_WRAP, .state = offsetof(core_view, box)},
+		{.kind = UI_COLUMN,
+	     .id = ID_B1,
+	     .width = 100,
+	     .height = 20,
+	     .state = offsetof(core_view, box) + 1 * sizeof(ui_box_state)},
+		{.kind = UI_ROW,
+	     .id = ID_B2,
+	     .children = 2,
+	     .gap = 10,
+	     .grow = 1,
+	     .state = offsetof(core_view, box) + 2 * sizeof(ui_box_state)},
+		{.kind = UI_COLUMN,
+	     .id = ID_B3,
+	     .width = 40,
+	     .height = 20,
+	     .grow = 1,
+	     .state = offsetof(core_view, box) + 3 * sizeof(ui_box_state)},
+		{.kind = UI_COLUMN,
+	     .id = ID_B4,
+	     .width = 40,
+	     .height = 20,
+	     .state = offsetof(core_view, box) + 4 * sizeof(ui_box_state)},
+	};
+	core_view v;
+	ui_test_fixture* fx = begin(t, &v, ui_def_list_make(def, 6), 320, 300);
+	if (fx == NULL)
+	{
+		return;
+	}
+	DD_EXPECT_NEAR(t, 0.0, (double)core_bounds(&v.box[1]).x, 0.01);
+	DD_EXPECT_NEAR(t, 110.0, (double)core_bounds(&v.box[2]).x, 0.01);
+	DD_EXPECT_NEAR(t, 210.0, (double)core_bounds(&v.box[2]).width, 0.01);
+	DD_EXPECT_NEAR(t, 160.0, (double)core_bounds(&v.box[3]).width, 0.01);
+
+	ui_test_resize(&fx->window, core_size(180, 300), 1.0f);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_NEAR(t, 0.0, (double)core_bounds(&v.box[2]).x, 0.01);
+	DD_EXPECT_NEAR(t, 180.0, (double)core_bounds(&v.box[2]).width, 0.01);
+	DD_EXPECT(t, core_bounds(&v.box[2]).y > core_bounds(&v.box[1]).y);
+	DD_EXPECT_NEAR(t, 130.0, (double)core_bounds(&v.box[3]).width, 0.01);
+	DD_EXPECT_NEAR(t, 40.0, (double)core_bounds(&v.box[4]).width, 0.01);
+	ui_test_end(fx);
+}
+
+static void test_wrapped_columns(dd_test* t)
+{
+	static const ui_def def[] = {
+		{.kind = UI_COLUMN, .children = 2, .state = offsetof(core_view, root)},
+		{.kind = UI_ROW, .children = 2, .gap = 10, .flags = UI_WRAP, .state = offsetof(core_view, box)},
+		{.kind = UI_COLUMN,
+	     .children = 1,
+	     .min_width = 150,
+	     .grow = 1,
+	     .align = UI_ALIGN_START,
+	     .state = offsetof(core_view, box) + sizeof(ui_box_state)},
+		{.kind = UI_LABEL,
+	     .flags = UI_WRAP,
+	     .text = DD_STR("A long caption that takes several lines in the narrow column"),
+	     .state = offsetof(core_view, label)},
+		{.kind = UI_COLUMN,
+	     .min_width = 200,
+	     .grow = 2,
+	     .height = 20,
+	     .align = UI_ALIGN_START,
+	     .state = offsetof(core_view, box) + 2 * sizeof(ui_box_state)},
+		{.kind = UI_COLUMN, .height = 20, .state = offsetof(core_view, box) + 3 * sizeof(ui_box_state)},
+	};
+	core_view v;
+	ui_test_fixture* fx = begin(t, &v, ui_def_list_make(def, 6), 510, 400);
+	if (fx == NULL)
+	{
+		return;
+	}
+	DD_EXPECT_NEAR(t, 200.0, (double)core_bounds(&v.box[1]).width, 0.01);
+	DD_EXPECT_NEAR(t, 210.0, (double)core_bounds(&v.box[2]).x, 0.01);
+	DD_EXPECT_NEAR(t, 300.0, (double)core_bounds(&v.box[2]).width, 0.01);
+	DD_EXPECT_NEAR(t, (double)v.label[0].control.bounds.height, (double)core_bounds(&v.box[3]).y, 0.01);
+	ui_test_resize(&fx->window, core_size(310, 400), 1.0f);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_NEAR(t, 310.0, (double)core_bounds(&v.box[1]).width, 0.01);
+	DD_EXPECT_NEAR(t, 310.0, (double)core_bounds(&v.box[2]).width, 0.01);
+	DD_EXPECT_NEAR(t, (double)v.label[0].control.bounds.height + 10.0, (double)core_bounds(&v.box[2]).y, 0.01);
+	DD_EXPECT_NEAR(t, (double)core_bounds(&v.box[2]).y + 20.0, (double)core_bounds(&v.box[3]).y, 0.01);
+	ui_test_end(fx);
+}
+
 static void test_column_justify_and_align(dd_test* t)
 {
 	static const ui_def def[] = {
@@ -977,6 +1070,8 @@ static const dd_test_case layout_cases[] = {
 	{"stretch_stops_at_the_greatest_size", test_stretch_stops_at_the_greatest_size},
 	{"wrapped_lines_justify", test_wrapped_lines_justify},
 	{"wrapped_lines_justify_between", test_wrapped_lines_justify_between},
+	{"wrapped_line_grows_control_group", test_wrapped_line_grows_control_group},
+	{"wrapped_columns", test_wrapped_columns},
 	{"column_justify_and_align", test_column_justify_and_align},
 	{"grid_and_dock", test_grid_and_dock},
 	{"dock_over", test_dock_over},

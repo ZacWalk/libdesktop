@@ -62,11 +62,6 @@ static const double chart_time_steps[] = {1.0,      2.0,      5.0,       10.0,  
                                           3600.0,   7200.0,   10800.0,   21600.0,   43200.0,   86400.0,
                                           172800.0, 604800.0, 2592000.0, 7776000.0, 31536000.0};
 
-static dd_string chart_empty(void)
-{
-	return dd_string_make(NULL, 0);
-}
-
 /* ---- The records ---------------------------------------------------------------------------------------------- */
 
 /* The fields a chart reads, found once for each call. */
@@ -235,7 +230,7 @@ static dd_string chart_field_name(const ui_ctx* c, const ui_field* f)
 {
 	if (f == NULL)
 	{
-		return chart_empty();
+		return ui_ctrl_empty();
 	}
 	return f->label != 0 ? ui_ctx_string(c, f->label) : f->text;
 }
@@ -2475,7 +2470,6 @@ static dd_status chart_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bo
 	case UI_BOUND_DOCUMENT:
 	case UI_BOUND_DIFF:
 	case UI_BOUND_BYTES:
-	case UI_BOUND_CELLS:
 	case UI_BOUND_PIXELS:
 	case UI_BOUND_FORM: return DD_INVALID_ARGUMENT;
 	}

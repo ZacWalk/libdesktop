@@ -1524,7 +1524,43 @@ static const dd_test_case list_cases[] = {
 
 const dd_test_suite draw_list_suite = {"draw.list", list_cases, sizeof list_cases / sizeof list_cases[0]};
 
+static void count_frame_release(const void* owner)
+{
+	int32_t* const* count = owner;
+	++**count;
+}
+
+static void textures_hold_frames_until_replaced(dd_test* t)
+{
+	draw_textures* table = make_textures(t, 1, false);
+	if (table == NULL)
+	{
+		return;
+	}
+	int32_t count = 0;
+	int32_t* counter = &count;
+	uint8_t pixels[12] = {0};
+	draw_texture_ref ref = {0};
+	dd_image_view view = bgra_view(pixels, 4, 1, 1);
+	DD_EXPECT_OK(t, draw_textures_set_frame(table, view, &counter, count_frame_release, &ref));
+	const draw_texture_ref first = ref;
+	view.pixels = pixels + 4;
+	DD_EXPECT_OK(t, draw_textures_set_frame(table, view, &counter, count_frame_release, &ref));
+	const dd_image_view* held = draw_textures_get(table, first);
+	DD_EXPECT(t, count == 1 && held != NULL && held->pixels == pixels + 4);
+	view.width = 2;
+	DD_EXPECT(t, draw_textures_set_frame(table, view, &counter, count_frame_release, &ref) == DD_INVALID_ARGUMENT);
+	DD_EXPECT(t, count == 1 && draw_textures_get(table, first) == held);
+	view.stride = 8;
+	DD_EXPECT_OK(t, draw_textures_set_frame(table, view, &counter, count_frame_release, &ref));
+	DD_EXPECT(t, count == 2 && draw_textures_get(table, first) == NULL);
+	draw_textures_clear(table);
+	draw_textures_destroy(table, t->alloc);
+	DD_EXPECT(t, count == 3);
+}
+
 static const dd_test_case textures_cases[] = {
+	{"hold_frames_until_replaced", textures_hold_frames_until_replaced},
 	{"copy_the_pixels_they_are_given", textures_copy_the_pixels_they_are_given},
 	{"removal_stales_a_ref_and_reuses_the_slot_under_a_newer_generation",
      removal_stales_a_ref_and_reuses_the_slot_under_a_newer_generation},

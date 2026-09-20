@@ -2222,9 +2222,19 @@ void ui_paint_stars(ui_paint* p, ld_rectf box, uint32_t rating, ui_color color)
 
 void ui_paint_part(ui_paint* p, uint64_t part, ld_rectf bounds)
 {
+	ui_paint_part_pixels(p, part, ui_px_rect(&p->base, bounds));
+}
+
+void ui_paint_part_pixels(ui_paint* p, uint64_t part, ld_rect pixels)
+{
 	uint32_t rec;
-	if (part == 0 || p->control >= p->rec_count)
+	if (p->control >= p->rec_count)
 	{
+		return;
+	}
+	if (part == 0)
+	{
+		reopen(p, p->control);
 		return;
 	}
 	rec = new_rec(p);
@@ -2236,7 +2246,8 @@ void ui_paint_part(ui_paint* p, uint64_t part, ld_rectf bounds)
 	p->recs[rec].control_rec = p->control;
 	p->recs[rec].row = p->recs[p->control].row;
 	p->recs[rec].element = p->recs[p->control].element;
-	p->recs[rec].pixels = slide_px_rect(p, bounds);
+	const ld_point slide = {round_px(p->slide_offset.x), round_px(p->slide_offset.y)};
+	p->recs[rec].pixels = ld_rect_offset(pixels, slide);
 	reopen(p, rec);
 }
 

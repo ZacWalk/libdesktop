@@ -100,7 +100,8 @@ unless one of the application's callbacks is running, when it waits for the call
 returns at once inside a pass or a callback; otherwise it waits on the system for the shorter of `timeout_ms` and
 `pf_core_wait_ms()` - 0 while anything waits or a window wants a pass, else the soonest of the next step, the session's
 tick and each window's wake - then runs a pass. A window hidden, minimised or covered wants no pass for the frame it
-owes, so a window opened hidden and not shown yet costs no time. Nothing nests: a dialog is a surface or a thread of its own, and its
+owes, so a window opened hidden and not shown yet draws no frame. A due UI timer still wakes the loop and the window's
+tick runs even while the window is hidden, minimised or covered. Nothing nests: a dialog is a surface or a thread of its own, and its
 answer an event. While Windows runs its own move, size or menu loop, a 16 ms timer (`WIN_TIMER_ITERATE`) runs the passes
 through `pf_core_iterate`.
 
@@ -243,14 +244,32 @@ success it did not have.
 
 ## Drawing and presenting
 
+`pf_tone_mapper_apply` converts 8- or 10-bit 4:2:0 through a colour cube on a worker's own Direct3D 11 compute
+device. It reads back opaque pixels for the layer rasteriser, independent of window presentation. A worker reuses
+one mapper across frames. Without compute support (including SDL) the caller converts in software.
+
 A window's ui draws each frame as a layer for each view (`ui_window_frame`), which the platform keeps, draws again over
 their damage on draw's rasteriser and composes as [drawing](design.md#drawing) says. Each surface - the window and each
 popup - is a short list of its layers' pictures, which the backend shows ([the platforms](design.md#the-platforms))
 through one device for every window, refusing a software one - WARP, llvmpipe, SwiftShader - since the rasteriser is
-faster. On Windows, Direct3D 11 composites each surface's list - a clear of the ground and one picture for each layer,
-whose fills, text, pictures and video the rasteriser drew - uploading only what changed of each layer's picture; the
-shaders for fills, the glyph atlas's coverage, graded pictures, panoramas and planar video are there for lists that
-carry them, which the platform's composite does not yet make. A list the shaders cannot draw, or a picture past the
+faster. On Windows, Direct3D 11 composites the ground and the layers, uploading only changed pixels.
+
+`pf_video_surface_create` publishes a progressive NV12 or P010 decoder slice. An even-sized SDR frame stays
+planar: the decode device copies the slice into a shared keyed texture, and the renderer copies that texture once
+into reusable NV12/P010 views sampled by its final YUV shader. HDR and an odd-sized frame use the existing compute
+path, including its optional HDR cube, and share RGBA instead. The device textures, shared handles, synchronization
+objects, shader pipeline and render-side views are pooled by decoder dimensions and format; each immutable frame
+holds one entry until its final owner lets it go. An entry idle for two seconds goes when another video needs one,
+and all of them go with the last frame, so a closed video keeps no video memory. A device that cannot share or sample
+the planar formats takes the RGBA path for SDR too. A keyed mutex hands the producer's completed picture to each
+reader without waiting for presentation.
+
+`pf_video_surface_set_frame` keeps the owner alive in the texture table. The first opaque, square-cornered video
+image outside a nested group is drawn through a clipped opening in the layer. Subtitles and controls stay above it.
+Unchanged overlay commands and texture versions need no new upload. Screenshots and software rendering convert a
+device picture to opaque CPU pixels on first demand. Failed device imports fall back to ordinary frame pixels.
+
+A list the shaders cannot draw, or a picture past the
 device's largest texture (16384 pixels a side at feature level 11, 8192 below), is drawn by the rasteriser over the
 frame's damage into the window's surface, and only what the back buffer lacks is copied to it. A window whose GPU
 present failed draws on the CPU until it has another size or there is another device; one larger than the device's
@@ -504,7 +523,7 @@ library alone.
 
 ### What a build needs
 
-- **Windows**: the Windows SDK, whose newest `fxc` compiles the twelve shaders in `src/platform/win/shaders/` - without
+- **Windows**: the Windows SDK, whose newest `fxc` compiles the shaders in `src/platform/win/shaders/` - without
   it the configuration stops - and the cursors in `src/platform/win/res/`, which become C arrays (`pf_cursor_<name>`).
 - **macOS**: AppKit, Foundation, ImageIO and CoreGraphics; the Objective-C compiles with ARC.
 - **SDL3** 3.4.22, off Windows: a release archive pinned by SHA-256 in `cmake/dd-dependencies.json`, built static by

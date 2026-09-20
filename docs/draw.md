@@ -91,12 +91,14 @@ fails nothing.
 
 ### The kernels
 
-The bands spend their time in fifteen row kernels - blends, filters, the NV12 and P010 rows, an interpolation, and
-the blends of a colour, an image and filtered pixels over a translucent canvas, as `draw_blend_over` works them - a
-table, `draw_kernels`, in `src/draw/kernels.h`. `draw_kernels_select` takes the best set the build has that the frame's
-`cpu` bits allow - AVX2, then SSE2, then NEON, else the plain set - and zero bits select plain. The bits are
-`DRAW_CPU_SSE2`, `_AVX2` and `_NEON`, from sys's CPU features; a `kernels` level forces one set, falling back to plain
-where it is missing.
+The bands spend their time in sixteen row kernels - blends, filters, the NV12 and P010 rows, an interpolation, the
+blends of a colour, an image and filtered pixels over a translucent canvas, as `draw_blend_over` works them, and the
+tone map's cube - a table, `draw_kernels`, in `src/draw/kernels.h`. `draw_kernels_select` takes the best set the build
+has that the frame's `cpu` bits allow - AVX2, then SSE2, then NEON, else the plain set - and zero bits select plain.
+The bits are `DRAW_CPU_SSE2`, `_AVX2` and `_NEON`, from sys's CPU features; a `kernels` level forces one set, falling
+back to plain where it is missing. Work outside a frame - `draw_tone_map_apply` and `draw_surface_tone_map` - takes
+`draw_kernels_baseline`, the set every processor of the build has: SSE2 on x64, NEON on arm64. The tone map steps 4
+pixels in every set, AVX2's being SSE2's, since each pixel gathers its own corners of the cube.
 
 - **Every SIMD set is held bit for bit to the plain set**, `kernels_plain.c`, its twin. Each lane does the plain set's
   arithmetic - a blend takes each channel in 64ths of a level and rounds once; a filter or colour conversion takes
@@ -137,6 +139,11 @@ A surface is laid out by `draw_surface_layout`, its rows padded to 16 bytes, in 
 never the planar NV12 or P010, which a texture may be. The operations read one picture and write another the caller
 passes, sized for the result; those that need working memory take a scratch arena and give it back.
 
+`draw_textures_set_frame` borrows a frame and takes one reference on success. The table releases that reference
+when the frame is replaced or removed, including when the table is cleared or destroyed.
+Use `draw_textures_info` for dimensions or existence. `draw_textures_get` requests CPU pixels and can cause
+a readback for a [device picture](platform.md).
+
 `draw_textures` is an instance of a fixed number of slots. A texture is a copy of the caller's pixels, one allocation
 from the allocator the table's configuration names, planar chroma rows after the luma, or the caller's pixels borrowed
 until it is removed; a table with no allocator only borrows. A ref is a slot and the generation it held, so a removed
@@ -144,7 +151,8 @@ or cleared texture's ref names nothing. A borrowed texture's pixels are read onl
 the table's thread; the caller keeps them unchanged until `draw_textures_remove`, `_clear` or `_destroy` returns, or,
 for pixels a replacement supersedes, until `draw_textures_replace` or `_replace_rect` returns. `draw_textures_replace` puts a video's next frame in place and raises the
 texture's version, so a backend that keeps an upload sends it again. In software a planar texture is converted once a
-frame into packed pixels in the scratch; `draw_yuv_params_of` gives its matrix, range and siting to a shader. A
+frame into packed pixels in the scratch, in bands of rows over the frame's `dispatch`: each band interpolates its
+chroma rows once, as floats, and the NV12 or P010 row kernel converts them with the luma; `draw_yuv_params_of` gives its matrix, range and siting to a shader. A
 panorama's reduced levels are made once and kept with its texture, from the table's allocator, given back when the
 texture is removed or replaced; a table with no allocator makes them in each frame's scratch.
 

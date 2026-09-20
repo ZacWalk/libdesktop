@@ -244,7 +244,13 @@ typedef struct ui_paint_event
 	double now;            /* the window's clock */
 	draw_text_cache* text; /* the window's text cache, for fonts, measuring and laying out the canvas's text */
 	dd_arena* scratch;     /* for the layouts the paint builds, as the stock controls do; restored after the paint */
+	struct ui_canvas_parts* parts; /* only during a canvas paint */
 } ui_paint_event;
+
+/* Opt into damage by command changes instead of whole-canvas updates. Commands until the next call belong to
+   this stable, unique part; pixels must enclose them. Zero resumes the canvas background. Not for textures
+   changed in place. Ignored outside a canvas paint. */
+void ui_canvas_part(const ui_paint_event* paint, uint64_t part, ld_rect pixels);
 
 /* A worker's result, handed over whole for the call. */
 typedef struct ui_posted
@@ -281,6 +287,11 @@ struct ui_event
 		ld_pointf point;
 		ld_sizef size;
 		ld_size pixels; /* UI_Q_PICTURE: the size wanted */
+		struct
+		{
+			ld_size pixels;
+			uint32_t index; /* UI_Q_PICTURE for UI_PICTURE_STACK only, from zero, back to front */
+		} stack;
 		ui_input input;
 		ui_paint_event paint;
 		ui_posted posted;

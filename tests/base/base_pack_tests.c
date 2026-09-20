@@ -211,6 +211,37 @@ static void a_layout_that_disagrees_is_refused(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 0, t->tally.live_count);
 }
 
+static void layout_text_first(dd_packer* p, const void* d)
+{
+	(void)d;
+	(void)dd_pack_string(p, dd_string_cstr("not a header"));
+}
+
+static void a_layout_without_a_leading_result_is_refused(dd_test* t)
+{
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	const dd_block* b = NULL;
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, dd_pack_make(layout_text_first, NULL, 1, 1, &pack, &b));
+	DD_EXPECT(t, b == NULL && !pack.allocated);
+	DD_EXPECT_EQ_U64(t, 0, t->tally.live_count);
+}
+
+static void empty_strings_resolve_to_their_terminator(dd_test* t)
+{
+	const test_draft empty = {"", test_names, 0};
+	uint64_t storage[64];
+	dd_pack pack = dd_pack_into(dd_slice_of(storage, sizeof storage));
+	const dd_block* b = NULL;
+	if (!DD_EXPECT_OK(t, dd_pack_make(test_layout, &empty, TEST_MAGIC, TEST_VERSION, &pack, &b)))
+	{
+		return;
+	}
+	const test_result* result = (const test_result*)b;
+	const dd_string text = dd_block_string(b, result->title);
+	DD_EXPECT_EQ_U64(t, 0, text.len);
+	DD_EXPECT(t, text.p != NULL && text.p[0] == 0);
+}
+
 static const dd_test_case pack_cases[] = {
 	{"results_pack_into_the_callers_buffer", results_pack_into_the_callers_buffer},
 	{"too_small_a_buffer_says_how_much_is_needed", too_small_a_buffer_says_how_much_is_needed},
@@ -219,6 +250,8 @@ static const dd_test_case pack_cases[] = {
 	{"copies_read_back_only_when_they_are_whole", copies_read_back_only_when_they_are_whole},
 	{"resolvers_answer_empty_outside_the_block", resolvers_answer_empty_outside_the_block},
 	{"a_layout_that_disagrees_is_refused", a_layout_that_disagrees_is_refused},
+	{"a_layout_without_a_leading_result_is_refused", a_layout_without_a_leading_result_is_refused},
+	{"empty_strings_resolve_to_their_terminator", empty_strings_resolve_to_their_terminator},
 };
 
 const dd_test_suite base_pack_suite = {"base.pack", pack_cases, sizeof pack_cases / sizeof pack_cases[0]};

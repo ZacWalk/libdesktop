@@ -138,6 +138,16 @@ static void readers_read_64_bits_either_way(dd_test* t)
 	DD_EXPECT(t, !r.failed);
 }
 
+static void empty_reads_do_not_make_null_pointers(dd_test* t)
+{
+	dd_reader r = dd_reader_make(dd_view_u8_make(NULL, 0));
+	const dd_view_u8 empty = dd_read_bytes(&r, 0);
+	DD_EXPECT(t, !r.failed);
+	DD_EXPECT(t, empty.p == NULL && empty.len == 0);
+	dd_read_skip(&r, 0);
+	DD_EXPECT(t, !r.failed);
+}
+
 static void writers_fail_without_writing_once_full(dd_test* t)
 {
 	uint8_t out[6] = {0};
@@ -183,6 +193,78 @@ static void typed_makers_normalise(dd_test* t)
 	DD_EXPECT(t, dd_slice_string_make(words, 0).len == 0);
 }
 
+static void the_test_tally_rejects_unknown_frees_without_touching_them(dd_test* t)
+{
+	dd_tally tally;
+	dd_tally_init(&tally);
+	void* p = tally.alloc.alloc(tally.alloc.ctx, 4);
+	DD_EXPECT(t, p != NULL);
+	tally.alloc.free(tally.alloc.ctx, p, 3);
+	DD_EXPECT_EQ_U64(t, 1, tally.bad_frees);
+	DD_EXPECT_EQ_U64(t, 1, tally.live_count);
+	// NOLINTNEXTLINE(clang-analyzer-unix.Malloc): the tally wrapper records this allocation's checked size.
+	tally.alloc.free(tally.alloc.ctx, p, 4);
+	DD_EXPECT_EQ_U64(t, 0, tally.live_count);
+	DD_EXPECT_EQ_U64(t, 0, tally.live_bytes);
+	// NOLINTNEXTLINE(clang-analyzer-unix.Malloc): this deliberate second call verifies the tally's bad-free guard.
+	tally.alloc.free(tally.alloc.ctx, p, 4);
+	// NOLINTNEXTLINE(clang-analyzer-unix.Malloc): the previous guarded free did release the wrapper's own allocation.
+	DD_EXPECT_EQ_U64(t, 2, tally.bad_frees);
+}
+
+static void a_skip_does_not_replace_a_failure(dd_test* t)
+{
+	dd_test inner;
+	memset(&inner, 0, sizeof inner);
+	DD_EXPECT(t, !dd_test_failed_at(&inner, "fixture.c", 42, "the first failure"));
+	dd_test_skip(&inner, "later skip");
+	DD_EXPECT(t, !inner.skipped);
+	DD_EXPECT(t, strstr(inner.message, "the first failure") != NULL);
+	dd_test second;
+	memset(&second, 0, sizeof second);
+	dd_test_skip(&second, "no CPU here");
+	DD_EXPECT(t, second.skipped);
+	DD_EXPECT_STR(t, "no CPU here", dd_string_cstr(second.message));
+}
+
+typedef struct many_allocations
+{
+	void* blocks[600];
+	uint32_t calls;
+} many_allocations;
+
+static dd_status allocate_many(dd_test* t, const dd_allocator* alloc, void* ctx)
+{
+	many_allocations* many = (many_allocations*)ctx;
+	(void)t;
+	++many->calls;
+	size_t count = 0;
+	for (; count < sizeof many->blocks / sizeof many->blocks[0]; ++count)
+	{
+		many->blocks[count] = dd_alloc(alloc, 8);
+		if (many->blocks[count] == NULL)
+		{
+			for (size_t i = 0; i < count; ++i)
+			{
+				dd_free(alloc, many->blocks[i], 8);
+			}
+			return DD_NO_MEMORY;
+		}
+	}
+	for (size_t i = 0; i < count; ++i)
+	{
+		dd_free(alloc, many->blocks[i], 8);
+	}
+	return DD_OK;
+}
+
+static void refusal_sweeps_cover_the_ends_of_large_calls(dd_test* t)
+{
+	many_allocations many = {0};
+	dd_test_refuse_each(t, allocate_many, &many);
+	DD_EXPECT_EQ_U64(t, 257, many.calls);
+}
+
 static const dd_test_case value_cases[] = {
 	{"sizes_add_and_multiply", sizes_add_and_multiply},
 	{"sizes_narrow_only_when_they_fit", sizes_narrow_only_when_they_fit},
@@ -191,9 +273,14 @@ static const dd_test_case value_cases[] = {
 	{"errors_say_why_and_cut_at_a_character", errors_say_why_and_cut_at_a_character},
 	{"readers_stay_failed_past_the_end", readers_stay_failed_past_the_end},
 	{"readers_read_64_bits_either_way", readers_read_64_bits_either_way},
+	{"empty_reads_do_not_make_null_pointers", empty_reads_do_not_make_null_pointers},
 	{"writers_fail_without_writing_once_full", writers_fail_without_writing_once_full},
 	{"writers_measure_what_they_were_asked", writers_measure_what_they_were_asked},
 	{"typed_makers_normalise", typed_makers_normalise},
+	{"the_test_tally_rejects_unknown_frees_without_touching_them",
+     the_test_tally_rejects_unknown_frees_without_touching_them},
+	{"a_skip_does_not_replace_a_failure", a_skip_does_not_replace_a_failure},
+	{"refusal_sweeps_cover_the_ends_of_large_calls", refusal_sweeps_cover_the_ends_of_large_calls},
 };
 
 const dd_test_suite base_value_suite = {"base.values", value_cases, sizeof value_cases / sizeof value_cases[0]};

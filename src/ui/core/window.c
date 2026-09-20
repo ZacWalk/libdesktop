@@ -10,6 +10,7 @@
 // it has written a view's block.
 
 #include "core.h"
+#include "../ui_popup.h"
 
 /* ---- The block ------------------------------------------------------------------------------------------------ */
 
@@ -232,9 +233,7 @@ void ui_core_animate(ui_window* w, ui_view* view, uint32_t row, const uint8_t* b
 bool ui_core_draws_alone(const ui_view* view, uint32_t row)
 {
 	const ui_def* d = row < view->count ? &view->def[row] : NULL;
-	return d != NULL && d->children == 0 &&
-	       (d->kind == UI_PICTURE || d->kind == UI_VIDEO || d->kind == UI_FRAMEBUFFER || d->kind == UI_CANVAS ||
-	        d->kind == UI_VIEWER);
+	return d != NULL && d->children == 0 && (d->kind == UI_PICTURE || d->kind == UI_CANVAS || d->kind == UI_VIEWER);
 }
 
 void ui_core_dirty_alone(ui_window* w, ui_view* view)
@@ -1039,7 +1038,7 @@ static void tick_control(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 blo
 	}
 }
 
-void ui_window_tick(ui_window* w, double now)
+static bool window_tick(ui_window* w, double now, bool seen)
 {
 	uint32_t i;
 	tick_walk walk;
@@ -1132,7 +1131,7 @@ void ui_window_tick(ui_window* w, double now)
 			next = w->timers[i].next;
 		}
 	}
-	if (walk.moving && (next == 0.0 || now + 1.0 / 60.0 < next))
+	if (seen && walk.moving && (next == 0.0 || now + 1.0 / 60.0 < next))
 	{
 		next = now + 1.0 / 60.0;
 	}
@@ -1141,6 +1140,17 @@ void ui_window_tick(ui_window* w, double now)
 		ui_core_wake(w, next);
 	}
 	ui_core_end(w);
+	return walk.moving;
+}
+
+void ui_window_tick(ui_window* w, double now)
+{
+	(void)window_tick(w, now, true);
+}
+
+bool ui_window_tick_hidden(ui_window* w, double now)
+{
+	return window_tick(w, now, false);
 }
 
 typedef struct step_walk

@@ -14,6 +14,7 @@
 
 #include "libdesktop/text/base64.h"
 #include "libdesktop/text/json.h"
+#include "libdesktop/text/utf.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -953,17 +954,284 @@ bool ui_agent_call_cancelled(const ui_agent_call* call)
 	return call->cancelled;
 }
 
-/* Whether args pass the tool's schema: what it requires is there, each property its type, and nothing else where it
-   allows nothing else. The words why not into why. A schema that cannot be read - not JSON, not an object, or no room
+static bool schema_type_matches(const txt_json* doc, txt_json_node value, dd_string type)
+{
+	const txt_json_kind kind = txt_json_kind_of(doc, value);
+	if (dd_string_eq(type, cstr("null")))
+	{
+		return kind == TXT_JSON_NULL;
+	}
+	if (dd_string_eq(type, cstr("boolean")))
+	{
+		return kind == TXT_JSON_TRUE || kind == TXT_JSON_FALSE;
+	}
+	if (dd_string_eq(type, cstr("object")))
+	{
+		return kind == TXT_JSON_OBJECT;
+	}
+	if (dd_string_eq(type, cstr("array")))
+	{
+		return kind == TXT_JSON_ARRAY;
+	}
+	if (dd_string_eq(type, cstr("string")))
+	{
+		return kind == TXT_JSON_STRING;
+	}
+	if (dd_string_eq(type, cstr("number")))
+	{
+		return kind == TXT_JSON_NUMBER;
+	}
+	return dd_string_eq(type, cstr("integer")) && kind == TXT_JSON_NUMBER && txt_json_is_int64(doc, value);
+}
+
+static bool schema_accepts_type(const txt_json* schema, txt_json_node rule, const txt_json* doc, txt_json_node value)
+{
+	const txt_json_node type = txt_json_find(schema, rule, cstr("type"));
+	if (type == TXT_JSON_NONE)
+	{
+		return true;
+	}
+	if (txt_json_kind_of(schema, type) == TXT_JSON_STRING)
+	{
+		return schema_type_matches(doc, value, txt_json_string(schema, type));
+	}
+	if (txt_json_kind_of(schema, type) == TXT_JSON_ARRAY)
+	{
+		for (size_t i = 0; i < txt_json_element_count(schema, type); ++i)
+		{
+			const txt_json_node option = txt_json_element(schema, type, i);
+			if (txt_json_kind_of(schema, option) == TXT_JSON_STRING &&
+			    schema_type_matches(doc, value, txt_json_string(schema, option)))
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool schema_say(agent_said* why, dd_string name, const char* message)
+{
+	(void)snprintf(why->text, sizeof why->text, "%.*s %s", (int)(name.len < 60 ? name.len : 60), sp(name), message);
+	return false;
+}
+
+static bool schema_say_type(const txt_json* schema, txt_json_node rule, dd_string name, agent_said* why)
+{
+	const txt_json_node type = txt_json_find(schema, rule, cstr("type"));
+	if (txt_json_kind_of(schema, type) == TXT_JSON_STRING)
+	{
+		const dd_string text = txt_json_string(schema, type);
+		(void)snprintf(why->text, sizeof why->text, "%.*s is a %.*s", (int)(name.len < 60 ? name.len : 60), sp(name),
+		               (int)(text.len < 20 ? text.len : 20), sp(text));
+		return false;
+	}
+	return schema_say(why, name, "has the wrong type");
+}
+
+static bool schema_size_limit(const txt_json* schema, txt_json_node rule, const char* name, bool* found, size_t* out)
+{
+	const txt_json_node limit = txt_json_find(schema, rule, cstr(name));
+	*found = limit != TXT_JSON_NONE;
+	if (!*found)
+	{
+		return true;
+	}
+	const double value = txt_json_get_double(schema, limit);
+	if (txt_json_kind_of(schema, limit) != TXT_JSON_NUMBER || !isfinite(value) || value < 0.0 ||
+	    value != floor(value) || value > (double)SIZE_MAX)
+	{
+		return false;
+	}
+	*out = (size_t)value;
+	return true;
+}
+
+static bool schema_enum_match(const txt_json* schema, txt_json_node option, const txt_json* doc, txt_json_node value)
+{
+	const txt_json_kind kind = txt_json_kind_of(doc, value);
+	if (txt_json_kind_of(schema, option) != kind)
+	{
+		return false;
+	}
+	switch (kind)
+	{
+	case TXT_JSON_NULL:
+	case TXT_JSON_TRUE:
+	case TXT_JSON_FALSE: return true;
+	case TXT_JSON_STRING: return dd_string_eq(txt_json_string(doc, value), txt_json_string(schema, option));
+	case TXT_JSON_NUMBER: return txt_json_get_double(doc, value) == txt_json_get_double(schema, option);
+	case TXT_JSON_ARRAY:
+	case TXT_JSON_OBJECT: return false;
+	}
+	return false;
+}
+
+static bool schema_check_value(const txt_json* schema, txt_json_node rule, const txt_json* doc, txt_json_node value,
+                               dd_string name, uint32_t depth, agent_said* why);
+
+static bool schema_check_object(const txt_json* schema, txt_json_node rule, const txt_json* doc, txt_json_node value,
+                                dd_string name, uint32_t depth, agent_said* why)
+{
+	const txt_json_node properties = txt_json_find(schema, rule, cstr("properties"));
+	const txt_json_node required = txt_json_find(schema, rule, cstr("required"));
+	const txt_json_node additional = txt_json_find(schema, rule, cstr("additionalProperties"));
+	if (required != TXT_JSON_NONE && txt_json_kind_of(schema, required) == TXT_JSON_ARRAY)
+	{
+		for (size_t i = 0; i < txt_json_element_count(schema, required); ++i)
+		{
+			const txt_json_node member = txt_json_element(schema, required, i);
+			if (txt_json_kind_of(schema, member) == TXT_JSON_STRING &&
+			    txt_json_find(doc, value, txt_json_string(schema, member)) == TXT_JSON_NONE)
+			{
+				return schema_say(why, txt_json_string(schema, member), "is required");
+			}
+		}
+	}
+	for (size_t i = 0; i < txt_json_member_count(doc, value); ++i)
+	{
+		const dd_string key = txt_json_member_key(doc, value, i);
+		const txt_json_node member = txt_json_member_value(doc, value, i);
+		const txt_json_node property = properties != TXT_JSON_NONE &&
+		                                       txt_json_kind_of(schema, properties) == TXT_JSON_OBJECT
+		                                   ? txt_json_find(schema, properties, key)
+		                                   : TXT_JSON_NONE;
+		if (property != TXT_JSON_NONE)
+		{
+			if (!schema_check_value(schema, property, doc, member, key, depth + 1, why))
+			{
+				return false;
+			}
+		}
+		else if (additional == TXT_JSON_NONE || txt_json_kind_of(schema, additional) == TXT_JSON_TRUE)
+		{
+			continue;
+		}
+		else if (txt_json_kind_of(schema, additional) == TXT_JSON_OBJECT)
+		{
+			if (!schema_check_value(schema, additional, doc, member, key, depth + 1, why))
+			{
+				return false;
+			}
+		}
+		else if (txt_json_kind_of(schema, additional) == TXT_JSON_FALSE)
+		{
+			return schema_say(why, key, "is not an argument of this tool");
+		}
+		else
+		{
+			return schema_say(why, name, "has an invalid additionalProperties rule");
+		}
+	}
+	return true;
+}
+
+static bool schema_check_value(const txt_json* schema, txt_json_node rule, const txt_json* doc, txt_json_node value,
+                               dd_string name, uint32_t depth, agent_said* why)
+{
+	if (depth >= 512 || txt_json_kind_of(schema, rule) != TXT_JSON_OBJECT)
+	{
+		return schema_say(why, name, "has an invalid input schema");
+	}
+	if (!schema_accepts_type(schema, rule, doc, value))
+	{
+		return schema_say_type(schema, rule, name, why);
+	}
+	const txt_json_node enum_values = txt_json_find(schema, rule, cstr("enum"));
+	if (enum_values != TXT_JSON_NONE)
+	{
+		bool found = false;
+		if (txt_json_kind_of(schema, enum_values) != TXT_JSON_ARRAY)
+		{
+			return schema_say(why, name, "has an invalid enum");
+		}
+		for (size_t i = 0; i < txt_json_element_count(schema, enum_values) && !found; ++i)
+		{
+			found = schema_enum_match(schema, txt_json_element(schema, enum_values, i), doc, value);
+		}
+		if (!found)
+		{
+			return schema_say(why, name, "is not one of the allowed values");
+		}
+	}
+	const txt_json_kind kind = txt_json_kind_of(doc, value);
+	if (kind == TXT_JSON_NUMBER)
+	{
+		const double number = txt_json_get_double(doc, value);
+		const txt_json_node minimum = txt_json_find(schema, rule, cstr("minimum"));
+		const txt_json_node maximum = txt_json_find(schema, rule, cstr("maximum"));
+		if ((minimum != TXT_JSON_NONE && txt_json_kind_of(schema, minimum) != TXT_JSON_NUMBER) ||
+		    (maximum != TXT_JSON_NONE && txt_json_kind_of(schema, maximum) != TXT_JSON_NUMBER))
+		{
+			return schema_say(why, name, "has an invalid number range");
+		}
+		if (minimum != TXT_JSON_NONE && number < txt_json_get_double(schema, minimum))
+		{
+			return schema_say(why, name, "is below the minimum");
+		}
+		if (maximum != TXT_JSON_NONE && number > txt_json_get_double(schema, maximum))
+		{
+			return schema_say(why, name, "is above the maximum");
+		}
+	}
+	else if (kind == TXT_JSON_STRING)
+	{
+		bool has_minimum = false;
+		bool has_maximum = false;
+		size_t minimum = 0;
+		size_t maximum = 0;
+		const size_t length = txt_utf8_count(txt_json_string(doc, value));
+		if (!schema_size_limit(schema, rule, "minLength", &has_minimum, &minimum) ||
+		    !schema_size_limit(schema, rule, "maxLength", &has_maximum, &maximum))
+		{
+			return schema_say(why, name, "has an invalid string length");
+		}
+		if ((has_minimum && length < minimum) || (has_maximum && length > maximum))
+		{
+			return schema_say(why, name, "is outside its allowed length");
+		}
+	}
+	else if (kind == TXT_JSON_ARRAY)
+	{
+		bool has_minimum = false;
+		bool has_maximum = false;
+		size_t minimum = 0;
+		size_t maximum = 0;
+		const size_t count = txt_json_element_count(doc, value);
+		if (!schema_size_limit(schema, rule, "minItems", &has_minimum, &minimum) ||
+		    !schema_size_limit(schema, rule, "maxItems", &has_maximum, &maximum))
+		{
+			return schema_say(why, name, "has an invalid item count");
+		}
+		if ((has_minimum && count < minimum) || (has_maximum && count > maximum))
+		{
+			return schema_say(why, name, "is outside its allowed item count");
+		}
+		const txt_json_node items = txt_json_find(schema, rule, cstr("items"));
+		if (items != TXT_JSON_NONE)
+		{
+			for (size_t i = 0; i < count; ++i)
+			{
+				if (!schema_check_value(schema, items, doc, txt_json_element(doc, value, i), cstr("item"), depth + 1,
+				                        why))
+				{
+					return false;
+				}
+			}
+		}
+	}
+	else if (kind == TXT_JSON_OBJECT)
+	{
+		return schema_check_object(schema, rule, doc, value, name, depth, why);
+	}
+	return true;
+}
+
+/* Whether args pass the tool's schema, recursively. The schema cannot be read - not JSON, not an object, or no room
    to parse it in - passes nothing, and the application's log says so. */
 static bool check_args(ui_agent* a, const ui_agent_tool* tool, const txt_json* doc, txt_json_node args, agent_said* why)
 {
 	const txt_json* schema = parse_json(a->config.scratch, schema_of(tool));
-	txt_json_node root;
-	txt_json_node props;
-	txt_json_node required;
-	txt_json_node extra;
-	size_t i;
 	why->text[0] = 0;
 	if (schema == NULL || txt_json_kind_of(schema, txt_json_root(schema)) != TXT_JSON_OBJECT)
 	{
@@ -975,154 +1243,23 @@ static bool check_args(ui_agent* a, const ui_agent_tool* tool, const txt_json* d
 		}
 		return false;
 	}
-	root = txt_json_root(schema);
-	if (args != TXT_JSON_NONE && txt_json_kind_of(doc, args) != TXT_JSON_OBJECT)
+	if (args == TXT_JSON_NONE)
+	{
+		const txt_json_node required = txt_json_find(schema, txt_json_root(schema), cstr("required"));
+		if (required != TXT_JSON_NONE && txt_json_kind_of(schema, required) == TXT_JSON_ARRAY &&
+		    txt_json_element_count(schema, required) != 0)
+		{
+			const txt_json_node first = txt_json_element(schema, required, 0);
+			return schema_say(why, txt_json_string(schema, first), "is required");
+		}
+		return true;
+	}
+	if (txt_json_kind_of(doc, args) != TXT_JSON_OBJECT)
 	{
 		(void)snprintf(why->text, sizeof why->text, "the arguments are an object");
 		return false;
 	}
-	props = txt_json_find(schema, root, cstr("properties"));
-	required = txt_json_find(schema, root, cstr("required"));
-	extra = txt_json_find(schema, root, cstr("additionalProperties"));
-	if (required != TXT_JSON_NONE && txt_json_kind_of(schema, required) == TXT_JSON_ARRAY)
-	{
-		size_t n = txt_json_element_count(schema, required);
-		for (i = 0; i < n; ++i)
-		{
-			txt_json_node r = txt_json_element(schema, required, i);
-			if (txt_json_kind_of(schema, r) == TXT_JSON_STRING &&
-			    (args == TXT_JSON_NONE || txt_json_find(doc, args, txt_json_string(schema, r)) == TXT_JSON_NONE))
-			{
-				dd_string missing = txt_json_string(schema, r);
-				(void)snprintf(why->text, sizeof why->text, "%.*s is required",
-				               (int)(missing.len < 60 ? missing.len : 60), sp(missing));
-				return false;
-			}
-		}
-	}
-	if (args == TXT_JSON_NONE)
-	{
-		return true;
-	}
-	for (i = 0; i < txt_json_member_count(doc, args); ++i)
-	{
-		dd_string key = txt_json_member_key(doc, args, i);
-		txt_json_node value = txt_json_member_value(doc, args, i);
-		txt_json_node prop = props != TXT_JSON_NONE && txt_json_kind_of(schema, props) == TXT_JSON_OBJECT
-		                         ? txt_json_find(schema, props, key)
-		                         : TXT_JSON_NONE;
-		txt_json_node type;
-		dd_string t;
-		txt_json_kind k = txt_json_kind_of(doc, value);
-		bool ok = true;
-		if (prop == TXT_JSON_NONE)
-		{
-			if (extra != TXT_JSON_NONE && txt_json_kind_of(schema, extra) == TXT_JSON_FALSE)
-			{
-				(void)snprintf(why->text, sizeof why->text, "%.*s is not an argument of this tool",
-				               (int)(key.len < 60 ? key.len : 60), sp(key));
-				return false;
-			}
-			continue;
-		}
-		type = txt_json_kind_of(schema, prop) == TXT_JSON_OBJECT ? txt_json_find(schema, prop, cstr("type"))
-		                                                         : TXT_JSON_NONE;
-		if (type == TXT_JSON_NONE || txt_json_kind_of(schema, type) != TXT_JSON_STRING)
-		{
-			continue;
-		}
-		t = txt_json_string(schema, type);
-		if (dd_string_eq(t, cstr("string")))
-		{
-			ok = k == TXT_JSON_STRING;
-		}
-		else if (dd_string_eq(t, cstr("number")))
-		{
-			ok = k == TXT_JSON_NUMBER;
-		}
-		else if (dd_string_eq(t, cstr("integer")))
-		{
-			ok = k == TXT_JSON_NUMBER && txt_json_is_int64(doc, value);
-		}
-		else if (dd_string_eq(t, cstr("boolean")))
-		{
-			ok = k == TXT_JSON_TRUE || k == TXT_JSON_FALSE;
-		}
-		else if (dd_string_eq(t, cstr("array")))
-		{
-			ok = k == TXT_JSON_ARRAY;
-		}
-		else if (dd_string_eq(t, cstr("object")))
-		{
-			ok = k == TXT_JSON_OBJECT;
-		}
-		if (!ok)
-		{
-			(void)snprintf(why->text, sizeof why->text, "%.*s is a %.*s", (int)(key.len < 60 ? key.len : 60), sp(key),
-			               (int)(t.len < 20 ? t.len : 20), sp(t));
-			return false;
-		}
-		{
-			txt_json_node enum_node = txt_json_find(schema, prop, cstr("enum"));
-			if (enum_node != TXT_JSON_NONE && txt_json_kind_of(schema, enum_node) == TXT_JSON_ARRAY)
-			{
-				size_t ec = txt_json_element_count(schema, enum_node);
-				size_t ei;
-				bool found = false;
-				for (ei = 0; ei < ec; ++ei)
-				{
-					txt_json_node opt = txt_json_element(schema, enum_node, ei);
-					txt_json_kind okind = txt_json_kind_of(schema, opt);
-					if (okind == k)
-					{
-						if (k == TXT_JSON_STRING &&
-						    dd_string_eq(txt_json_string(doc, value), txt_json_string(schema, opt)))
-						{
-							found = true;
-							break;
-						}
-						if (k == TXT_JSON_NUMBER && txt_json_get_double(doc, value) == txt_json_get_double(schema, opt))
-						{
-							found = true;
-							break;
-						}
-						if (k == TXT_JSON_TRUE || k == TXT_JSON_FALSE || k == TXT_JSON_NULL)
-						{
-							found = true;
-							break;
-						}
-					}
-				}
-				if (!found)
-				{
-					(void)snprintf(why->text, sizeof why->text, "%.*s is not one of the allowed values",
-					               (int)(key.len < 60 ? key.len : 60), sp(key));
-					return false;
-				}
-			}
-		}
-		if (k == TXT_JSON_NUMBER)
-		{
-			double v = txt_json_get_double(doc, value);
-			txt_json_node min_node = txt_json_find(schema, prop, cstr("minimum"));
-			txt_json_node max_node = txt_json_find(schema, prop, cstr("maximum"));
-			if (min_node != TXT_JSON_NONE && txt_json_kind_of(schema, min_node) == TXT_JSON_NUMBER &&
-			    v < txt_json_get_double(schema, min_node))
-			{
-				(void)snprintf(why->text, sizeof why->text, "%.*s is below the minimum",
-				               (int)(key.len < 60 ? key.len : 60), sp(key));
-				return false;
-			}
-			if (max_node != TXT_JSON_NONE && txt_json_kind_of(schema, max_node) == TXT_JSON_NUMBER &&
-			    v > txt_json_get_double(schema, max_node))
-			{
-				(void)snprintf(why->text, sizeof why->text, "%.*s is above the maximum",
-				               (int)(key.len < 60 ? key.len : 60), sp(key));
-				return false;
-			}
-		}
-	}
-	return true;
+	return schema_check_value(schema, txt_json_root(schema), doc, args, cstr("arguments"), 0, why);
 }
 
 /* ---- Writing messages ----------------------------------------------------------------------------------------- */
@@ -1617,7 +1754,8 @@ static void answer_job(ui_agent* a, ui_agent_call* c, bool early)
 		if (j != NULL && j->fraction >= 0.0)
 		{
 			agent_said said;
-			say_said(r, &said, snprintf(said.text, sizeof said.text, ": %.0f%% done", j->fraction * 100.0));
+			const int len = snprintf(said.text, sizeof said.text, ": %.0f%% done", j->fraction * 100.0);
+			say_said(r, &said, len);
 		}
 		if (j != NULL && j->message[0] != 0)
 		{
@@ -2032,7 +2170,8 @@ static void list_snapshot(ui_agent* a, const ui_snapshot* s, const ui_view* only
 			if (n->max > n->min || n->value != 0.0)
 			{
 				agent_said said;
-				say_said(r, &said, snprintf(said.text, sizeof said.text, " value %g", n->value));
+				const int len = snprintf(said.text, sizeof said.text, " value %g", n->value);
+				say_said(r, &said, len);
 			}
 			state_words(r, n->state);
 			if (hint.len != 0)

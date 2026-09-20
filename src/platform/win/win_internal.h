@@ -254,6 +254,40 @@ void win_surface_free(pf_native* n);
 /* Copies the surface's damage to the window again, as WM_PAINT asks. False where there is no surface. */
 bool win_paint_from_surface(pf_native* n, HDC dc, const RECT* clip);
 
+/* The render thread borrows the frame's shader views until destroy. */
+struct pf_video_surface;
+typedef struct win_video_binding
+{
+	void* luma;
+	void* chroma;
+	dd_image_view view;
+} win_video_binding;
+bool win_video_bind(struct pf_video_surface* surface, void* device, win_video_binding* out);
+
+typedef struct win_video_stats
+{
+	uint64_t surfaces;
+	uint64_t yuv_surfaces;
+	uint64_t rgb_surfaces;
+	uint64_t pool_reuses;
+	uint64_t pool_creations;
+	uint64_t source_copies;
+	uint64_t compute_dispatches;
+	uint64_t render_copies;
+	uint64_t readbacks;
+} win_video_stats;
+
+/* Test-only accounting and the A/B switch for a video picture's normal SDR path. */
+void win_video_stats_begin(void);
+win_video_stats win_video_stats_end(void);
+void win_video_force_rgb_for_test(bool force);
+/* Makes the planar path fail as a driver without it does: where the shared texture is made, or where it is opened. */
+void win_video_refuse_yuv_for_test(bool create, bool render);
+/* The entries of the pool that keep a picture's textures, held or free. */
+uint32_t win_video_pool_count(void);
+/* Frees every pooled picture that no surface holds. */
+void win_video_pool_trim(void);
+
 /* ---- win_d3d.c --------------------------------------------------------------------------------------------------- */
 
 /* Whether this machine has a hardware Direct3D 11 device the renderer can use. Probed once; false for a software
@@ -275,9 +309,8 @@ void win_gpu_sweep(pf_native* n, const draw_textures* textures);
 uint32_t win_gpu_generation(void);
 /* Ends the device for the run: nothing may use it afterwards. */
 void win_gpu_end(void);
-/* The ID3D11Device the windows are drawn on, for what must share it - hardware video decoding makes its decoder on it,
-   so a decoded picture reaches a window without leaving the GPU. Null where there is no GPU; never released by the
-   caller. The device is made with video support where the driver has it. */
+/* The ID3D11Device the windows are drawn on. Null where there is no GPU; never released by the caller. The device is
+   made with video support where the driver has it. */
 void* win_gpu_device(void);
 /* The device in words for diagnostics - "Direct3D 11.1 (NVIDIA ...)" - valid until the device ends; empty where there
    is none. */

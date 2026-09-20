@@ -507,11 +507,16 @@ static __m256i avx2_yuv_channel(const __m256 y, const __m256 u, const __m256 v, 
 	return _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(scaled, _mm256_setzero_ps()), _mm256_set1_ps(255.0f)));
 }
 
-// Eight pixels from their luma and the four chroma pairs they share, already in floats; stores them in pixel order.
-static void avx2_convert_yuv8(uint32_t* dst, const __m256 y, const __m256 chroma, const float* m)
+// Eight pixels from their luma, in floats, and their eight u and v pairs; stores them in pixel order.
+static void avx2_convert_yuv8(uint32_t* dst, const __m256 y, const float* chroma, const float* m)
 {
-	const __m256 u = _mm256_permutevar8x32_ps(chroma, _mm256_setr_epi32(0, 0, 2, 2, 4, 4, 6, 6));
-	const __m256 v = _mm256_permutevar8x32_ps(chroma, _mm256_setr_epi32(1, 1, 3, 3, 5, 5, 7, 7));
+	const __m256 lo = _mm256_loadu_ps(chroma);
+	const __m256 hi = _mm256_loadu_ps(chroma + 8);
+	// Within each lane the shuffle takes pixels 0, 1, 4, 5 then 2, 3, 6, 7; the permute puts the pairs in order.
+	const __m256 u = _mm256_castpd_ps(
+		_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(lo, hi, _MM_SHUFFLE(2, 0, 2, 0))), 0xd8));
+	const __m256 v = _mm256_castpd_ps(
+		_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(lo, hi, _MM_SHUFFLE(3, 1, 3, 1))), 0xd8));
 	const __m256i b = avx2_yuv_channel(y, u, v, m + 8);
 	const __m256i g = avx2_yuv_channel(y, u, v, m + 4);
 	const __m256i r = avx2_yuv_channel(y, u, v, m + 0);
@@ -522,7 +527,7 @@ static void avx2_convert_yuv8(uint32_t* dst, const __m256 y, const __m256 chroma
 	                               _mm256_extracti128_si256(r, 1)));
 }
 
-static void avx2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma, const uint8_t* restrict chroma,
+static void avx2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma, const float* restrict chroma,
                             size_t count, const float* restrict m, float norm)
 {
 	const __m256 n = _mm256_set1_ps(norm);
@@ -534,10 +539,7 @@ static void avx2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma
 		const __m256 y = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
 										   _mm_loadl_epi64((const __m128i*)(const void*)(luma + x)))),
 		                               n);
-		const __m256 c = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
-										   _mm_loadl_epi64((const __m128i*)(const void*)(chroma + x)))),
-		                               n);
-		avx2_convert_yuv8(dst + x, y, c, m);
+		avx2_convert_yuv8(dst + x, y, chroma + x * 2, m);
 	}
 
 	const size_t done = octets * 8;
@@ -545,11 +547,11 @@ static void avx2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma
 	{
 		draw_kernels_sse2()->nv12_row(ld_slice_u32_make(dst + done, count - done),
 		                              ld_view_u8_make(luma + done, count - done),
-		                              ld_view_u8_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+		                              ld_view_f32_make(chroma + done * 2, (count - done) * 2), m, norm);
 	}
 }
 
-static void avx2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict luma, const uint16_t* restrict chroma,
+static void avx2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict luma, const float* restrict chroma,
                             size_t count, const float* restrict m, float norm)
 {
 	const __m256 n = _mm256_set1_ps(norm);
@@ -561,10 +563,7 @@ static void avx2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict lum
 		const __m256 y = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(
 										   _mm_loadu_si128((const __m128i*)(const void*)(luma + x)))),
 		                               n);
-		const __m256 c = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(
-										   _mm_loadu_si128((const __m128i*)(const void*)(chroma + x)))),
-		                               n);
-		avx2_convert_yuv8(dst + x, y, c, m);
+		avx2_convert_yuv8(dst + x, y, chroma + x * 2, m);
 	}
 
 	const size_t done = octets * 8;
@@ -572,7 +571,7 @@ static void avx2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict lum
 	{
 		draw_kernels_sse2()->p010_row(ld_slice_u32_make(dst + done, count - done),
 		                              ld_view_u16_make(luma + done, count - done),
-		                              ld_view_u16_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+		                              ld_view_f32_make(chroma + done * 2, (count - done) * 2), m, norm);
 	}
 }
 
@@ -853,15 +852,15 @@ static void avx2_filter_column(dd_slice_u32 out, dd_slice_u16 alpha, draw_kernel
 	avx2_filter_column_n(out.p, alpha.p, rows.p, weights.p, (int32_t)rows.len, out.len, scale, has_alpha);
 }
 
-static void avx2_nv12_row(dd_slice_u32 dst, dd_view_u8 luma, dd_view_u8 chroma, const float* matrix, float norm)
+static void avx2_nv12_row(dd_slice_u32 dst, dd_view_u8 luma, dd_view_f32 chroma, const float* matrix, float norm)
 {
-	LD_CHECK(luma.len >= dst.len && chroma.len >= (dst.len + 1) / 2 * 2);
+	LD_CHECK(luma.len >= dst.len && chroma.len / 2 >= dst.len);
 	avx2_nv12_row_n(dst.p, luma.p, chroma.p, dst.len, matrix, norm);
 }
 
-static void avx2_p010_row(dd_slice_u32 dst, dd_view_u16 luma, dd_view_u16 chroma, const float* matrix, float norm)
+static void avx2_p010_row(dd_slice_u32 dst, dd_view_u16 luma, dd_view_f32 chroma, const float* matrix, float norm)
 {
-	LD_CHECK(luma.len >= dst.len && chroma.len >= (dst.len + 1) / 2 * 2);
+	LD_CHECK(luma.len >= dst.len && chroma.len / 2 >= dst.len);
 	avx2_p010_row_n(dst.p, luma.p, chroma.p, dst.len, matrix, norm);
 }
 
@@ -894,6 +893,12 @@ static void avx2_over_pixels(dd_slice_u32 dst, dd_view_u32 src, dd_view_u16 alph
 	avx2_over_pixels_n(dst.p, src.p, alpha.p, dst.len);
 }
 
+// A cell of the cube is gathered pixel by pixel, which the wider vector does not speed, so this is the SSE2 form.
+static void avx2_tone_map_row(dd_slice_u32 dst, dd_view_u16 rgb, size_t step, dd_view_u16 cube, int32_t size)
+{
+	draw_kernels_sse2()->tone_map_row(dst, rgb, step, cube, size);
+}
+
 static const draw_kernels avx2_kernels = {
 	.name = "AVX2",
 	.blend_solid = avx2_blend_solid,
@@ -906,6 +911,7 @@ static const draw_kernels avx2_kernels = {
 	.filter_column = avx2_filter_column,
 	.nv12_row = avx2_nv12_row,
 	.p010_row = avx2_p010_row,
+	.tone_map_row = avx2_tone_map_row,
 	.interpolate = avx2_interpolate,
 	.blend_constant = avx2_blend_constant,
 	.over_colour = avx2_over_colour,

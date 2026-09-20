@@ -1016,9 +1016,9 @@ bool pf_window_wants_pass(const pf_window* w, uint64_t now_ns)
 	}
 	if (window_hidden_away(w))
 	{
-		return false;
+		return w->ui_wake_ns != 0 && w->ui_wake_ns <= now_ns;
 	}
-	if (w->needs_frame)
+	if (w->needs_frame || w->ui_moving)
 	{
 		return true;
 	}
@@ -1042,7 +1042,11 @@ uint64_t pf_window_next_ns(const pf_window* w)
 {
 	if (window_hidden_away(w))
 	{
-		return UINT64_MAX;
+		return w->ui_wake_ns != 0 ? w->ui_wake_ns : UINT64_MAX;
+	}
+	if (w->ui_moving)
+	{
+		return 0;
 	}
 	uint64_t next = UINT64_MAX;
 	if (w->frame_due_ns != 0)
@@ -1076,9 +1080,13 @@ bool pf_windows_caught_up(void)
 		}
 		if (window_hidden_away(w))
 		{
+			if (w->ui_wake_ns != 0 && w->ui_wake_ns <= now_ns)
+			{
+				return false;
+			}
 			continue;
 		}
-		if (w->needs_frame || (w->ui_wake_ns != 0 && w->ui_wake_ns <= now_ns))
+		if (w->needs_frame || w->ui_moving || (w->ui_wake_ns != 0 && w->ui_wake_ns <= now_ns))
 		{
 			return false;
 		}
@@ -1099,24 +1107,35 @@ void pf_window_run(pf_window* w, uint64_t now_ns)
 	{
 		return;
 	}
-	/* Hidden by its flag until it is shown, or minimised/occluded once shown: skip painting and presenting. */
-	if (window_hidden_away(w))
-	{
-		return;
-	}
 	/* The clock is read here, not at the start of the pass: what was posted or stepped before this asked for its frame
 	   after the pass began, and is due at once. */
 	const uint64_t frame_now_ns = pf_now_ns();
-	if (w->ui != NULL && w->ui_wake_ns != 0 && w->ui_wake_ns <= frame_now_ns)
+	const bool hidden = window_hidden_away(w);
+	if (w->ui != NULL && ((w->ui_wake_ns != 0 && w->ui_wake_ns <= frame_now_ns) || (w->ui_moving && !hidden)))
 	{
+		const double now = (double)frame_now_ns / 1e9;
 		w->ui_wake_ns = 0;
+		w->ui_moving = false;
 		pf_busy_enter();
-		ui_window_tick(w->ui, (double)frame_now_ns / 1e9);
+		if (hidden)
+		{
+			w->ui_moving = ui_window_tick_hidden(w->ui, now);
+		}
+		else
+		{
+			ui_window_tick(w->ui, now);
+		}
 		pf_busy_leave();
 		if (w->closing)
 		{
 			return;
 		}
+	}
+	/* Hidden by its flag until it is shown, or minimised/occluded once shown: timers still run, but nothing
+	   animates, paints or presents. */
+	if (window_hidden_away(w))
+	{
+		return;
 	}
 	pf_window_paint(w, frame_now_ns);
 	if (w->closing)

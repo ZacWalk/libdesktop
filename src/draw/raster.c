@@ -344,7 +344,7 @@ static dd_status draw_raster_convert_planar(draw_raster_frame* f, const dd_image
 	{
 		return DD_NO_MEMORY;
 	}
-	result = draw_yuv_bgrx(source, f->scratch, &converted->packed);
+	result = draw_yuv_bgrx(source, f->kernels, f->dispatch, f->scratch, &converted->packed);
 	if (result != DD_OK)
 	{
 		return result;
