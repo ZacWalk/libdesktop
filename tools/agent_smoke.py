@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# This file is part of libdesktop, a C++20 platform layer for desktop applications
+# This file is part of libdesktop, a platform layer for desktop applications
 # Copyright 2026  Zac Walker
 #
 # This Source Code Form is subject to the terms of the Mozilla Public
@@ -7,8 +7,9 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 """Drives any libdesktop application's agent session, as libdesktop_add_agent_test registers it: the handshake, the
-generic tools offered, the window made out of sight and its controls listed, its commands named, a screenshot saved and
-decoded at the window's size, the renderer's counters, and the end of input ending the session with exit code 0.
+generic tools a session that may read and capture is offered, its diagnostics, the window made out of sight and listed
+with its views, its controls read from its snapshot, a screenshot saved and decoded at the window's size, its log read,
+and the end of input ending the session with exit code 0.
 
     agent_smoke.py [--arg=ARG ...] [--screenshot PATH] <program>
 """
@@ -22,11 +23,12 @@ import tempfile
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from mcp_client import McpError, Session, ToolError  # noqa: E402
+from mcp_client import McpError, Session, ToolError, text_of  # noqa: E402
 from test_agent_session import decode_png  # noqa: E402
 
-GENERIC_TOOLS = {"status", "help", "wait_until_idle", "diagnostics", "log_read", "ui_state", "ui_controls",
-                 "command_list", "screenshot"}
+# What every session that may read and capture offers, whatever the application adds.
+GENERIC_TOOLS = {"status", "diagnostics", "help", "list_windows", "snapshot", "wait_until_idle", "screenshot",
+                 "log_read", "job_wait", "job_cancel"}
 
 
 def main(argv=None):
@@ -52,21 +54,27 @@ def main(argv=None):
                 missing = GENERIC_TOOLS - set(session.tools())
                 check(not missing, f"the generic tools are offered{f' (missing {sorted(missing)})' if missing else ''}")
 
-                session.call("ui_state", check=True)
-                session.call("wait_until_idle", {"timeout_s": 30}, timeout=options.timeout + 30)
-                controls = session.call("ui_controls", check=True)["structuredContent"].get("controls", [])
-                check(len(controls) > 0, f"the window, made out of sight, lists its controls ({len(controls)})")
-                commands = session.call("command_list", check=True)["structuredContent"].get("commands", [])
-                check(isinstance(commands, list), f"its commands are named ({len(commands)})")
+                diagnosed = session.call("diagnostics", check=True)
+                check(bool(text_of(diagnosed).strip()), "diagnostics says what the application and the system are")
+                session.call("wait_until_idle", {"timeout_ms": 30000}, timeout=options.timeout + 30)
+                # A session started without its window makes it when a tool first needs one, as list_windows does.
+                windows = session.call("list_windows", check=True).get("structuredContent", {}).get("windows", [])
+                main_window = windows[0] if windows else {}
+                check(main_window.get("width", 0) > 0 and len(main_window.get("views", [])) > 0,
+                      f"list_windows names the window and the views it shows ({main_window})")
+                status = session.call("status", check=True).get("structuredContent", {})
+                check(status.get("windows", 0) >= 1, f"status counts the window, made out of sight ({status})")
+                nodes = session.call("snapshot", check=True).get("structuredContent", {}).get("nodes", [])
+                check(len(nodes) > 0, f"its snapshot lists its controls ({len(nodes)})")
 
                 shot = session.screenshot(picture)
                 size = decode_png(picture)
-                check(size == (shot.get("width"), shot.get("height")) and min(size) >= 100,
+                check(size == (shot.get("width"), shot.get("height")) and
+                      size == (main_window.get("width"), main_window.get("height")) and min(size) >= 100,
                       f"a screenshot decodes at the window's size ({size[0]}x{size[1]})")
 
-                render = session.call("diagnostics", check=True)["structuredContent"].get("render", {})
-                paints = render.get("ui", {}).get("paints", 0)
-                check(paints > 0, f"diagnostics counts the window's paints ({paints}, {render.get('renderer')})")
+                logged = session.call("log_read", {"lines": 40}, check=True)
+                check(bool(text_of(logged).strip()), "its log is read")
 
                 code = session.close()
                 check(code == 0, f"the end of input ends the session (exit code {code})")

@@ -1,0 +1,3 @@
+# Goldens are compared byte for byte - pictures, digests, and frozen inputs with whatever line endings they were made
+# with, some CRLF and some LF - so git keeps every file here as it is, on every checkout and with core.autocrlf.
+* -text

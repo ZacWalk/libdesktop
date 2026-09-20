@@ -1,282 +1,123 @@
-// This file is part of libdesktop, a C++20 platform layer for desktop applications
+// This file is part of libdesktop, a platform layer for desktop applications
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: The desktop shell: the tray, single-instance locks, signals and requests, the spell checker and file drags;
-// opening and running programs and showing files in the file browser; shell metadata, properties and thumbnails; and
-// printing, scanning, mail, sharing and installing.
+// Purpose: what an application shows of itself outside its windows - its taskbar button's progress and attention, a
+// tray icon with its balloons - whether the machine may sleep while it works, and the system's spell checker. What the
+// user does to the tray is posted to the view the application names. Every call is for the loop's thread. C17 that also
+// compiles as C++.
 
-#pragma once
+#ifndef LIBDESKTOP_PLATFORM_SHELL_H
+#define LIBDESKTOP_PLATFORM_SHELL_H
 
-#include "libdesktop/platform/file.h"
+#include "libdesktop/base.h"
 
-namespace platform
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C"
 {
-	class window;
-
-	enum class tray_balloon_kind
-	{
-		info,
-		warning,
-		error
-	};
-
-	struct tray_icon_image
-	{
-		std::span<const uint32_t> bgra_pixels;
-		core::sizei extent;
-	};
-
-	struct tray_callbacks
-	{
-		std::function<void()> on_activate;
-		std::function<void(core::pointi screen_position, bool keyboard_anchor)> on_context_menu;
-		std::function<void()> on_balloon_click;
-		std::function<void(bool session_ending)> on_end_session;
-	};
-
-	class tray_service final
-	{
-	public:
-		~tray_service();
-		tray_service(const tray_service&) = delete;
-		tray_service& operator=(const tray_service&) = delete;
-
-		bool available() const;
-		std::string diagnostics() const;
-		bool set_icon(tray_icon_image image);
-		bool set_tooltip(std::string_view text);
-		bool show();
-		bool hide();
-		bool show_balloon(std::string_view title, std::string_view text,
-		                  tray_balloon_kind kind = tray_balloon_kind::info);
-
-	private:
-		struct impl;
-		explicit tray_service(std::unique_ptr<impl> state) noexcept;
-		std::unique_ptr<impl> _impl;
-
-		friend std::shared_ptr<tray_service> create_tray_service(tray_icon_image, std::string_view, tray_callbacks);
-	};
-
-	using tray_service_ptr = std::shared_ptr<tray_service>;
-
-	// A tray service is optional; callbacks own the application's restore, menu, and exit policy.
-	tray_service_ptr create_tray_service(tray_icon_image image, std::string_view tooltip,
-	                                     tray_callbacks callbacks = {});
-	// Test seam for the publication step. It does not make an otherwise unavailable service available.
-	void test_set_tray_publication_failure(bool fail);
-
-	class instance_lock final
-	{
-	public:
-		~instance_lock();
-		instance_lock(const instance_lock&) = delete;
-		instance_lock& operator=(const instance_lock&) = delete;
-
-	private:
-		struct impl;
-		explicit instance_lock(std::unique_ptr<impl> state) noexcept;
-		std::unique_ptr<impl> _impl;
-
-		friend struct instance_lock_result try_lock_instance(std::string_view);
-		friend struct instance_lock_result try_lock_named_instance(std::string_view);
-	};
-
-	using instance_lock_ptr = std::unique_ptr<instance_lock>;
-
-	struct instance_lock_result
-	{
-		instance_lock_ptr lock;
-		bool already_running = false;
-		std::string error;
-	};
-
-	// The lock is held by object lifetime, not by the thread that acquired it.
-	instance_lock_result try_lock_instance(std::string_view name);
-	// Coordinates with a legacy/native mutex name without exposing a native handle.
-	instance_lock_result try_lock_named_instance(std::string_view name);
-	// The callback is queued through platform::run_ui before it is invoked.
-	bool register_instance_signal(std::string_view name, std::function<void()> callback);
-	// Broadcasts the named second-launch signal; true means the OS accepted the post.
-	bool signal_existing_instance(std::string_view name);
-
-	enum class instance_request_status
-	{
-		accepted,
-		declined,
-		not_running,
-		timed_out,
-		unavailable,
-		failed
-	};
-
-	struct instance_request_result
-	{
-		instance_request_status status = instance_request_status::failed;
-		std::string error;
-	};
-
-	class instance_receiver final
-	{
-	public:
-		~instance_receiver();
-		instance_receiver(const instance_receiver&) = delete;
-		instance_receiver& operator=(const instance_receiver&) = delete;
-
-	private:
-		struct impl;
-		explicit instance_receiver(std::unique_ptr<impl> state) noexcept;
-		std::unique_ptr<impl> _impl;
-
-		friend struct instance_receiver_result receive_instance_requests(
-			std::string_view, std::function<bool(std::vector<core::file_path>)>);
-	};
-
-	using instance_receiver_ptr = std::unique_ptr<instance_receiver>;
-
-	struct instance_receiver_result
-	{
-		instance_receiver_ptr receiver;
-		bool already_running = false;
-		std::string error;
-	};
-
-	bool can_receive_instance_requests();
-	// Owns a per-user, per-session name until destruction, on the creating UI thread.
-	// The handler must only accept and queue work: it may be called inside a modal loop.
-	// Files are absolute paths; an empty list requests activation alone.
-	instance_receiver_result receive_instance_requests(std::string_view name,
-	                                                   std::function<bool(std::vector<core::file_path>)> handler);
-	// Waits at most timeout for a starting receiver and its acknowledgement.
-	instance_request_result send_instance_request(std::string_view name, std::span<const core::file_path> files,
-	                                              std::chrono::milliseconds timeout = std::chrono::seconds{3});
-
-	class spell_checker final
-	{
-	public:
-		~spell_checker();
-		spell_checker(const spell_checker&) = delete;
-		spell_checker& operator=(const spell_checker&) = delete;
-
-		bool available() const;
-		std::string diagnostics() const;
-		bool check_word(std::string_view word);
-		std::vector<std::string> suggest(std::string_view word);
-		void add_word(std::string_view word);
-
-	private:
-		struct impl;
-		explicit spell_checker(std::unique_ptr<impl> state) noexcept;
-		std::unique_ptr<impl> _impl;
-
-		friend std::shared_ptr<spell_checker> create_spell_checker(std::string_view);
-	};
-
-	// Returns null when the operating system has no usable dictionary or checker.
-	std::shared_ptr<spell_checker> create_spell_checker(std::string_view language = {});
-
-	// Starts the native file drag loop. It is synchronous, like the shell's DoDragDrop operation.
-	bool begin_file_drag(window* owner, std::span<const core::file_path> files);
-}
-
-namespace platform
-{
-	// Whether showing the properties sheet and printing do anything here: the shell does them on Windows; on Linux
-	// they are stand-ins, so an application keeps their commands out of its interface.
-	bool can_show_file_properties();
-	void show_file_properties(const std::vector<core::file_path>& files, const std::vector<core::folder_path>& folders);
-
-	bool can_print();
-	void print(const std::vector<core::file_path>& files, const std::vector<core::folder_path>& folders);
-
-	bool open(core::file_path path);
-	bool open(std::string_view path);
-	bool run(std::string_view cmd);
-	// Preferred over run(cmd): naming the image removes any ambiguity about which prefix of the
-	// command line is the executable (CWE-428).
-	bool run(core::file_path exe, std::string_view cmd);
-	// Starts exe, detached, with these arguments after its own name, each given to it as it is: no shell reads them
-	// and nothing needs quoting - Windows' command line is made for its parser, and Linux passes the words. False
-	// where it could not be started.
-	bool launch(core::file_path exe, std::span<const std::string> arguments);
-
-	// The system's console, opened detached in folder: on Windows, Windows Terminal (wt.exe) where it is on PATH, else
-	// PowerShell 7 (pwsh.exe), else Windows PowerShell (powershell.exe); Terminal on macOS; on Linux $TERMINAL, then
-	// x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, kitty, alacritty, wezterm, foot and xterm. With a
-	// command it runs in the console's shell - PowerShell on Windows, sh elsewhere - and the console stays open after
-	// it ends. title names the window or tab where the console takes one. False where no console could be started.
-	bool open_terminal(const core::folder_path& folder, std::string_view command = {}, std::string_view title = {});
-
-	// The systems whose consoles plan_terminal knows: linux_, since GCC's GNU dialects define linux as a macro.
-	enum class terminal_host
-	{
-		windows,
-		macos,
-		linux_
-	};
-
-	// A console to start: the program, its arguments after its own name, and the folder it starts in.
-	struct terminal_launch
-	{
-		core::file_path exe;
-		std::vector<std::string> arguments;
-		core::folder_path working_dir;
-	};
-
-	// How open_terminal starts a console on host, from the programs find locates (find answers an empty path when a
-	// program is not found) and, on Linux, preferred - the user's choice, $TERMINAL, a program's name or path - before
-	// the rest: nothing when no console is found, or none to run the command in.
-	std::optional<terminal_launch> plan_terminal(terminal_host host, const core::folder_path& folder,
-	                                             std::string_view command, std::string_view title,
-	                                             const std::function<core::file_path(std::string_view)>& find,
-	                                             std::string_view preferred = {});
-
-	// The item's folder in the system's file browser: Explorer selects the item; on Linux the folder opens in the
-	// desktop's handler for folders, its file manager, with nothing selected.
-	void show_in_file_browser(core::file_path path);
-	void show_in_file_browser(core::folder_path path);
-
-	struct open_with_entry
-	{
-		std::string name;
-		std::function<bool(const std::vector<core::file_path>& files, const std::vector<core::folder_path>& folders)>
-			invoke;
-		int weight = 0;
-	};
-
-	std::vector<open_with_entry> assoc_handlers(std::string_view ext);
-
-	using attachments_t = std::vector<std::pair<std::string, core::file_path>>;
-
-	enum class mail_result
-	{
-		sent,
-		canceled,
-		failed
-	};
-
-	// Hands a draft to the system's mail program, which the user sends or abandons there.
-	mail_result send_mail(std::string_view to, std::string_view subject, std::string_view text,
-	                      const attachments_t& attachments);
-
-	// Whether send_mail can hand a draft to a mail program. Where it cannot, an application offers no command
-	// that ends in a mail draft.
-	bool can_send_mail();
-
-	// Whether the system share sheet can offer files to other apps. Where it cannot, the command
-	// falls back to an email draft rather than offering a sheet that will not open.
-	bool can_share_files();
-
-	// Opens the system share sheet for the files, anchored to the application window. UI thread
-	// only. The receiving app reads the files after this returns, so they must stay where they are.
-	bool share_files(const std::vector<core::file_path>& files, std::string_view title);
-
-#ifndef WINSTORE
-	file_op_result install(core::file_path installer_path, core::folder_path destination_folder,
-	                       std::string_view expected_signer, bool silent, bool run_app_after_install);
 #endif
+
+struct ui_view;
+
+/* ---- The taskbar ------------------------------------------------------------------------------------------------- */
+
+typedef enum pf_progress
+{
+	PF_PROGRESS_NONE = 0,
+	PF_PROGRESS_INDETERMINATE, /* working, with no way to say how far */
+	PF_PROGRESS_NORMAL,        /* done of total */
+	PF_PROGRESS_ERROR,
+	PF_PROGRESS_PAUSED
+} pf_progress;
+
+/* Shows progress on window's taskbar button, where the platform has one (PF_CAP_TASKBAR_PROGRESS). done is held to
+   total. PF_PROGRESS_NONE takes it away. A window not open is DD_NOT_FOUND, a platform without it DD_UNSUPPORTED. */
+dd_status pf_taskbar_progress(uint64_t window, pf_progress state, uint64_t done, uint64_t total);
+
+/* Asks for the user's attention to window without taking the keyboard: its taskbar button flashes until it is
+   activated; false clears it. */
+dd_status pf_window_attention(uint64_t window, bool attention);
+
+/* ---- The tray ---------------------------------------------------------------------------------------------------- */
+
+/* What the user did to the tray icon, as the payload of what is posted to the tray's view: a uint32_t pf_tray_event,
+   then, for PF_TRAY_MENU, the screen point as two int32_t, x then y, and a uint32_t 1 where the keyboard asked. */
+typedef enum pf_tray_event
+{
+	PF_TRAY_ACTIVATE = 1, /* a click */
+	PF_TRAY_MENU,         /* the context menu was asked for: the application shows its own menu there */
+	PF_TRAY_BALLOON       /* the balloon was clicked */
+} pf_tray_event;
+
+/* A tray icon (PF_CAP_TRAY). */
+typedef struct pf_tray_desc
+{
+	dd_image_view icon; /* BGRA8, copied; the icon is square, at the size the system shows it */
+	dd_string tooltip;  /* copied */
+	/* Where what the user does goes: posted to view under token (pf_post), with the generation the view had when it set
+	   the icon. A null view hears nothing. */
+	struct ui_view* view;
+	uint64_t token;
+	uint64_t generation;
+} pf_tray_desc;
+
+/* Puts the icon on the tray, or changes the one there to desc. */
+dd_status pf_tray_set(const pf_tray_desc* desc);
+/* Takes it off. */
+dd_status pf_tray_remove(void);
+
+typedef enum pf_balloon_kind
+{
+	PF_BALLOON_INFO = 0,
+	PF_BALLOON_WARNING,
+	PF_BALLOON_ERROR
+} pf_balloon_kind;
+
+/* A notification beside the icon. DD_NOT_FOUND where no icon is on the tray. */
+dd_status pf_tray_balloon(dd_string title, dd_string text, pf_balloon_kind kind);
+
+/* ---- The machine ------------------------------------------------------------------------------------------------- */
+
+/* Keeps the machine and its screen awake while the application works - a slide show, a movie - or lets them sleep
+   again. */
+dd_status pf_keep_awake(bool awake);
+
+/* ---- Spelling ---------------------------------------------------------------------------------------------------- */
+
+/* The system's spell checker for one language (PF_CAP_SPELLING). A handle is the platform's, the same one for the same
+   language, valid until pf_end; zero is none. */
+typedef struct pf_spell
+{
+	uintptr_t native;
+} pf_spell;
+
+enum
+{
+	/* The most suggestions a word is offered. */
+	PF_SPELL_SUGGESTIONS = 8
+};
+
+/* The checker of language, a BCP 47 tag - "en-US" - or empty for the user's own, which is English where the system has
+   no dictionary for it. DD_NOT_FOUND for a language the system has no dictionary for, DD_UNSUPPORTED where it has no
+   spell checker, DD_LIMIT past four languages. The words the user added are kept for the next run. */
+dd_status pf_spell_open(dd_string language, pf_spell* out);
+/* Whether the dictionary knows word - or the user added it. A handle that is none knows every word. */
+bool pf_spell_check(pf_spell spell, dd_string word);
+/* What word might have been meant, best first, at most PF_SPELL_SUGGESTIONS: their text written into storage and each a
+   view of it in out, *count of them. DD_TOO_SMALL, writing nothing, where storage or out cannot hold them. */
+dd_status pf_spell_suggest(pf_spell spell, dd_string word, dd_slice_u8 storage, dd_slice_string out, size_t* count);
+/* Adds word to the user's own dictionary, for this run and the next. */
+dd_status pf_spell_add(pf_spell spell, dd_string word);
+
+#ifdef __cplusplus
 }
+#endif
+
+#endif

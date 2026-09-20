@@ -1,0 +1,4341 @@
+wildcard - - 1
+wildcard - 2a 1
+wildcard 20 2a 1
+wildcard 20 202a 1
+wildcard 20 20202a 0
+wildcard 68656c6c6f20776f726c64 68656c6c6f20776f726c64 1
+wildcard 68656c6c6f203f2120776f726c64 68656c6c6f202a20776f726c64 1
+wildcard 68656c6c6f2d78782d776f726c64 68656c6c6f2a776f726c64 1
+wildcard 68656c6c6f2d78782d776f726c64 68656c6c6f202a776f726c64 0
+wildcard 68656c6c6f2d78782d776f726c64 2a776f726c64 1
+wildcard 68656c6c6f2d78782d776f726c64 68656c6c6f2a 1
+wildcard 48454c4c4f2d58582d574f524c44 68656c6c6f2a 1
+wildcard 48454c4c4f2d58582d574f524c44 68656c6c6f2a776f726c64 1
+wildcard d094d0bed0b1d180d0bed0b3d0be20d180d0b0d0bdd0bad183 d094d0bed0b1d180d0bed0b3d0be2a 1
+wildcard d094d09ed091d0a0d09ed093d09e20d0a0d090d09dd09ad0a3 d094d0bed0b1d180d0bed0b3d0be2a 1
+wildcard d094d09ed091d0a0d09ed093d09e20d0a0d090d09dd09ad0a3 2ad180d0b0d0bdd0bad183 1
+wildcard f09f9289f09f928ef09f91a6f09f8fbbf09f9193e29aa1 2af09f928e2a 1
+wildcard f09f9289f09f928ef09f91a6f09f8fbbf09f9193e29aa1 f09f92892a 1
+wildcard ce9fceb4cf8ccf82 cebfceb42a 1
+wildcard ce9fceb4cf8ccf82 73642a 0
+wildcard 6372c3a86d65206272c3bb6cc3a965 6372656d652a6272756c6565 1
+wildcard c38472676572 c3a472676572 1
+wildcard c38472676572 2ac38452472a 1
+wildcard 61 612a 1
+wildcard 616263 613f63 0
+wildcard 616263 615c2a63 0
+wildcard 612a63 615c2a63 0
+wildcard 615c63 615c5c63 0
+wildcard 785c 785c 1
+wildcard 785c 2a5c 1
+wildcard 616263 61625c 0
+wildcard 612f62 615c62 0
+wildcard 0978 2078 1
+wildcard 780a79 782a79 1
+wildcard 6162 612a622a 1
+wildcard 6162 2a612a622a63 0
+wildcard - 2a2a 1
+wildcard 78 2a2a2a 1
+wildcard 787978 2a782a78 1
+wildcard 61616162 612a612a62 1
+wildcard c3a9 c389 1
+wildcard efbca1efbca2efbca3 616263 1
+wildcard 616263 efbc8a 0
+wildcard 616263 61efbc8a 0
+wildcard f09f988061 2a41 1
+wildcard c4b1 49 1
+wildcard efac81 6669 0
+wildcard ff 2a 1
+wildcard c3 c3 1
+wildcard c3 3f 0
+wildcard 61c3 612a 1
+wildcard eda080 2a 1
+wildcard c080 2a 1
+wildcard 616263 - 0
+wildcard - 61 0
+wildcard 616263 6162632a64 0
+wildcard 61616161616161616161616161616161616161616161616161616161616162 2a612a612a612a612a63 0
+wildcard 61616161616161616161616161616161616161616161616161616161616162 2a612a612a612a612a62 1
+normalize 9 20
+normalize a 20
+normalize b 20
+normalize c 20
+normalize d 20
+normalize 41 61
+normalize 42 62
+normalize 43 63
+normalize 44 64
+normalize 45 65
+normalize 46 66
+normalize 47 67
+normalize 48 68
+normalize 49 69
+normalize 4a 6a
+normalize 4b 6b
+normalize 4c 6c
+normalize 4d 6d
+normalize 4e 6e
+normalize 4f 6f
+normalize 50 70
+normalize 51 71
+normalize 52 72
+normalize 53 73
+normalize 54 74
+normalize 55 75
+normalize 56 76
+normalize 57 77
+normalize 58 78
+normalize 59 79
+normalize 5a 7a
+normalize aa 61
+normalize ba 6f
+normalize c0 61
+normalize c1 61
+normalize c2 61
+normalize c3 61
+normalize c4 61
+normalize c5 61
+normalize c6 e6
+normalize c7 63
+normalize c8 65
+normalize c9 65
+normalize ca 65
+normalize cb 65
+normalize cc 69
+normalize cd 69
+normalize ce 69
+normalize cf 69
+normalize d0 64
+normalize d1 6e
+normalize d2 6f
+normalize d3 6f
+normalize d4 6f
+normalize d5 6f
+normalize d6 6f
+normalize d8 6f
+normalize d9 75
+normalize da 75
+normalize db 75
+normalize dc 75
+normalize dd 79
+normalize de fe
+normalize df 73
+normalize e0 61
+normalize e1 61
+normalize e2 61
+normalize e3 61
+normalize e4 61
+normalize e5 61
+normalize e7 63
+normalize e8 65
+normalize e9 65
+normalize ea 65
+normalize eb 65
+normalize ec 69
+normalize ed 69
+normalize ee 69
+normalize ef 69
+normalize f0 64
+normalize f1 6e
+normalize f2 6f
+normalize f3 6f
+normalize f4 6f
+normalize f5 6f
+normalize f6 6f
+normalize f8 6f
+normalize f9 75
+normalize fa 75
+normalize fb 75
+normalize fc 75
+normalize fd 79
+normalize ff 79
+normalize 100 61
+normalize 101 61
+normalize 102 61
+normalize 103 61
+normalize 104 61
+normalize 105 61
+normalize 106 63
+normalize 107 63
+normalize 108 63
+normalize 109 63
+normalize 10a 63
+normalize 10b 63
+normalize 10c 63
+normalize 10d 63
+normalize 10e 64
+normalize 10f 64
+normalize 110 64
+normalize 111 64
+normalize 112 65
+normalize 113 65
+normalize 114 65
+normalize 115 65
+normalize 116 65
+normalize 117 65
+normalize 118 65
+normalize 119 65
+normalize 11a 65
+normalize 11b 65
+normalize 11c 67
+normalize 11d 67
+normalize 11e 67
+normalize 11f 67
+normalize 120 67
+normalize 121 67
+normalize 122 67
+normalize 123 67
+normalize 124 68
+normalize 125 68
+normalize 126 68
+normalize 127 68
+normalize 128 69
+normalize 129 69
+normalize 12a 69
+normalize 12b 69
+normalize 12c 69
+normalize 12d 69
+normalize 12e 69
+normalize 12f 69
+normalize 131 69
+normalize 132 69
+normalize 133 69
+normalize 134 6a
+normalize 135 6a
+normalize 136 6b
+normalize 137 6b
+normalize 138 6b
+normalize 139 6c
+normalize 13a 6c
+normalize 13b 6c
+normalize 13c 6c
+normalize 13d 6c
+normalize 13e 6c
+normalize 13f 6c
+normalize 140 6c
+normalize 141 6c
+normalize 142 6c
+normalize 143 6e
+normalize 144 6e
+normalize 145 6e
+normalize 146 6e
+normalize 147 6e
+normalize 148 6e
+normalize 14a 14b
+normalize 14c 6f
+normalize 14d 6f
+normalize 14e 6f
+normalize 14f 6f
+normalize 150 6f
+normalize 151 6f
+normalize 152 153
+normalize 154 72
+normalize 155 72
+normalize 156 72
+normalize 157 72
+normalize 158 72
+normalize 159 72
+normalize 15a 73
+normalize 15b 73
+normalize 15c 73
+normalize 15d 73
+normalize 15e 73
+normalize 15f 73
+normalize 160 73
+normalize 161 73
+normalize 162 74
+normalize 163 74
+normalize 164 74
+normalize 165 74
+normalize 166 74
+normalize 167 74
+normalize 168 75
+normalize 169 75
+normalize 16a 75
+normalize 16b 75
+normalize 16c 75
+normalize 16d 75
+normalize 16e 75
+normalize 16f 75
+normalize 170 75
+normalize 171 75
+normalize 172 75
+normalize 173 75
+normalize 174 77
+normalize 175 77
+normalize 176 79
+normalize 177 79
+normalize 178 79
+normalize 179 7a
+normalize 17a 7a
+normalize 17b 7a
+normalize 17c 7a
+normalize 17d 7a
+normalize 17e 7a
+normalize 17f 73
+normalize 180 62
+normalize 181 62
+normalize 182 62
+normalize 183 62
+normalize 184 36
+normalize 185 36
+normalize 186 6f
+normalize 187 63
+normalize 188 63
+normalize 189 64
+normalize 18a 64
+normalize 18b 64
+normalize 18c 64
+normalize 18d 64
+normalize 18e 65
+normalize 18f 65
+normalize 190 65
+normalize 191 66
+normalize 192 66
+normalize 193 67
+normalize 194 67
+normalize 196 69
+normalize 197 69
+normalize 198 6b
+normalize 199 6b
+normalize 19a 6c
+normalize 19b 6c
+normalize 19c 6d
+normalize 19d 6e
+normalize 19e 6e
+normalize 19f 6f
+normalize 1a0 6f
+normalize 1a1 6f
+normalize 1a2 1a3
+normalize 1a4 70
+normalize 1a5 70
+normalize 1a6 280
+normalize 1a7 32
+normalize 1a8 32
+normalize 1a9 73
+normalize 1aa 73
+normalize 1ab 74
+normalize 1ac 74
+normalize 1ad 74
+normalize 1ae 74
+normalize 1af 75
+normalize 1b0 75
+normalize 1b1 75
+normalize 1b2 76
+normalize 1b3 79
+normalize 1b4 79
+normalize 1b5 7a
+normalize 1b6 7a
+normalize 1b7 7a
+normalize 1b8 7a
+normalize 1b9 7a
+normalize 1ba 7a
+normalize 1bb 32
+normalize 1bc 35
+normalize 1bd 35
+normalize 1bf 77
+normalize 1c4 1c6
+normalize 1c6 64
+normalize 1c7 1c9
+normalize 1ca 1cc
+normalize 1cd 61
+normalize 1ce 61
+normalize 1cf 69
+normalize 1d0 69
+normalize 1d1 6f
+normalize 1d2 6f
+normalize 1d3 75
+normalize 1d4 75
+normalize 1d5 75
+normalize 1d6 75
+normalize 1d7 75
+normalize 1d8 75
+normalize 1d9 75
+normalize 1da 75
+normalize 1db 75
+normalize 1dc 75
+normalize 1dd 65
+normalize 1de 61
+normalize 1df 61
+normalize 1e0 61
+normalize 1e1 61
+normalize 1e2 1e3
+normalize 1e4 67
+normalize 1e5 67
+normalize 1e6 67
+normalize 1e7 67
+normalize 1e8 6b
+normalize 1e9 6b
+normalize 1ea 6f
+normalize 1eb 6f
+normalize 1ec 6f
+normalize 1ed 6f
+normalize 1ee 7a
+normalize 1ef 7a
+normalize 1f0 6a
+normalize 1f1 1f3
+normalize 1f4 67
+normalize 1f5 67
+normalize 1f6 195
+normalize 1f7 77
+normalize 1f8 6e
+normalize 1f9 6e
+normalize 1fa 61
+normalize 1fb 61
+normalize 1fc 1fd
+normalize 1fe 6f
+normalize 1ff 6f
+normalize 200 61
+normalize 201 61
+normalize 202 61
+normalize 203 61
+normalize 204 65
+normalize 205 65
+normalize 206 65
+normalize 207 65
+normalize 208 69
+normalize 209 69
+normalize 20a 69
+normalize 20b 69
+normalize 20c 6f
+normalize 20d 6f
+normalize 20e 6f
+normalize 20f 6f
+normalize 210 72
+normalize 211 72
+normalize 212 72
+normalize 213 72
+normalize 214 75
+normalize 215 75
+normalize 216 75
+normalize 217 75
+normalize 218 73
+normalize 219 73
+normalize 21a 74
+normalize 21b 74
+normalize 21c 7a
+normalize 21d 7a
+normalize 21e 68
+normalize 21f 68
+normalize 220 6e
+normalize 221 64
+normalize 222 223
+normalize 224 7a
+normalize 225 7a
+normalize 226 61
+normalize 227 61
+normalize 228 65
+normalize 229 65
+normalize 22a 6f
+normalize 22b 6f
+normalize 22c 6f
+normalize 22d 6f
+normalize 22e 6f
+normalize 22f 6f
+normalize 230 6f
+normalize 231 6f
+normalize 232 79
+normalize 233 79
+normalize 234 6c
+normalize 235 6e
+normalize 236 74
+normalize 23a 2c65
+normalize 23b 23c
+normalize 23d 19a
+normalize 23e 2c66
+normalize 241 242
+normalize 243 180
+normalize 244 289
+normalize 245 28c
+normalize 246 247
+normalize 248 249
+normalize 24a 24b
+normalize 24c 24d
+normalize 24e 24f
+normalize 250 61
+normalize 251 61
+normalize 252 61
+normalize 253 62
+normalize 254 6f
+normalize 255 63
+normalize 256 64
+normalize 257 64
+normalize 258 65
+normalize 259 65
+normalize 25a 65
+normalize 25b 65
+normalize 25c 65
+normalize 25d 65
+normalize 25e 65
+normalize 25f 6a
+normalize 260 67
+normalize 261 67
+normalize 262 67
+normalize 263 67
+normalize 264 79
+normalize 265 68
+normalize 266 68
+normalize 267 68
+normalize 268 69
+normalize 269 69
+normalize 26a 69
+normalize 26b 6c
+normalize 26c 6c
+normalize 26d 6c
+normalize 26f 6d
+normalize 270 6d
+normalize 271 6d
+normalize 272 6e
+normalize 273 6e
+normalize 274 6e
+normalize 275 6f
+normalize 276 6f
+normalize 277 6f
+normalize 279 72
+normalize 27a 72
+normalize 27b 72
+normalize 27c 72
+normalize 27d 72
+normalize 27e 72
+normalize 27f 72
+normalize 280 72
+normalize 281 72
+normalize 282 73
+normalize 283 73
+normalize 284 6a
+normalize 285 73
+normalize 286 73
+normalize 287 79
+normalize 288 74
+normalize 289 75
+normalize 28a 75
+normalize 28b 75
+normalize 28c 76
+normalize 28d 77
+normalize 28e 79
+normalize 28f 79
+normalize 290 7a
+normalize 291 7a
+normalize 292 7a
+normalize 293 7a
+normalize 297 63
+normalize 299 62
+normalize 29a 65
+normalize 29b 67
+normalize 29c 68
+normalize 29d 6a
+normalize 29e 6b
+normalize 29f 6c
+normalize 2a0 71
+normalize 2ac 77
+normalize 2ad 74
+normalize 2ae 68
+normalize 2af 68
+normalize 2b0 68
+normalize 2b1 68
+normalize 2b2 6a
+normalize 2b3 72
+normalize 2b4 72
+normalize 2b5 72
+normalize 2b6 72
+normalize 2b7 77
+normalize 2b8 79
+normalize 2e1 6c
+normalize 2e2 73
+normalize 2e3 78
+normalize 370 371
+normalize 372 373
+normalize 376 377
+normalize 386 3ac
+normalize 388 3ad
+normalize 389 3ae
+normalize 38a 3af
+normalize 38c 3cc
+normalize 38e 3cd
+normalize 38f 3ce
+normalize 391 3b1
+normalize 392 3b2
+normalize 393 3b3
+normalize 394 3b4
+normalize 395 3b5
+normalize 396 3b6
+normalize 397 3b7
+normalize 398 3b8
+normalize 399 3b9
+normalize 39a 3ba
+normalize 39b 3bb
+normalize 39c 3bc
+normalize 39d 3bd
+normalize 39e 3be
+normalize 39f 3bf
+normalize 3a0 3c0
+normalize 3a1 3c1
+normalize 3a3 3c3
+normalize 3a4 3c4
+normalize 3a5 3c5
+normalize 3a6 3c6
+normalize 3a7 3c7
+normalize 3a8 3c8
+normalize 3a9 3c9
+normalize 3aa 3ca
+normalize 3ab 3cb
+normalize 3cf 3d7
+normalize 3d8 3d9
+normalize 3da 3db
+normalize 3dc 3dd
+normalize 3de 3df
+normalize 3e0 3e1
+normalize 3e2 3e3
+normalize 3e4 3e5
+normalize 3e6 3e7
+normalize 3e8 3e9
+normalize 3ea 3eb
+normalize 3ec 3ed
+normalize 3ee 3ef
+normalize 3f7 3f8
+normalize 3f9 3f2
+normalize 3fa 3fb
+normalize 3fd 37b
+normalize 3fe 37c
+normalize 3ff 37d
+normalize 400 450
+normalize 401 451
+normalize 402 452
+normalize 403 453
+normalize 404 454
+normalize 405 455
+normalize 406 456
+normalize 407 457
+normalize 408 458
+normalize 409 459
+normalize 40a 45a
+normalize 40b 45b
+normalize 40c 45c
+normalize 40d 45d
+normalize 40e 45e
+normalize 40f 45f
+normalize 410 430
+normalize 411 431
+normalize 412 432
+normalize 413 433
+normalize 414 434
+normalize 415 435
+normalize 416 436
+normalize 417 437
+normalize 418 438
+normalize 419 439
+normalize 41a 43a
+normalize 41b 43b
+normalize 41c 43c
+normalize 41d 43d
+normalize 41e 43e
+normalize 41f 43f
+normalize 420 440
+normalize 421 441
+normalize 422 442
+normalize 423 443
+normalize 424 444
+normalize 425 445
+normalize 426 446
+normalize 427 447
+normalize 428 448
+normalize 429 449
+normalize 42a 44a
+normalize 42b 44b
+normalize 42c 44c
+normalize 42d 44d
+normalize 42e 44e
+normalize 42f 44f
+normalize 460 461
+normalize 462 463
+normalize 464 465
+normalize 466 467
+normalize 468 469
+normalize 46a 46b
+normalize 46c 46d
+normalize 46e 46f
+normalize 470 471
+normalize 472 473
+normalize 474 475
+normalize 476 477
+normalize 478 479
+normalize 47a 47b
+normalize 47c 47d
+normalize 47e 47f
+normalize 480 481
+normalize 48a 48b
+normalize 48c 48d
+normalize 48e 48f
+normalize 490 491
+normalize 492 493
+normalize 494 495
+normalize 496 497
+normalize 498 499
+normalize 49a 49b
+normalize 49c 49d
+normalize 49e 49f
+normalize 4a0 4a1
+normalize 4a2 4a3
+normalize 4a4 4a5
+normalize 4a6 4a7
+normalize 4a8 4a9
+normalize 4aa 4ab
+normalize 4ac 4ad
+normalize 4ae 4af
+normalize 4b0 4b1
+normalize 4b2 4b3
+normalize 4b4 4b5
+normalize 4b6 4b7
+normalize 4b8 4b9
+normalize 4ba 4bb
+normalize 4bc 4bd
+normalize 4be 4bf
+normalize 4c0 4cf
+normalize 4c1 4c2
+normalize 4c3 4c4
+normalize 4c5 4c6
+normalize 4c7 4c8
+normalize 4c9 4ca
+normalize 4cb 4cc
+normalize 4cd 4ce
+normalize 4d0 4d1
+normalize 4d2 4d3
+normalize 4d4 4d5
+normalize 4d6 4d7
+normalize 4d8 4d9
+normalize 4da 4db
+normalize 4dc 4dd
+normalize 4de 4df
+normalize 4e0 4e1
+normalize 4e2 4e3
+normalize 4e4 4e5
+normalize 4e6 4e7
+normalize 4e8 4e9
+normalize 4ea 4eb
+normalize 4ec 4ed
+normalize 4ee 4ef
+normalize 4f0 4f1
+normalize 4f2 4f3
+normalize 4f4 4f5
+normalize 4f6 4f7
+normalize 4f8 4f9
+normalize 4fa 4fb
+normalize 4fc 4fd
+normalize 4fe 4ff
+normalize 500 501
+normalize 502 503
+normalize 504 505
+normalize 506 507
+normalize 508 509
+normalize 50a 50b
+normalize 50c 50d
+normalize 50e 50f
+normalize 510 511
+normalize 512 513
+normalize 514 515
+normalize 516 517
+normalize 518 519
+normalize 51a 51b
+normalize 51c 51d
+normalize 51e 51f
+normalize 520 521
+normalize 522 523
+normalize 531 561
+normalize 532 562
+normalize 533 563
+normalize 534 564
+normalize 535 565
+normalize 536 566
+normalize 537 567
+normalize 538 568
+normalize 539 569
+normalize 53a 56a
+normalize 53b 56b
+normalize 53c 56c
+normalize 53d 56d
+normalize 53e 56e
+normalize 53f 56f
+normalize 540 570
+normalize 541 571
+normalize 542 572
+normalize 543 573
+normalize 544 574
+normalize 545 575
+normalize 546 576
+normalize 547 577
+normalize 548 578
+normalize 549 579
+normalize 54a 57a
+normalize 54b 57b
+normalize 54c 57c
+normalize 54d 57d
+normalize 54e 57e
+normalize 54f 57f
+normalize 550 580
+normalize 551 581
+normalize 552 582
+normalize 553 583
+normalize 554 584
+normalize 555 585
+normalize 556 586
+normalize 10a0 2d00
+normalize 10a1 2d01
+normalize 10a2 2d02
+normalize 10a3 2d03
+normalize 10a4 2d04
+normalize 10a5 2d05
+normalize 10a6 2d06
+normalize 10a7 2d07
+normalize 10a8 2d08
+normalize 10a9 2d09
+normalize 10aa 2d0a
+normalize 10ab 2d0b
+normalize 10ac 2d0c
+normalize 10ad 2d0d
+normalize 10ae 2d0e
+normalize 10af 2d0f
+normalize 10b0 2d10
+normalize 10b1 2d11
+normalize 10b2 2d12
+normalize 10b3 2d13
+normalize 10b4 2d14
+normalize 10b5 2d15
+normalize 10b6 2d16
+normalize 10b7 2d17
+normalize 10b8 2d18
+normalize 10b9 2d19
+normalize 10ba 2d1a
+normalize 10bb 2d1b
+normalize 10bc 2d1c
+normalize 10bd 2d1d
+normalize 10be 2d1e
+normalize 10bf 2d1f
+normalize 10c0 2d20
+normalize 10c1 2d21
+normalize 10c2 2d22
+normalize 10c3 2d23
+normalize 10c4 2d24
+normalize 10c5 2d25
+normalize 1d00 61
+normalize 1d03 62
+normalize 1d04 63
+normalize 1d05 64
+normalize 1d07 65
+normalize 1d08 65
+normalize 1d09 69
+normalize 1d0a 6a
+normalize 1d0b 6b
+normalize 1d0c 6c
+normalize 1d0d 6d
+normalize 1d0e 6e
+normalize 1d0f 6f
+normalize 1d10 6f
+normalize 1d11 6f
+normalize 1d12 6f
+normalize 1d13 6f
+normalize 1d16 6f
+normalize 1d17 6f
+normalize 1d18 70
+normalize 1d19 72
+normalize 1d1a 72
+normalize 1d1b 74
+normalize 1d1c 75
+normalize 1d1d 75
+normalize 1d1e 75
+normalize 1d1f 6d
+normalize 1d20 76
+normalize 1d21 77
+normalize 1d22 7a
+normalize 1d25 6c
+normalize 1d2c 61
+normalize 1d2e 62
+normalize 1d2f 62
+normalize 1d30 64
+normalize 1d31 65
+normalize 1d32 65
+normalize 1d33 67
+normalize 1d34 68
+normalize 1d35 69
+normalize 1d36 6a
+normalize 1d37 6b
+normalize 1d38 6c
+normalize 1d39 6d
+normalize 1d3a 6e
+normalize 1d3b 6e
+normalize 1d3c 6f
+normalize 1d3d 6f
+normalize 1d3e 70
+normalize 1d3f 72
+normalize 1d40 74
+normalize 1d41 75
+normalize 1d42 77
+normalize 1d43 61
+normalize 1d44 61
+normalize 1d46 61
+normalize 1d47 62
+normalize 1d48 64
+normalize 1d49 65
+normalize 1d4a 65
+normalize 1d4b 65
+normalize 1d4c 65
+normalize 1d4d 67
+normalize 1d4e 69
+normalize 1d4f 6b
+normalize 1d50 6d
+normalize 1d51 67
+normalize 1d52 6f
+normalize 1d53 6f
+normalize 1d54 6f
+normalize 1d55 6f
+normalize 1d56 70
+normalize 1d57 74
+normalize 1d58 75
+normalize 1d59 75
+normalize 1d5a 6d
+normalize 1d5b 76
+normalize 1d62 69
+normalize 1d63 72
+normalize 1d64 75
+normalize 1d65 76
+normalize 1e00 61
+normalize 1e01 61
+normalize 1e02 62
+normalize 1e03 62
+normalize 1e04 62
+normalize 1e05 62
+normalize 1e06 62
+normalize 1e07 62
+normalize 1e08 63
+normalize 1e09 63
+normalize 1e0a 64
+normalize 1e0b 64
+normalize 1e0c 64
+normalize 1e0d 64
+normalize 1e0e 64
+normalize 1e0f 64
+normalize 1e10 64
+normalize 1e11 64
+normalize 1e12 64
+normalize 1e13 64
+normalize 1e14 65
+normalize 1e15 65
+normalize 1e16 65
+normalize 1e17 65
+normalize 1e18 65
+normalize 1e19 65
+normalize 1e1a 65
+normalize 1e1b 65
+normalize 1e1c 65
+normalize 1e1d 65
+normalize 1e1e 66
+normalize 1e1f 66
+normalize 1e20 67
+normalize 1e21 67
+normalize 1e22 68
+normalize 1e23 68
+normalize 1e24 68
+normalize 1e25 68
+normalize 1e26 68
+normalize 1e27 68
+normalize 1e28 68
+normalize 1e29 68
+normalize 1e2a 68
+normalize 1e2b 68
+normalize 1e2c 69
+normalize 1e2d 69
+normalize 1e2e 69
+normalize 1e2f 69
+normalize 1e30 6b
+normalize 1e31 6b
+normalize 1e32 6b
+normalize 1e33 6b
+normalize 1e34 6b
+normalize 1e35 6b
+normalize 1e36 6c
+normalize 1e37 6c
+normalize 1e38 6c
+normalize 1e39 6c
+normalize 1e3a 6c
+normalize 1e3b 6c
+normalize 1e3c 6c
+normalize 1e3d 6c
+normalize 1e3e 6d
+normalize 1e3f 6d
+normalize 1e40 6d
+normalize 1e41 6d
+normalize 1e42 6d
+normalize 1e43 6d
+normalize 1e44 6e
+normalize 1e45 6e
+normalize 1e46 6e
+normalize 1e47 6e
+normalize 1e48 6e
+normalize 1e49 6e
+normalize 1e4a 6e
+normalize 1e4b 6e
+normalize 1e4c 6f
+normalize 1e4d 6f
+normalize 1e4e 6f
+normalize 1e4f 6f
+normalize 1e50 6f
+normalize 1e51 6f
+normalize 1e52 6f
+normalize 1e53 6f
+normalize 1e54 70
+normalize 1e55 70
+normalize 1e56 70
+normalize 1e57 70
+normalize 1e58 72
+normalize 1e59 72
+normalize 1e5a 72
+normalize 1e5b 72
+normalize 1e5c 72
+normalize 1e5d 72
+normalize 1e5e 72
+normalize 1e5f 72
+normalize 1e60 73
+normalize 1e61 73
+normalize 1e62 73
+normalize 1e63 73
+normalize 1e64 73
+normalize 1e65 73
+normalize 1e66 73
+normalize 1e67 73
+normalize 1e68 73
+normalize 1e69 73
+normalize 1e6a 74
+normalize 1e6b 74
+normalize 1e6c 74
+normalize 1e6d 74
+normalize 1e6e 74
+normalize 1e6f 74
+normalize 1e70 74
+normalize 1e71 74
+normalize 1e72 75
+normalize 1e73 75
+normalize 1e74 75
+normalize 1e75 75
+normalize 1e76 75
+normalize 1e77 75
+normalize 1e78 75
+normalize 1e79 75
+normalize 1e7a 75
+normalize 1e7b 75
+normalize 1e7c 76
+normalize 1e7d 76
+normalize 1e7e 76
+normalize 1e7f 76
+normalize 1e80 77
+normalize 1e81 77
+normalize 1e82 77
+normalize 1e83 77
+normalize 1e84 77
+normalize 1e85 77
+normalize 1e86 77
+normalize 1e87 77
+normalize 1e88 77
+normalize 1e89 77
+normalize 1e8a 78
+normalize 1e8b 78
+normalize 1e8c 78
+normalize 1e8d 78
+normalize 1e8e 79
+normalize 1e8f 79
+normalize 1e90 7a
+normalize 1e91 7a
+normalize 1e92 7a
+normalize 1e93 7a
+normalize 1e94 7a
+normalize 1e95 7a
+normalize 1e96 68
+normalize 1e97 74
+normalize 1e98 77
+normalize 1e99 79
+normalize 1e9a 61
+normalize 1e9b 73
+normalize 1ea0 61
+normalize 1ea1 61
+normalize 1ea2 61
+normalize 1ea3 61
+normalize 1ea4 61
+normalize 1ea5 61
+normalize 1ea6 61
+normalize 1ea7 61
+normalize 1ea8 61
+normalize 1ea9 61
+normalize 1eaa 61
+normalize 1eab 61
+normalize 1eac 61
+normalize 1ead 61
+normalize 1eae 61
+normalize 1eaf 61
+normalize 1eb0 61
+normalize 1eb1 61
+normalize 1eb2 61
+normalize 1eb3 61
+normalize 1eb4 61
+normalize 1eb5 61
+normalize 1eb6 61
+normalize 1eb7 61
+normalize 1eb8 65
+normalize 1eb9 65
+normalize 1eba 65
+normalize 1ebb 65
+normalize 1ebc 65
+normalize 1ebd 65
+normalize 1ebe 65
+normalize 1ebf 65
+normalize 1ec0 65
+normalize 1ec1 65
+normalize 1ec2 65
+normalize 1ec3 65
+normalize 1ec4 65
+normalize 1ec5 65
+normalize 1ec6 65
+normalize 1ec7 65
+normalize 1ec8 69
+normalize 1ec9 69
+normalize 1eca 69
+normalize 1ecb 69
+normalize 1ecc 6f
+normalize 1ecd 6f
+normalize 1ece 6f
+normalize 1ecf 6f
+normalize 1ed0 6f
+normalize 1ed1 6f
+normalize 1ed2 6f
+normalize 1ed3 6f
+normalize 1ed4 6f
+normalize 1ed5 6f
+normalize 1ed6 6f
+normalize 1ed7 6f
+normalize 1ed8 6f
+normalize 1ed9 6f
+normalize 1eda 6f
+normalize 1edb 6f
+normalize 1edc 6f
+normalize 1edd 6f
+normalize 1ede 6f
+normalize 1edf 6f
+normalize 1ee0 6f
+normalize 1ee1 6f
+normalize 1ee2 6f
+normalize 1ee3 6f
+normalize 1ee4 75
+normalize 1ee5 75
+normalize 1ee6 75
+normalize 1ee7 75
+normalize 1ee8 75
+normalize 1ee9 75
+normalize 1eea 75
+normalize 1eeb 75
+normalize 1eec 75
+normalize 1eed 75
+normalize 1eee 75
+normalize 1eef 75
+normalize 1ef0 75
+normalize 1ef1 75
+normalize 1ef2 79
+normalize 1ef3 79
+normalize 1ef4 79
+normalize 1ef5 79
+normalize 1ef6 79
+normalize 1ef7 79
+normalize 1ef8 79
+normalize 1ef9 79
+normalize 1efa 1efb
+normalize 1efc 1efd
+normalize 1efe 1eff
+normalize 1f08 1f00
+normalize 1f09 1f01
+normalize 1f0a 1f02
+normalize 1f0b 1f03
+normalize 1f0c 1f04
+normalize 1f0d 1f05
+normalize 1f0e 1f06
+normalize 1f0f 1f07
+normalize 1f18 1f10
+normalize 1f19 1f11
+normalize 1f1a 1f12
+normalize 1f1b 1f13
+normalize 1f1c 1f14
+normalize 1f1d 1f15
+normalize 1f28 1f20
+normalize 1f29 1f21
+normalize 1f2a 1f22
+normalize 1f2b 1f23
+normalize 1f2c 1f24
+normalize 1f2d 1f25
+normalize 1f2e 1f26
+normalize 1f2f 1f27
+normalize 1f38 1f30
+normalize 1f39 1f31
+normalize 1f3a 1f32
+normalize 1f3b 1f33
+normalize 1f3c 1f34
+normalize 1f3d 1f35
+normalize 1f3e 1f36
+normalize 1f3f 1f37
+normalize 1f48 1f40
+normalize 1f49 1f41
+normalize 1f4a 1f42
+normalize 1f4b 1f43
+normalize 1f4c 1f44
+normalize 1f4d 1f45
+normalize 1f59 1f51
+normalize 1f5b 1f53
+normalize 1f5d 1f55
+normalize 1f5f 1f57
+normalize 1f68 1f60
+normalize 1f69 1f61
+normalize 1f6a 1f62
+normalize 1f6b 1f63
+normalize 1f6c 1f64
+normalize 1f6d 1f65
+normalize 1f6e 1f66
+normalize 1f6f 1f67
+normalize 1f88 1f80
+normalize 1f89 1f81
+normalize 1f8a 1f82
+normalize 1f8b 1f83
+normalize 1f8c 1f84
+normalize 1f8d 1f85
+normalize 1f8e 1f86
+normalize 1f8f 1f87
+normalize 1f98 1f90
+normalize 1f99 1f91
+normalize 1f9a 1f92
+normalize 1f9b 1f93
+normalize 1f9c 1f94
+normalize 1f9d 1f95
+normalize 1f9e 1f96
+normalize 1f9f 1f97
+normalize 1fa8 1fa0
+normalize 1fa9 1fa1
+normalize 1faa 1fa2
+normalize 1fab 1fa3
+normalize 1fac 1fa4
+normalize 1fad 1fa5
+normalize 1fae 1fa6
+normalize 1faf 1fa7
+normalize 1fb8 1fb0
+normalize 1fb9 1fb1
+normalize 1fba 1f70
+normalize 1fbb 1f71
+normalize 1fbc 1fb3
+normalize 1fc8 1f72
+normalize 1fc9 1f73
+normalize 1fca 1f74
+normalize 1fcb 1f75
+normalize 1fcc 1fc3
+normalize 1fd8 1fd0
+normalize 1fd9 1fd1
+normalize 1fda 1f76
+normalize 1fdb 1f77
+normalize 1fe8 1fe0
+normalize 1fe9 1fe1
+normalize 1fea 1f7a
+normalize 1feb 1f7b
+normalize 1fec 1fe5
+normalize 1ff8 1f78
+normalize 1ff9 1f79
+normalize 1ffa 1f7c
+normalize 1ffb 1f7d
+normalize 1ffc 1ff3
+normalize 2071 69
+normalize 207f 6e
+normalize 212c 62
+normalize 212d 63
+normalize 212f 65
+normalize 2130 65
+normalize 2131 66
+normalize 2132 66
+normalize 2133 6d
+normalize 2134 30
+normalize 213a 30
+normalize 2141 67
+normalize 2142 6c
+normalize 2143 6c
+normalize 2144 79
+normalize 2145 64
+normalize 2146 64
+normalize 2147 65
+normalize 2148 69
+normalize 2149 6a
+normalize 2160 2170
+normalize 2161 2171
+normalize 2162 2172
+normalize 2163 2173
+normalize 2164 2174
+normalize 2165 2175
+normalize 2166 2176
+normalize 2167 2177
+normalize 2168 2178
+normalize 2169 2179
+normalize 216a 217a
+normalize 216b 217b
+normalize 216c 217c
+normalize 216d 217d
+normalize 216e 217e
+normalize 216f 217f
+normalize 2183 2184
+normalize 24b6 24d0
+normalize 24b7 24d1
+normalize 24b8 24d2
+normalize 24b9 24d3
+normalize 24ba 24d4
+normalize 24bb 24d5
+normalize 24bc 24d6
+normalize 24bd 24d7
+normalize 24be 24d8
+normalize 24bf 24d9
+normalize 24c0 24da
+normalize 24c1 24db
+normalize 24c2 24dc
+normalize 24c3 24dd
+normalize 24c4 24de
+normalize 24c5 24df
+normalize 24c6 24e0
+normalize 24c7 24e1
+normalize 24c8 24e2
+normalize 24c9 24e3
+normalize 24ca 24e4
+normalize 24cb 24e5
+normalize 24cc 24e6
+normalize 24cd 24e7
+normalize 24ce 24e8
+normalize 24cf 24e9
+normalize 2c00 2c30
+normalize 2c01 2c31
+normalize 2c02 2c32
+normalize 2c03 2c33
+normalize 2c04 2c34
+normalize 2c05 2c35
+normalize 2c06 2c36
+normalize 2c07 2c37
+normalize 2c08 2c38
+normalize 2c09 2c39
+normalize 2c0a 2c3a
+normalize 2c0b 2c3b
+normalize 2c0c 2c3c
+normalize 2c0d 2c3d
+normalize 2c0e 2c3e
+normalize 2c0f 2c3f
+normalize 2c10 2c40
+normalize 2c11 2c41
+normalize 2c12 2c42
+normalize 2c13 2c43
+normalize 2c14 2c44
+normalize 2c15 2c45
+normalize 2c16 2c46
+normalize 2c17 2c47
+normalize 2c18 2c48
+normalize 2c19 2c49
+normalize 2c1a 2c4a
+normalize 2c1b 2c4b
+normalize 2c1c 2c4c
+normalize 2c1d 2c4d
+normalize 2c1e 2c4e
+normalize 2c1f 2c4f
+normalize 2c20 2c50
+normalize 2c21 2c51
+normalize 2c22 2c52
+normalize 2c23 2c53
+normalize 2c24 2c54
+normalize 2c25 2c55
+normalize 2c26 2c56
+normalize 2c27 2c57
+normalize 2c28 2c58
+normalize 2c29 2c59
+normalize 2c2a 2c5a
+normalize 2c2b 2c5b
+normalize 2c2c 2c5c
+normalize 2c2d 2c5d
+normalize 2c2e 2c5e
+normalize 2c60 2c61
+normalize 2c62 26b
+normalize 2c63 1d7d
+normalize 2c64 27d
+normalize 2c67 2c68
+normalize 2c69 2c6a
+normalize 2c6b 2c6c
+normalize 2c6d 251
+normalize 2c6e 271
+normalize 2c6f 250
+normalize 2c72 2c73
+normalize 2c75 2c76
+normalize 2c80 2c81
+normalize 2c82 2c83
+normalize 2c84 2c85
+normalize 2c86 2c87
+normalize 2c88 2c89
+normalize 2c8a 2c8b
+normalize 2c8c 2c8d
+normalize 2c8e 2c8f
+normalize 2c90 2c91
+normalize 2c92 2c93
+normalize 2c94 2c95
+normalize 2c96 2c97
+normalize 2c98 2c99
+normalize 2c9a 2c9b
+normalize 2c9c 2c9d
+normalize 2c9e 2c9f
+normalize 2ca0 2ca1
+normalize 2ca2 2ca3
+normalize 2ca4 2ca5
+normalize 2ca6 2ca7
+normalize 2ca8 2ca9
+normalize 2caa 2cab
+normalize 2cac 2cad
+normalize 2cae 2caf
+normalize 2cb0 2cb1
+normalize 2cb2 2cb3
+normalize 2cb4 2cb5
+normalize 2cb6 2cb7
+normalize 2cb8 2cb9
+normalize 2cba 2cbb
+normalize 2cbc 2cbd
+normalize 2cbe 2cbf
+normalize 2cc0 2cc1
+normalize 2cc2 2cc3
+normalize 2cc4 2cc5
+normalize 2cc6 2cc7
+normalize 2cc8 2cc9
+normalize 2cca 2ccb
+normalize 2ccc 2ccd
+normalize 2cce 2ccf
+normalize 2cd0 2cd1
+normalize 2cd2 2cd3
+normalize 2cd4 2cd5
+normalize 2cd6 2cd7
+normalize 2cd8 2cd9
+normalize 2cda 2cdb
+normalize 2cdc 2cdd
+normalize 2cde 2cdf
+normalize 2ce0 2ce1
+normalize 2ce2 2ce3
+normalize a640 a641
+normalize a642 a643
+normalize a644 a645
+normalize a646 a647
+normalize a648 a649
+normalize a64a a64b
+normalize a64c a64d
+normalize a64e a64f
+normalize a650 a651
+normalize a652 a653
+normalize a654 a655
+normalize a656 a657
+normalize a658 a659
+normalize a65a a65b
+normalize a65c a65d
+normalize a65e a65f
+normalize a662 a663
+normalize a664 a665
+normalize a666 a667
+normalize a668 a669
+normalize a66a a66b
+normalize a66c a66d
+normalize a680 a681
+normalize a682 a683
+normalize a684 a685
+normalize a686 a687
+normalize a688 a689
+normalize a68a a68b
+normalize a68c a68d
+normalize a68e a68f
+normalize a690 a691
+normalize a692 a693
+normalize a694 a695
+normalize a696 a697
+normalize a722 a723
+normalize a724 a725
+normalize a726 a727
+normalize a728 a729
+normalize a72a a72b
+normalize a72c a72d
+normalize a72e a72f
+normalize a732 a733
+normalize a734 a735
+normalize a736 a737
+normalize a738 a739
+normalize a73a a73b
+normalize a73c a73d
+normalize a73e a73f
+normalize a740 a741
+normalize a742 a743
+normalize a744 a745
+normalize a746 a747
+normalize a748 a749
+normalize a74a a74b
+normalize a74c a74d
+normalize a74e a74f
+normalize a750 a751
+normalize a752 a753
+normalize a754 a755
+normalize a756 a757
+normalize a758 a759
+normalize a75a a75b
+normalize a75c a75d
+normalize a75e a75f
+normalize a760 a761
+normalize a762 a763
+normalize a764 a765
+normalize a766 a767
+normalize a768 a769
+normalize a76a a76b
+normalize a76c a76d
+normalize a76e a76f
+normalize a779 a77a
+normalize a77b a77c
+normalize a77d 1d79
+normalize a77e a77f
+normalize a780 a781
+normalize a782 a783
+normalize a784 a785
+normalize a786 a787
+normalize a78b a78c
+normalize ff21 61
+normalize ff22 62
+normalize ff23 63
+normalize ff24 64
+normalize ff25 65
+normalize ff26 66
+normalize ff27 67
+normalize ff28 68
+normalize ff29 69
+normalize ff2a 6a
+normalize ff2b 6b
+normalize ff2c 6c
+normalize ff2d 6d
+normalize ff2e 6e
+normalize ff2f 6f
+normalize ff30 70
+normalize ff31 71
+normalize ff32 72
+normalize ff33 73
+normalize ff34 74
+normalize ff35 75
+normalize ff36 76
+normalize ff37 77
+normalize ff38 78
+normalize ff39 79
+normalize ff3a 7a
+normalize ff41 61
+normalize ff42 62
+normalize ff43 63
+normalize ff44 64
+normalize ff45 65
+normalize ff46 66
+normalize ff47 67
+normalize ff48 68
+normalize ff49 69
+normalize ff4a 6a
+normalize ff4b 6b
+normalize ff4c 6c
+normalize ff4d 6d
+normalize ff4e 6e
+normalize ff4f 6f
+normalize ff50 70
+normalize ff51 71
+normalize ff52 72
+normalize ff53 73
+normalize ff54 74
+normalize ff55 75
+normalize ff56 76
+normalize ff57 77
+normalize ff58 78
+normalize ff59 79
+normalize ff5a 7a
+ifind 7768697465206f6e20626c6f6e64 7768697465 1 0
+contains 7768697465206f6e20626c6f6e64 7768697465 1
+same 7768697465206f6e20626c6f6e64 7768697465 0
+ifind 7768697465206f6e20626c6f6e64 77686920626c 0 0
+contains 7768697465206f6e20626c6f6e64 77686920626c 0
+same 7768697465206f6e20626c6f6e64 77686920626c 0
+ifind 7768697465206f6e20626c6f6e64 776869746520626c6f6e64 0 0
+contains 7768697465206f6e20626c6f6e64 776869746520626c6f6e64 0
+same 7768697465206f6e20626c6f6e64 776869746520626c6f6e64 0
+ifind 776869746520626c206f6e20626c6f6e64 776869746520626c6f6e64 0 0
+contains 776869746520626c206f6e20626c6f6e64 776869746520626c6f6e64 0
+same 776869746520626c206f6e20626c6f6e64 776869746520626c6f6e64 0
+ifind 7768697465206f6e20626c6f6e64 - 0 0
+contains 7768697465206f6e20626c6f6e64 - 0
+same 7768697465206f6e20626c6f6e64 - 0
+ifind - 61 0 0
+contains - 61 0
+same - 61 0
+ifind - - 0 0
+contains - - 0
+same - - 1
+ifind 61 61 1 0
+contains 61 61 1
+same 61 61 1
+ifind 616263 63 1 2
+contains 616263 63 1
+same 616263 63 0
+ifind 616263 61626364 0 0
+contains 616263 61626364 0
+same 616263 61626364 0
+ifind 616161 6161 1 0
+contains 616161 6161 1
+same 616161 6161 0
+ifind 6162 62 1 1
+contains 6162 62 1
+same 6162 62 0
+ifind c384c396c39c c3a4c3b6 1 0
+contains c384c396c39c c3a4c3b6 1
+same c384c396c39c c3a4c3b6 0
+ifind 6372c3a86d65206272c3bb6cc3a965 4352454d45204252554c4545 1 0
+contains 6372c3a86d65206272c3bb6cc3a965 4352454d45204252554c4545 1
+same 6372c3a86d65206272c3bb6cc3a965 4352454d45204252554c4545 0
+ifind 6372c3a86d65206272c3bb6cc3a965 6272c3bb6cc3a965 1 7
+contains 6372c3a86d65206272c3bb6cc3a965 6272c3bb6cc3a965 1
+same 6372c3a86d65206272c3bb6cc3a965 6272c3bb6cc3a965 0
+ifind ce9fceb4cf8ccf82 cebfceb4 1 0
+contains ce9fceb4cf8ccf82 cebfceb4 1
+same ce9fceb4cf8ccf82 cebfceb4 0
+ifind ce9fceb4cf8ccf82 7364 0 0
+contains ce9fceb4cf8ccf82 7364 0
+same ce9fceb4cf8ccf82 7364 0
+ifind d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d0bcd0b8d180 1 13
+contains d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d0bcd0b8d180 1
+same d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d0bcd0b8d180 0
+ifind d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d09fd0a0d098d092d095d0a2 1 0
+contains d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d09fd0a0d098d092d095d0a2 1
+same d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d09fd0a0d098d092d095d0a2 0
+ifind f09f988061 61 1 4
+contains f09f988061 61 1
+same f09f988061 61 0
+ifind f09f988061 f09f9880 1 0
+contains f09f988061 f09f9880 1
+same f09f988061 f09f9880 0
+ifind 610962 2062 1 1
+contains 610962 2062 1
+same 610962 2062 0
+ifind 61c3 61 1 0
+contains 61c3 61 1
+same 61c3 61 0
+ifind c3 c3 1 0
+contains c3 c3 1
+same c3 c3 1
+ifind 616263ff 63 1 2
+contains 616263ff 63 1
+same 616263ff 63 0
+ifind efbca1efbca2efbca3 616263 1 0
+contains efbca1efbca2efbca3 616263 1
+same efbca1efbca2efbca3 616263 0
+ifind efbca1efbca2efbca3 efbd82efbd83 1 3
+contains efbca1efbca2efbca3 efbd82efbd83 1
+same efbca1efbca2efbca3 efbd82efbd83 0
+ifind 785c2a79 5c2a 1 1
+contains 785c2a79 5c2a 1
+same 785c2a79 5c2a 0
+ifind 782a79 2a 1 1
+contains 782a79 2a 1
+same 782a79 2a 0
+ifind c38472676572 72676572 1 2
+contains c38472676572 72676572 1
+same c38472676572 72676572 0
+ifind 6161616161616161616161616161616161616161616162 61616162 1 19
+contains 6161616161616161616161616161616161616161616162 61616162 1
+same 6161616161616161616161616161616161616161616162 61616162 0
+ifind 78797a 78797a77 0 0
+contains 78797a 78797a77 0
+same 78797a 78797a77 0
+ifind 2020612020622020 2061206220 0 0
+contains 2020612020622020 2061206220 0
+same 2020612020622020 2061206220 0
+ifind 57616c6c20537472656574 7374726565742077616c6c 0 0
+contains 57616c6c20537472656574 7374726565742077616c6c 0
+same 57616c6c20537472656574 7374726565742077616c6c 0
+matched 68656c6c6f 0 68656c70 3
+matched 48656c6c6f 0 68656c6c6f 5
+matched c384c396 0 c3a4c3b6 4
+matched c384c396 2 c3b6 2
+matched c384c396 1 c396 0
+matched 616263 5 78 0
+matched 616263 1 6263 2
+matched 616263 3 78 0
+matched c3a9 1 78 0
+matched ce9fceb4cf8ccf82 0 ce9fce94ce9fcea3 4
+matched 610962 0 612062 3
+matched 61c3 0 61c3 2
+matched fffe 0 3f 1
+is_wildcard - 0
+is_wildcard 2a 1
+is_wildcard 2a 1
+is_wildcard 202a 1
+is_wildcard 20202a 1
+is_wildcard 68656c6c6f20776f726c64 0
+is_wildcard 68656c6c6f202a20776f726c64 1
+is_wildcard 68656c6c6f2a776f726c64 1
+is_wildcard 68656c6c6f202a776f726c64 1
+is_wildcard 2a776f726c64 1
+is_wildcard 68656c6c6f2a 1
+is_wildcard 68656c6c6f2a 1
+is_wildcard 68656c6c6f2a776f726c64 1
+is_wildcard d094d0bed0b1d180d0bed0b3d0be2a 1
+is_wildcard d094d0bed0b1d180d0bed0b3d0be2a 1
+is_wildcard 2ad180d0b0d0bdd0bad183 1
+is_wildcard 2af09f928e2a 1
+is_wildcard f09f92892a 1
+is_wildcard cebfceb42a 1
+is_wildcard 73642a 1
+is_wildcard 6372656d652a6272756c6565 1
+is_wildcard c3a472676572 0
+is_wildcard 2ac38452472a 1
+is_wildcard 612a 1
+is_wildcard 613f63 0
+is_wildcard 615c2a63 0
+is_wildcard 615c2a63 0
+is_wildcard 615c5c63 0
+is_wildcard 785c 0
+is_wildcard 2a5c 1
+is_wildcard 61625c 0
+is_wildcard 615c62 0
+is_wildcard 2078 0
+is_wildcard 782a79 1
+is_wildcard 612a622a 1
+is_wildcard 2a612a622a63 1
+is_wildcard 2a2a 1
+is_wildcard 2a2a2a 1
+is_wildcard 2a782a78 1
+is_wildcard 612a612a62 1
+is_wildcard c389 0
+is_wildcard 616263 0
+is_wildcard efbc8a 0
+is_wildcard 61efbc8a 0
+is_wildcard 2a41 1
+is_wildcard c786 0
+is_wildcard 692a 1
+is_wildcard 49 0
+is_wildcard 6669 0
+is_wildcard e284aa 0
+is_wildcard 2a 1
+is_wildcard c3 0
+is_wildcard 3f 0
+is_wildcard 612a 1
+is_wildcard 2a 1
+is_wildcard 2a 1
+is_wildcard - 0
+is_wildcard 61 0
+is_wildcard 6162632a64 1
+is_wildcard 2a612a612a612a612a63 1
+is_wildcard 2a612a612a612a612a62 1
+ifind2 7768697465206f6e20626c6f6e64 7768697465 0 1 1 0 5
+ifind2 7768697465206f6e20626c6f6e64 7768697465 7 1 1 7 5
+ifind2 7768697465206f6e20626c6f6e64 77686920626c 0 1 2 0 3 9 2
+ifind2 7768697465206f6e20626c6f6e64 77686920626c 7 1 2 7 3 16 2
+ifind2 7768697465206f6e20626c6f6e64 776869746520626c6f6e64 0 1 2 0 5 9 5
+ifind2 7768697465206f6e20626c6f6e64 776869746520626c6f6e64 7 1 2 7 5 16 5
+ifind2 776869746520626c206f6e20626c6f6e64 776869746520626c6f6e64 0 1 2 0 5 12 5
+ifind2 776869746520626c206f6e20626c6f6e64 776869746520626c6f6e64 7 1 2 7 5 19 5
+ifind2 7768697465206f6e20626c6f6e64 - 0 0 0
+ifind2 7768697465206f6e20626c6f6e64 - 7 0 0
+ifind2 - 61 0 0 0
+ifind2 - 61 7 0 0
+ifind2 - - 0 0 0
+ifind2 - - 7 0 0
+ifind2 61 61 0 1 1 0 1
+ifind2 61 61 7 1 1 7 1
+ifind2 616263 63 0 1 1 2 1
+ifind2 616263 63 7 1 1 9 1
+ifind2 616263 61626364 0 0 0
+ifind2 616263 61626364 7 0 0
+ifind2 616161 6161 0 1 1 0 2
+ifind2 616161 6161 7 1 1 7 2
+ifind2 6162 62 0 1 1 1 1
+ifind2 6162 62 7 1 1 8 1
+ifind2 c384c396c39c c3a4c3b6 0 1 1 0 4
+ifind2 c384c396c39c c3a4c3b6 7 1 1 7 4
+ifind2 6372c3a86d65206272c3bb6cc3a965 4352454d45204252554c4545 0 1 2 0 6 7 8
+ifind2 6372c3a86d65206272c3bb6cc3a965 4352454d45204252554c4545 7 1 2 7 6 14 8
+ifind2 6372c3a86d65206272c3bb6cc3a965 6272c3bb6cc3a965 0 1 1 7 8
+ifind2 6372c3a86d65206272c3bb6cc3a965 6272c3bb6cc3a965 7 1 1 14 8
+ifind2 ce9fceb4cf8ccf82 cebfceb4 0 1 1 0 4
+ifind2 ce9fceb4cf8ccf82 cebfceb4 7 1 1 7 4
+ifind2 ce9fceb4cf8ccf82 7364 0 0 0
+ifind2 ce9fceb4cf8ccf82 7364 7 0 0
+ifind2 d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d0bcd0b8d180 0 1 1 13 6
+ifind2 d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d0bcd0b8d180 7 1 1 20 6
+ifind2 d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d09fd0a0d098d092d095d0a2 0 1 1 0 12
+ifind2 d09fd180d0b8d0b2d0b5d18220d0bcd0b8d180 d09fd0a0d098d092d095d0a2 7 1 1 7 12
+ifind2 f09f988061 61 0 1 1 4 1
+ifind2 f09f988061 61 7 1 1 11 1
+ifind2 f09f988061 f09f9880 0 1 1 0 4
+ifind2 f09f988061 f09f9880 7 1 1 7 4
+ifind2 610962 2062 0 1 1 2 1
+ifind2 610962 2062 7 1 1 9 1
+ifind2 61c3 61 0 1 1 0 1
+ifind2 61c3 61 7 1 1 7 1
+ifind2 c3 c3 0 1 1 0 1
+ifind2 c3 c3 7 1 1 7 1
+ifind2 616263ff 63 0 1 1 2 1
+ifind2 616263ff 63 7 1 1 9 1
+ifind2 efbca1efbca2efbca3 616263 0 1 1 0 9
+ifind2 efbca1efbca2efbca3 616263 7 1 1 7 9
+ifind2 efbca1efbca2efbca3 efbd82efbd83 0 1 1 3 6
+ifind2 efbca1efbca2efbca3 efbd82efbd83 7 1 1 10 6
+ifind2 785c2a79 5c2a 0 1 1 1 2
+ifind2 785c2a79 5c2a 7 1 1 8 2
+ifind2 782a79 2a 0 1 1 1 1
+ifind2 782a79 2a 7 1 1 8 1
+ifind2 c38472676572 72676572 0 1 1 2 4
+ifind2 c38472676572 72676572 7 1 1 9 4
+ifind2 6161616161616161616161616161616161616161616162 61616162 0 1 1 19 4
+ifind2 6161616161616161616161616161616161616161616162 61616162 7 1 1 26 4
+ifind2 78797a 78797a77 0 0 0
+ifind2 78797a 78797a77 7 0 0
+ifind2 2020612020622020 2061206220 0 0 0
+ifind2 2020612020622020 2061206220 7 0 0
+ifind2 57616c6c20537472656574 7374726565742077616c6c 0 0 0
+ifind2 57616c6c20537472656574 7374726565742077616c6c 7 0 0
+stars - 0 99
+selector - 1 - 2a2e2a 0
+selector - 0 - 2a2e2a 0
+stars 2a 0 99
+selector 2a 1 - 2a2e2a 0
+selector 2a 0 2a 2a2e2a 0
+stars 2a2a 1 1
+selector 2a2a 1 2a2a 2a2e2a 0
+selector 2a2a 0 2a2a 2a2e2a 0
+stars 2a2a2a 2 1
+selector 2a2a2a 1 2a 2a2e2a 1
+selector 2a2a2a 0 2a 2a2e2a 1
+stars 2f 0 99
+selector 2f 1 - 2a2e2a 0
+selector 2f 0 2f 2a2e2a 0
+stars 2f2a 1 1
+selector 2f2a 1 - 2a 0
+selector 2f2a 0 2f 2a 0
+stars 2f2a2a 2 1
+selector 2f2a2a 1 2f 2a2e2a 1
+selector 2f2a2a 0 2f 2a2e2a 1
+stars 2f2a2e6a7067 0 99
+selector 2f2a2e6a7067 1 - 2a2e6a7067 0
+selector 2f2a2e6a7067 0 2f 2a2e6a7067 0
+stars 2f612f2a2a 2 3
+selector 2f612f2a2a 1 2f612f 2a2e2a 1
+selector 2f612f2a2a 0 2f612f 2a2e2a 1
+stars 2f612f62 0 99
+selector 2f612f62 1 2f612f62 2a2e2a 0
+selector 2f612f62 0 2f612f62 2a2e2a 0
+stars 2f612f622f 0 99
+selector 2f612f622f 1 2f612f622f 2a2e2a 0
+selector 2f612f622f 0 2f612f622f 2a2e2a 0
+stars 2f2a2a2f2a 3 1
+selector 2f2a2a2f2a 1 2f 2a2e2a 1
+selector 2f2a2a2f2a 0 2f 2a2e2a 1
+stars 43 0 99
+selector 43 1 - 2a2e2a 0
+selector 43 0 43 2a2e2a 0
+stars 4344 0 99
+selector 4344 1 4344 2a2e2a 0
+selector 4344 0 4344 2a2e2a 0
+stars 433a 0 99
+selector 433a 1 433a 2a2e2a 0
+selector 433a 0 433a 2a2e2a 0
+stars 433a78 0 99
+selector 433a78 1 433a78 2a2e2a 0
+selector 433a78 0 433a78 2a2e2a 0
+stars 433a5c 0 99
+selector 433a5c 1 433a5c 2a2e2a 0
+selector 433a5c 0 433a5c 2a2e2a 0
+stars 433a5c2a 1 3
+selector 433a5c2a 1 433a 2a 0
+selector 433a5c2a 0 433a 2a 0
+stars 433a5c2a2a 2 3
+selector 433a5c2a2a 1 433a5c 2a2e2a 1
+selector 433a5c2a2a 0 433a5c 2a2e2a 1
+stars 433a5c50696373 0 99
+selector 433a5c50696373 1 433a5c50696373 2a2e2a 0
+selector 433a5c50696373 0 433a5c50696373 2a2e2a 0
+stars 433a5c506963735c 0 99
+selector 433a5c506963735c 1 433a5c506963735c 2a2e2a 0
+selector 433a5c506963735c 0 433a5c506963735c 2a2e2a 0
+stars 433a5c506963735c2a2e6a7067 0 99
+selector 433a5c506963735c2a2e6a7067 1 433a5c50696373 2a2e6a7067 0
+selector 433a5c506963735c2a2e6a7067 0 433a5c50696373 2a2e6a7067 0
+stars 433a5c506963735c2a 1 8
+selector 433a5c506963735c2a 1 433a5c50696373 2a 0
+selector 433a5c506963735c2a 0 433a5c50696373 2a 0
+stars 433a5c506963735c2a2a 2 8
+selector 433a5c506963735c2a2a 1 433a5c506963735c 2a2e2a 1
+selector 433a5c506963735c2a2a 0 433a5c506963735c 2a2e2a 1
+stars 433a5c506963732f2a2a 2 8
+selector 433a5c506963732f2a2a 1 433a5c506963732f 2a2e2a 1
+selector 433a5c506963732f2a2a 0 433a5c506963732f 2a2e2a 1
+stars 433a2f506963735c2a2a5c 2 8
+selector 433a2f506963735c2a2a5c 1 433a2f506963735c 2a2e2a 1
+selector 433a2f506963735c2a2a5c 0 433a2f506963735c 2a2e2a 1
+stars 433a5c506963735c2a3f2e706e67 0 99
+selector 433a5c506963735c2a3f2e706e67 1 433a5c50696373 2a3f2e706e67 0
+selector 433a5c506963735c2a3f2e706e67 0 433a5c50696373 2a3f2e706e67 0
+stars 433a5c506963735c613f2e706e67 0 99
+selector 433a5c506963735c613f2e706e67 1 433a5c50696373 613f2e706e67 0
+selector 433a5c506963735c613f2e706e67 0 433a5c50696373 613f2e706e67 0
+stars 433a5c506963735c2a2a5c2a2e706e67 0 99
+selector 433a5c506963735c2a2a5c2a2e706e67 1 433a5c506963735c 2a2e706e67 1
+selector 433a5c506963735c2a2a5c2a2e706e67 0 433a5c506963735c 2a2e706e67 1
+stars 433a5c506963735c2a2e2a 1 10
+selector 433a5c506963735c2a2e2a 1 433a5c50696373 2a2e2a 0
+selector 433a5c506963735c2a2e2a 0 433a5c50696373 2a2e2a 0
+stars 612f2a2f2a 2 2
+selector 612f2a2f2a 1 612f 2a2e2a 1
+selector 612f2a2f2a 0 612f 2a2e2a 1
+stars 612f622f2a2a2a 3 4
+selector 612f622f2a2a2a 1 612f622f 2a2e2a 1
+selector 612f622f2a2a2a 0 612f622f 2a2e2a 1
+stars 615c5c2a2a 2 3
+selector 615c5c2a2a 1 615c5c 2a2e2a 1
+selector 615c5c2a2a 0 615c5c 2a2e2a 1
+stars 6162635c2a5c2a 2 4
+selector 6162635c2a5c2a 1 6162635c 2a2e2a 1
+selector 6162635c2a5c2a 0 6162635c 2a2e2a 1
+stars 2a2e6a7067 0 99
+selector 2a2e6a7067 1 2a2e6a7067 2a2e2a 0
+selector 2a2e6a7067 0 2a2e6a7067 2a2e2a 0
+stars 66696c652a2e747874 0 99
+selector 66696c652a2e747874 1 66696c652a2e747874 2a2e2a 0
+selector 66696c652a2e747874 0 66696c652a2e747874 2a2e2a 0
+stars 66696c65 0 99
+selector 66696c65 1 66696c65 2a2e2a 0
+selector 66696c65 0 66696c65 2a2e2a 0
+stars 66696c652e747874 0 99
+selector 66696c652e747874 1 66696c652e747874 2a2e2a 0
+selector 66696c652e747874 0 66696c652e747874 2a2e2a 0
+stars 5c5c7365727665725c73686172655c2a 1 15
+selector 5c5c7365727665725c73686172655c2a 1 5c5c7365727665725c7368617265 2a 0
+selector 5c5c7365727665725c73686172655c2a 0 5c5c7365727665725c7368617265 2a 0
+stars 5c5c7365727665725c73686172655c2a2a 2 15
+selector 5c5c7365727665725c73686172655c2a2a 1 5c5c7365727665725c73686172655c 2a2e2a 1
+selector 5c5c7365727665725c73686172655c2a2a 0 5c5c7365727665725c73686172655c 2a2e2a 1
+stars 785c2a2e2a 1 4
+selector 785c2a2e2a 1 78 2a2e2a 0
+selector 785c2a2e2a 0 78 2a2e2a 0
+stars 785c795c 0 99
+selector 785c795c 1 785c795c 2a2e2a 0
+selector 785c795c 0 785c795c 2a2e2a 0
+stars 782f 0 99
+selector 782f 1 782f 2a2e2a 0
+selector 782f 0 782f 2a2e2a 0
+stars 2e2e5c785c2a2a5c2a2e706e67 0 99
+selector 2e2e5c785c2a2a5c2a2e706e67 1 2e2e5c785c 2a2e706e67 1
+selector 2e2e5c785c2a2a5c2a2e706e67 0 2e2e5c785c 2a2e706e67 1
+stars 2e2f2a2a 2 2
+selector 2e2f2a2a 1 2e2f 2a2e2a 1
+selector 2e2f2a2a 0 2e2f 2a2e2a 1
+stars 2a2a782a2a 2 3
+selector 2a2a782a2a 1 2a2a78 2a2e2a 1
+selector 2a2a782a2a 0 2a2a78 2a2e2a 1
+stars 5c2a 1 1
+selector 5c2a 1 - 2a 0
+selector 5c2a 0 5c 2a 0
+stars c384726765725c2a2e747874 0 99
+selector c384726765725c2a2e747874 1 c38472676572 2a2e747874 0
+selector c384726765725c2a2e747874 0 c38472676572 2a2e747874 0
+stars c384726765725c2a2a 2 7
+selector c384726765725c2a2a 1 c384726765725c 2a2e2a 1
+selector c384726765725c2a2a 0 c384726765725c 2a2e2a 1
+order - - 0 0
+order - 2a 0 0
+order - 2a2a 1 1
+order - 2a2a2a 1 1
+order - 2f 0 0
+order - 2f2a 0 42
+order - 2f2a2a 1 1
+order - 2f2a2e6a7067 0 -1
+order - 2f612f2a2a 1 1
+order - 2f612f62 1 1
+order - 2f612f622f 1 1
+order - 2f2a2a2f2a 1 1
+order - 43 0 0
+order - 4344 1 1
+order - 433a 1 1
+order - 433a78 1 1
+order - 433a5c 1 1
+order - 433a5c2a 1 1
+order - 433a5c2a2a 1 1
+order - 433a5c50696373 1 1
+order - 433a5c506963735c 1 1
+order - 433a5c506963735c2a2e6a7067 1 1
+order - 433a5c506963735c2a 1 1
+order - 433a5c506963735c2a2a 1 1
+order - 433a5c506963732f2a2a 1 1
+order - 433a2f506963735c2a2a5c 1 1
+order - 433a5c506963735c2a3f2e706e67 1 1
+order - 433a5c506963735c613f2e706e67 1 1
+order - 433a5c506963735c2a2a5c2a2e706e67 1 1
+order - 433a5c506963735c2a2e2a 1 1
+order - 612f2a2f2a 1 1
+order - 612f622f2a2a2a 1 1
+order - 615c5c2a2a 1 1
+order - 6162635c2a5c2a 1 1
+order - 2a2e6a7067 1 1
+order - 66696c652a2e747874 1 1
+order - 66696c65 1 1
+order - 66696c652e747874 1 1
+order - 5c5c7365727665725c73686172655c2a 1 1
+order - 5c5c7365727665725c73686172655c2a2a 1 1
+order - 785c2a2e2a 1 1
+order - 785c795c 1 1
+order - 782f 1 1
+order - 2e2e5c785c2a2a5c2a2e706e67 1 1
+order - 2e2f2a2a 1 1
+order - 2a2a782a2a 1 1
+order - 5c2a 0 42
+order - c384726765725c2a2e747874 1 1
+order - c384726765725c2a2a 1 1
+order 2a - 0 0
+order 2a 2a 0 0
+order 2a 2a2a 1 1
+order 2a 2a2a2a 1 1
+order 2a 2f 0 0
+order 2a 2f2a 0 42
+order 2a 2f2a2a 1 1
+order 2a 2f2a2e6a7067 0 -1
+order 2a 2f612f2a2a 1 1
+order 2a 2f612f62 1 1
+order 2a 2f612f622f 1 1
+order 2a 2f2a2a2f2a 1 1
+order 2a 43 0 0
+order 2a 4344 1 1
+order 2a 433a 1 1
+order 2a 433a78 1 1
+order 2a 433a5c 1 1
+order 2a 433a5c2a 1 1
+order 2a 433a5c2a2a 1 1
+order 2a 433a5c50696373 1 1
+order 2a 433a5c506963735c 1 1
+order 2a 433a5c506963735c2a2e6a7067 1 1
+order 2a 433a5c506963735c2a 1 1
+order 2a 433a5c506963735c2a2a 1 1
+order 2a 433a5c506963732f2a2a 1 1
+order 2a 433a2f506963735c2a2a5c 1 1
+order 2a 433a5c506963735c2a3f2e706e67 1 1
+order 2a 433a5c506963735c613f2e706e67 1 1
+order 2a 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 2a 433a5c506963735c2a2e2a 1 1
+order 2a 612f2a2f2a 1 1
+order 2a 612f622f2a2a2a 1 1
+order 2a 615c5c2a2a 1 1
+order 2a 6162635c2a5c2a 1 1
+order 2a 2a2e6a7067 1 1
+order 2a 66696c652a2e747874 1 1
+order 2a 66696c65 1 1
+order 2a 66696c652e747874 1 1
+order 2a 5c5c7365727665725c73686172655c2a 1 1
+order 2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 2a 785c2a2e2a 1 1
+order 2a 785c795c 1 1
+order 2a 782f 1 1
+order 2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2a 2e2f2a2a 1 1
+order 2a 2a2a782a2a 1 1
+order 2a 5c2a 0 42
+order 2a c384726765725c2a2e747874 1 1
+order 2a c384726765725c2a2a 1 1
+order 2a2a - -1 -1
+order 2a2a 2a -1 -1
+order 2a2a 2a2a 0 0
+order 2a2a 2a2a2a 42 42
+order 2a2a 2f -1 -1
+order 2a2a 2f2a -1 -1
+order 2a2a 2f2a2a -1 -1
+order 2a2a 2f2a2e6a7067 -1 -1
+order 2a2a 2f612f2a2a -1 -1
+order 2a2a 2f612f62 -1 -1
+order 2a2a 2f612f622f -1 -1
+order 2a2a 2f2a2a2f2a -1 -1
+order 2a2a 43 -1 -1
+order 2a2a 4344 -1 -1
+order 2a2a 433a -1 -1
+order 2a2a 433a78 -1 -1
+order 2a2a 433a5c -1 -1
+order 2a2a 433a5c2a -1 -1
+order 2a2a 433a5c2a2a -1 -1
+order 2a2a 433a5c50696373 -1 -1
+order 2a2a 433a5c506963735c -1 -1
+order 2a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 2a2a 433a5c506963735c2a -1 -1
+order 2a2a 433a5c506963735c2a2a -1 -1
+order 2a2a 433a5c506963732f2a2a -1 -1
+order 2a2a 433a2f506963735c2a2a5c -1 -1
+order 2a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 2a2a 433a5c506963735c613f2e706e67 -1 -1
+order 2a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2a2a 433a5c506963735c2a2e2a -1 -1
+order 2a2a 612f2a2f2a -1 -1
+order 2a2a 612f622f2a2a2a -1 -1
+order 2a2a 615c5c2a2a -1 -1
+order 2a2a 6162635c2a5c2a -1 -1
+order 2a2a 2a2e6a7067 -1 -1
+order 2a2a 66696c652a2e747874 -1 -1
+order 2a2a 66696c65 -1 -1
+order 2a2a 66696c652e747874 -1 -1
+order 2a2a 5c5c7365727665725c73686172655c2a -1 -1
+order 2a2a 5c5c7365727665725c73686172655c2a2a -1 -1
+order 2a2a 785c2a2e2a -1 -1
+order 2a2a 785c795c -1 -1
+order 2a2a 782f -1 -1
+order 2a2a 2e2e5c785c2a2a5c2a2e706e67 -1 -1
+order 2a2a 2e2f2a2a -1 -1
+order 2a2a 2a2a782a2a -42 -42
+order 2a2a 5c2a -1 -1
+order 2a2a c384726765725c2a2e747874 -1 -1
+order 2a2a c384726765725c2a2a -1 -1
+order 2a2a2a - -1 -1
+order 2a2a2a 2a -1 -1
+order 2a2a2a 2a2a -42 -42
+order 2a2a2a 2a2a2a 0 0
+order 2a2a2a 2f -1 -1
+order 2a2a2a 2f2a -1 -1
+order 2a2a2a 2f2a2a -1 -1
+order 2a2a2a 2f2a2e6a7067 -1 -1
+order 2a2a2a 2f612f2a2a -1 -1
+order 2a2a2a 2f612f62 -1 -1
+order 2a2a2a 2f612f622f -1 -1
+order 2a2a2a 2f2a2a2f2a -1 -1
+order 2a2a2a 43 -1 -1
+order 2a2a2a 4344 -1 -1
+order 2a2a2a 433a -1 -1
+order 2a2a2a 433a78 -1 -1
+order 2a2a2a 433a5c -1 -1
+order 2a2a2a 433a5c2a -1 -1
+order 2a2a2a 433a5c2a2a -1 -1
+order 2a2a2a 433a5c50696373 -1 -1
+order 2a2a2a 433a5c506963735c -1 -1
+order 2a2a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 2a2a2a 433a5c506963735c2a -1 -1
+order 2a2a2a 433a5c506963735c2a2a -1 -1
+order 2a2a2a 433a5c506963732f2a2a -1 -1
+order 2a2a2a 433a2f506963735c2a2a5c -1 -1
+order 2a2a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 2a2a2a 433a5c506963735c613f2e706e67 -1 -1
+order 2a2a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2a2a2a 433a5c506963735c2a2e2a -1 -1
+order 2a2a2a 612f2a2f2a -1 -1
+order 2a2a2a 612f622f2a2a2a -1 -1
+order 2a2a2a 615c5c2a2a -1 -1
+order 2a2a2a 6162635c2a5c2a -1 -1
+order 2a2a2a 2a2e6a7067 -42 -42
+order 2a2a2a 66696c652a2e747874 -1 -1
+order 2a2a2a 66696c65 -1 -1
+order 2a2a2a 66696c652e747874 -1 -1
+order 2a2a2a 5c5c7365727665725c73686172655c2a -1 -1
+order 2a2a2a 5c5c7365727665725c73686172655c2a2a -1 -1
+order 2a2a2a 785c2a2e2a -1 -1
+order 2a2a2a 785c795c -1 -1
+order 2a2a2a 782f -1 -1
+order 2a2a2a 2e2e5c785c2a2a5c2a2e706e67 -1 -1
+order 2a2a2a 2e2f2a2a -1 -1
+order 2a2a2a 2a2a782a2a -42 -42
+order 2a2a2a 5c2a -1 -1
+order 2a2a2a c384726765725c2a2e747874 -1 -1
+order 2a2a2a c384726765725c2a2a -1 -1
+order 2f - 0 0
+order 2f 2a 0 0
+order 2f 2a2a 1 1
+order 2f 2a2a2a 1 1
+order 2f 2f 0 0
+order 2f 2f2a 0 42
+order 2f 2f2a2a 1 1
+order 2f 2f2a2e6a7067 0 -1
+order 2f 2f612f2a2a 1 1
+order 2f 2f612f62 1 1
+order 2f 2f612f622f 1 1
+order 2f 2f2a2a2f2a 1 1
+order 2f 43 0 0
+order 2f 4344 1 1
+order 2f 433a 1 1
+order 2f 433a78 1 1
+order 2f 433a5c 1 1
+order 2f 433a5c2a 1 1
+order 2f 433a5c2a2a 1 1
+order 2f 433a5c50696373 1 1
+order 2f 433a5c506963735c 1 1
+order 2f 433a5c506963735c2a2e6a7067 1 1
+order 2f 433a5c506963735c2a 1 1
+order 2f 433a5c506963735c2a2a 1 1
+order 2f 433a5c506963732f2a2a 1 1
+order 2f 433a2f506963735c2a2a5c 1 1
+order 2f 433a5c506963735c2a3f2e706e67 1 1
+order 2f 433a5c506963735c613f2e706e67 1 1
+order 2f 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 2f 433a5c506963735c2a2e2a 1 1
+order 2f 612f2a2f2a 1 1
+order 2f 612f622f2a2a2a 1 1
+order 2f 615c5c2a2a 1 1
+order 2f 6162635c2a5c2a 1 1
+order 2f 2a2e6a7067 1 1
+order 2f 66696c652a2e747874 1 1
+order 2f 66696c65 1 1
+order 2f 66696c652e747874 1 1
+order 2f 5c5c7365727665725c73686172655c2a 1 1
+order 2f 5c5c7365727665725c73686172655c2a2a 1 1
+order 2f 785c2a2e2a 1 1
+order 2f 785c795c 1 1
+order 2f 782f 1 1
+order 2f 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2f 2e2f2a2a 1 1
+order 2f 2a2a782a2a 1 1
+order 2f 5c2a 0 42
+order 2f c384726765725c2a2e747874 1 1
+order 2f c384726765725c2a2a 1 1
+order 2f2a - 0 -42
+order 2f2a 2a 0 -42
+order 2f2a 2a2a 1 1
+order 2f2a 2a2a2a 1 1
+order 2f2a 2f 0 -42
+order 2f2a 2f2a 0 0
+order 2f2a 2f2a2a 1 1
+order 2f2a 2f2a2e6a7067 0 -42
+order 2f2a 2f612f2a2a 1 1
+order 2f2a 2f612f62 1 1
+order 2f2a 2f612f622f 1 1
+order 2f2a 2f2a2a2f2a 1 1
+order 2f2a 43 0 -42
+order 2f2a 4344 1 1
+order 2f2a 433a 1 1
+order 2f2a 433a78 1 1
+order 2f2a 433a5c 1 1
+order 2f2a 433a5c2a 1 1
+order 2f2a 433a5c2a2a 1 1
+order 2f2a 433a5c50696373 1 1
+order 2f2a 433a5c506963735c 1 1
+order 2f2a 433a5c506963735c2a2e6a7067 1 1
+order 2f2a 433a5c506963735c2a 1 1
+order 2f2a 433a5c506963735c2a2a 1 1
+order 2f2a 433a5c506963732f2a2a 1 1
+order 2f2a 433a2f506963735c2a2a5c 1 1
+order 2f2a 433a5c506963735c2a3f2e706e67 1 1
+order 2f2a 433a5c506963735c613f2e706e67 1 1
+order 2f2a 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 2f2a 433a5c506963735c2a2e2a 1 1
+order 2f2a 612f2a2f2a 1 1
+order 2f2a 612f622f2a2a2a 1 1
+order 2f2a 615c5c2a2a 1 1
+order 2f2a 6162635c2a5c2a 1 1
+order 2f2a 2a2e6a7067 1 1
+order 2f2a 66696c652a2e747874 1 1
+order 2f2a 66696c65 1 1
+order 2f2a 66696c652e747874 1 1
+order 2f2a 5c5c7365727665725c73686172655c2a 1 1
+order 2f2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 2f2a 785c2a2e2a 1 1
+order 2f2a 785c795c 1 1
+order 2f2a 782f 1 1
+order 2f2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2f2a 2e2f2a2a 1 1
+order 2f2a 2a2a782a2a 1 1
+order 2f2a 5c2a 0 0
+order 2f2a c384726765725c2a2e747874 1 1
+order 2f2a c384726765725c2a2a 1 1
+order 2f2a2a - -1 -1
+order 2f2a2a 2a -1 -1
+order 2f2a2a 2a2a 1 1
+order 2f2a2a 2a2a2a 1 1
+order 2f2a2a 2f -1 -1
+order 2f2a2a 2f2a -1 -1
+order 2f2a2a 2f2a2a 0 0
+order 2f2a2a 2f2a2e6a7067 -1 -1
+order 2f2a2a 2f612f2a2a -92 -92
+order 2f2a2a 2f612f62 -92 -92
+order 2f2a2a 2f612f622f -92 -92
+order 2f2a2a 2f2a2a2f2a 0 0
+order 2f2a2a 43 -1 -1
+order 2f2a2a 4344 -1 -1
+order 2f2a2a 433a -1 -1
+order 2f2a2a 433a78 -1 -1
+order 2f2a2a 433a5c -1 -1
+order 2f2a2a 433a5c2a -1 -1
+order 2f2a2a 433a5c2a2a -1 -1
+order 2f2a2a 433a5c50696373 -1 -1
+order 2f2a2a 433a5c506963735c -1 -1
+order 2f2a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 2f2a2a 433a5c506963735c2a -1 -1
+order 2f2a2a 433a5c506963735c2a2a -1 -1
+order 2f2a2a 433a5c506963732f2a2a -1 -1
+order 2f2a2a 433a2f506963735c2a2a5c -1 -1
+order 2f2a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 2f2a2a 433a5c506963735c613f2e706e67 -1 -1
+order 2f2a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2f2a2a 433a5c506963735c2a2e2a -1 -1
+order 2f2a2a 612f2a2f2a -1 -1
+order 2f2a2a 612f622f2a2a2a -1 -1
+order 2f2a2a 615c5c2a2a -1 -1
+order 2f2a2a 6162635c2a5c2a -1 -1
+order 2f2a2a 2a2e6a7067 1 1
+order 2f2a2a 66696c652a2e747874 -1 -1
+order 2f2a2a 66696c65 -1 -1
+order 2f2a2a 66696c652e747874 -1 -1
+order 2f2a2a 5c5c7365727665725c73686172655c2a -92 -92
+order 2f2a2a 5c5c7365727665725c73686172655c2a2a -92 -92
+order 2f2a2a 785c2a2e2a -1 -1
+order 2f2a2a 785c795c -1 -1
+order 2f2a2a 782f -1 -1
+order 2f2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2f2a2a 2e2f2a2a 1 1
+order 2f2a2a 2a2a782a2a 1 1
+order 2f2a2a 5c2a -1 -1
+order 2f2a2a c384726765725c2a2e747874 -1 -1
+order 2f2a2a c384726765725c2a2a -1 -1
+order 2f2a2e6a7067 - 0 1
+order 2f2a2e6a7067 2a 0 1
+order 2f2a2e6a7067 2a2a 1 1
+order 2f2a2e6a7067 2a2a2a 1 1
+order 2f2a2e6a7067 2f 0 1
+order 2f2a2e6a7067 2f2a 0 42
+order 2f2a2e6a7067 2f2a2a 1 1
+order 2f2a2e6a7067 2f2a2e6a7067 0 0
+order 2f2a2e6a7067 2f612f2a2a 1 1
+order 2f2a2e6a7067 2f612f62 1 1
+order 2f2a2e6a7067 2f612f622f 1 1
+order 2f2a2e6a7067 2f2a2a2f2a 1 1
+order 2f2a2e6a7067 43 0 1
+order 2f2a2e6a7067 4344 1 1
+order 2f2a2e6a7067 433a 1 1
+order 2f2a2e6a7067 433a78 1 1
+order 2f2a2e6a7067 433a5c 1 1
+order 2f2a2e6a7067 433a5c2a 1 1
+order 2f2a2e6a7067 433a5c2a2a 1 1
+order 2f2a2e6a7067 433a5c50696373 1 1
+order 2f2a2e6a7067 433a5c506963735c 1 1
+order 2f2a2e6a7067 433a5c506963735c2a2e6a7067 1 1
+order 2f2a2e6a7067 433a5c506963735c2a 1 1
+order 2f2a2e6a7067 433a5c506963735c2a2a 1 1
+order 2f2a2e6a7067 433a5c506963732f2a2a 1 1
+order 2f2a2e6a7067 433a2f506963735c2a2a5c 1 1
+order 2f2a2e6a7067 433a5c506963735c2a3f2e706e67 1 1
+order 2f2a2e6a7067 433a5c506963735c613f2e706e67 1 1
+order 2f2a2e6a7067 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 2f2a2e6a7067 433a5c506963735c2a2e2a 1 1
+order 2f2a2e6a7067 612f2a2f2a 1 1
+order 2f2a2e6a7067 612f622f2a2a2a 1 1
+order 2f2a2e6a7067 615c5c2a2a 1 1
+order 2f2a2e6a7067 6162635c2a5c2a 1 1
+order 2f2a2e6a7067 2a2e6a7067 1 1
+order 2f2a2e6a7067 66696c652a2e747874 1 1
+order 2f2a2e6a7067 66696c65 1 1
+order 2f2a2e6a7067 66696c652e747874 1 1
+order 2f2a2e6a7067 5c5c7365727665725c73686172655c2a 1 1
+order 2f2a2e6a7067 5c5c7365727665725c73686172655c2a2a 1 1
+order 2f2a2e6a7067 785c2a2e2a 1 1
+order 2f2a2e6a7067 785c795c 1 1
+order 2f2a2e6a7067 782f 1 1
+order 2f2a2e6a7067 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2f2a2e6a7067 2e2f2a2a 1 1
+order 2f2a2e6a7067 2a2a782a2a 1 1
+order 2f2a2e6a7067 5c2a 0 42
+order 2f2a2e6a7067 c384726765725c2a2e747874 1 1
+order 2f2a2e6a7067 c384726765725c2a2a 1 1
+order 2f612f2a2a - -1 -1
+order 2f612f2a2a 2a -1 -1
+order 2f612f2a2a 2a2a 1 1
+order 2f612f2a2a 2a2a2a 1 1
+order 2f612f2a2a 2f -1 -1
+order 2f612f2a2a 2f2a -1 -1
+order 2f612f2a2a 2f2a2a 92 92
+order 2f612f2a2a 2f2a2e6a7067 -1 -1
+order 2f612f2a2a 2f612f2a2a 0 0
+order 2f612f2a2a 2f612f62 -92 -92
+order 2f612f2a2a 2f612f622f -92 -92
+order 2f612f2a2a 2f2a2a2f2a 92 92
+order 2f612f2a2a 43 -1 -1
+order 2f612f2a2a 4344 -1 -1
+order 2f612f2a2a 433a -1 -1
+order 2f612f2a2a 433a78 -1 -1
+order 2f612f2a2a 433a5c -1 -1
+order 2f612f2a2a 433a5c2a -1 -1
+order 2f612f2a2a 433a5c2a2a -1 -1
+order 2f612f2a2a 433a5c50696373 -1 -1
+order 2f612f2a2a 433a5c506963735c -1 -1
+order 2f612f2a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 2f612f2a2a 433a5c506963735c2a -1 -1
+order 2f612f2a2a 433a5c506963735c2a2a -1 -1
+order 2f612f2a2a 433a5c506963732f2a2a -1 -1
+order 2f612f2a2a 433a2f506963735c2a2a5c -1 -1
+order 2f612f2a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 2f612f2a2a 433a5c506963735c613f2e706e67 -1 -1
+order 2f612f2a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2f612f2a2a 433a5c506963735c2a2e2a -1 -1
+order 2f612f2a2a 612f2a2f2a -1 -1
+order 2f612f2a2a 612f622f2a2a2a -1 -1
+order 2f612f2a2a 615c5c2a2a -1 -1
+order 2f612f2a2a 6162635c2a5c2a -1 -1
+order 2f612f2a2a 2a2e6a7067 1 1
+order 2f612f2a2a 66696c652a2e747874 -1 -1
+order 2f612f2a2a 66696c65 -1 -1
+order 2f612f2a2a 66696c652e747874 -1 -1
+order 2f612f2a2a 5c5c7365727665725c73686172655c2a 1 1
+order 2f612f2a2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 2f612f2a2a 785c2a2e2a -1 -1
+order 2f612f2a2a 785c795c -1 -1
+order 2f612f2a2a 782f -1 -1
+order 2f612f2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2f612f2a2a 2e2f2a2a 1 1
+order 2f612f2a2a 2a2a782a2a 1 1
+order 2f612f2a2a 5c2a -1 -1
+order 2f612f2a2a c384726765725c2a2e747874 -1 -1
+order 2f612f2a2a c384726765725c2a2a -1 -1
+order 2f612f62 - -1 -1
+order 2f612f62 2a -1 -1
+order 2f612f62 2a2a 1 1
+order 2f612f62 2a2a2a 1 1
+order 2f612f62 2f -1 -1
+order 2f612f62 2f2a -1 -1
+order 2f612f62 2f2a2a 92 92
+order 2f612f62 2f2a2e6a7067 -1 -1
+order 2f612f62 2f612f2a2a 92 92
+order 2f612f62 2f612f62 0 0
+order 2f612f62 2f612f622f 0 0
+order 2f612f62 2f2a2a2f2a 92 92
+order 2f612f62 43 -1 -1
+order 2f612f62 4344 -1 -1
+order 2f612f62 433a -1 -1
+order 2f612f62 433a78 -1 -1
+order 2f612f62 433a5c -1 -1
+order 2f612f62 433a5c2a -1 -1
+order 2f612f62 433a5c2a2a -1 -1
+order 2f612f62 433a5c50696373 -1 -1
+order 2f612f62 433a5c506963735c -1 -1
+order 2f612f62 433a5c506963735c2a2e6a7067 -1 -1
+order 2f612f62 433a5c506963735c2a -1 -1
+order 2f612f62 433a5c506963735c2a2a -1 -1
+order 2f612f62 433a5c506963732f2a2a -1 -1
+order 2f612f62 433a2f506963735c2a2a5c -1 -1
+order 2f612f62 433a5c506963735c2a3f2e706e67 -1 -1
+order 2f612f62 433a5c506963735c613f2e706e67 -1 -1
+order 2f612f62 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2f612f62 433a5c506963735c2a2e2a -1 -1
+order 2f612f62 612f2a2f2a -1 -1
+order 2f612f62 612f622f2a2a2a -1 -1
+order 2f612f62 615c5c2a2a -1 -1
+order 2f612f62 6162635c2a5c2a -1 -1
+order 2f612f62 2a2e6a7067 1 1
+order 2f612f62 66696c652a2e747874 -1 -1
+order 2f612f62 66696c65 -1 -1
+order 2f612f62 66696c652e747874 -1 -1
+order 2f612f62 5c5c7365727665725c73686172655c2a 1 1
+order 2f612f62 5c5c7365727665725c73686172655c2a2a 1 1
+order 2f612f62 785c2a2e2a -1 -1
+order 2f612f62 785c795c -1 -1
+order 2f612f62 782f -1 -1
+order 2f612f62 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2f612f62 2e2f2a2a 1 1
+order 2f612f62 2a2a782a2a 1 1
+order 2f612f62 5c2a -1 -1
+order 2f612f62 c384726765725c2a2e747874 -1 -1
+order 2f612f62 c384726765725c2a2a -1 -1
+order 2f612f622f - -1 -1
+order 2f612f622f 2a -1 -1
+order 2f612f622f 2a2a 1 1
+order 2f612f622f 2a2a2a 1 1
+order 2f612f622f 2f -1 -1
+order 2f612f622f 2f2a -1 -1
+order 2f612f622f 2f2a2a 92 92
+order 2f612f622f 2f2a2e6a7067 -1 -1
+order 2f612f622f 2f612f2a2a 92 92
+order 2f612f622f 2f612f62 0 0
+order 2f612f622f 2f612f622f 0 0
+order 2f612f622f 2f2a2a2f2a 92 92
+order 2f612f622f 43 -1 -1
+order 2f612f622f 4344 -1 -1
+order 2f612f622f 433a -1 -1
+order 2f612f622f 433a78 -1 -1
+order 2f612f622f 433a5c -1 -1
+order 2f612f622f 433a5c2a -1 -1
+order 2f612f622f 433a5c2a2a -1 -1
+order 2f612f622f 433a5c50696373 -1 -1
+order 2f612f622f 433a5c506963735c -1 -1
+order 2f612f622f 433a5c506963735c2a2e6a7067 -1 -1
+order 2f612f622f 433a5c506963735c2a -1 -1
+order 2f612f622f 433a5c506963735c2a2a -1 -1
+order 2f612f622f 433a5c506963732f2a2a -1 -1
+order 2f612f622f 433a2f506963735c2a2a5c -1 -1
+order 2f612f622f 433a5c506963735c2a3f2e706e67 -1 -1
+order 2f612f622f 433a5c506963735c613f2e706e67 -1 -1
+order 2f612f622f 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2f612f622f 433a5c506963735c2a2e2a -1 -1
+order 2f612f622f 612f2a2f2a -1 -1
+order 2f612f622f 612f622f2a2a2a -1 -1
+order 2f612f622f 615c5c2a2a -1 -1
+order 2f612f622f 6162635c2a5c2a -1 -1
+order 2f612f622f 2a2e6a7067 1 1
+order 2f612f622f 66696c652a2e747874 -1 -1
+order 2f612f622f 66696c65 -1 -1
+order 2f612f622f 66696c652e747874 -1 -1
+order 2f612f622f 5c5c7365727665725c73686172655c2a 1 1
+order 2f612f622f 5c5c7365727665725c73686172655c2a2a 1 1
+order 2f612f622f 785c2a2e2a -1 -1
+order 2f612f622f 785c795c -1 -1
+order 2f612f622f 782f -1 -1
+order 2f612f622f 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2f612f622f 2e2f2a2a 1 1
+order 2f612f622f 2a2a782a2a 1 1
+order 2f612f622f 5c2a -1 -1
+order 2f612f622f c384726765725c2a2e747874 -1 -1
+order 2f612f622f c384726765725c2a2a -1 -1
+order 2f2a2a2f2a - -1 -1
+order 2f2a2a2f2a 2a -1 -1
+order 2f2a2a2f2a 2a2a 1 1
+order 2f2a2a2f2a 2a2a2a 1 1
+order 2f2a2a2f2a 2f -1 -1
+order 2f2a2a2f2a 2f2a -1 -1
+order 2f2a2a2f2a 2f2a2a 0 0
+order 2f2a2a2f2a 2f2a2e6a7067 -1 -1
+order 2f2a2a2f2a 2f612f2a2a -92 -92
+order 2f2a2a2f2a 2f612f62 -92 -92
+order 2f2a2a2f2a 2f612f622f -92 -92
+order 2f2a2a2f2a 2f2a2a2f2a 0 0
+order 2f2a2a2f2a 43 -1 -1
+order 2f2a2a2f2a 4344 -1 -1
+order 2f2a2a2f2a 433a -1 -1
+order 2f2a2a2f2a 433a78 -1 -1
+order 2f2a2a2f2a 433a5c -1 -1
+order 2f2a2a2f2a 433a5c2a -1 -1
+order 2f2a2a2f2a 433a5c2a2a -1 -1
+order 2f2a2a2f2a 433a5c50696373 -1 -1
+order 2f2a2a2f2a 433a5c506963735c -1 -1
+order 2f2a2a2f2a 433a5c506963735c2a2e6a7067 -1 -1
+order 2f2a2a2f2a 433a5c506963735c2a -1 -1
+order 2f2a2a2f2a 433a5c506963735c2a2a -1 -1
+order 2f2a2a2f2a 433a5c506963732f2a2a -1 -1
+order 2f2a2a2f2a 433a2f506963735c2a2a5c -1 -1
+order 2f2a2a2f2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 2f2a2a2f2a 433a5c506963735c613f2e706e67 -1 -1
+order 2f2a2a2f2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2f2a2a2f2a 433a5c506963735c2a2e2a -1 -1
+order 2f2a2a2f2a 612f2a2f2a -1 -1
+order 2f2a2a2f2a 612f622f2a2a2a -1 -1
+order 2f2a2a2f2a 615c5c2a2a -1 -1
+order 2f2a2a2f2a 6162635c2a5c2a -1 -1
+order 2f2a2a2f2a 2a2e6a7067 1 1
+order 2f2a2a2f2a 66696c652a2e747874 -1 -1
+order 2f2a2a2f2a 66696c65 -1 -1
+order 2f2a2a2f2a 66696c652e747874 -1 -1
+order 2f2a2a2f2a 5c5c7365727665725c73686172655c2a -92 -92
+order 2f2a2a2f2a 5c5c7365727665725c73686172655c2a2a -92 -92
+order 2f2a2a2f2a 785c2a2e2a -1 -1
+order 2f2a2a2f2a 785c795c -1 -1
+order 2f2a2a2f2a 782f -1 -1
+order 2f2a2a2f2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2f2a2a2f2a 2e2f2a2a 1 1
+order 2f2a2a2f2a 2a2a782a2a 1 1
+order 2f2a2a2f2a 5c2a -1 -1
+order 2f2a2a2f2a c384726765725c2a2e747874 -1 -1
+order 2f2a2a2f2a c384726765725c2a2a -1 -1
+order 43 - 0 0
+order 43 2a 0 0
+order 43 2a2a 1 1
+order 43 2a2a2a 1 1
+order 43 2f 0 0
+order 43 2f2a 0 42
+order 43 2f2a2a 1 1
+order 43 2f2a2e6a7067 0 -1
+order 43 2f612f2a2a 1 1
+order 43 2f612f62 1 1
+order 43 2f612f622f 1 1
+order 43 2f2a2a2f2a 1 1
+order 43 43 0 0
+order 43 4344 1 1
+order 43 433a 1 1
+order 43 433a78 1 1
+order 43 433a5c 1 1
+order 43 433a5c2a 1 1
+order 43 433a5c2a2a 1 1
+order 43 433a5c50696373 1 1
+order 43 433a5c506963735c 1 1
+order 43 433a5c506963735c2a2e6a7067 1 1
+order 43 433a5c506963735c2a 1 1
+order 43 433a5c506963735c2a2a 1 1
+order 43 433a5c506963732f2a2a 1 1
+order 43 433a2f506963735c2a2a5c 1 1
+order 43 433a5c506963735c2a3f2e706e67 1 1
+order 43 433a5c506963735c613f2e706e67 1 1
+order 43 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 43 433a5c506963735c2a2e2a 1 1
+order 43 612f2a2f2a 1 1
+order 43 612f622f2a2a2a 1 1
+order 43 615c5c2a2a 1 1
+order 43 6162635c2a5c2a 1 1
+order 43 2a2e6a7067 1 1
+order 43 66696c652a2e747874 1 1
+order 43 66696c65 1 1
+order 43 66696c652e747874 1 1
+order 43 5c5c7365727665725c73686172655c2a 1 1
+order 43 5c5c7365727665725c73686172655c2a2a 1 1
+order 43 785c2a2e2a 1 1
+order 43 785c795c 1 1
+order 43 782f 1 1
+order 43 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 43 2e2f2a2a 1 1
+order 43 2a2a782a2a 1 1
+order 43 5c2a 0 42
+order 43 c384726765725c2a2e747874 1 1
+order 43 c384726765725c2a2a 1 1
+order 4344 - -1 -1
+order 4344 2a -1 -1
+order 4344 2a2a 1 1
+order 4344 2a2a2a 1 1
+order 4344 2f -1 -1
+order 4344 2f2a -1 -1
+order 4344 2f2a2a 1 1
+order 4344 2f2a2e6a7067 -1 -1
+order 4344 2f612f2a2a 1 1
+order 4344 2f612f62 1 1
+order 4344 2f612f622f 1 1
+order 4344 2f2a2a2f2a 1 1
+order 4344 43 -1 -1
+order 4344 4344 0 0
+order 4344 433a 1 1
+order 4344 433a78 1 1
+order 4344 433a5c 1 1
+order 4344 433a5c2a 1 1
+order 4344 433a5c2a2a 1 1
+order 4344 433a5c50696373 1 1
+order 4344 433a5c506963735c 1 1
+order 4344 433a5c506963735c2a2e6a7067 1 1
+order 4344 433a5c506963735c2a 1 1
+order 4344 433a5c506963735c2a2a 1 1
+order 4344 433a5c506963732f2a2a 1 1
+order 4344 433a2f506963735c2a2a5c 1 1
+order 4344 433a5c506963735c2a3f2e706e67 1 1
+order 4344 433a5c506963735c613f2e706e67 1 1
+order 4344 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 4344 433a5c506963735c2a2e2a 1 1
+order 4344 612f2a2f2a 1 1
+order 4344 612f622f2a2a2a 1 1
+order 4344 615c5c2a2a 1 1
+order 4344 6162635c2a5c2a 1 1
+order 4344 2a2e6a7067 1 1
+order 4344 66696c652a2e747874 -1 -1
+order 4344 66696c65 -1 -1
+order 4344 66696c652e747874 -1 -1
+order 4344 5c5c7365727665725c73686172655c2a 1 1
+order 4344 5c5c7365727665725c73686172655c2a2a 1 1
+order 4344 785c2a2e2a -1 -1
+order 4344 785c795c -1 -1
+order 4344 782f -1 -1
+order 4344 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 4344 2e2f2a2a 1 1
+order 4344 2a2a782a2a 1 1
+order 4344 5c2a -1 -1
+order 4344 c384726765725c2a2e747874 -1 -1
+order 4344 c384726765725c2a2a -1 -1
+order 433a - -1 -1
+order 433a 2a -1 -1
+order 433a 2a2a 1 1
+order 433a 2a2a2a 1 1
+order 433a 2f -1 -1
+order 433a 2f2a -1 -1
+order 433a 2f2a2a 1 1
+order 433a 2f2a2e6a7067 -1 -1
+order 433a 2f612f2a2a 1 1
+order 433a 2f612f62 1 1
+order 433a 2f612f622f 1 1
+order 433a 2f2a2a2f2a 1 1
+order 433a 43 -1 -1
+order 433a 4344 -1 -1
+order 433a 433a 0 0
+order 433a 433a78 -1 -1
+order 433a 433a5c 0 0
+order 433a 433a5c2a 0 42
+order 433a 433a5c2a2a 0 -1
+order 433a 433a5c50696373 -92 -92
+order 433a 433a5c506963735c -92 -92
+order 433a 433a5c506963735c2a2e6a7067 -92 -92
+order 433a 433a5c506963735c2a -92 -92
+order 433a 433a5c506963735c2a2a -92 -92
+order 433a 433a5c506963732f2a2a -92 -92
+order 433a 433a2f506963735c2a2a5c -92 -92
+order 433a 433a5c506963735c2a3f2e706e67 -92 -92
+order 433a 433a5c506963735c613f2e706e67 -92 -92
+order 433a 433a5c506963735c2a2a5c2a2e706e67 -92 -92
+order 433a 433a5c506963735c2a2e2a -92 -92
+order 433a 612f2a2f2a 1 1
+order 433a 612f622f2a2a2a 1 1
+order 433a 615c5c2a2a 1 1
+order 433a 6162635c2a5c2a 1 1
+order 433a 2a2e6a7067 1 1
+order 433a 66696c652a2e747874 -1 -1
+order 433a 66696c65 -1 -1
+order 433a 66696c652e747874 -1 -1
+order 433a 5c5c7365727665725c73686172655c2a 1 1
+order 433a 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a 785c2a2e2a -1 -1
+order 433a 785c795c -1 -1
+order 433a 782f -1 -1
+order 433a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a 2e2f2a2a 1 1
+order 433a 2a2a782a2a 1 1
+order 433a 5c2a -1 -1
+order 433a c384726765725c2a2e747874 -1 -1
+order 433a c384726765725c2a2a -1 -1
+order 433a78 - -1 -1
+order 433a78 2a -1 -1
+order 433a78 2a2a 1 1
+order 433a78 2a2a2a 1 1
+order 433a78 2f -1 -1
+order 433a78 2f2a -1 -1
+order 433a78 2f2a2a 1 1
+order 433a78 2f2a2e6a7067 -1 -1
+order 433a78 2f612f2a2a 1 1
+order 433a78 2f612f62 1 1
+order 433a78 2f612f622f 1 1
+order 433a78 2f2a2a2f2a 1 1
+order 433a78 43 -1 -1
+order 433a78 4344 -1 -1
+order 433a78 433a 1 1
+order 433a78 433a78 0 0
+order 433a78 433a5c 1 1
+order 433a78 433a5c2a 1 1
+order 433a78 433a5c2a2a 1 1
+order 433a78 433a5c50696373 1 1
+order 433a78 433a5c506963735c 1 1
+order 433a78 433a5c506963735c2a2e6a7067 1 1
+order 433a78 433a5c506963735c2a 1 1
+order 433a78 433a5c506963735c2a2a 1 1
+order 433a78 433a5c506963732f2a2a 1 1
+order 433a78 433a2f506963735c2a2a5c 1 1
+order 433a78 433a5c506963735c2a3f2e706e67 1 1
+order 433a78 433a5c506963735c613f2e706e67 1 1
+order 433a78 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 433a78 433a5c506963735c2a2e2a 1 1
+order 433a78 612f2a2f2a 1 1
+order 433a78 612f622f2a2a2a 1 1
+order 433a78 615c5c2a2a 1 1
+order 433a78 6162635c2a5c2a 1 1
+order 433a78 2a2e6a7067 1 1
+order 433a78 66696c652a2e747874 -1 -1
+order 433a78 66696c65 -1 -1
+order 433a78 66696c652e747874 -1 -1
+order 433a78 5c5c7365727665725c73686172655c2a 1 1
+order 433a78 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a78 785c2a2e2a -1 -1
+order 433a78 785c795c -1 -1
+order 433a78 782f -1 -1
+order 433a78 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a78 2e2f2a2a 1 1
+order 433a78 2a2a782a2a 1 1
+order 433a78 5c2a -1 -1
+order 433a78 c384726765725c2a2e747874 -1 -1
+order 433a78 c384726765725c2a2a -1 -1
+order 433a5c - -1 -1
+order 433a5c 2a -1 -1
+order 433a5c 2a2a 1 1
+order 433a5c 2a2a2a 1 1
+order 433a5c 2f -1 -1
+order 433a5c 2f2a -1 -1
+order 433a5c 2f2a2a 1 1
+order 433a5c 2f2a2e6a7067 -1 -1
+order 433a5c 2f612f2a2a 1 1
+order 433a5c 2f612f62 1 1
+order 433a5c 2f612f622f 1 1
+order 433a5c 2f2a2a2f2a 1 1
+order 433a5c 43 -1 -1
+order 433a5c 4344 -1 -1
+order 433a5c 433a 0 0
+order 433a5c 433a78 -1 -1
+order 433a5c 433a5c 0 0
+order 433a5c 433a5c2a 0 42
+order 433a5c 433a5c2a2a 0 -1
+order 433a5c 433a5c50696373 -92 -92
+order 433a5c 433a5c506963735c -92 -92
+order 433a5c 433a5c506963735c2a2e6a7067 -92 -92
+order 433a5c 433a5c506963735c2a -92 -92
+order 433a5c 433a5c506963735c2a2a -92 -92
+order 433a5c 433a5c506963732f2a2a -92 -92
+order 433a5c 433a2f506963735c2a2a5c -92 -92
+order 433a5c 433a5c506963735c2a3f2e706e67 -92 -92
+order 433a5c 433a5c506963735c613f2e706e67 -92 -92
+order 433a5c 433a5c506963735c2a2a5c2a2e706e67 -92 -92
+order 433a5c 433a5c506963735c2a2e2a -92 -92
+order 433a5c 612f2a2f2a 1 1
+order 433a5c 612f622f2a2a2a 1 1
+order 433a5c 615c5c2a2a 1 1
+order 433a5c 6162635c2a5c2a 1 1
+order 433a5c 2a2e6a7067 1 1
+order 433a5c 66696c652a2e747874 -1 -1
+order 433a5c 66696c65 -1 -1
+order 433a5c 66696c652e747874 -1 -1
+order 433a5c 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c 785c2a2e2a -1 -1
+order 433a5c 785c795c -1 -1
+order 433a5c 782f -1 -1
+order 433a5c 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c 2e2f2a2a 1 1
+order 433a5c 2a2a782a2a 1 1
+order 433a5c 5c2a -1 -1
+order 433a5c c384726765725c2a2e747874 -1 -1
+order 433a5c c384726765725c2a2a -1 -1
+order 433a5c2a - -1 -1
+order 433a5c2a 2a -1 -1
+order 433a5c2a 2a2a 1 1
+order 433a5c2a 2a2a2a 1 1
+order 433a5c2a 2f -1 -1
+order 433a5c2a 2f2a -1 -1
+order 433a5c2a 2f2a2a 1 1
+order 433a5c2a 2f2a2e6a7067 -1 -1
+order 433a5c2a 2f612f2a2a 1 1
+order 433a5c2a 2f612f62 1 1
+order 433a5c2a 2f612f622f 1 1
+order 433a5c2a 2f2a2a2f2a 1 1
+order 433a5c2a 43 -1 -1
+order 433a5c2a 4344 -1 -1
+order 433a5c2a 433a 0 -42
+order 433a5c2a 433a78 -1 -1
+order 433a5c2a 433a5c 0 -42
+order 433a5c2a 433a5c2a 0 0
+order 433a5c2a 433a5c2a2a 0 -1
+order 433a5c2a 433a5c50696373 -92 -92
+order 433a5c2a 433a5c506963735c -92 -92
+order 433a5c2a 433a5c506963735c2a2e6a7067 -92 -92
+order 433a5c2a 433a5c506963735c2a -92 -92
+order 433a5c2a 433a5c506963735c2a2a -92 -92
+order 433a5c2a 433a5c506963732f2a2a -92 -92
+order 433a5c2a 433a2f506963735c2a2a5c -92 -92
+order 433a5c2a 433a5c506963735c2a3f2e706e67 -92 -92
+order 433a5c2a 433a5c506963735c613f2e706e67 -92 -92
+order 433a5c2a 433a5c506963735c2a2a5c2a2e706e67 -92 -92
+order 433a5c2a 433a5c506963735c2a2e2a -92 -92
+order 433a5c2a 612f2a2f2a 1 1
+order 433a5c2a 612f622f2a2a2a 1 1
+order 433a5c2a 615c5c2a2a 1 1
+order 433a5c2a 6162635c2a5c2a 1 1
+order 433a5c2a 2a2e6a7067 1 1
+order 433a5c2a 66696c652a2e747874 -1 -1
+order 433a5c2a 66696c65 -1 -1
+order 433a5c2a 66696c652e747874 -1 -1
+order 433a5c2a 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c2a 785c2a2e2a -1 -1
+order 433a5c2a 785c795c -1 -1
+order 433a5c2a 782f -1 -1
+order 433a5c2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c2a 2e2f2a2a 1 1
+order 433a5c2a 2a2a782a2a 1 1
+order 433a5c2a 5c2a -1 -1
+order 433a5c2a c384726765725c2a2e747874 -1 -1
+order 433a5c2a c384726765725c2a2a -1 -1
+order 433a5c2a2a - -1 -1
+order 433a5c2a2a 2a -1 -1
+order 433a5c2a2a 2a2a 1 1
+order 433a5c2a2a 2a2a2a 1 1
+order 433a5c2a2a 2f -1 -1
+order 433a5c2a2a 2f2a -1 -1
+order 433a5c2a2a 2f2a2a 1 1
+order 433a5c2a2a 2f2a2e6a7067 -1 -1
+order 433a5c2a2a 2f612f2a2a 1 1
+order 433a5c2a2a 2f612f62 1 1
+order 433a5c2a2a 2f612f622f 1 1
+order 433a5c2a2a 2f2a2a2f2a 1 1
+order 433a5c2a2a 43 -1 -1
+order 433a5c2a2a 4344 -1 -1
+order 433a5c2a2a 433a 0 1
+order 433a5c2a2a 433a78 -1 -1
+order 433a5c2a2a 433a5c 0 1
+order 433a5c2a2a 433a5c2a 0 1
+order 433a5c2a2a 433a5c2a2a 0 0
+order 433a5c2a2a 433a5c50696373 -92 -92
+order 433a5c2a2a 433a5c506963735c -92 -92
+order 433a5c2a2a 433a5c506963735c2a2e6a7067 -92 -92
+order 433a5c2a2a 433a5c506963735c2a -92 -92
+order 433a5c2a2a 433a5c506963735c2a2a -92 -92
+order 433a5c2a2a 433a5c506963732f2a2a -92 -92
+order 433a5c2a2a 433a2f506963735c2a2a5c -92 -92
+order 433a5c2a2a 433a5c506963735c2a3f2e706e67 -92 -92
+order 433a5c2a2a 433a5c506963735c613f2e706e67 -92 -92
+order 433a5c2a2a 433a5c506963735c2a2a5c2a2e706e67 -92 -92
+order 433a5c2a2a 433a5c506963735c2a2e2a -92 -92
+order 433a5c2a2a 612f2a2f2a 1 1
+order 433a5c2a2a 612f622f2a2a2a 1 1
+order 433a5c2a2a 615c5c2a2a 1 1
+order 433a5c2a2a 6162635c2a5c2a 1 1
+order 433a5c2a2a 2a2e6a7067 1 1
+order 433a5c2a2a 66696c652a2e747874 -1 -1
+order 433a5c2a2a 66696c65 -1 -1
+order 433a5c2a2a 66696c652e747874 -1 -1
+order 433a5c2a2a 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c2a2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c2a2a 785c2a2e2a -1 -1
+order 433a5c2a2a 785c795c -1 -1
+order 433a5c2a2a 782f -1 -1
+order 433a5c2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c2a2a 2e2f2a2a 1 1
+order 433a5c2a2a 2a2a782a2a 1 1
+order 433a5c2a2a 5c2a -1 -1
+order 433a5c2a2a c384726765725c2a2e747874 -1 -1
+order 433a5c2a2a c384726765725c2a2a -1 -1
+order 433a5c50696373 - -1 -1
+order 433a5c50696373 2a -1 -1
+order 433a5c50696373 2a2a 1 1
+order 433a5c50696373 2a2a2a 1 1
+order 433a5c50696373 2f -1 -1
+order 433a5c50696373 2f2a -1 -1
+order 433a5c50696373 2f2a2a 1 1
+order 433a5c50696373 2f2a2e6a7067 -1 -1
+order 433a5c50696373 2f612f2a2a 1 1
+order 433a5c50696373 2f612f62 1 1
+order 433a5c50696373 2f612f622f 1 1
+order 433a5c50696373 2f2a2a2f2a 1 1
+order 433a5c50696373 43 -1 -1
+order 433a5c50696373 4344 -1 -1
+order 433a5c50696373 433a 92 92
+order 433a5c50696373 433a78 -1 -1
+order 433a5c50696373 433a5c 92 92
+order 433a5c50696373 433a5c2a 92 92
+order 433a5c50696373 433a5c2a2a 92 92
+order 433a5c50696373 433a5c50696373 0 0
+order 433a5c50696373 433a5c506963735c 0 0
+order 433a5c50696373 433a5c506963735c2a2e6a7067 0 -1
+order 433a5c50696373 433a5c506963735c2a 0 42
+order 433a5c50696373 433a5c506963735c2a2a 0 -1
+order 433a5c50696373 433a5c506963732f2a2a 0 -1
+order 433a5c50696373 433a2f506963735c2a2a5c 0 -1
+order 433a5c50696373 433a5c506963735c2a3f2e706e67 0 -1
+order 433a5c50696373 433a5c506963735c613f2e706e67 0 -1
+order 433a5c50696373 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c50696373 433a5c506963735c2a2e2a 0 0
+order 433a5c50696373 612f2a2f2a 1 1
+order 433a5c50696373 612f622f2a2a2a 1 1
+order 433a5c50696373 615c5c2a2a 1 1
+order 433a5c50696373 6162635c2a5c2a 1 1
+order 433a5c50696373 2a2e6a7067 1 1
+order 433a5c50696373 66696c652a2e747874 -1 -1
+order 433a5c50696373 66696c65 -1 -1
+order 433a5c50696373 66696c652e747874 -1 -1
+order 433a5c50696373 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c50696373 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c50696373 785c2a2e2a -1 -1
+order 433a5c50696373 785c795c -1 -1
+order 433a5c50696373 782f -1 -1
+order 433a5c50696373 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c50696373 2e2f2a2a 1 1
+order 433a5c50696373 2a2a782a2a 1 1
+order 433a5c50696373 5c2a -1 -1
+order 433a5c50696373 c384726765725c2a2e747874 -1 -1
+order 433a5c50696373 c384726765725c2a2a -1 -1
+order 433a5c506963735c - -1 -1
+order 433a5c506963735c 2a -1 -1
+order 433a5c506963735c 2a2a 1 1
+order 433a5c506963735c 2a2a2a 1 1
+order 433a5c506963735c 2f -1 -1
+order 433a5c506963735c 2f2a -1 -1
+order 433a5c506963735c 2f2a2a 1 1
+order 433a5c506963735c 2f2a2e6a7067 -1 -1
+order 433a5c506963735c 2f612f2a2a 1 1
+order 433a5c506963735c 2f612f62 1 1
+order 433a5c506963735c 2f612f622f 1 1
+order 433a5c506963735c 2f2a2a2f2a 1 1
+order 433a5c506963735c 43 -1 -1
+order 433a5c506963735c 4344 -1 -1
+order 433a5c506963735c 433a 92 92
+order 433a5c506963735c 433a78 -1 -1
+order 433a5c506963735c 433a5c 92 92
+order 433a5c506963735c 433a5c2a 92 92
+order 433a5c506963735c 433a5c2a2a 92 92
+order 433a5c506963735c 433a5c50696373 0 0
+order 433a5c506963735c 433a5c506963735c 0 0
+order 433a5c506963735c 433a5c506963735c2a2e6a7067 0 -1
+order 433a5c506963735c 433a5c506963735c2a 0 42
+order 433a5c506963735c 433a5c506963735c2a2a 0 -1
+order 433a5c506963735c 433a5c506963732f2a2a 0 -1
+order 433a5c506963735c 433a2f506963735c2a2a5c 0 -1
+order 433a5c506963735c 433a5c506963735c2a3f2e706e67 0 -1
+order 433a5c506963735c 433a5c506963735c613f2e706e67 0 -1
+order 433a5c506963735c 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c506963735c 433a5c506963735c2a2e2a 0 0
+order 433a5c506963735c 612f2a2f2a 1 1
+order 433a5c506963735c 612f622f2a2a2a 1 1
+order 433a5c506963735c 615c5c2a2a 1 1
+order 433a5c506963735c 6162635c2a5c2a 1 1
+order 433a5c506963735c 2a2e6a7067 1 1
+order 433a5c506963735c 66696c652a2e747874 -1 -1
+order 433a5c506963735c 66696c65 -1 -1
+order 433a5c506963735c 66696c652e747874 -1 -1
+order 433a5c506963735c 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963735c 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963735c 785c2a2e2a -1 -1
+order 433a5c506963735c 785c795c -1 -1
+order 433a5c506963735c 782f -1 -1
+order 433a5c506963735c 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963735c 2e2f2a2a 1 1
+order 433a5c506963735c 2a2a782a2a 1 1
+order 433a5c506963735c 5c2a -1 -1
+order 433a5c506963735c c384726765725c2a2e747874 -1 -1
+order 433a5c506963735c c384726765725c2a2a -1 -1
+order 433a5c506963735c2a2e6a7067 - -1 -1
+order 433a5c506963735c2a2e6a7067 2a -1 -1
+order 433a5c506963735c2a2e6a7067 2a2a 1 1
+order 433a5c506963735c2a2e6a7067 2a2a2a 1 1
+order 433a5c506963735c2a2e6a7067 2f -1 -1
+order 433a5c506963735c2a2e6a7067 2f2a -1 -1
+order 433a5c506963735c2a2e6a7067 2f2a2a 1 1
+order 433a5c506963735c2a2e6a7067 2f2a2e6a7067 -1 -1
+order 433a5c506963735c2a2e6a7067 2f612f2a2a 1 1
+order 433a5c506963735c2a2e6a7067 2f612f62 1 1
+order 433a5c506963735c2a2e6a7067 2f612f622f 1 1
+order 433a5c506963735c2a2e6a7067 2f2a2a2f2a 1 1
+order 433a5c506963735c2a2e6a7067 43 -1 -1
+order 433a5c506963735c2a2e6a7067 4344 -1 -1
+order 433a5c506963735c2a2e6a7067 433a 92 92
+order 433a5c506963735c2a2e6a7067 433a78 -1 -1
+order 433a5c506963735c2a2e6a7067 433a5c 92 92
+order 433a5c506963735c2a2e6a7067 433a5c2a 92 92
+order 433a5c506963735c2a2e6a7067 433a5c2a2a 92 92
+order 433a5c506963735c2a2e6a7067 433a5c50696373 0 1
+order 433a5c506963735c2a2e6a7067 433a5c506963735c 0 1
+order 433a5c506963735c2a2e6a7067 433a5c506963735c2a2e6a7067 0 0
+order 433a5c506963735c2a2e6a7067 433a5c506963735c2a 0 42
+order 433a5c506963735c2a2e6a7067 433a5c506963735c2a2a 0 -1
+order 433a5c506963735c2a2e6a7067 433a5c506963732f2a2a 0 -1
+order 433a5c506963735c2a2e6a7067 433a2f506963735c2a2a5c 0 -1
+order 433a5c506963735c2a2e6a7067 433a5c506963735c2a3f2e706e67 0 -1
+order 433a5c506963735c2a2e6a7067 433a5c506963735c613f2e706e67 0 -1
+order 433a5c506963735c2a2e6a7067 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c506963735c2a2e6a7067 433a5c506963735c2a2e2a 0 1
+order 433a5c506963735c2a2e6a7067 612f2a2f2a 1 1
+order 433a5c506963735c2a2e6a7067 612f622f2a2a2a 1 1
+order 433a5c506963735c2a2e6a7067 615c5c2a2a 1 1
+order 433a5c506963735c2a2e6a7067 6162635c2a5c2a 1 1
+order 433a5c506963735c2a2e6a7067 2a2e6a7067 1 1
+order 433a5c506963735c2a2e6a7067 66696c652a2e747874 -1 -1
+order 433a5c506963735c2a2e6a7067 66696c65 -1 -1
+order 433a5c506963735c2a2e6a7067 66696c652e747874 -1 -1
+order 433a5c506963735c2a2e6a7067 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963735c2a2e6a7067 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963735c2a2e6a7067 785c2a2e2a -1 -1
+order 433a5c506963735c2a2e6a7067 785c795c -1 -1
+order 433a5c506963735c2a2e6a7067 782f -1 -1
+order 433a5c506963735c2a2e6a7067 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963735c2a2e6a7067 2e2f2a2a 1 1
+order 433a5c506963735c2a2e6a7067 2a2a782a2a 1 1
+order 433a5c506963735c2a2e6a7067 5c2a -1 -1
+order 433a5c506963735c2a2e6a7067 c384726765725c2a2e747874 -1 -1
+order 433a5c506963735c2a2e6a7067 c384726765725c2a2a -1 -1
+order 433a5c506963735c2a - -1 -1
+order 433a5c506963735c2a 2a -1 -1
+order 433a5c506963735c2a 2a2a 1 1
+order 433a5c506963735c2a 2a2a2a 1 1
+order 433a5c506963735c2a 2f -1 -1
+order 433a5c506963735c2a 2f2a -1 -1
+order 433a5c506963735c2a 2f2a2a 1 1
+order 433a5c506963735c2a 2f2a2e6a7067 -1 -1
+order 433a5c506963735c2a 2f612f2a2a 1 1
+order 433a5c506963735c2a 2f612f62 1 1
+order 433a5c506963735c2a 2f612f622f 1 1
+order 433a5c506963735c2a 2f2a2a2f2a 1 1
+order 433a5c506963735c2a 43 -1 -1
+order 433a5c506963735c2a 4344 -1 -1
+order 433a5c506963735c2a 433a 92 92
+order 433a5c506963735c2a 433a78 -1 -1
+order 433a5c506963735c2a 433a5c 92 92
+order 433a5c506963735c2a 433a5c2a 92 92
+order 433a5c506963735c2a 433a5c2a2a 92 92
+order 433a5c506963735c2a 433a5c50696373 0 -42
+order 433a5c506963735c2a 433a5c506963735c 0 -42
+order 433a5c506963735c2a 433a5c506963735c2a2e6a7067 0 -42
+order 433a5c506963735c2a 433a5c506963735c2a 0 0
+order 433a5c506963735c2a 433a5c506963735c2a2a 0 -1
+order 433a5c506963735c2a 433a5c506963732f2a2a 0 -1
+order 433a5c506963735c2a 433a2f506963735c2a2a5c 0 -1
+order 433a5c506963735c2a 433a5c506963735c2a3f2e706e67 0 -42
+order 433a5c506963735c2a 433a5c506963735c613f2e706e67 0 -1
+order 433a5c506963735c2a 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c506963735c2a 433a5c506963735c2a2e2a 0 -42
+order 433a5c506963735c2a 612f2a2f2a 1 1
+order 433a5c506963735c2a 612f622f2a2a2a 1 1
+order 433a5c506963735c2a 615c5c2a2a 1 1
+order 433a5c506963735c2a 6162635c2a5c2a 1 1
+order 433a5c506963735c2a 2a2e6a7067 1 1
+order 433a5c506963735c2a 66696c652a2e747874 -1 -1
+order 433a5c506963735c2a 66696c65 -1 -1
+order 433a5c506963735c2a 66696c652e747874 -1 -1
+order 433a5c506963735c2a 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963735c2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963735c2a 785c2a2e2a -1 -1
+order 433a5c506963735c2a 785c795c -1 -1
+order 433a5c506963735c2a 782f -1 -1
+order 433a5c506963735c2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963735c2a 2e2f2a2a 1 1
+order 433a5c506963735c2a 2a2a782a2a 1 1
+order 433a5c506963735c2a 5c2a -1 -1
+order 433a5c506963735c2a c384726765725c2a2e747874 -1 -1
+order 433a5c506963735c2a c384726765725c2a2a -1 -1
+order 433a5c506963735c2a2a - -1 -1
+order 433a5c506963735c2a2a 2a -1 -1
+order 433a5c506963735c2a2a 2a2a 1 1
+order 433a5c506963735c2a2a 2a2a2a 1 1
+order 433a5c506963735c2a2a 2f -1 -1
+order 433a5c506963735c2a2a 2f2a -1 -1
+order 433a5c506963735c2a2a 2f2a2a 1 1
+order 433a5c506963735c2a2a 2f2a2e6a7067 -1 -1
+order 433a5c506963735c2a2a 2f612f2a2a 1 1
+order 433a5c506963735c2a2a 2f612f62 1 1
+order 433a5c506963735c2a2a 2f612f622f 1 1
+order 433a5c506963735c2a2a 2f2a2a2f2a 1 1
+order 433a5c506963735c2a2a 43 -1 -1
+order 433a5c506963735c2a2a 4344 -1 -1
+order 433a5c506963735c2a2a 433a 92 92
+order 433a5c506963735c2a2a 433a78 -1 -1
+order 433a5c506963735c2a2a 433a5c 92 92
+order 433a5c506963735c2a2a 433a5c2a 92 92
+order 433a5c506963735c2a2a 433a5c2a2a 92 92
+order 433a5c506963735c2a2a 433a5c50696373 0 1
+order 433a5c506963735c2a2a 433a5c506963735c 0 1
+order 433a5c506963735c2a2a 433a5c506963735c2a2e6a7067 0 1
+order 433a5c506963735c2a2a 433a5c506963735c2a 0 1
+order 433a5c506963735c2a2a 433a5c506963735c2a2a 0 0
+order 433a5c506963735c2a2a 433a5c506963732f2a2a 0 0
+order 433a5c506963735c2a2a 433a2f506963735c2a2a5c 0 0
+order 433a5c506963735c2a2a 433a5c506963735c2a3f2e706e67 0 1
+order 433a5c506963735c2a2a 433a5c506963735c613f2e706e67 0 1
+order 433a5c506963735c2a2a 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c506963735c2a2a 433a5c506963735c2a2e2a 0 1
+order 433a5c506963735c2a2a 612f2a2f2a 1 1
+order 433a5c506963735c2a2a 612f622f2a2a2a 1 1
+order 433a5c506963735c2a2a 615c5c2a2a 1 1
+order 433a5c506963735c2a2a 6162635c2a5c2a 1 1
+order 433a5c506963735c2a2a 2a2e6a7067 1 1
+order 433a5c506963735c2a2a 66696c652a2e747874 -1 -1
+order 433a5c506963735c2a2a 66696c65 -1 -1
+order 433a5c506963735c2a2a 66696c652e747874 -1 -1
+order 433a5c506963735c2a2a 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963735c2a2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963735c2a2a 785c2a2e2a -1 -1
+order 433a5c506963735c2a2a 785c795c -1 -1
+order 433a5c506963735c2a2a 782f -1 -1
+order 433a5c506963735c2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963735c2a2a 2e2f2a2a 1 1
+order 433a5c506963735c2a2a 2a2a782a2a 1 1
+order 433a5c506963735c2a2a 5c2a -1 -1
+order 433a5c506963735c2a2a c384726765725c2a2e747874 -1 -1
+order 433a5c506963735c2a2a c384726765725c2a2a -1 -1
+order 433a5c506963732f2a2a - -1 -1
+order 433a5c506963732f2a2a 2a -1 -1
+order 433a5c506963732f2a2a 2a2a 1 1
+order 433a5c506963732f2a2a 2a2a2a 1 1
+order 433a5c506963732f2a2a 2f -1 -1
+order 433a5c506963732f2a2a 2f2a -1 -1
+order 433a5c506963732f2a2a 2f2a2a 1 1
+order 433a5c506963732f2a2a 2f2a2e6a7067 -1 -1
+order 433a5c506963732f2a2a 2f612f2a2a 1 1
+order 433a5c506963732f2a2a 2f612f62 1 1
+order 433a5c506963732f2a2a 2f612f622f 1 1
+order 433a5c506963732f2a2a 2f2a2a2f2a 1 1
+order 433a5c506963732f2a2a 43 -1 -1
+order 433a5c506963732f2a2a 4344 -1 -1
+order 433a5c506963732f2a2a 433a 92 92
+order 433a5c506963732f2a2a 433a78 -1 -1
+order 433a5c506963732f2a2a 433a5c 92 92
+order 433a5c506963732f2a2a 433a5c2a 92 92
+order 433a5c506963732f2a2a 433a5c2a2a 92 92
+order 433a5c506963732f2a2a 433a5c50696373 0 1
+order 433a5c506963732f2a2a 433a5c506963735c 0 1
+order 433a5c506963732f2a2a 433a5c506963735c2a2e6a7067 0 1
+order 433a5c506963732f2a2a 433a5c506963735c2a 0 1
+order 433a5c506963732f2a2a 433a5c506963735c2a2a 0 0
+order 433a5c506963732f2a2a 433a5c506963732f2a2a 0 0
+order 433a5c506963732f2a2a 433a2f506963735c2a2a5c 0 0
+order 433a5c506963732f2a2a 433a5c506963735c2a3f2e706e67 0 1
+order 433a5c506963732f2a2a 433a5c506963735c613f2e706e67 0 1
+order 433a5c506963732f2a2a 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c506963732f2a2a 433a5c506963735c2a2e2a 0 1
+order 433a5c506963732f2a2a 612f2a2f2a 1 1
+order 433a5c506963732f2a2a 612f622f2a2a2a 1 1
+order 433a5c506963732f2a2a 615c5c2a2a 1 1
+order 433a5c506963732f2a2a 6162635c2a5c2a 1 1
+order 433a5c506963732f2a2a 2a2e6a7067 1 1
+order 433a5c506963732f2a2a 66696c652a2e747874 -1 -1
+order 433a5c506963732f2a2a 66696c65 -1 -1
+order 433a5c506963732f2a2a 66696c652e747874 -1 -1
+order 433a5c506963732f2a2a 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963732f2a2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963732f2a2a 785c2a2e2a -1 -1
+order 433a5c506963732f2a2a 785c795c -1 -1
+order 433a5c506963732f2a2a 782f -1 -1
+order 433a5c506963732f2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963732f2a2a 2e2f2a2a 1 1
+order 433a5c506963732f2a2a 2a2a782a2a 1 1
+order 433a5c506963732f2a2a 5c2a -1 -1
+order 433a5c506963732f2a2a c384726765725c2a2e747874 -1 -1
+order 433a5c506963732f2a2a c384726765725c2a2a -1 -1
+order 433a2f506963735c2a2a5c - -1 -1
+order 433a2f506963735c2a2a5c 2a -1 -1
+order 433a2f506963735c2a2a5c 2a2a 1 1
+order 433a2f506963735c2a2a5c 2a2a2a 1 1
+order 433a2f506963735c2a2a5c 2f -1 -1
+order 433a2f506963735c2a2a5c 2f2a -1 -1
+order 433a2f506963735c2a2a5c 2f2a2a 1 1
+order 433a2f506963735c2a2a5c 2f2a2e6a7067 -1 -1
+order 433a2f506963735c2a2a5c 2f612f2a2a 1 1
+order 433a2f506963735c2a2a5c 2f612f62 1 1
+order 433a2f506963735c2a2a5c 2f612f622f 1 1
+order 433a2f506963735c2a2a5c 2f2a2a2f2a 1 1
+order 433a2f506963735c2a2a5c 43 -1 -1
+order 433a2f506963735c2a2a5c 4344 -1 -1
+order 433a2f506963735c2a2a5c 433a 92 92
+order 433a2f506963735c2a2a5c 433a78 -1 -1
+order 433a2f506963735c2a2a5c 433a5c 92 92
+order 433a2f506963735c2a2a5c 433a5c2a 92 92
+order 433a2f506963735c2a2a5c 433a5c2a2a 92 92
+order 433a2f506963735c2a2a5c 433a5c50696373 0 1
+order 433a2f506963735c2a2a5c 433a5c506963735c 0 1
+order 433a2f506963735c2a2a5c 433a5c506963735c2a2e6a7067 0 1
+order 433a2f506963735c2a2a5c 433a5c506963735c2a 0 1
+order 433a2f506963735c2a2a5c 433a5c506963735c2a2a 0 0
+order 433a2f506963735c2a2a5c 433a5c506963732f2a2a 0 0
+order 433a2f506963735c2a2a5c 433a2f506963735c2a2a5c 0 0
+order 433a2f506963735c2a2a5c 433a5c506963735c2a3f2e706e67 0 1
+order 433a2f506963735c2a2a5c 433a5c506963735c613f2e706e67 0 1
+order 433a2f506963735c2a2a5c 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a2f506963735c2a2a5c 433a5c506963735c2a2e2a 0 1
+order 433a2f506963735c2a2a5c 612f2a2f2a 1 1
+order 433a2f506963735c2a2a5c 612f622f2a2a2a 1 1
+order 433a2f506963735c2a2a5c 615c5c2a2a 1 1
+order 433a2f506963735c2a2a5c 6162635c2a5c2a 1 1
+order 433a2f506963735c2a2a5c 2a2e6a7067 1 1
+order 433a2f506963735c2a2a5c 66696c652a2e747874 -1 -1
+order 433a2f506963735c2a2a5c 66696c65 -1 -1
+order 433a2f506963735c2a2a5c 66696c652e747874 -1 -1
+order 433a2f506963735c2a2a5c 5c5c7365727665725c73686172655c2a 1 1
+order 433a2f506963735c2a2a5c 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a2f506963735c2a2a5c 785c2a2e2a -1 -1
+order 433a2f506963735c2a2a5c 785c795c -1 -1
+order 433a2f506963735c2a2a5c 782f -1 -1
+order 433a2f506963735c2a2a5c 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a2f506963735c2a2a5c 2e2f2a2a 1 1
+order 433a2f506963735c2a2a5c 2a2a782a2a 1 1
+order 433a2f506963735c2a2a5c 5c2a -1 -1
+order 433a2f506963735c2a2a5c c384726765725c2a2e747874 -1 -1
+order 433a2f506963735c2a2a5c c384726765725c2a2a -1 -1
+order 433a5c506963735c2a3f2e706e67 - -1 -1
+order 433a5c506963735c2a3f2e706e67 2a -1 -1
+order 433a5c506963735c2a3f2e706e67 2a2a 1 1
+order 433a5c506963735c2a3f2e706e67 2a2a2a 1 1
+order 433a5c506963735c2a3f2e706e67 2f -1 -1
+order 433a5c506963735c2a3f2e706e67 2f2a -1 -1
+order 433a5c506963735c2a3f2e706e67 2f2a2a 1 1
+order 433a5c506963735c2a3f2e706e67 2f2a2e6a7067 -1 -1
+order 433a5c506963735c2a3f2e706e67 2f612f2a2a 1 1
+order 433a5c506963735c2a3f2e706e67 2f612f62 1 1
+order 433a5c506963735c2a3f2e706e67 2f612f622f 1 1
+order 433a5c506963735c2a3f2e706e67 2f2a2a2f2a 1 1
+order 433a5c506963735c2a3f2e706e67 43 -1 -1
+order 433a5c506963735c2a3f2e706e67 4344 -1 -1
+order 433a5c506963735c2a3f2e706e67 433a 92 92
+order 433a5c506963735c2a3f2e706e67 433a78 -1 -1
+order 433a5c506963735c2a3f2e706e67 433a5c 92 92
+order 433a5c506963735c2a3f2e706e67 433a5c2a 92 92
+order 433a5c506963735c2a3f2e706e67 433a5c2a2a 92 92
+order 433a5c506963735c2a3f2e706e67 433a5c50696373 0 1
+order 433a5c506963735c2a3f2e706e67 433a5c506963735c 0 1
+order 433a5c506963735c2a3f2e706e67 433a5c506963735c2a2e6a7067 0 1
+order 433a5c506963735c2a3f2e706e67 433a5c506963735c2a 0 42
+order 433a5c506963735c2a3f2e706e67 433a5c506963735c2a2a 0 -1
+order 433a5c506963735c2a3f2e706e67 433a5c506963732f2a2a 0 -1
+order 433a5c506963735c2a3f2e706e67 433a2f506963735c2a2a5c 0 -1
+order 433a5c506963735c2a3f2e706e67 433a5c506963735c2a3f2e706e67 0 0
+order 433a5c506963735c2a3f2e706e67 433a5c506963735c613f2e706e67 0 -1
+order 433a5c506963735c2a3f2e706e67 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c506963735c2a3f2e706e67 433a5c506963735c2a2e2a 0 1
+order 433a5c506963735c2a3f2e706e67 612f2a2f2a 1 1
+order 433a5c506963735c2a3f2e706e67 612f622f2a2a2a 1 1
+order 433a5c506963735c2a3f2e706e67 615c5c2a2a 1 1
+order 433a5c506963735c2a3f2e706e67 6162635c2a5c2a 1 1
+order 433a5c506963735c2a3f2e706e67 2a2e6a7067 1 1
+order 433a5c506963735c2a3f2e706e67 66696c652a2e747874 -1 -1
+order 433a5c506963735c2a3f2e706e67 66696c65 -1 -1
+order 433a5c506963735c2a3f2e706e67 66696c652e747874 -1 -1
+order 433a5c506963735c2a3f2e706e67 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963735c2a3f2e706e67 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963735c2a3f2e706e67 785c2a2e2a -1 -1
+order 433a5c506963735c2a3f2e706e67 785c795c -1 -1
+order 433a5c506963735c2a3f2e706e67 782f -1 -1
+order 433a5c506963735c2a3f2e706e67 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963735c2a3f2e706e67 2e2f2a2a 1 1
+order 433a5c506963735c2a3f2e706e67 2a2a782a2a 1 1
+order 433a5c506963735c2a3f2e706e67 5c2a -1 -1
+order 433a5c506963735c2a3f2e706e67 c384726765725c2a2e747874 -1 -1
+order 433a5c506963735c2a3f2e706e67 c384726765725c2a2a -1 -1
+order 433a5c506963735c613f2e706e67 - -1 -1
+order 433a5c506963735c613f2e706e67 2a -1 -1
+order 433a5c506963735c613f2e706e67 2a2a 1 1
+order 433a5c506963735c613f2e706e67 2a2a2a 1 1
+order 433a5c506963735c613f2e706e67 2f -1 -1
+order 433a5c506963735c613f2e706e67 2f2a -1 -1
+order 433a5c506963735c613f2e706e67 2f2a2a 1 1
+order 433a5c506963735c613f2e706e67 2f2a2e6a7067 -1 -1
+order 433a5c506963735c613f2e706e67 2f612f2a2a 1 1
+order 433a5c506963735c613f2e706e67 2f612f62 1 1
+order 433a5c506963735c613f2e706e67 2f612f622f 1 1
+order 433a5c506963735c613f2e706e67 2f2a2a2f2a 1 1
+order 433a5c506963735c613f2e706e67 43 -1 -1
+order 433a5c506963735c613f2e706e67 4344 -1 -1
+order 433a5c506963735c613f2e706e67 433a 92 92
+order 433a5c506963735c613f2e706e67 433a78 -1 -1
+order 433a5c506963735c613f2e706e67 433a5c 92 92
+order 433a5c506963735c613f2e706e67 433a5c2a 92 92
+order 433a5c506963735c613f2e706e67 433a5c2a2a 92 92
+order 433a5c506963735c613f2e706e67 433a5c50696373 0 1
+order 433a5c506963735c613f2e706e67 433a5c506963735c 0 1
+order 433a5c506963735c613f2e706e67 433a5c506963735c2a2e6a7067 0 1
+order 433a5c506963735c613f2e706e67 433a5c506963735c2a 0 1
+order 433a5c506963735c613f2e706e67 433a5c506963735c2a2a 0 -1
+order 433a5c506963735c613f2e706e67 433a5c506963732f2a2a 0 -1
+order 433a5c506963735c613f2e706e67 433a2f506963735c2a2a5c 0 -1
+order 433a5c506963735c613f2e706e67 433a5c506963735c2a3f2e706e67 0 1
+order 433a5c506963735c613f2e706e67 433a5c506963735c613f2e706e67 0 0
+order 433a5c506963735c613f2e706e67 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c506963735c613f2e706e67 433a5c506963735c2a2e2a 0 1
+order 433a5c506963735c613f2e706e67 612f2a2f2a 1 1
+order 433a5c506963735c613f2e706e67 612f622f2a2a2a 1 1
+order 433a5c506963735c613f2e706e67 615c5c2a2a 1 1
+order 433a5c506963735c613f2e706e67 6162635c2a5c2a 1 1
+order 433a5c506963735c613f2e706e67 2a2e6a7067 1 1
+order 433a5c506963735c613f2e706e67 66696c652a2e747874 -1 -1
+order 433a5c506963735c613f2e706e67 66696c65 -1 -1
+order 433a5c506963735c613f2e706e67 66696c652e747874 -1 -1
+order 433a5c506963735c613f2e706e67 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963735c613f2e706e67 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963735c613f2e706e67 785c2a2e2a -1 -1
+order 433a5c506963735c613f2e706e67 785c795c -1 -1
+order 433a5c506963735c613f2e706e67 782f -1 -1
+order 433a5c506963735c613f2e706e67 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963735c613f2e706e67 2e2f2a2a 1 1
+order 433a5c506963735c613f2e706e67 2a2a782a2a 1 1
+order 433a5c506963735c613f2e706e67 5c2a -1 -1
+order 433a5c506963735c613f2e706e67 c384726765725c2a2e747874 -1 -1
+order 433a5c506963735c613f2e706e67 c384726765725c2a2a -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 - -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 2a -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 2a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2a2a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2f -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 2f2a -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 2f2a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2f2a2e6a7067 -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 2f612f2a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2f612f62 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2f612f622f 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2f2a2a2f2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 43 -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 4344 -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 433a 92 92
+order 433a5c506963735c2a2a5c2a2e706e67 433a78 -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c 92 92
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c2a 92 92
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c2a2a 92 92
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c50696373 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963735c 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963735c2a2e6a7067 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963735c2a 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963735c2a2a 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963732f2a2a 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a2f506963735c2a2a5c 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963735c2a3f2e706e67 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963735c613f2e706e67 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963735c2a2a5c2a2e706e67 0 0
+order 433a5c506963735c2a2a5c2a2e706e67 433a5c506963735c2a2e2a 0 1
+order 433a5c506963735c2a2a5c2a2e706e67 612f2a2f2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 612f622f2a2a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 615c5c2a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 6162635c2a5c2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2a2e6a7067 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 66696c652a2e747874 -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 66696c65 -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 66696c652e747874 -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 785c2a2e2a -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 785c795c -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 782f -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2e2f2a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 2a2a782a2a 1 1
+order 433a5c506963735c2a2a5c2a2e706e67 5c2a -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 c384726765725c2a2e747874 -1 -1
+order 433a5c506963735c2a2a5c2a2e706e67 c384726765725c2a2a -1 -1
+order 433a5c506963735c2a2e2a - -1 -1
+order 433a5c506963735c2a2e2a 2a -1 -1
+order 433a5c506963735c2a2e2a 2a2a 1 1
+order 433a5c506963735c2a2e2a 2a2a2a 1 1
+order 433a5c506963735c2a2e2a 2f -1 -1
+order 433a5c506963735c2a2e2a 2f2a -1 -1
+order 433a5c506963735c2a2e2a 2f2a2a 1 1
+order 433a5c506963735c2a2e2a 2f2a2e6a7067 -1 -1
+order 433a5c506963735c2a2e2a 2f612f2a2a 1 1
+order 433a5c506963735c2a2e2a 2f612f62 1 1
+order 433a5c506963735c2a2e2a 2f612f622f 1 1
+order 433a5c506963735c2a2e2a 2f2a2a2f2a 1 1
+order 433a5c506963735c2a2e2a 43 -1 -1
+order 433a5c506963735c2a2e2a 4344 -1 -1
+order 433a5c506963735c2a2e2a 433a 92 92
+order 433a5c506963735c2a2e2a 433a78 -1 -1
+order 433a5c506963735c2a2e2a 433a5c 92 92
+order 433a5c506963735c2a2e2a 433a5c2a 92 92
+order 433a5c506963735c2a2e2a 433a5c2a2a 92 92
+order 433a5c506963735c2a2e2a 433a5c50696373 0 0
+order 433a5c506963735c2a2e2a 433a5c506963735c 0 0
+order 433a5c506963735c2a2e2a 433a5c506963735c2a2e6a7067 0 -1
+order 433a5c506963735c2a2e2a 433a5c506963735c2a 0 42
+order 433a5c506963735c2a2e2a 433a5c506963735c2a2a 0 -1
+order 433a5c506963735c2a2e2a 433a5c506963732f2a2a 0 -1
+order 433a5c506963735c2a2e2a 433a2f506963735c2a2a5c 0 -1
+order 433a5c506963735c2a2e2a 433a5c506963735c2a3f2e706e67 0 -1
+order 433a5c506963735c2a2e2a 433a5c506963735c613f2e706e67 0 -1
+order 433a5c506963735c2a2e2a 433a5c506963735c2a2a5c2a2e706e67 0 -1
+order 433a5c506963735c2a2e2a 433a5c506963735c2a2e2a 0 0
+order 433a5c506963735c2a2e2a 612f2a2f2a 1 1
+order 433a5c506963735c2a2e2a 612f622f2a2a2a 1 1
+order 433a5c506963735c2a2e2a 615c5c2a2a 1 1
+order 433a5c506963735c2a2e2a 6162635c2a5c2a 1 1
+order 433a5c506963735c2a2e2a 2a2e6a7067 1 1
+order 433a5c506963735c2a2e2a 66696c652a2e747874 -1 -1
+order 433a5c506963735c2a2e2a 66696c65 -1 -1
+order 433a5c506963735c2a2e2a 66696c652e747874 -1 -1
+order 433a5c506963735c2a2e2a 5c5c7365727665725c73686172655c2a 1 1
+order 433a5c506963735c2a2e2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 433a5c506963735c2a2e2a 785c2a2e2a -1 -1
+order 433a5c506963735c2a2e2a 785c795c -1 -1
+order 433a5c506963735c2a2e2a 782f -1 -1
+order 433a5c506963735c2a2e2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 433a5c506963735c2a2e2a 2e2f2a2a 1 1
+order 433a5c506963735c2a2e2a 2a2a782a2a 1 1
+order 433a5c506963735c2a2e2a 5c2a -1 -1
+order 433a5c506963735c2a2e2a c384726765725c2a2e747874 -1 -1
+order 433a5c506963735c2a2e2a c384726765725c2a2a -1 -1
+order 612f2a2f2a - -1 -1
+order 612f2a2f2a 2a -1 -1
+order 612f2a2f2a 2a2a 1 1
+order 612f2a2f2a 2a2a2a 1 1
+order 612f2a2f2a 2f -1 -1
+order 612f2a2f2a 2f2a -1 -1
+order 612f2a2f2a 2f2a2a 1 1
+order 612f2a2f2a 2f2a2e6a7067 -1 -1
+order 612f2a2f2a 2f612f2a2a 1 1
+order 612f2a2f2a 2f612f62 1 1
+order 612f2a2f2a 2f612f622f 1 1
+order 612f2a2f2a 2f2a2a2f2a 1 1
+order 612f2a2f2a 43 -1 -1
+order 612f2a2f2a 4344 -1 -1
+order 612f2a2f2a 433a -1 -1
+order 612f2a2f2a 433a78 -1 -1
+order 612f2a2f2a 433a5c -1 -1
+order 612f2a2f2a 433a5c2a -1 -1
+order 612f2a2f2a 433a5c2a2a -1 -1
+order 612f2a2f2a 433a5c50696373 -1 -1
+order 612f2a2f2a 433a5c506963735c -1 -1
+order 612f2a2f2a 433a5c506963735c2a2e6a7067 -1 -1
+order 612f2a2f2a 433a5c506963735c2a -1 -1
+order 612f2a2f2a 433a5c506963735c2a2a -1 -1
+order 612f2a2f2a 433a5c506963732f2a2a -1 -1
+order 612f2a2f2a 433a2f506963735c2a2a5c -1 -1
+order 612f2a2f2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 612f2a2f2a 433a5c506963735c613f2e706e67 -1 -1
+order 612f2a2f2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 612f2a2f2a 433a5c506963735c2a2e2a -1 -1
+order 612f2a2f2a 612f2a2f2a 0 0
+order 612f2a2f2a 612f622f2a2a2a -92 -92
+order 612f2a2f2a 615c5c2a2a -92 -92
+order 612f2a2f2a 6162635c2a5c2a -1 -1
+order 612f2a2f2a 2a2e6a7067 1 1
+order 612f2a2f2a 66696c652a2e747874 -1 -1
+order 612f2a2f2a 66696c65 -1 -1
+order 612f2a2f2a 66696c652e747874 -1 -1
+order 612f2a2f2a 5c5c7365727665725c73686172655c2a 1 1
+order 612f2a2f2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 612f2a2f2a 785c2a2e2a -1 -1
+order 612f2a2f2a 785c795c -1 -1
+order 612f2a2f2a 782f -1 -1
+order 612f2a2f2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 612f2a2f2a 2e2f2a2a 1 1
+order 612f2a2f2a 2a2a782a2a 1 1
+order 612f2a2f2a 5c2a -1 -1
+order 612f2a2f2a c384726765725c2a2e747874 -1 -1
+order 612f2a2f2a c384726765725c2a2a -1 -1
+order 612f622f2a2a2a - -1 -1
+order 612f622f2a2a2a 2a -1 -1
+order 612f622f2a2a2a 2a2a 1 1
+order 612f622f2a2a2a 2a2a2a 1 1
+order 612f622f2a2a2a 2f -1 -1
+order 612f622f2a2a2a 2f2a -1 -1
+order 612f622f2a2a2a 2f2a2a 1 1
+order 612f622f2a2a2a 2f2a2e6a7067 -1 -1
+order 612f622f2a2a2a 2f612f2a2a 1 1
+order 612f622f2a2a2a 2f612f62 1 1
+order 612f622f2a2a2a 2f612f622f 1 1
+order 612f622f2a2a2a 2f2a2a2f2a 1 1
+order 612f622f2a2a2a 43 -1 -1
+order 612f622f2a2a2a 4344 -1 -1
+order 612f622f2a2a2a 433a -1 -1
+order 612f622f2a2a2a 433a78 -1 -1
+order 612f622f2a2a2a 433a5c -1 -1
+order 612f622f2a2a2a 433a5c2a -1 -1
+order 612f622f2a2a2a 433a5c2a2a -1 -1
+order 612f622f2a2a2a 433a5c50696373 -1 -1
+order 612f622f2a2a2a 433a5c506963735c -1 -1
+order 612f622f2a2a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 612f622f2a2a2a 433a5c506963735c2a -1 -1
+order 612f622f2a2a2a 433a5c506963735c2a2a -1 -1
+order 612f622f2a2a2a 433a5c506963732f2a2a -1 -1
+order 612f622f2a2a2a 433a2f506963735c2a2a5c -1 -1
+order 612f622f2a2a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 612f622f2a2a2a 433a5c506963735c613f2e706e67 -1 -1
+order 612f622f2a2a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 612f622f2a2a2a 433a5c506963735c2a2e2a -1 -1
+order 612f622f2a2a2a 612f2a2f2a 92 92
+order 612f622f2a2a2a 612f622f2a2a2a 0 0
+order 612f622f2a2a2a 615c5c2a2a 1 1
+order 612f622f2a2a2a 6162635c2a5c2a -1 -1
+order 612f622f2a2a2a 2a2e6a7067 1 1
+order 612f622f2a2a2a 66696c652a2e747874 -1 -1
+order 612f622f2a2a2a 66696c65 -1 -1
+order 612f622f2a2a2a 66696c652e747874 -1 -1
+order 612f622f2a2a2a 5c5c7365727665725c73686172655c2a 1 1
+order 612f622f2a2a2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 612f622f2a2a2a 785c2a2e2a -1 -1
+order 612f622f2a2a2a 785c795c -1 -1
+order 612f622f2a2a2a 782f -1 -1
+order 612f622f2a2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 612f622f2a2a2a 2e2f2a2a 1 1
+order 612f622f2a2a2a 2a2a782a2a 1 1
+order 612f622f2a2a2a 5c2a -1 -1
+order 612f622f2a2a2a c384726765725c2a2e747874 -1 -1
+order 612f622f2a2a2a c384726765725c2a2a -1 -1
+order 615c5c2a2a - -1 -1
+order 615c5c2a2a 2a -1 -1
+order 615c5c2a2a 2a2a 1 1
+order 615c5c2a2a 2a2a2a 1 1
+order 615c5c2a2a 2f -1 -1
+order 615c5c2a2a 2f2a -1 -1
+order 615c5c2a2a 2f2a2a 1 1
+order 615c5c2a2a 2f2a2e6a7067 -1 -1
+order 615c5c2a2a 2f612f2a2a 1 1
+order 615c5c2a2a 2f612f62 1 1
+order 615c5c2a2a 2f612f622f 1 1
+order 615c5c2a2a 2f2a2a2f2a 1 1
+order 615c5c2a2a 43 -1 -1
+order 615c5c2a2a 4344 -1 -1
+order 615c5c2a2a 433a -1 -1
+order 615c5c2a2a 433a78 -1 -1
+order 615c5c2a2a 433a5c -1 -1
+order 615c5c2a2a 433a5c2a -1 -1
+order 615c5c2a2a 433a5c2a2a -1 -1
+order 615c5c2a2a 433a5c50696373 -1 -1
+order 615c5c2a2a 433a5c506963735c -1 -1
+order 615c5c2a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 615c5c2a2a 433a5c506963735c2a -1 -1
+order 615c5c2a2a 433a5c506963735c2a2a -1 -1
+order 615c5c2a2a 433a5c506963732f2a2a -1 -1
+order 615c5c2a2a 433a2f506963735c2a2a5c -1 -1
+order 615c5c2a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 615c5c2a2a 433a5c506963735c613f2e706e67 -1 -1
+order 615c5c2a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 615c5c2a2a 433a5c506963735c2a2e2a -1 -1
+order 615c5c2a2a 612f2a2f2a 92 92
+order 615c5c2a2a 612f622f2a2a2a -1 -1
+order 615c5c2a2a 615c5c2a2a 0 0
+order 615c5c2a2a 6162635c2a5c2a -1 -1
+order 615c5c2a2a 2a2e6a7067 1 1
+order 615c5c2a2a 66696c652a2e747874 -1 -1
+order 615c5c2a2a 66696c65 -1 -1
+order 615c5c2a2a 66696c652e747874 -1 -1
+order 615c5c2a2a 5c5c7365727665725c73686172655c2a 1 1
+order 615c5c2a2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 615c5c2a2a 785c2a2e2a -1 -1
+order 615c5c2a2a 785c795c -1 -1
+order 615c5c2a2a 782f -1 -1
+order 615c5c2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 615c5c2a2a 2e2f2a2a 1 1
+order 615c5c2a2a 2a2a782a2a 1 1
+order 615c5c2a2a 5c2a -1 -1
+order 615c5c2a2a c384726765725c2a2e747874 -1 -1
+order 615c5c2a2a c384726765725c2a2a -1 -1
+order 6162635c2a5c2a - -1 -1
+order 6162635c2a5c2a 2a -1 -1
+order 6162635c2a5c2a 2a2a 1 1
+order 6162635c2a5c2a 2a2a2a 1 1
+order 6162635c2a5c2a 2f -1 -1
+order 6162635c2a5c2a 2f2a -1 -1
+order 6162635c2a5c2a 2f2a2a 1 1
+order 6162635c2a5c2a 2f2a2e6a7067 -1 -1
+order 6162635c2a5c2a 2f612f2a2a 1 1
+order 6162635c2a5c2a 2f612f62 1 1
+order 6162635c2a5c2a 2f612f622f 1 1
+order 6162635c2a5c2a 2f2a2a2f2a 1 1
+order 6162635c2a5c2a 43 -1 -1
+order 6162635c2a5c2a 4344 -1 -1
+order 6162635c2a5c2a 433a -1 -1
+order 6162635c2a5c2a 433a78 -1 -1
+order 6162635c2a5c2a 433a5c -1 -1
+order 6162635c2a5c2a 433a5c2a -1 -1
+order 6162635c2a5c2a 433a5c2a2a -1 -1
+order 6162635c2a5c2a 433a5c50696373 -1 -1
+order 6162635c2a5c2a 433a5c506963735c -1 -1
+order 6162635c2a5c2a 433a5c506963735c2a2e6a7067 -1 -1
+order 6162635c2a5c2a 433a5c506963735c2a -1 -1
+order 6162635c2a5c2a 433a5c506963735c2a2a -1 -1
+order 6162635c2a5c2a 433a5c506963732f2a2a -1 -1
+order 6162635c2a5c2a 433a2f506963735c2a2a5c -1 -1
+order 6162635c2a5c2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 6162635c2a5c2a 433a5c506963735c613f2e706e67 -1 -1
+order 6162635c2a5c2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 6162635c2a5c2a 433a5c506963735c2a2e2a -1 -1
+order 6162635c2a5c2a 612f2a2f2a 1 1
+order 6162635c2a5c2a 612f622f2a2a2a 1 1
+order 6162635c2a5c2a 615c5c2a2a 1 1
+order 6162635c2a5c2a 6162635c2a5c2a 0 0
+order 6162635c2a5c2a 2a2e6a7067 1 1
+order 6162635c2a5c2a 66696c652a2e747874 -1 -1
+order 6162635c2a5c2a 66696c65 -1 -1
+order 6162635c2a5c2a 66696c652e747874 -1 -1
+order 6162635c2a5c2a 5c5c7365727665725c73686172655c2a 1 1
+order 6162635c2a5c2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 6162635c2a5c2a 785c2a2e2a -1 -1
+order 6162635c2a5c2a 785c795c -1 -1
+order 6162635c2a5c2a 782f -1 -1
+order 6162635c2a5c2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 6162635c2a5c2a 2e2f2a2a 1 1
+order 6162635c2a5c2a 2a2a782a2a 1 1
+order 6162635c2a5c2a 5c2a -1 -1
+order 6162635c2a5c2a c384726765725c2a2e747874 -1 -1
+order 6162635c2a5c2a c384726765725c2a2a -1 -1
+order 2a2e6a7067 - -1 -1
+order 2a2e6a7067 2a -1 -1
+order 2a2e6a7067 2a2a 1 1
+order 2a2e6a7067 2a2a2a 42 42
+order 2a2e6a7067 2f -1 -1
+order 2a2e6a7067 2f2a -1 -1
+order 2a2e6a7067 2f2a2a -1 -1
+order 2a2e6a7067 2f2a2e6a7067 -1 -1
+order 2a2e6a7067 2f612f2a2a -1 -1
+order 2a2e6a7067 2f612f62 -1 -1
+order 2a2e6a7067 2f612f622f -1 -1
+order 2a2e6a7067 2f2a2a2f2a -1 -1
+order 2a2e6a7067 43 -1 -1
+order 2a2e6a7067 4344 -1 -1
+order 2a2e6a7067 433a -1 -1
+order 2a2e6a7067 433a78 -1 -1
+order 2a2e6a7067 433a5c -1 -1
+order 2a2e6a7067 433a5c2a -1 -1
+order 2a2e6a7067 433a5c2a2a -1 -1
+order 2a2e6a7067 433a5c50696373 -1 -1
+order 2a2e6a7067 433a5c506963735c -1 -1
+order 2a2e6a7067 433a5c506963735c2a2e6a7067 -1 -1
+order 2a2e6a7067 433a5c506963735c2a -1 -1
+order 2a2e6a7067 433a5c506963735c2a2a -1 -1
+order 2a2e6a7067 433a5c506963732f2a2a -1 -1
+order 2a2e6a7067 433a2f506963735c2a2a5c -1 -1
+order 2a2e6a7067 433a5c506963735c2a3f2e706e67 -1 -1
+order 2a2e6a7067 433a5c506963735c613f2e706e67 -1 -1
+order 2a2e6a7067 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2a2e6a7067 433a5c506963735c2a2e2a -1 -1
+order 2a2e6a7067 612f2a2f2a -1 -1
+order 2a2e6a7067 612f622f2a2a2a -1 -1
+order 2a2e6a7067 615c5c2a2a -1 -1
+order 2a2e6a7067 6162635c2a5c2a -1 -1
+order 2a2e6a7067 2a2e6a7067 0 0
+order 2a2e6a7067 66696c652a2e747874 -1 -1
+order 2a2e6a7067 66696c65 -1 -1
+order 2a2e6a7067 66696c652e747874 -1 -1
+order 2a2e6a7067 5c5c7365727665725c73686172655c2a -1 -1
+order 2a2e6a7067 5c5c7365727665725c73686172655c2a2a -1 -1
+order 2a2e6a7067 785c2a2e2a -1 -1
+order 2a2e6a7067 785c795c -1 -1
+order 2a2e6a7067 782f -1 -1
+order 2a2e6a7067 2e2e5c785c2a2a5c2a2e706e67 -1 -1
+order 2a2e6a7067 2e2f2a2a -1 -1
+order 2a2e6a7067 2a2a782a2a 1 1
+order 2a2e6a7067 5c2a -1 -1
+order 2a2e6a7067 c384726765725c2a2e747874 -1 -1
+order 2a2e6a7067 c384726765725c2a2a -1 -1
+order 66696c652a2e747874 - -1 -1
+order 66696c652a2e747874 2a -1 -1
+order 66696c652a2e747874 2a2a 1 1
+order 66696c652a2e747874 2a2a2a 1 1
+order 66696c652a2e747874 2f -1 -1
+order 66696c652a2e747874 2f2a -1 -1
+order 66696c652a2e747874 2f2a2a 1 1
+order 66696c652a2e747874 2f2a2e6a7067 -1 -1
+order 66696c652a2e747874 2f612f2a2a 1 1
+order 66696c652a2e747874 2f612f62 1 1
+order 66696c652a2e747874 2f612f622f 1 1
+order 66696c652a2e747874 2f2a2a2f2a 1 1
+order 66696c652a2e747874 43 -1 -1
+order 66696c652a2e747874 4344 1 1
+order 66696c652a2e747874 433a 1 1
+order 66696c652a2e747874 433a78 1 1
+order 66696c652a2e747874 433a5c 1 1
+order 66696c652a2e747874 433a5c2a 1 1
+order 66696c652a2e747874 433a5c2a2a 1 1
+order 66696c652a2e747874 433a5c50696373 1 1
+order 66696c652a2e747874 433a5c506963735c 1 1
+order 66696c652a2e747874 433a5c506963735c2a2e6a7067 1 1
+order 66696c652a2e747874 433a5c506963735c2a 1 1
+order 66696c652a2e747874 433a5c506963735c2a2a 1 1
+order 66696c652a2e747874 433a5c506963732f2a2a 1 1
+order 66696c652a2e747874 433a2f506963735c2a2a5c 1 1
+order 66696c652a2e747874 433a5c506963735c2a3f2e706e67 1 1
+order 66696c652a2e747874 433a5c506963735c613f2e706e67 1 1
+order 66696c652a2e747874 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 66696c652a2e747874 433a5c506963735c2a2e2a 1 1
+order 66696c652a2e747874 612f2a2f2a 1 1
+order 66696c652a2e747874 612f622f2a2a2a 1 1
+order 66696c652a2e747874 615c5c2a2a 1 1
+order 66696c652a2e747874 6162635c2a5c2a 1 1
+order 66696c652a2e747874 2a2e6a7067 1 1
+order 66696c652a2e747874 66696c652a2e747874 0 0
+order 66696c652a2e747874 66696c65 101 101
+order 66696c652a2e747874 66696c652e747874 -1 -1
+order 66696c652a2e747874 5c5c7365727665725c73686172655c2a 1 1
+order 66696c652a2e747874 5c5c7365727665725c73686172655c2a2a 1 1
+order 66696c652a2e747874 785c2a2e2a -1 -1
+order 66696c652a2e747874 785c795c -1 -1
+order 66696c652a2e747874 782f -1 -1
+order 66696c652a2e747874 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 66696c652a2e747874 2e2f2a2a 1 1
+order 66696c652a2e747874 2a2a782a2a 1 1
+order 66696c652a2e747874 5c2a -1 -1
+order 66696c652a2e747874 c384726765725c2a2e747874 -1 -1
+order 66696c652a2e747874 c384726765725c2a2a -1 -1
+order 66696c65 - -1 -1
+order 66696c65 2a -1 -1
+order 66696c65 2a2a 1 1
+order 66696c65 2a2a2a 1 1
+order 66696c65 2f -1 -1
+order 66696c65 2f2a -1 -1
+order 66696c65 2f2a2a 1 1
+order 66696c65 2f2a2e6a7067 -1 -1
+order 66696c65 2f612f2a2a 1 1
+order 66696c65 2f612f62 1 1
+order 66696c65 2f612f622f 1 1
+order 66696c65 2f2a2a2f2a 1 1
+order 66696c65 43 -1 -1
+order 66696c65 4344 1 1
+order 66696c65 433a 1 1
+order 66696c65 433a78 1 1
+order 66696c65 433a5c 1 1
+order 66696c65 433a5c2a 1 1
+order 66696c65 433a5c2a2a 1 1
+order 66696c65 433a5c50696373 1 1
+order 66696c65 433a5c506963735c 1 1
+order 66696c65 433a5c506963735c2a2e6a7067 1 1
+order 66696c65 433a5c506963735c2a 1 1
+order 66696c65 433a5c506963735c2a2a 1 1
+order 66696c65 433a5c506963732f2a2a 1 1
+order 66696c65 433a2f506963735c2a2a5c 1 1
+order 66696c65 433a5c506963735c2a3f2e706e67 1 1
+order 66696c65 433a5c506963735c613f2e706e67 1 1
+order 66696c65 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 66696c65 433a5c506963735c2a2e2a 1 1
+order 66696c65 612f2a2f2a 1 1
+order 66696c65 612f622f2a2a2a 1 1
+order 66696c65 615c5c2a2a 1 1
+order 66696c65 6162635c2a5c2a 1 1
+order 66696c65 2a2e6a7067 1 1
+order 66696c65 66696c652a2e747874 -101 -101
+order 66696c65 66696c65 0 0
+order 66696c65 66696c652e747874 -101 -101
+order 66696c65 5c5c7365727665725c73686172655c2a 1 1
+order 66696c65 5c5c7365727665725c73686172655c2a2a 1 1
+order 66696c65 785c2a2e2a -1 -1
+order 66696c65 785c795c -1 -1
+order 66696c65 782f -1 -1
+order 66696c65 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 66696c65 2e2f2a2a 1 1
+order 66696c65 2a2a782a2a 1 1
+order 66696c65 5c2a -1 -1
+order 66696c65 c384726765725c2a2e747874 -1 -1
+order 66696c65 c384726765725c2a2a -1 -1
+order 66696c652e747874 - -1 -1
+order 66696c652e747874 2a -1 -1
+order 66696c652e747874 2a2a 1 1
+order 66696c652e747874 2a2a2a 1 1
+order 66696c652e747874 2f -1 -1
+order 66696c652e747874 2f2a -1 -1
+order 66696c652e747874 2f2a2a 1 1
+order 66696c652e747874 2f2a2e6a7067 -1 -1
+order 66696c652e747874 2f612f2a2a 1 1
+order 66696c652e747874 2f612f62 1 1
+order 66696c652e747874 2f612f622f 1 1
+order 66696c652e747874 2f2a2a2f2a 1 1
+order 66696c652e747874 43 -1 -1
+order 66696c652e747874 4344 1 1
+order 66696c652e747874 433a 1 1
+order 66696c652e747874 433a78 1 1
+order 66696c652e747874 433a5c 1 1
+order 66696c652e747874 433a5c2a 1 1
+order 66696c652e747874 433a5c2a2a 1 1
+order 66696c652e747874 433a5c50696373 1 1
+order 66696c652e747874 433a5c506963735c 1 1
+order 66696c652e747874 433a5c506963735c2a2e6a7067 1 1
+order 66696c652e747874 433a5c506963735c2a 1 1
+order 66696c652e747874 433a5c506963735c2a2a 1 1
+order 66696c652e747874 433a5c506963732f2a2a 1 1
+order 66696c652e747874 433a2f506963735c2a2a5c 1 1
+order 66696c652e747874 433a5c506963735c2a3f2e706e67 1 1
+order 66696c652e747874 433a5c506963735c613f2e706e67 1 1
+order 66696c652e747874 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 66696c652e747874 433a5c506963735c2a2e2a 1 1
+order 66696c652e747874 612f2a2f2a 1 1
+order 66696c652e747874 612f622f2a2a2a 1 1
+order 66696c652e747874 615c5c2a2a 1 1
+order 66696c652e747874 6162635c2a5c2a 1 1
+order 66696c652e747874 2a2e6a7067 1 1
+order 66696c652e747874 66696c652a2e747874 1 1
+order 66696c652e747874 66696c65 101 101
+order 66696c652e747874 66696c652e747874 0 0
+order 66696c652e747874 5c5c7365727665725c73686172655c2a 1 1
+order 66696c652e747874 5c5c7365727665725c73686172655c2a2a 1 1
+order 66696c652e747874 785c2a2e2a -1 -1
+order 66696c652e747874 785c795c -1 -1
+order 66696c652e747874 782f -1 -1
+order 66696c652e747874 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 66696c652e747874 2e2f2a2a 1 1
+order 66696c652e747874 2a2a782a2a 1 1
+order 66696c652e747874 5c2a -1 -1
+order 66696c652e747874 c384726765725c2a2e747874 -1 -1
+order 66696c652e747874 c384726765725c2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a - -1 -1
+order 5c5c7365727665725c73686172655c2a 2a -1 -1
+order 5c5c7365727665725c73686172655c2a 2a2a 1 1
+order 5c5c7365727665725c73686172655c2a 2a2a2a 1 1
+order 5c5c7365727665725c73686172655c2a 2f -1 -1
+order 5c5c7365727665725c73686172655c2a 2f2a -1 -1
+order 5c5c7365727665725c73686172655c2a 2f2a2a 92 92
+order 5c5c7365727665725c73686172655c2a 2f2a2e6a7067 -1 -1
+order 5c5c7365727665725c73686172655c2a 2f612f2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a 2f612f62 -1 -1
+order 5c5c7365727665725c73686172655c2a 2f612f622f -1 -1
+order 5c5c7365727665725c73686172655c2a 2f2a2a2f2a 92 92
+order 5c5c7365727665725c73686172655c2a 43 -1 -1
+order 5c5c7365727665725c73686172655c2a 4344 -1 -1
+order 5c5c7365727665725c73686172655c2a 433a -1 -1
+order 5c5c7365727665725c73686172655c2a 433a78 -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c2a -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c50696373 -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963735c -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963735c2a2e6a7067 -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963735c2a -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963735c2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963732f2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a 433a2f506963735c2a2a5c -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963735c613f2e706e67 -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 5c5c7365727665725c73686172655c2a 433a5c506963735c2a2e2a -1 -1
+order 5c5c7365727665725c73686172655c2a 612f2a2f2a -1 -1
+order 5c5c7365727665725c73686172655c2a 612f622f2a2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a 615c5c2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a 6162635c2a5c2a -1 -1
+order 5c5c7365727665725c73686172655c2a 2a2e6a7067 1 1
+order 5c5c7365727665725c73686172655c2a 66696c652a2e747874 -1 -1
+order 5c5c7365727665725c73686172655c2a 66696c65 -1 -1
+order 5c5c7365727665725c73686172655c2a 66696c652e747874 -1 -1
+order 5c5c7365727665725c73686172655c2a 5c5c7365727665725c73686172655c2a 0 0
+order 5c5c7365727665725c73686172655c2a 5c5c7365727665725c73686172655c2a2a 0 -1
+order 5c5c7365727665725c73686172655c2a 785c2a2e2a -1 -1
+order 5c5c7365727665725c73686172655c2a 785c795c -1 -1
+order 5c5c7365727665725c73686172655c2a 782f -1 -1
+order 5c5c7365727665725c73686172655c2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 5c5c7365727665725c73686172655c2a 2e2f2a2a 1 1
+order 5c5c7365727665725c73686172655c2a 2a2a782a2a 1 1
+order 5c5c7365727665725c73686172655c2a 5c2a -1 -1
+order 5c5c7365727665725c73686172655c2a c384726765725c2a2e747874 -1 -1
+order 5c5c7365727665725c73686172655c2a c384726765725c2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a - -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2a2a 1 1
+order 5c5c7365727665725c73686172655c2a2a 2a2a2a 1 1
+order 5c5c7365727665725c73686172655c2a2a 2f -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2f2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2f2a2a 92 92
+order 5c5c7365727665725c73686172655c2a2a 2f2a2e6a7067 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2f612f2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2f612f62 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2f612f622f -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2f2a2a2f2a 92 92
+order 5c5c7365727665725c73686172655c2a2a 43 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 4344 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a78 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c50696373 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963735c -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963735c2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963735c2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963732f2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a2f506963735c2a2a5c -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963735c613f2e706e67 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 433a5c506963735c2a2e2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 612f2a2f2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 612f622f2a2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 615c5c2a2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 6162635c2a5c2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2a2e6a7067 1 1
+order 5c5c7365727665725c73686172655c2a2a 66696c652a2e747874 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 66696c65 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 66696c652e747874 -1 -1
+order 5c5c7365727665725c73686172655c2a2a 5c5c7365727665725c73686172655c2a 0 1
+order 5c5c7365727665725c73686172655c2a2a 5c5c7365727665725c73686172655c2a2a 0 0
+order 5c5c7365727665725c73686172655c2a2a 785c2a2e2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a 785c795c -1 -1
+order 5c5c7365727665725c73686172655c2a2a 782f -1 -1
+order 5c5c7365727665725c73686172655c2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 5c5c7365727665725c73686172655c2a2a 2e2f2a2a 1 1
+order 5c5c7365727665725c73686172655c2a2a 2a2a782a2a 1 1
+order 5c5c7365727665725c73686172655c2a2a 5c2a -1 -1
+order 5c5c7365727665725c73686172655c2a2a c384726765725c2a2e747874 -1 -1
+order 5c5c7365727665725c73686172655c2a2a c384726765725c2a2a -1 -1
+order 785c2a2e2a - -1 -1
+order 785c2a2e2a 2a -1 -1
+order 785c2a2e2a 2a2a 1 1
+order 785c2a2e2a 2a2a2a 1 1
+order 785c2a2e2a 2f -1 -1
+order 785c2a2e2a 2f2a -1 -1
+order 785c2a2e2a 2f2a2a 1 1
+order 785c2a2e2a 2f2a2e6a7067 -1 -1
+order 785c2a2e2a 2f612f2a2a 1 1
+order 785c2a2e2a 2f612f62 1 1
+order 785c2a2e2a 2f612f622f 1 1
+order 785c2a2e2a 2f2a2a2f2a 1 1
+order 785c2a2e2a 43 -1 -1
+order 785c2a2e2a 4344 1 1
+order 785c2a2e2a 433a 1 1
+order 785c2a2e2a 433a78 1 1
+order 785c2a2e2a 433a5c 1 1
+order 785c2a2e2a 433a5c2a 1 1
+order 785c2a2e2a 433a5c2a2a 1 1
+order 785c2a2e2a 433a5c50696373 1 1
+order 785c2a2e2a 433a5c506963735c 1 1
+order 785c2a2e2a 433a5c506963735c2a2e6a7067 1 1
+order 785c2a2e2a 433a5c506963735c2a 1 1
+order 785c2a2e2a 433a5c506963735c2a2a 1 1
+order 785c2a2e2a 433a5c506963732f2a2a 1 1
+order 785c2a2e2a 433a2f506963735c2a2a5c 1 1
+order 785c2a2e2a 433a5c506963735c2a3f2e706e67 1 1
+order 785c2a2e2a 433a5c506963735c613f2e706e67 1 1
+order 785c2a2e2a 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 785c2a2e2a 433a5c506963735c2a2e2a 1 1
+order 785c2a2e2a 612f2a2f2a 1 1
+order 785c2a2e2a 612f622f2a2a2a 1 1
+order 785c2a2e2a 615c5c2a2a 1 1
+order 785c2a2e2a 6162635c2a5c2a 1 1
+order 785c2a2e2a 2a2e6a7067 1 1
+order 785c2a2e2a 66696c652a2e747874 1 1
+order 785c2a2e2a 66696c65 1 1
+order 785c2a2e2a 66696c652e747874 1 1
+order 785c2a2e2a 5c5c7365727665725c73686172655c2a 1 1
+order 785c2a2e2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 785c2a2e2a 785c2a2e2a 0 0
+order 785c2a2e2a 785c795c -120 -120
+order 785c2a2e2a 782f -120 -120
+order 785c2a2e2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 785c2a2e2a 2e2f2a2a 1 1
+order 785c2a2e2a 2a2a782a2a 1 1
+order 785c2a2e2a 5c2a -1 -1
+order 785c2a2e2a c384726765725c2a2e747874 -1 -1
+order 785c2a2e2a c384726765725c2a2a -1 -1
+order 785c795c - -1 -1
+order 785c795c 2a -1 -1
+order 785c795c 2a2a 1 1
+order 785c795c 2a2a2a 1 1
+order 785c795c 2f -1 -1
+order 785c795c 2f2a -1 -1
+order 785c795c 2f2a2a 1 1
+order 785c795c 2f2a2e6a7067 -1 -1
+order 785c795c 2f612f2a2a 1 1
+order 785c795c 2f612f62 1 1
+order 785c795c 2f612f622f 1 1
+order 785c795c 2f2a2a2f2a 1 1
+order 785c795c 43 -1 -1
+order 785c795c 4344 1 1
+order 785c795c 433a 1 1
+order 785c795c 433a78 1 1
+order 785c795c 433a5c 1 1
+order 785c795c 433a5c2a 1 1
+order 785c795c 433a5c2a2a 1 1
+order 785c795c 433a5c50696373 1 1
+order 785c795c 433a5c506963735c 1 1
+order 785c795c 433a5c506963735c2a2e6a7067 1 1
+order 785c795c 433a5c506963735c2a 1 1
+order 785c795c 433a5c506963735c2a2a 1 1
+order 785c795c 433a5c506963732f2a2a 1 1
+order 785c795c 433a2f506963735c2a2a5c 1 1
+order 785c795c 433a5c506963735c2a3f2e706e67 1 1
+order 785c795c 433a5c506963735c613f2e706e67 1 1
+order 785c795c 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 785c795c 433a5c506963735c2a2e2a 1 1
+order 785c795c 612f2a2f2a 1 1
+order 785c795c 612f622f2a2a2a 1 1
+order 785c795c 615c5c2a2a 1 1
+order 785c795c 6162635c2a5c2a 1 1
+order 785c795c 2a2e6a7067 1 1
+order 785c795c 66696c652a2e747874 1 1
+order 785c795c 66696c65 1 1
+order 785c795c 66696c652e747874 1 1
+order 785c795c 5c5c7365727665725c73686172655c2a 1 1
+order 785c795c 5c5c7365727665725c73686172655c2a2a 1 1
+order 785c795c 785c2a2e2a 120 120
+order 785c795c 785c795c 0 0
+order 785c795c 782f 92 92
+order 785c795c 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 785c795c 2e2f2a2a 1 1
+order 785c795c 2a2a782a2a 1 1
+order 785c795c 5c2a -1 -1
+order 785c795c c384726765725c2a2e747874 -1 -1
+order 785c795c c384726765725c2a2a -1 -1
+order 782f - -1 -1
+order 782f 2a -1 -1
+order 782f 2a2a 1 1
+order 782f 2a2a2a 1 1
+order 782f 2f -1 -1
+order 782f 2f2a -1 -1
+order 782f 2f2a2a 1 1
+order 782f 2f2a2e6a7067 -1 -1
+order 782f 2f612f2a2a 1 1
+order 782f 2f612f62 1 1
+order 782f 2f612f622f 1 1
+order 782f 2f2a2a2f2a 1 1
+order 782f 43 -1 -1
+order 782f 4344 1 1
+order 782f 433a 1 1
+order 782f 433a78 1 1
+order 782f 433a5c 1 1
+order 782f 433a5c2a 1 1
+order 782f 433a5c2a2a 1 1
+order 782f 433a5c50696373 1 1
+order 782f 433a5c506963735c 1 1
+order 782f 433a5c506963735c2a2e6a7067 1 1
+order 782f 433a5c506963735c2a 1 1
+order 782f 433a5c506963735c2a2a 1 1
+order 782f 433a5c506963732f2a2a 1 1
+order 782f 433a2f506963735c2a2a5c 1 1
+order 782f 433a5c506963735c2a3f2e706e67 1 1
+order 782f 433a5c506963735c613f2e706e67 1 1
+order 782f 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 782f 433a5c506963735c2a2e2a 1 1
+order 782f 612f2a2f2a 1 1
+order 782f 612f622f2a2a2a 1 1
+order 782f 615c5c2a2a 1 1
+order 782f 6162635c2a5c2a 1 1
+order 782f 2a2e6a7067 1 1
+order 782f 66696c652a2e747874 1 1
+order 782f 66696c65 1 1
+order 782f 66696c652e747874 1 1
+order 782f 5c5c7365727665725c73686172655c2a 1 1
+order 782f 5c5c7365727665725c73686172655c2a2a 1 1
+order 782f 785c2a2e2a 120 120
+order 782f 785c795c -92 -92
+order 782f 782f 0 0
+order 782f 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 782f 2e2f2a2a 1 1
+order 782f 2a2a782a2a 1 1
+order 782f 5c2a -1 -1
+order 782f c384726765725c2a2e747874 -1 -1
+order 782f c384726765725c2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 - -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2a2a 1 1
+order 2e2e5c785c2a2a5c2a2e706e67 2a2a2a 1 1
+order 2e2e5c785c2a2a5c2a2e706e67 2f -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2f2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2f2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2f2a2e6a7067 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2f612f2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2f612f62 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2f612f622f -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2f2a2a2f2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 43 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 4344 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a78 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c50696373 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963735c -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963735c2a2e6a7067 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963735c2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963735c2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963732f2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a2f506963735c2a2a5c -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963735c2a3f2e706e67 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963735c613f2e706e67 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 433a5c506963735c2a2e2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 612f2a2f2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 612f622f2a2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 615c5c2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 6162635c2a5c2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2a2e6a7067 1 1
+order 2e2e5c785c2a2a5c2a2e706e67 66696c652a2e747874 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 66696c65 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 66696c652e747874 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 5c5c7365727665725c73686172655c2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 5c5c7365727665725c73686172655c2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 785c2a2e2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 785c795c -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 782f -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2e2e5c785c2a2a5c2a2e706e67 0 0
+order 2e2e5c785c2a2a5c2a2e706e67 2e2f2a2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 2a2a782a2a 1 1
+order 2e2e5c785c2a2a5c2a2e706e67 5c2a -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 c384726765725c2a2e747874 -1 -1
+order 2e2e5c785c2a2a5c2a2e706e67 c384726765725c2a2a -1 -1
+order 2e2f2a2a - -1 -1
+order 2e2f2a2a 2a -1 -1
+order 2e2f2a2a 2a2a 1 1
+order 2e2f2a2a 2a2a2a 1 1
+order 2e2f2a2a 2f -1 -1
+order 2e2f2a2a 2f2a -1 -1
+order 2e2f2a2a 2f2a2a -1 -1
+order 2e2f2a2a 2f2a2e6a7067 -1 -1
+order 2e2f2a2a 2f612f2a2a -1 -1
+order 2e2f2a2a 2f612f62 -1 -1
+order 2e2f2a2a 2f612f622f -1 -1
+order 2e2f2a2a 2f2a2a2f2a -1 -1
+order 2e2f2a2a 43 -1 -1
+order 2e2f2a2a 4344 -1 -1
+order 2e2f2a2a 433a -1 -1
+order 2e2f2a2a 433a78 -1 -1
+order 2e2f2a2a 433a5c -1 -1
+order 2e2f2a2a 433a5c2a -1 -1
+order 2e2f2a2a 433a5c2a2a -1 -1
+order 2e2f2a2a 433a5c50696373 -1 -1
+order 2e2f2a2a 433a5c506963735c -1 -1
+order 2e2f2a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 2e2f2a2a 433a5c506963735c2a -1 -1
+order 2e2f2a2a 433a5c506963735c2a2a -1 -1
+order 2e2f2a2a 433a5c506963732f2a2a -1 -1
+order 2e2f2a2a 433a2f506963735c2a2a5c -1 -1
+order 2e2f2a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 2e2f2a2a 433a5c506963735c613f2e706e67 -1 -1
+order 2e2f2a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2e2f2a2a 433a5c506963735c2a2e2a -1 -1
+order 2e2f2a2a 612f2a2f2a -1 -1
+order 2e2f2a2a 612f622f2a2a2a -1 -1
+order 2e2f2a2a 615c5c2a2a -1 -1
+order 2e2f2a2a 6162635c2a5c2a -1 -1
+order 2e2f2a2a 2a2e6a7067 1 1
+order 2e2f2a2a 66696c652a2e747874 -1 -1
+order 2e2f2a2a 66696c65 -1 -1
+order 2e2f2a2a 66696c652e747874 -1 -1
+order 2e2f2a2a 5c5c7365727665725c73686172655c2a -1 -1
+order 2e2f2a2a 5c5c7365727665725c73686172655c2a2a -1 -1
+order 2e2f2a2a 785c2a2e2a -1 -1
+order 2e2f2a2a 785c795c -1 -1
+order 2e2f2a2a 782f -1 -1
+order 2e2f2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 2e2f2a2a 2e2f2a2a 0 0
+order 2e2f2a2a 2a2a782a2a 1 1
+order 2e2f2a2a 5c2a -1 -1
+order 2e2f2a2a c384726765725c2a2e747874 -1 -1
+order 2e2f2a2a c384726765725c2a2a -1 -1
+order 2a2a782a2a - -1 -1
+order 2a2a782a2a 2a -1 -1
+order 2a2a782a2a 2a2a 42 42
+order 2a2a782a2a 2a2a2a 42 42
+order 2a2a782a2a 2f -1 -1
+order 2a2a782a2a 2f2a -1 -1
+order 2a2a782a2a 2f2a2a -1 -1
+order 2a2a782a2a 2f2a2e6a7067 -1 -1
+order 2a2a782a2a 2f612f2a2a -1 -1
+order 2a2a782a2a 2f612f62 -1 -1
+order 2a2a782a2a 2f612f622f -1 -1
+order 2a2a782a2a 2f2a2a2f2a -1 -1
+order 2a2a782a2a 43 -1 -1
+order 2a2a782a2a 4344 -1 -1
+order 2a2a782a2a 433a -1 -1
+order 2a2a782a2a 433a78 -1 -1
+order 2a2a782a2a 433a5c -1 -1
+order 2a2a782a2a 433a5c2a -1 -1
+order 2a2a782a2a 433a5c2a2a -1 -1
+order 2a2a782a2a 433a5c50696373 -1 -1
+order 2a2a782a2a 433a5c506963735c -1 -1
+order 2a2a782a2a 433a5c506963735c2a2e6a7067 -1 -1
+order 2a2a782a2a 433a5c506963735c2a -1 -1
+order 2a2a782a2a 433a5c506963735c2a2a -1 -1
+order 2a2a782a2a 433a5c506963732f2a2a -1 -1
+order 2a2a782a2a 433a2f506963735c2a2a5c -1 -1
+order 2a2a782a2a 433a5c506963735c2a3f2e706e67 -1 -1
+order 2a2a782a2a 433a5c506963735c613f2e706e67 -1 -1
+order 2a2a782a2a 433a5c506963735c2a2a5c2a2e706e67 -1 -1
+order 2a2a782a2a 433a5c506963735c2a2e2a -1 -1
+order 2a2a782a2a 612f2a2f2a -1 -1
+order 2a2a782a2a 612f622f2a2a2a -1 -1
+order 2a2a782a2a 615c5c2a2a -1 -1
+order 2a2a782a2a 6162635c2a5c2a -1 -1
+order 2a2a782a2a 2a2e6a7067 -1 -1
+order 2a2a782a2a 66696c652a2e747874 -1 -1
+order 2a2a782a2a 66696c65 -1 -1
+order 2a2a782a2a 66696c652e747874 -1 -1
+order 2a2a782a2a 5c5c7365727665725c73686172655c2a -1 -1
+order 2a2a782a2a 5c5c7365727665725c73686172655c2a2a -1 -1
+order 2a2a782a2a 785c2a2e2a -1 -1
+order 2a2a782a2a 785c795c -1 -1
+order 2a2a782a2a 782f -1 -1
+order 2a2a782a2a 2e2e5c785c2a2a5c2a2e706e67 -1 -1
+order 2a2a782a2a 2e2f2a2a -1 -1
+order 2a2a782a2a 2a2a782a2a 0 0
+order 2a2a782a2a 5c2a -1 -1
+order 2a2a782a2a c384726765725c2a2e747874 -1 -1
+order 2a2a782a2a c384726765725c2a2a -1 -1
+order 5c2a - 0 -42
+order 5c2a 2a 0 -42
+order 5c2a 2a2a 1 1
+order 5c2a 2a2a2a 1 1
+order 5c2a 2f 0 -42
+order 5c2a 2f2a 0 0
+order 5c2a 2f2a2a 1 1
+order 5c2a 2f2a2e6a7067 0 -42
+order 5c2a 2f612f2a2a 1 1
+order 5c2a 2f612f62 1 1
+order 5c2a 2f612f622f 1 1
+order 5c2a 2f2a2a2f2a 1 1
+order 5c2a 43 0 -42
+order 5c2a 4344 1 1
+order 5c2a 433a 1 1
+order 5c2a 433a78 1 1
+order 5c2a 433a5c 1 1
+order 5c2a 433a5c2a 1 1
+order 5c2a 433a5c2a2a 1 1
+order 5c2a 433a5c50696373 1 1
+order 5c2a 433a5c506963735c 1 1
+order 5c2a 433a5c506963735c2a2e6a7067 1 1
+order 5c2a 433a5c506963735c2a 1 1
+order 5c2a 433a5c506963735c2a2a 1 1
+order 5c2a 433a5c506963732f2a2a 1 1
+order 5c2a 433a2f506963735c2a2a5c 1 1
+order 5c2a 433a5c506963735c2a3f2e706e67 1 1
+order 5c2a 433a5c506963735c613f2e706e67 1 1
+order 5c2a 433a5c506963735c2a2a5c2a2e706e67 1 1
+order 5c2a 433a5c506963735c2a2e2a 1 1
+order 5c2a 612f2a2f2a 1 1
+order 5c2a 612f622f2a2a2a 1 1
+order 5c2a 615c5c2a2a 1 1
+order 5c2a 6162635c2a5c2a 1 1
+order 5c2a 2a2e6a7067 1 1
+order 5c2a 66696c652a2e747874 1 1
+order 5c2a 66696c65 1 1
+order 5c2a 66696c652e747874 1 1
+order 5c2a 5c5c7365727665725c73686172655c2a 1 1
+order 5c2a 5c5c7365727665725c73686172655c2a2a 1 1
+order 5c2a 785c2a2e2a 1 1
+order 5c2a 785c795c 1 1
+order 5c2a 782f 1 1
+order 5c2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order 5c2a 2e2f2a2a 1 1
+order 5c2a 2a2a782a2a 1 1
+order 5c2a 5c2a 0 0
+order 5c2a c384726765725c2a2e747874 1 1
+order 5c2a c384726765725c2a2a 1 1
+order c384726765725c2a2e747874 - -1 -1
+order c384726765725c2a2e747874 2a -1 -1
+order c384726765725c2a2e747874 2a2a 1 1
+order c384726765725c2a2e747874 2a2a2a 1 1
+order c384726765725c2a2e747874 2f -1 -1
+order c384726765725c2a2e747874 2f2a -1 -1
+order c384726765725c2a2e747874 2f2a2a 1 1
+order c384726765725c2a2e747874 2f2a2e6a7067 -1 -1
+order c384726765725c2a2e747874 2f612f2a2a 1 1
+order c384726765725c2a2e747874 2f612f62 1 1
+order c384726765725c2a2e747874 2f612f622f 1 1
+order c384726765725c2a2e747874 2f2a2a2f2a 1 1
+order c384726765725c2a2e747874 43 -1 -1
+order c384726765725c2a2e747874 4344 1 1
+order c384726765725c2a2e747874 433a 1 1
+order c384726765725c2a2e747874 433a78 1 1
+order c384726765725c2a2e747874 433a5c 1 1
+order c384726765725c2a2e747874 433a5c2a 1 1
+order c384726765725c2a2e747874 433a5c2a2a 1 1
+order c384726765725c2a2e747874 433a5c50696373 1 1
+order c384726765725c2a2e747874 433a5c506963735c 1 1
+order c384726765725c2a2e747874 433a5c506963735c2a2e6a7067 1 1
+order c384726765725c2a2e747874 433a5c506963735c2a 1 1
+order c384726765725c2a2e747874 433a5c506963735c2a2a 1 1
+order c384726765725c2a2e747874 433a5c506963732f2a2a 1 1
+order c384726765725c2a2e747874 433a2f506963735c2a2a5c 1 1
+order c384726765725c2a2e747874 433a5c506963735c2a3f2e706e67 1 1
+order c384726765725c2a2e747874 433a5c506963735c613f2e706e67 1 1
+order c384726765725c2a2e747874 433a5c506963735c2a2a5c2a2e706e67 1 1
+order c384726765725c2a2e747874 433a5c506963735c2a2e2a 1 1
+order c384726765725c2a2e747874 612f2a2f2a 1 1
+order c384726765725c2a2e747874 612f622f2a2a2a 1 1
+order c384726765725c2a2e747874 615c5c2a2a 1 1
+order c384726765725c2a2e747874 6162635c2a5c2a 1 1
+order c384726765725c2a2e747874 2a2e6a7067 1 1
+order c384726765725c2a2e747874 66696c652a2e747874 1 1
+order c384726765725c2a2e747874 66696c65 1 1
+order c384726765725c2a2e747874 66696c652e747874 1 1
+order c384726765725c2a2e747874 5c5c7365727665725c73686172655c2a 1 1
+order c384726765725c2a2e747874 5c5c7365727665725c73686172655c2a2a 1 1
+order c384726765725c2a2e747874 785c2a2e2a 1 1
+order c384726765725c2a2e747874 785c795c 1 1
+order c384726765725c2a2e747874 782f 1 1
+order c384726765725c2a2e747874 2e2e5c785c2a2a5c2a2e706e67 1 1
+order c384726765725c2a2e747874 2e2f2a2a 1 1
+order c384726765725c2a2e747874 2a2a782a2a 1 1
+order c384726765725c2a2e747874 5c2a -1 -1
+order c384726765725c2a2e747874 c384726765725c2a2e747874 0 0
+order c384726765725c2a2e747874 c384726765725c2a2a 0 -1
+order c384726765725c2a2a - -1 -1
+order c384726765725c2a2a 2a -1 -1
+order c384726765725c2a2a 2a2a 1 1
+order c384726765725c2a2a 2a2a2a 1 1
+order c384726765725c2a2a 2f -1 -1
+order c384726765725c2a2a 2f2a -1 -1
+order c384726765725c2a2a 2f2a2a 1 1
+order c384726765725c2a2a 2f2a2e6a7067 -1 -1
+order c384726765725c2a2a 2f612f2a2a 1 1
+order c384726765725c2a2a 2f612f62 1 1
+order c384726765725c2a2a 2f612f622f 1 1
+order c384726765725c2a2a 2f2a2a2f2a 1 1
+order c384726765725c2a2a 43 -1 -1
+order c384726765725c2a2a 4344 1 1
+order c384726765725c2a2a 433a 1 1
+order c384726765725c2a2a 433a78 1 1
+order c384726765725c2a2a 433a5c 1 1
+order c384726765725c2a2a 433a5c2a 1 1
+order c384726765725c2a2a 433a5c2a2a 1 1
+order c384726765725c2a2a 433a5c50696373 1 1
+order c384726765725c2a2a 433a5c506963735c 1 1
+order c384726765725c2a2a 433a5c506963735c2a2e6a7067 1 1
+order c384726765725c2a2a 433a5c506963735c2a 1 1
+order c384726765725c2a2a 433a5c506963735c2a2a 1 1
+order c384726765725c2a2a 433a5c506963732f2a2a 1 1
+order c384726765725c2a2a 433a2f506963735c2a2a5c 1 1
+order c384726765725c2a2a 433a5c506963735c2a3f2e706e67 1 1
+order c384726765725c2a2a 433a5c506963735c613f2e706e67 1 1
+order c384726765725c2a2a 433a5c506963735c2a2a5c2a2e706e67 1 1
+order c384726765725c2a2a 433a5c506963735c2a2e2a 1 1
+order c384726765725c2a2a 612f2a2f2a 1 1
+order c384726765725c2a2a 612f622f2a2a2a 1 1
+order c384726765725c2a2a 615c5c2a2a 1 1
+order c384726765725c2a2a 6162635c2a5c2a 1 1
+order c384726765725c2a2a 2a2e6a7067 1 1
+order c384726765725c2a2a 66696c652a2e747874 1 1
+order c384726765725c2a2a 66696c65 1 1
+order c384726765725c2a2a 66696c652e747874 1 1
+order c384726765725c2a2a 5c5c7365727665725c73686172655c2a 1 1
+order c384726765725c2a2a 5c5c7365727665725c73686172655c2a2a 1 1
+order c384726765725c2a2a 785c2a2e2a 1 1
+order c384726765725c2a2a 785c795c 1 1
+order c384726765725c2a2a 782f 1 1
+order c384726765725c2a2a 2e2e5c785c2a2a5c2a2e706e67 1 1
+order c384726765725c2a2a 2e2f2a2a 1 1
+order c384726765725c2a2a 2a2a782a2a 1 1
+order c384726765725c2a2a 5c2a -1 -1
+order c384726765725c2a2a c384726765725c2a2e747874 0 1
+order c384726765725c2a2a c384726765725c2a2a 0 0

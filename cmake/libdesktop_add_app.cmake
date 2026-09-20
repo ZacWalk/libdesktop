@@ -1,13 +1,14 @@
 # libdesktop_add_app() — declares an application that uses the portable platform layer.
 #
 # The executable gets its Windows icon, manifest and version information from generated
-# resources. EMBED data is registered with platform::register_embedded_resources and is
-# available on every backend. So is the application's artwork: ICON_BITMAP, or else the
-# app-icon.bmp the icon generator writes beside ICON, embedded as app-icon.bmp. It is the
-# window's icon off Windows, and platform::load_app_icon draws it in a title bar.
+# resources. EMBED data is registered with sys's resource registry before main runs
+# (embed_resources.cmake) and is available on every backend by name (sys_resource_bytes).
+# So is the application's artwork: ICON_BITMAP, or else the app-icon.bmp the icon generator
+# writes beside ICON, embedded as app-icon.bmp. It is the window's icon on Linux - macOS
+# shows the bundle's .icns instead - and pf_image_app_icon decodes it for a title bar to draw.
 #
 #   libdesktop_add_app(myapp
-#       SOURCES     src/main.cpp src/document.cpp
+#       SOURCES     src/main.c src/document.c
 #       ICON        src/res/myapp.ico
 #       DESCRIPTION "My application"
 #       OUTPUT_NAME myapp-64
@@ -56,8 +57,9 @@ function(libdesktop_add_app target)
         list(APPEND embed_names "${name}")
     endforeach()
 
-    # The application's artwork: a 32-bit BMP, which SDL decodes for the window's icon off Windows without an image
-    # library, by the name the backend reads it by. One the application embeds itself is left as it is.
+    # The application's artwork: a 32-bit BMP, which SDL decodes for the window's icon on Linux without an image
+    # library, by the name the backend reads it by; macOS takes its icon from the bundle. One the application embeds
+    # itself is left as it is.
     if(NOT "app-icon.bmp" IN_LIST embed_names)
         set(icon_bitmap "")
         if(LDA_ICON_BITMAP)
@@ -76,21 +78,20 @@ function(libdesktop_add_app target)
     endif()
 
     if(embed_inputs)
-        set(embed_cpp "${generated_dir}/embedded_resources.cpp")
+        set(embed_c "${generated_dir}/embedded_resources.c")
         add_custom_command(
-            OUTPUT "${embed_cpp}"
+            OUTPUT "${embed_c}"
             COMMAND "${CMAKE_COMMAND}"
-                    "-DOUTPUT=${embed_cpp}"
+                    "-DOUTPUT=${embed_c}"
                     "-DINPUTS=${embed_inputs}"
                     "-DNAMES=${embed_names}"
-                    "-DREGISTRY_NAMESPACE=platform"
                     -P "${LIBDESKTOP_CMAKE_DIR}/embed_resources.cmake"
             DEPENDS ${embed_inputs} "${LIBDESKTOP_CMAKE_DIR}/embed_resources.cmake"
             COMMENT "Embedding ${target} resources"
             VERBATIM)
 
-        list(APPEND sources "${embed_cpp}")
-        set_source_files_properties("${embed_cpp}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+        list(APPEND sources "${embed_c}")
+        set_source_files_properties("${embed_c}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     endif()
 
     if(WIN32)
@@ -194,9 +195,9 @@ function(libdesktop_add_app target)
 endfunction()
 
 # libdesktop_add_agent_test() — a CTest test that drives the application's agent session as an agent does, with no
-# window on the desktop: tools/agent_smoke.py starts it with -mcp, lists its tools, controls and commands, takes a
-# screenshot and decodes it, reads the renderer's counters, and ends the session. On Linux it runs on SDL's offscreen
-# video driver. Without Python 3.9 there is no test.
+# window on the desktop: tools/agent_smoke.py starts it with -mcp, lists its tools, its windows and the views they
+# show, reads its snapshot, takes a screenshot and decodes it at the window's size, reads its log, and ends the session.
+# On Linux it runs on SDL's offscreen video driver, on macOS on SDL's dummy one. Without Python 3.9 there is no test.
 #
 #   libdesktop_add_agent_test(myapp
 #       NAME    myapp-agent        # <target>-agent by default
@@ -233,6 +234,9 @@ function(libdesktop_add_agent_test target)
     if(APPLE)
         set_tests_properties(${LDAT_NAME} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIO_DRIVER=dummy")
     elseif(NOT WIN32)
-        set_tests_properties(${LDAT_NAME} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy")
+        # No session bus: SDL_Init would reach the desktop's, or where there is none have libdbus start one that
+        # outlives the run.
+        set_tests_properties(${LDAT_NAME} PROPERTIES
+            ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;DBUS_SESSION_BUS_ADDRESS=disabled:")
     endif()
 endfunction()

@@ -1,0 +1,425 @@
+// This file is part of libdesktop, a platform layer for desktop applications
+// Copyright 2026  Zac Walker
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Purpose: the highlighters suite. Cases by hand; and against an earlier implementation's highlighters, every line of
+// real source in every language - the repository's files, frozen under golden/text_syntax/ - and of generated lines
+// whose constructs carry across lines, the runs and cookie of each line hashed per text in golden/text_syntax.txt, with
+// the language of each extension.
+
+#include "text_tests.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static dd_string syntax_cstr(const char* text)
+{
+	return dd_string_cstr(text);
+}
+
+/* One line highlighted from cookie 0, with its runs, the room for them and the cookie it leaves. */
+typedef struct syntax_line
+{
+	txt_block runs[256];
+	size_t count;
+	uint32_t cookie;
+} syntax_line;
+
+static const syntax_line* syntax_highlight(const txt_language lang, const uint32_t cookie, const char* text)
+{
+	static syntax_line line;
+	line.count = 0;
+	line.cookie = txt_highlight_line(lang, cookie, syntax_cstr(text), (txt_block_slice){line.runs, 64}, &line.count);
+	return &line;
+}
+
+/* The style covering byte at, given the runs the highlighter wrote. */
+static txt_style syntax_style(const syntax_line* line, const size_t at)
+{
+	txt_style result = TXT_STYLE_NORMAL_TEXT;
+	for (size_t i = 0; i < line->count && i < sizeof line->runs / sizeof line->runs[0]; ++i)
+	{
+		if (line->runs[i].pos <= at)
+		{
+			result = line->runs[i].style;
+		}
+	}
+	return result;
+}
+
+/* The style of the first occurrence of word in text; plain when the word is not there. */
+static txt_style syntax_style_of(const char* text, const char* word, const txt_language lang)
+{
+	static syntax_line line;
+	line.count = 0;
+	(void)txt_highlight_line(lang, 0, syntax_cstr(text), (txt_block_slice){line.runs, 256}, &line.count);
+	const char* found = strstr(text, word);
+	return found == NULL ? TXT_STYLE_NORMAL_TEXT : syntax_style(&line, (size_t)(found - text));
+}
+
+static void languages_are_named_from_extensions(dd_test* t)
+{
+	static const struct
+	{
+		const char* ext;
+		txt_language lang;
+	} cases[] = {
+		{"cpp", TXT_LANG_CPP},         {".cpp", TXT_LANG_CPP},   {".H", TXT_LANG_CPP},
+		{"rs", TXT_LANG_RUST},         {"cs", TXT_LANG_CSHARP},  {".tsx", TXT_LANG_TYPESCRIPT},
+		{"js", TXT_LANG_TYPESCRIPT},   {"py", TXT_LANG_PYTHON},  {"ps1", TXT_LANG_POWERSHELL},
+		{"psd1", TXT_LANG_POWERSHELL}, {"txt", TXT_LANG_PLAIN},  {"", TXT_LANG_PLAIN},
+		{".", TXT_LANG_PLAIN},         {"PY", TXT_LANG_PYTHON},  {".Ps1", TXT_LANG_POWERSHELL},
+		{"RS", TXT_LANG_RUST},         {"CPP2", TXT_LANG_PLAIN},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		if (!DD_EXPECT_EQ_U64(t, cases[i].lang, txt_language_from_extension(syntax_cstr(cases[i].ext))))
+		{
+			dd_test_note(t, cases[i].ext);
+		}
+	}
+}
+
+static void cpp_is_highlighted(dd_test* t)
+{
+	const syntax_line* line = syntax_highlight(TXT_LANG_CPP, 0, "int value = 1;");
+	DD_EXPECT(t, line->count > 0);
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_KEYWORD, syntax_style(line, 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_IDENTIFIER, syntax_style(line, 4));
+
+	line = syntax_highlight(TXT_LANG_CPP, 0, "x; // trailing");
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, syntax_style(line, 4));
+	DD_EXPECT_EQ_U64(t, 0, line->cookie);
+
+	const uint32_t open = syntax_highlight(TXT_LANG_CPP, 0, "/* start")->cookie;
+	DD_EXPECT(t, open != 0);
+	line = syntax_highlight(TXT_LANG_CPP, open, "still inside");
+	const uint32_t still_open = line->cookie;
+	DD_EXPECT(t, still_open != 0);
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, syntax_style(line, 0));
+	DD_EXPECT_EQ_U64(t, 0, syntax_highlight(TXT_LANG_CPP, still_open, "done */ x;")->cookie);
+
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_PREPROCESSOR,
+	                 syntax_style(syntax_highlight(TXT_LANG_CPP, 0, "#include <vector>"), 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_STRING, syntax_style(syntax_highlight(TXT_LANG_CPP, 0, "s = \"text\";"), 5));
+	DD_EXPECT_EQ_U64(t, 0, syntax_highlight(TXT_LANG_CPP, 0, "")->count);
+}
+
+/* Names are told apart as VS Code tells them: a call is a function, a name before :: or in a declaration's type place
+   a type, an ALL_CAPS name a constant and the rest names; control flow is set apart from other keywords, an escape from
+   its string, and an #include's path is a string. */
+static void cpp_names_are_told_apart(dd_test* t)
+{
+	static const struct
+	{
+		const char* text;
+		const char* word;
+		txt_style style;
+	} cases[] = {
+		{"std::vector<int> items = make_items(MAX_ITEMS); return items.size();", "std", TXT_STYLE_CODE_TYPE},
+		{"std::vector<int> items = make_items(MAX_ITEMS); return items.size();", "vector", TXT_STYLE_CODE_TYPE},
+		{"std::vector<int> items = make_items(MAX_ITEMS); return items.size();", "items", TXT_STYLE_CODE_IDENTIFIER},
+		{"std::vector<int> items = make_items(MAX_ITEMS); return items.size();", "make_items", TXT_STYLE_CODE_FUNCTION},
+		{"std::vector<int> items = make_items(MAX_ITEMS); return items.size();", "MAX_ITEMS", TXT_STYLE_CODE_CONSTANT},
+		{"std::vector<int> items = make_items(MAX_ITEMS); return items.size();", "return", TXT_STYLE_CODE_CONTROL},
+		{"std::vector<int> items = make_items(MAX_ITEMS); return items.size();", "size", TXT_STYLE_CODE_FUNCTION},
+		{"std::vector<int> items = make_items(MAX_ITEMS); return items.size();", "int", TXT_STYLE_CODE_KEYWORD},
+		{"class app_state final : public base", "app_state", TXT_STYLE_CODE_TYPE},
+		{"void open(const index_item_ptr& item, uint32_t count)", "index_item_ptr", TXT_STYLE_CODE_TYPE},
+		{"void open(const index_item_ptr& item, uint32_t count)", "uint32_t", TXT_STYLE_CODE_TYPE},
+		{"void open(const index_item_ptr& item, uint32_t count)", "item,", TXT_STYLE_CODE_IDENTIFIER},
+		{"std::string text = std::string(view);", "string", TXT_STYLE_CODE_TYPE},
+		{"std::string text = std::string(view);", "string(", TXT_STYLE_CODE_TYPE},
+		{"auto t = core::file_path{name};", "file_path", TXT_STYLE_CODE_TYPE},
+		{"#include <vector>", "<vector>", TXT_STYLE_CODE_STRING},
+		{"#include \"app.h\"", "include", TXT_STYLE_CODE_PREPROCESSOR},
+		{"#define LIMIT 10", "LIMIT", TXT_STYLE_CODE_CONSTANT},
+		{"#define LIMIT 10", "10", TXT_STYLE_CODE_NUMBER},
+		{"#if defined(DEBUG_BUILD)", "defined", TXT_STYLE_CODE_KEYWORD},
+		{"auto s = \"a\\nb\";", "\\n", TXT_STYLE_CODE_ESCAPE},
+		{"auto s = \"a\\nb\";", "b\"", TXT_STYLE_CODE_STRING},
+		{"auto n = 1'000'000;", "000'000", TXT_STYLE_CODE_NUMBER},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		if (!DD_EXPECT_EQ_U64(t, cases[i].style, syntax_style_of(cases[i].text, cases[i].word, TXT_LANG_CPP)))
+		{
+			dd_test_note(t, cases[i].word);
+		}
+	}
+}
+
+static void languages_are_told_apart(dd_test* t)
+{
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, syntax_style(syntax_highlight(TXT_LANG_PYTHON, 0, "# a comment"), 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_PREPROCESSOR, syntax_style(syntax_highlight(TXT_LANG_CPP, 0, "#define X 1"), 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_KEYWORD, syntax_style(syntax_highlight(TXT_LANG_RUST, 0, "fn main() {}"), 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_IDENTIFIER, syntax_style(syntax_highlight(TXT_LANG_PYTHON, 0, "fn main()"), 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_CONTROL,
+	                 syntax_style(syntax_highlight(TXT_LANG_POWERSHELL, 0, "FOREACH ($x in $y)"), 0));
+}
+
+static void markdown_headings_and_bullets_are_highlighted(dd_test* t)
+{
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_HEADING1, syntax_style(syntax_highlight(TXT_LANG_MARKDOWN, 0, "# Title"), 2));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_HEADING2, syntax_style(syntax_highlight(TXT_LANG_MARKDOWN, 0, "## Title"), 3));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_HEADING3, syntax_style(syntax_highlight(TXT_LANG_MARKDOWN, 0, "### Title"), 4));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_BULLET, syntax_style(syntax_highlight(TXT_LANG_MARKDOWN, 0, "- an item"), 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_NORMAL_TEXT,
+	                 syntax_style(syntax_highlight(TXT_LANG_MARKDOWN, 0, "ordinary text"), 0));
+	DD_EXPECT_EQ_U64(t, 0, syntax_highlight(TXT_LANG_MARKDOWN, 0, "")->count);
+}
+
+static void plain_text_is_left_unstyled(dd_test* t)
+{
+	const syntax_line* line = syntax_highlight(TXT_LANG_PLAIN, 0, "int class return #include");
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_NORMAL_TEXT, syntax_style(line, 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_NORMAL_TEXT, syntax_style(line, 10));
+	DD_EXPECT_EQ_U64(t, 0, syntax_highlight(TXT_LANG_PLAIN, 0, "anything")->cookie);
+}
+
+/* A line that would make more runs than the room holds stops at the room and writes nothing past it; guard words either
+   side catch an overrun. An empty room asks for the cookie alone. */
+static void runs_stop_at_the_room(dd_test* t)
+{
+	static struct
+	{
+		uint64_t front;
+		txt_block blocks[64];
+		uint64_t back;
+	} g;
+	g.front = UINT64_C(0xFEEDFACEFEEDFACE);
+	g.back = UINT64_C(0xFEEDFACEFEEDFACE);
+	static uint8_t pathological[500 * 7];
+	for (size_t i = 0; i < 500; ++i)
+	{
+		memcpy(pathological + i * 7, "int x; ", 7);
+	}
+	const dd_string text = dd_string_make(pathological, sizeof pathological);
+	size_t count = 0;
+	const uint32_t cookie = txt_highlight_line(TXT_LANG_CPP, 0, text, (txt_block_slice){g.blocks, 64}, &count);
+	DD_EXPECT_EQ_U64(t, UINT64_C(0xFEEDFACEFEEDFACE), g.front);
+	DD_EXPECT_EQ_U64(t, UINT64_C(0xFEEDFACEFEEDFACE), g.back);
+	DD_EXPECT(t, count <= 64);
+	bool ordered = true;
+	for (size_t i = 1; i < count; ++i)
+	{
+		ordered = ordered && g.blocks[i].pos >= g.blocks[i - 1].pos;
+	}
+	DD_EXPECT(t, ordered);
+	size_t none = 7;
+	DD_EXPECT_EQ_U64(t, cookie, txt_highlight_line(TXT_LANG_CPP, 0, text, (txt_block_slice){NULL, 0}, &none));
+	DD_EXPECT_EQ_U64(t, 0, none);
+}
+
+static void ascii_case_is_ignored_in_names(dd_test* t)
+{
+	const syntax_line* line = syntax_highlight(TXT_LANG_POWERSHELL, 0, "Function f { elseIF }");
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_KEYWORD, syntax_style(line, 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_CONTROL, syntax_style(line, 13));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_NORMAL_TEXT, syntax_style(syntax_highlight(TXT_LANG_POWERSHELL, 0, "functions"), 0));
+}
+
+/* ---- The golden file ---------------------------------------------------------------------------------------- */
+
+static uint64_t syntax_fnv1a(uint64_t h, const dd_string s)
+{
+	for (size_t i = 0; i < s.len; ++i)
+	{
+		h ^= s.p[i];
+		h *= UINT64_C(0x100000001b3);
+	}
+	return h;
+}
+
+/* A text highlighted line by line, the cookie carried down as a view carries it, each line cut at LF less a CR before
+   it, into a room of room runs, or txt_blocks_for_line's when room is 0. The hash runs over each line's
+   "<cookie in>><cookie out>:<count>:<pos>:<style>,...\n", the numbers in decimal. */
+static uint64_t syntax_hash_text(const txt_language lang, const dd_string text, const size_t room, bool* fits)
+{
+	static txt_block runs[1 << 16];
+	static uint8_t line_text[1 << 20];
+	uint64_t hash = UINT64_C(0xcbf29ce484222325);
+	uint32_t cookie = 0;
+	size_t start = 0;
+	for (;;)
+	{
+		size_t end = start;
+		while (end < text.len && text.p[end] != '\n')
+		{
+			++end;
+		}
+		size_t len = end - start;
+		if (len != 0 && text.p[start + len - 1] == '\r')
+		{
+			--len;
+		}
+		const dd_string line = dd_string_make(text.p + start, len);
+		const size_t want = room != 0 ? room : txt_blocks_for_line(line.len);
+		if (want > sizeof runs / sizeof runs[0])
+		{
+			*fits = false;
+			return 0;
+		}
+		size_t count = 0;
+		const uint32_t next = txt_highlight_line(lang, cookie, line, (txt_block_slice){runs, want}, &count);
+		txt_str_out out = txt_str_out_make(dd_slice_u8_make(line_text, sizeof line_text));
+		char number[64];
+		(void)snprintf(number, sizeof number, "%" PRIu32 ">%" PRIu32 ":%zu:", cookie, next, count);
+		txt_str_out_add(&out, syntax_cstr(number));
+		for (size_t i = 0; i < count; ++i)
+		{
+			(void)snprintf(number, sizeof number, "%zu:%d,", runs[i].pos, (int)runs[i].style);
+			txt_str_out_add(&out, syntax_cstr(number));
+		}
+		txt_str_out_byte(&out, '\n');
+		*fits = *fits && txt_str_out_fits(&out);
+		hash = syntax_fnv1a(hash, txt_str_out_text(&out));
+		cookie = next;
+		if (end >= text.len)
+		{
+			break;
+		}
+		start = end + 1;
+	}
+	return hash;
+}
+
+/* The tokens the generated lines are made of, and the generator the goldens were made with, so a text is the same
+   text. */
+static const char* const syntax_tokens[] = {
+	"int",      "class",   "return", "if",       "for",     "fn",        "let",      "def",
+	"function", "FOREACH", "elseif", "#include", "#define", "//",        "/*",       "*/",
+	"\"",       "'",       "\\n",    "@\"",      "$x",      "::",        "->",       "=>",
+	"0x1F",     "1'000",   "3.5e2",  "Foo",      "bar_baz", "MAX_ITEMS", "(",        ")",
+	"{",        "}",       "<",      ">",        ";",       ",",         "#",        "<!--",
+	"-->",      "`",       "```",    "- ",       "* ",      "# ",        "> ",       "1. ",
+	"[",        "](",      "**",     "_",        " ",       "\t",        "\xC3\xA9", "\xE2\x82\xAC",
+	"[x]",      "<b>",     "use",    "std",
+};
+
+typedef struct syntax_rng
+{
+	uint64_t state;
+} syntax_rng;
+
+static size_t syntax_below(syntax_rng* r, const size_t n)
+{
+	r->state ^= r->state << 13;
+	r->state ^= r->state >> 7;
+	r->state ^= r->state << 17;
+	const uint32_t next = (uint32_t)(r->state >> 16);
+	return n == 0 ? 0 : next % n;
+}
+
+/* Forty generated lines of seed, each ended by LF. */
+static dd_string syntax_generated(const uint64_t seed)
+{
+	static uint8_t text[1 << 16];
+	syntax_rng r = {seed * UINT64_C(0x9e3779b97f4a7c15) + 1};
+	txt_str_out out = txt_str_out_make(dd_slice_u8_make(text, sizeof text));
+	for (size_t line = 0; line < 40; ++line)
+	{
+		const size_t count = syntax_below(&r, 9);
+		for (size_t i = 0; i < count; ++i)
+		{
+			const size_t pick = syntax_below(&r, sizeof syntax_tokens / sizeof syntax_tokens[0]);
+			txt_str_out_add(&out, syntax_cstr(syntax_tokens[pick]));
+			if (syntax_below(&r, 3) != 0)
+			{
+				txt_str_out_byte(&out, ' ');
+			}
+		}
+		txt_str_out_byte(&out, '\n');
+	}
+	return txt_str_out_text(&out);
+}
+
+/* One record: whether the library's answer is the golden one. */
+static bool syntax_check(dd_test* t, const dd_string tag, dd_string* record, bool* ok)
+{
+	static uint8_t ext[64];
+	if (txt_golden_is(tag, "ext"))
+	{
+		size_t len = 0;
+		*ok = txt_golden_hex(txt_golden_field(record), dd_slice_u8_make(ext, sizeof ext), &len);
+		return (uint64_t)txt_language_from_extension(dd_string_make(ext, len)) ==
+		       txt_golden_u64(txt_golden_field(record));
+	}
+	bool fits = true;
+	uint64_t hash = 0;
+	uint64_t lang = 0;
+	if (txt_golden_is(tag, "file"))
+	{
+		const dd_string name = txt_golden_field(record);
+		lang = txt_golden_u64(txt_golden_field(record));
+		const size_t room = (size_t)txt_golden_u64(txt_golden_field(record));
+		char path[128];
+		(void)snprintf(path, sizeof path, "golden/text_syntax/%.*s", (int)name.len, (const char*)name.p);
+		const dd_view_u8 bytes = dd_test_fixture(t, path);
+		*ok = bytes.len != 0 && lang <= TXT_LANG_POWERSHELL;
+		hash = *ok ? syntax_hash_text((txt_language)lang, dd_string_make(bytes.p, bytes.len), room, &fits) : 0;
+	}
+	else if (txt_golden_is(tag, "generated"))
+	{
+		const uint64_t seed = txt_golden_u64(txt_golden_field(record));
+		lang = txt_golden_u64(txt_golden_field(record));
+		*ok = lang <= TXT_LANG_POWERSHELL;
+		hash = *ok ? syntax_hash_text((txt_language)lang, syntax_generated(seed), 0, &fits) : 0;
+	}
+	else
+	{
+		*ok = false;
+		return false;
+	}
+	return fits && hash == txt_golden_x64(txt_golden_field(record));
+}
+
+/* Each record of golden/text_syntax.txt is one answer of an earlier implementation's highlighters:
+     file <name under golden/text_syntax/> <language> <room, 0 for each line's own> <hash>
+     generated <seed> <language> <hash>
+     ext <extension hex> <language>
+   languages numbered as txt_language numbers them, hashes as syntax_hash_text makes them, 16 hex digits. */
+static void sources_and_generated_lines_match_the_golden_file(dd_test* t)
+{
+	txt_golden g;
+	if (!txt_golden_open(t, "text_syntax.txt", &g))
+	{
+		return;
+	}
+	txt_diff diff = {0, {0}};
+	dd_string record;
+	while (txt_golden_next(&g, &record))
+	{
+		const dd_string line = record;
+		const dd_string tag = txt_golden_field(&record);
+		bool ok = true;
+		const bool same = syntax_check(t, tag, &record, &ok);
+		if (!ok || !same)
+		{
+			char what[300];
+			(void)snprintf(what, sizeof what, "%s: %.*s", ok ? "differs" : "malformed",
+			               (int)(line.len < 240 ? line.len : 240), (const char*)line.p);
+			txt_diff_note(&diff, what);
+		}
+	}
+	txt_golden_read_some(t, &g);
+	txt_diff_none(t, &diff);
+}
+
+static const dd_test_case syntax_cases[] = {
+	{"languages_are_named_from_extensions", languages_are_named_from_extensions},
+	{"cpp_is_highlighted", cpp_is_highlighted},
+	{"cpp_names_are_told_apart", cpp_names_are_told_apart},
+	{"languages_are_told_apart", languages_are_told_apart},
+	{"markdown_headings_and_bullets_are_highlighted", markdown_headings_and_bullets_are_highlighted},
+	{"plain_text_is_left_unstyled", plain_text_is_left_unstyled},
+	{"runs_stop_at_the_room", runs_stop_at_the_room},
+	{"ascii_case_is_ignored_in_names", ascii_case_is_ignored_in_names},
+	{"sources_and_generated_lines_match_the_golden_file", sources_and_generated_lines_match_the_golden_file},
+};
+
+const dd_test_suite txt_syntax_suite = {"text.syntax", syntax_cases, sizeof syntax_cases / sizeof syntax_cases[0]};

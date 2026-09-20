@@ -1,0 +1,62 @@
+// A small corpus for the highlighters: keywords, types, numbers, strings with escapes, comments and attributes.
+use std::collections::HashMap;
+use std::fmt::{self, Display};
+
+const MAX_ITEMS: usize = 1_000;
+static GREETING: &str = "hello\tworld\n";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item<'a> {
+    name: &'a str,
+    count: u32,
+}
+
+impl<'a> Item<'a> {
+    pub fn new(name: &'a str, count: u32) -> Self {
+        Self { name, count }
+    }
+
+    fn total(items: &[Item<'_>]) -> u64 {
+        items.iter().map(|item| item.count as u64).sum()
+    }
+}
+
+impl<'a> Display for Item<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.name, self.count)
+    }
+}
+
+/* A block comment
+   spanning two lines. */
+fn tally(words: &[&str]) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for word in words {
+        *counts.entry(word.to_string()).or_insert(0) += 1;
+    }
+    if counts.len() > MAX_ITEMS {
+        return HashMap::new();
+    }
+    counts
+}
+
+fn main() {
+    let items = vec![Item::new("apples", 3), Item::new("pears", 0x1F)];
+    let mut ratio = 2.5e3_f64;
+    ratio *= 0.5;
+    match items.len() {
+        0 => println!("empty"),
+        n if n < 10 => println!("{n} items: {}", Item::total(&items)),
+        _ => unreachable!(),
+    }
+    let _unused = 'x';
+    let raw = r#"raw "quoted" text"#;
+    let bytes = b"bytes\x41";
+    println!("{GREETING}{raw}{:?} {ratio:.2}", bytes);
+    let tally = tally(&["a", "b", "a"]);
+    for (key, value) in &tally {
+        if *value > 1 && !key.is_empty() {
+            continue;
+        }
+    }
+}

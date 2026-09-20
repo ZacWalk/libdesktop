@@ -1,0 +1,200 @@
+# This file is part of libdesktop, a platform layer for desktop applications
+# Copyright 2026  Zac Walker
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Write src/text/txt_case_table.c from the simple case mappings of a Unicode Character Database.
+
+Usage: python tools/text/gen_case_table.py UnicodeData.txt UNICODE_VERSION [OUTPUT]
+
+UnicodeData.txt is the file of the version named, from https://www.unicode.org/Public/<version>/ucd/UnicodeData.txt.
+Its fields 12 and 13 hold the simple uppercase and lowercase mappings. Those are the mappings the table holds, one code
+point to one code point, because txt_to_lower and txt_to_upper map one code point at a time.
+
+ASCII is left out: they map it by rule, and the table is checked to agree with that rule. Code points above U+FFFF are
+left out too, since they answer them unchanged. The output is runs of code points that move by one delta, so the
+table stays small: a run covers consecutive code points, or every other one as Latin Extended-A does.
+
+The table holds Unicode's mappings on every platform. An earlier implementation took its mappings above ASCII from the C
+runtime (towlower_l and towupper_l under a UTF-8 locale), and a runtime can keep a letter unchanged where Unicode maps
+it: the Windows UCRT keeps 212 lowercase and 229 uppercase code points so, because its case data predates the Cherokee
+lowercase letters (Unicode 8.0), the Georgian Mtavruli letters (11.0) and later additions. The code points each host
+keeps are listed in src/text/txt_case_kept_<backend>.c, one file per host, and tests/text/text_case_tests.c holds every
+code point to that earlier implementation's answers on the host it runs on, kept in
+tests/data/golden/text_case_<backend>.txt.
+"""
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_OUTPUT = ROOT / "src" / "text" / "txt_case_table.c"
+
+NOTICE = [
+    "// This file is part of libdesktop, a platform layer for desktop applications",
+    "// Copyright 2026  Zac Walker",
+    "//",
+    "// This Source Code Form is subject to the terms of the Mozilla Public",
+    "// License, v. 2.0. If a copy of the MPL was not distributed with this",
+    "// file, You can obtain one at https://mozilla.org/MPL/2.0/.",
+]
+
+
+def read_mappings(path):
+    """The simple uppercase and lowercase mappings above ASCII in the Basic Multilingual Plane, by code point."""
+    upper = {}
+    lower = {}
+    with open(path, encoding="utf-8") as source:
+        for line in source:
+            fields = line.rstrip("\n").split(";")
+            code = int(fields[0], 16)
+            if code >= 0x10000:
+                continue
+            up = int(fields[12], 16) if fields[12] else None
+            low = int(fields[13], 16) if fields[13] else None
+            if code < 0x80:
+                expect_up = code - 0x20 if 0x61 <= code <= 0x7A else None
+                expect_low = code + 0x20 if 0x41 <= code <= 0x5A else None
+                if up != expect_up or low != expect_low:
+                    sys.exit(f"U+{code:04X} is ASCII, but its mapping is not the rule txt_to_lower and txt_to_upper apply")
+                continue
+            if up is not None:
+                upper[code] = up
+            if low is not None:
+                lower[code] = low
+    return upper, lower
+
+
+def runs_of(mapping):
+    """The mapping as runs (first, last, step, delta): code points first, first + step, ... last, each plus delta."""
+    items = sorted((code, target - code) for code, target in mapping.items())
+    runs = []
+    i = 0
+    while i < len(items):
+        first, delta = items[i]
+        step = 1
+        if i + 1 < len(items) and items[i + 1][1] == delta and items[i + 1][0] - first in (1, 2):
+            step = items[i + 1][0] - first
+        last = first
+        j = i + 1
+        while j < len(items) and items[j][1] == delta and items[j][0] == last + step:
+            last = items[j][0]
+            j += 1
+        runs.append((first, last, step, delta))
+        i = j
+    return runs
+
+
+def expand(runs):
+    """The mapping the runs hold, so that the runs can be checked against the source before anything is written."""
+    mapped = {}
+    for first, last, step, delta in runs:
+        for code in range(first, last + 1, step):
+            mapped[code] = code + delta
+    return mapped
+
+
+def array(name, runs):
+    lines = [f"static const txt_case_run {name}[] = {{"]
+    lines += [f"\t{{0x{first:04X}, 0x{last:04X}, {step}, {delta}}}," for first, last, step, delta in runs]
+    lines.append("};")
+    return lines
+
+
+def render(version, lower_runs, upper_runs):
+    lines = NOTICE + [
+        "",
+        "// Purpose: the Unicode simple case mappings of the Basic Multilingual Plane, as runs, for txt_to_lower and",
+        "// txt_to_upper. Generated by tools/text/gen_case_table.py from UnicodeData.txt of Unicode " + version + "; do",
+        "// not edit it by hand. ASCII and the code points above U+FFFF are not here: the caller maps them by rule.",
+        "",
+        "#include \"txt_internal.h\"",
+        "",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "",
+        "/* A run maps the code points first, first + step, ... up to last, each by adding delta. */",
+        "typedef struct txt_case_run",
+        "{",
+        "\tuint16_t first;",
+        "\tuint16_t last;",
+        "\tuint8_t step;",
+        "\tint32_t delta;",
+        "} txt_case_run;",
+        "",
+        "// clang-format off",
+    ]
+    lines += array("txt_case_lower_runs", lower_runs)
+    lines.append("")
+    lines += array("txt_case_upper_runs", upper_runs)
+    lines += [
+        "// clang-format on",
+        "",
+        "/* The run that holds cp, or null: the last run that starts at or before cp, when cp lies on its step. */",
+        "static const txt_case_run* txt_case_find(const txt_case_run* runs, size_t count, uint32_t cp)",
+        "{",
+        "\tsize_t lo = 0;",
+        "\tsize_t hi = count;",
+        "\twhile (lo < hi)",
+        "\t{",
+        "\t\tconst size_t mid = lo + (hi - lo) / 2;",
+        "\t\tif ((uint32_t)runs[mid].first <= cp)",
+        "\t\t{",
+        "\t\t\tlo = mid + 1;",
+        "\t\t}",
+        "\t\telse",
+        "\t\t{",
+        "\t\t\thi = mid;",
+        "\t\t}",
+        "\t}",
+        "\tif (lo == 0)",
+        "\t{",
+        "\t\treturn NULL;",
+        "\t}",
+        "\tconst txt_case_run* run = &runs[lo - 1];",
+        "\tconst uint32_t offset = cp - (uint32_t)run->first;",
+        "\tif (cp > (uint32_t)run->last || offset % (uint32_t)run->step != 0)",
+        "\t{",
+        "\t\treturn NULL;",
+        "\t}",
+        "\treturn run;",
+        "}",
+        "",
+        "uint32_t txt_case_table_lower(uint32_t cp)",
+        "{",
+        "\tconst size_t count = sizeof txt_case_lower_runs / sizeof txt_case_lower_runs[0];",
+        "\tconst txt_case_run* run = txt_case_find(txt_case_lower_runs, count, cp);",
+        "\treturn run != NULL ? (uint32_t)((int32_t)cp + run->delta) : cp;",
+        "}",
+        "",
+        "uint32_t txt_case_table_upper(uint32_t cp)",
+        "{",
+        "\tconst size_t count = sizeof txt_case_upper_runs / sizeof txt_case_upper_runs[0];",
+        "\tconst txt_case_run* run = txt_case_find(txt_case_upper_runs, count, cp);",
+        "\treturn run != NULL ? (uint32_t)((int32_t)cp + run->delta) : cp;",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    if len(argv) not in (3, 4):
+        sys.exit(__doc__.split("\n")[2])
+    source, version = Path(argv[1]), argv[2]
+    output = Path(argv[3]) if len(argv) == 4 else DEFAULT_OUTPUT
+
+    upper, lower = read_mappings(source)
+    lower_runs = runs_of(lower)
+    upper_runs = runs_of(upper)
+    if expand(lower_runs) != lower or expand(upper_runs) != upper:
+        sys.exit("the runs do not reproduce the mappings: refusing to write")
+
+    output.write_text(render(version, lower_runs, upper_runs), encoding="utf-8")
+    print(f"Unicode {version}: {len(lower)} lowercase and {len(upper)} uppercase mappings in "
+          f"{len(lower_runs)} and {len(upper_runs)} runs, written to {output}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)
