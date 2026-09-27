@@ -345,6 +345,38 @@ static void test_diff_minimap(dd_test* t)
 	}
 }
 
+/* The map colours each side's text as the diff does: a comment opened on one line colours the next, and closes. */
+static void test_diff_minimap_colors_syntax(dd_test* t)
+{
+#define WIDE_LINE                                                                                                      \
+	"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij"
+	static const ui_hunk same[] = {
+		{.left_first = 0, .left_count = 4, .right_first = 0, .right_count = 4, .kind = UI_HUNK_SAME}};
+	for (uint8_t mode = 0; mode < 2; ++mode)
+	{
+		diff_view v;
+		diff_run run;
+		if (!diff_begin(t, &v, mode != 0, &run)) return;
+		DD_EXPECT_OK(t, txt_buffer_set_text(run.left, dd_string_cstr("/*\n" WIDE_LINE "\n*/\n" WIDE_LINE)));
+		DD_EXPECT_OK(t, txt_buffer_set_text(run.right, dd_string_cstr("/*\n" WIDE_LINE "\n*/\n" WIDE_LINE)));
+		v.diff.minimap = 1;
+		DD_EXPECT_OK(t, ui_bind_diff(&v.view, ID_DIFF,
+		                             (ui_diff){.left = run.left,
+		                                       .right = run.right,
+		                                       .hunks = same,
+		                                       .hunk_count = 1,
+		                                       .language = (uint32_t)TXT_LANG_CPP,
+		                                       .generation = 2}));
+		(void)ui_test_frame(&run.fx->window);
+		const uint32_t comment = ui_test_pixel(&run.fx->window, 0, 620, 2);
+		const uint32_t name = ui_test_pixel(&run.fx->window, 0, 620, 6);
+		const uint32_t empty = ui_test_pixel(&run.fx->window, 0, 620, 7);
+		DD_EXPECT(t, comment != name && comment != empty && name != empty);
+		diff_end(t, &run);
+	}
+#undef WIDE_LINE
+}
+
 /* The bar's thumb and track, and a selection dragged past the end, scroll as the wheel does: the view hears it. */
 static void test_diff_pointer_scrolls_tell_the_view(dd_test* t)
 {
@@ -494,6 +526,7 @@ static const dd_test_case diff_cases[] = {
 	{"diff_selects_and_copies_a_side", test_diff_selects_and_copies_a_side},
 	{"diff_pointer_opens_and_drags", test_diff_pointer_opens_and_drags},
 	{"diff_minimap", test_diff_minimap},
+	{"diff_minimap_colors_syntax", test_diff_minimap_colors_syntax},
 	{"diff_pointer_scrolls_tell_the_view", test_diff_pointer_scrolls_tell_the_view},
 	{"diff_by_the_agent", test_diff_by_the_agent},
 	{"diff_horizontal_bar_reserves_vertical_gutter", test_diff_horizontal_bar_reserves_vertical_gutter},

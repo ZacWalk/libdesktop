@@ -1636,6 +1636,7 @@ static bool pointer(ui_window* w, const ui_input* given)
 	{
 		target focus_to;
 		bool focus_found = false;
+		bool leaves_focus = false;
 		if (notify_view_pointer(w, view, &local, dips, via))
 		{
 			apply_cursor(w);
@@ -1655,6 +1656,8 @@ static bool pointer(ui_window* w, const ui_input* given)
 			while (ci-- > 0)
 			{
 				uint8_t* cbase = (uint8_t*)view + hw.chain[ci].base;
+				const ui_control* c = ui_core_control(cbase, &view->def[hw.chain[ci].row]);
+				leaves_focus = leaves_focus || (c != NULL && (c->flags & UI_NO_FOCUS) != 0);
 				if (ui_core_focusable(w, view, hw.chain[ci].row, cbase))
 				{
 					focus_to.view = view;
@@ -1673,8 +1676,9 @@ static bool pointer(ui_window* w, const ui_input* given)
 			{
 				focus_control(w, focus_to.view, focus_to.row, focus_to.element, false, (uint16_t)UI_VIA_NONE);
 			}
-			else if (w->focus != view)
+			else if (w->focus != view && (!leaves_focus || w->focus == NULL))
 			{
+				/* A toolbar's button leaves the keyboard in the view that has it, not in the toolbar's first field. */
 				ui_window_set_focus(w, view);
 			}
 		}

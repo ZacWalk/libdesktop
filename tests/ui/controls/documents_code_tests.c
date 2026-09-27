@@ -875,6 +875,12 @@ static void test_code_scrolls_long_documents(dd_test* t)
 	(void)ui_test_frame(&fx->window);
 	DD_EXPECT_EQ_U64(t, 10, v.code.first_line);
 	DD_EXPECT(t, ui_test_count(&fx->heard, UI_EV_VIEW) >= 1);
+	/* The same document bound again keeps its place, and says so before the next layout. */
+	DD_EXPECT_OK(t, ui_bind_document(&v.view, ID_CODE, v.code.document));
+	ui_update(&v.view, ID_CODE);
+	DD_EXPECT_EQ_U64(t, 10, v.code.first_line);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 10, v.code.first_line);
 	a = code_action(&v.view, (uint32_t)UI_DO_SCROLL);
 	a.key = 150;
 	DD_EXPECT_OK(t, ui_window_act(fx->window.w, &a));

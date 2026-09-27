@@ -129,6 +129,51 @@ static void test_press_focuses_and_holds(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* A press on a toolbar's button, enabled or not, leaves the keyboard in the view that has it. */
+static void test_press_without_focus_leaves_the_keyboard(dd_test* t)
+{
+	static const ui_slot slots[] = {{.slot = 1, .dock = UI_TOP, .split = {.initial = 60}}, {.dock = UI_FILL}};
+	static const ui_def bar_def[] = {
+		{.kind = UI_ROW, .children = 2, .gap = 8, .state = offsetof(core_view, root)},
+		{.kind = UI_EDIT,
+	     .id = ID_EDIT,
+	     .width = 200,
+	     .state = offsetof(core_view, edit),
+	     .buffer = offsetof(core_view, edit_text),
+	     .capacity = sizeof(((core_view*)0)->edit_text)},
+		{.kind = UI_BUTTON,
+	     .id = ID_OK,
+	     .text = DD_STR("Next"),
+	     .flags = UI_NO_FOCUS,
+	     .state = offsetof(core_view, button)},
+	};
+	core_view bar;
+	core_view body;
+	ui_test_fixture* fx = begin(t, &body, ui_def_list_make(buttons_def, 4));
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_window_set_slots(fx->window.w, (ui_slot_list){slots, 2});
+	core_view_init(&bar, ui_def_list_make(bar_def, 3), "bar");
+	DD_EXPECT_OK(t, ui_window_set_view(fx->window.w, 1, &bar.view, ui_test_record, &fx->heard));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, ui_focus(&body.view, ID_SECOND));
+	ui_test_recorder_clear(&fx->heard);
+	DD_EXPECT(t, ui_test_click_control(&fx->window, &bar.view, ID_OK));
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_PRESS));
+	DD_EXPECT(t, ui_window_focus(fx->window.w) == &body.view);
+	DD_EXPECT_EQ_U64(t, ID_SECOND, body.view.focus);
+	ui_enable(&bar.view, ID_OK, false);
+	(void)ui_test_frame(&fx->window);
+	(void)ui_test_click_control(&fx->window, &bar.view, ID_OK);
+	DD_EXPECT(t, ui_window_focus(fx->window.w) == &body.view);
+	/* The field beside it still takes the keyboard. */
+	(void)ui_test_click_control(&fx->window, &bar.view, ID_EDIT);
+	DD_EXPECT(t, ui_window_focus(fx->window.w) == &bar.view);
+	ui_test_end(fx);
+}
+
 static void test_tab_order(dd_test* t)
 {
 	core_view v;
@@ -1095,6 +1140,7 @@ static void test_blur_keeps_a_composition(dd_test* t)
 
 static const dd_test_case input_cases[] = {
 	{"press_focuses_and_holds", test_press_focuses_and_holds},
+	{"press_without_focus_leaves_the_keyboard", test_press_without_focus_leaves_the_keyboard},
 	{"tab_order", test_tab_order},
 	{"default_buttons_and_mnemonics", test_default_buttons_and_mnemonics},
 	{"context_drop_and_caption", test_context_drop_and_caption},

@@ -32,6 +32,8 @@ enum
 	DIFF_LIGHTS = 2048,
 	DIFF_COOKIE_REACH = 2000,   /* the lines above the first shown the highlighter starts from */
 	DIFF_SNAPSHOT_TEXT = 16384, /* the text of the rows shown a snapshot takes */
+	DIFF_MAP_BUDGET = 65536,    /* the lines the minimap highlights between its samples in a paint */
+	DIFF_MAP_COLUMNS = 120,     /* the columns a side's width in the minimap stands for */
 	DIFF_DIVIDER = 4            /* the bar between the sides, in dips */
 };
 
@@ -628,7 +630,70 @@ static bool diff_row_selected(const ui_diff_state* st, uint32_t row)
 	return a != z && row >= a && row <= z;
 }
 
-static void diff_paint_map(ui_paint* p, const ui_diff_state* st, const diff_geo* g)
+/* Where the minimap's highlighter has got to down a side: the state line begins with. */
+typedef struct diff_walk
+{
+	uint32_t line;
+	uint64_t cookie;
+} diff_walk;
+
+/* The styled runs of a line, in the work's runs. Lines asked for in order are each highlighted once; past the budget
+   a line is coloured as if nothing above it were open. */
+static size_t diff_map_runs(const ui_diff_state* st, uint32_t side, uint32_t line, diff_work* k, diff_walk* walk,
+                            uint32_t* budget)
+{
+	const txt_language lang = diff_language(st);
+	size_t count = 0;
+	for (; walk->line < line && *budget != 0; walk->line += 1, *budget -= 1)
+	{
+		walk->cookie = txt_highlight_line(lang, walk->cookie, diff_line(st, side, walk->line),
+		                                  (txt_block_slice){NULL, 0}, &count);
+	}
+	if (walk->line != line) walk->cookie = 0;
+	walk->cookie = txt_highlight_line(lang, walk->cookie, diff_line(st, side, line),
+	                                  (txt_block_slice){k->runs, DIFF_RUNS}, &count);
+	walk->line = line + 1;
+	return count;
+}
+
+/* A line's row of the minimap: each run of bytes that are not white, in one style, is a stroke. */
+static void diff_paint_map_line(ui_paint* p, const ui_theme* th, dd_string line, txt_block_slice runs, uint32_t tab,
+                                ld_rectf row)
+{
+	const float col_w = row.width / (float)DIFF_MAP_COLUMNS;
+	uint32_t col = 0;
+	uint32_t from = 0;
+	uint32_t style = UINT32_MAX; /* the stroke's; UINT32_MAX: none */
+	size_t run = 0;
+	for (size_t b = 0;;)
+	{
+		const bool more = b < line.len && col < (uint32_t)DIFF_MAP_COLUMNS;
+		uint32_t here = UINT32_MAX;
+		if (more && line.p[b] != ' ' && line.p[b] != '\t')
+		{
+			while (run + 1 < runs.len && runs.p[run + 1].pos <= b) ++run;
+			here = run < runs.len && runs.p[run].pos <= b && (uint32_t)runs.p[run].style < (uint32_t)UI_CODE_STYLES
+			           ? (uint32_t)runs.p[run].style
+			           : (uint32_t)TXT_STYLE_NORMAL_TEXT;
+		}
+		if (here != style)
+		{
+			if (style != UINT32_MAX)
+			{
+				ui_paint_rect(p, ui_rectf(row.x + (float)from * col_w, row.y, (float)(col - from) * col_w, row.height),
+				              ui_ctrl_color_fade(th->code[style], 0.7f));
+			}
+			from = col;
+			style = here;
+		}
+		if (!more) break;
+		col += line.p[b] == '\t' ? ui_ctrl_tab_advance(col, tab) : 1u;
+		b = txt_utf8_step(line, b);
+	}
+}
+
+/* The minimap: a sample of the rows in their colours, the changes, and the band of what shows. k: NULL for no text. */
+static void diff_paint_map(ui_paint* p, const ui_diff_state* st, const diff_geo* g, diff_work* k)
 {
 	const ui_ctx* c = ui_paint_base(p);
 	const ui_theme* th = c->theme;
@@ -641,9 +706,12 @@ static void diff_paint_map(ui_paint* p, const ui_diff_state* st, const diff_geo*
 		const float pixel = 1.0f / diff_scale(c);
 		const float step = ui_maxf(pixel, g->map_row);
 		const float width = g->unified ? map.width : map.width * 0.5f;
+		const uint32_t tab = diff_tab(st);
+		uint32_t budget = DIFF_MAP_BUDGET;
+		diff_walk walk[2] = {{0, 0}, {0, 0}};
 		diff_cursor cur = {0};
 		/* Sample text at screen resolution, but keep even a single changed line between samples. */
-		for (float y = 0; y < (float)g->rows * g->map_row; y += step)
+		for (float y = 0; k != NULL && y < (float)g->rows * g->map_row; y += step)
 		{
 			diff_row r;
 			if (!diff_cursor_next(st, g->unified, (uint32_t)(y / g->map_row), &cur, &r)) break;
@@ -653,8 +721,9 @@ static void diff_paint_map(ui_paint* p, const ui_diff_state* st, const diff_geo*
 				const dd_string line = diff_line(st, side, r.line[side]);
 				if (line.len == 0) continue;
 				const float x = map.x + (g->unified ? 0.0f : (float)side * width);
-				const float w = ui_minf(width, (float)line.len * width / 120.0f);
-				ui_paint_rect(p, ui_rectf(x, map.y + y, w, pixel), th->gutter_text);
+				const size_t runs = diff_map_runs(st, side, r.line[side], k, &walk[side], &budget);
+				diff_paint_map_line(p, th, line, (txt_block_slice){k->runs, runs}, tab,
+				                    ui_rectf(x, map.y + y, width, pixel));
 			}
 		}
 		uint64_t row = 0;
@@ -718,7 +787,7 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 	if (g.rows == 0 || g.rh <= 0.0f || !diff_work_make(c, (uint32_t)(g.bounds.width / ui_maxf(g.cw, 1.0f)) + 4, &k))
 	{
 		ui_scroller_paint(p, &st->scroll, g.bars);
-		diff_paint_map(p, st, &g);
+		diff_paint_map(p, st, &g, NULL);
 		return;
 	}
 	diff_cursor cur;
@@ -859,7 +928,7 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 	}
 	ui_paint_part(p, UINT64_MAX - 1, g.bars);
 	ui_scroller_paint(p, &st->scroll, g.bars);
-	diff_paint_map(p, st, &g);
+	diff_paint_map(p, st, &g, &k);
 }
 
 /* ---- Moving and selecting ------------------------------------------------------------------------------------- */

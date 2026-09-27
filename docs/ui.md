@@ -168,7 +168,7 @@ A control's flags say how it starts (`types.h`): `UI_HIDDEN` and `UI_DISABLED`, 
 `UI_FOCUSABLE` and `UI_NO_FOCUS`; `UI_CLIP`, `UI_PANEL`, `UI_BORDER`, `UI_CHROME`; `UI_WRAP`, `UI_SELECTABLE`,
 `UI_READ_ONLY`, `UI_PASSWORD`, `UI_REQUIRED`; `UI_PRIMARY` and `UI_CANCEL`, the default buttons; `UI_DROP` and
 `UI_DRAG`; `UI_CAPTION`, a drawn caption; `UI_TOOLTIP`; and `UI_DECORATIVE`, which the snapshot leaves out. `style`
-chooses a kind's variant.
+chooses a kind's variant. Pressing a `UI_NO_FOCUS` control leaves the keyboard where it was.
 
 A **canvas** is the one low-level path, for the application's own content - a game, an emulator's screen, a page. Its
 view hears `UI_EV_PAINT` with a draw recorder, the window's text cache and a scratch arena, the raw pointer, keys and

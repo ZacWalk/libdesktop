@@ -4547,9 +4547,8 @@ static void code_update(ui_ctx* c, const ui_def* d, void* state)
 	{
 		st->virtual_line = st->virtual_lines != 0 ? st->virtual_lines - 1 : 0;
 	}
+	/* What shows stays what shows until layout says otherwise; no measure uses it as an anchor at another revision. */
 	st->revision = UINT64_MAX;
-	st->first_line = 0;
-	st->first_row = 0;
 	code_match_cache_clear(st);
 	ui_ctx_relayout(c);
 }
@@ -4683,6 +4682,8 @@ static dd_status code_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 		if (!same)
 		{
 			st->scroll.offset = (ui_scroll_point){0.0, 0.0};
+			st->first_line = 0;
+			st->first_row = 0;
 			st->committed = doc->buffer != NULL ? txt_buffer_revision(doc->buffer) : 0;
 			st->cookie_line = 0;
 			st->cookie = 0;
@@ -4715,8 +4716,6 @@ static dd_status code_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 	st->queried_link = (txt_selection){0};
 	st->link_passive = 0;
 	st->revision = UINT64_MAX;
-	st->first_line = 0;
-	st->first_row = 0;
 	st->match = 0;
 	st->hot_range = 0;
 	st->composing = 0;
