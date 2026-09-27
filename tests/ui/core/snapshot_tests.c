@@ -347,7 +347,94 @@ static void test_act_focus_set_and_toggle(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* Boxes with no label of their own, each after a caption or something that is none. */
+typedef struct caption_view
+{
+	ui_view view;
+	ui_box_state root;
+	ui_box_state row[2];
+	ui_label_state label[4];
+	char clock[16];
+	ui_check_state check;
+	ui_slider_state slider[4];
+	ui_edit_state edit[4];
+	char text[4][16];
+} caption_view;
+
+#define CAPTION_SLIDER(n)                                                                                              \
+	{.kind = UI_SLIDER,                                                                                                \
+	 .id = 100 + (n),                                                                                                  \
+	 .width = 80,                                                                                                      \
+	 .state = offsetof(caption_view, slider) + (n) * sizeof(ui_slider_state),                                          \
+	 .max = 10}
+#define CAPTION_EDIT(n)                                                                                                \
+	{.kind = UI_EDIT,                                                                                                  \
+	 .id = 200 + (n),                                                                                                  \
+	 .width = 80,                                                                                                      \
+	 .state = offsetof(caption_view, edit) + (n) * sizeof(ui_edit_state),                                              \
+	 .buffer = offsetof(caption_view, text) + (n) * 16,                                                                \
+	 .capacity = 16}
+#define CAPTION_LABEL(n) .kind = UI_LABEL, .state = offsetof(caption_view, label) + (n) * sizeof(ui_label_state)
+
+static const ui_def caption_def[] = {
+	{.kind = UI_COLUMN, .children = 11, .state = offsetof(caption_view, root)},
+	CAPTION_SLIDER(0),
+	{CAPTION_LABEL(0), .text = DD_STR("S&traighten")},
+	{.kind = UI_ROW, .children = 2, .state = offsetof(caption_view, row)},
+	CAPTION_SLIDER(1),
+	CAPTION_EDIT(0),
+	{.kind = UI_CHECK, .id = 1, .state = offsetof(caption_view, check), .text = DD_STR("Artist")},
+	CAPTION_EDIT(1),
+	{CAPTION_LABEL(1), .buffer = offsetof(caption_view, clock), .capacity = 16},
+	CAPTION_SLIDER(2),
+	{.kind = UI_ROW, .children = 2, .state = offsetof(caption_view, row) + sizeof(ui_box_state)},
+	{CAPTION_LABEL(2), .text = DD_STR("Inner")},
+	CAPTION_EDIT(2),
+	CAPTION_SLIDER(3),
+	{CAPTION_LABEL(3), .text = DD_STR("Gone"), .id = 2, .flags = UI_HIDDEN},
+	CAPTION_EDIT(3),
+};
+
+static void test_captions_name_the_boxes_after_them(dd_test* t)
+{
+	static const struct
+	{
+		uint32_t id;
+		const char* name;
+	} want[] = {{100, ""}, {101, "Straighten"}, {200, "Straighten"}, {201, "Artist"},
+	            {102, ""}, {202, "Inner"},      {103, ""},           {203, ""}};
+	caption_view v;
+	ui_test_fixture* fx;
+	const ui_snapshot* s;
+	memset(&v, 0, sizeof v);
+	memcpy(v.clock, "12:30", 6);
+	v.view.def = caption_def;
+	v.view.count = (uint32_t)(sizeof caption_def / sizeof caption_def[0]);
+	v.view.size = (uint32_t)sizeof v;
+	v.view.name = dd_string_cstr("captions");
+	fx = core_begin(t, NULL, &v.view, 400, 500);
+	if (fx == NULL)
+	{
+		return;
+	}
+	s = ui_test_snapshot(&fx->window);
+	if (DD_EXPECT(t, s != NULL))
+	{
+		for (size_t i = 0; i < sizeof want / sizeof want[0]; ++i)
+		{
+			const ui_snapshot_node* n = ui_test_node_of(s, v.view.index, want[i].id);
+			if (DD_EXPECT(t, n != NULL))
+			{
+				DD_EXPECT_STR(t, want[i].name, ui_snapshot_string(s, n->name));
+			}
+		}
+		dd_block_free(&s->block, t->alloc);
+	}
+	ui_test_end(fx);
+}
+
 static const dd_test_case snapshot_cases[] = {
+	{"captions_name_the_boxes_after_them", test_captions_name_the_boxes_after_them},
 	{"nodes_and_roles", test_nodes_and_roles},
 	{"focus_index", test_focus_index},
 	{"repeat_elements", test_repeat_elements},

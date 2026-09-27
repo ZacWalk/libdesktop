@@ -438,7 +438,9 @@ shows, and draws each from a template.
 node's role, name, text and hint, state and actions, bounds in its surface's pixels, view and id, a record's key, the
 command it runs. A collection's nodes are the records that show and those about them, with their count; a canvas's are
 its answer to `UI_Q_SNAPSHOT`. All is derived from the definitions ([design.md](design.md#accessibility-and-the-agent)):
-a kind gives a role, a label a name, a state a value. `ui_snapshot_nodes` and `ui_snapshot_string` read it, and
+a kind gives a role, a label a name, a state a value. An edit, a number, a slider, a dropdown, a colour or a code editor
+with no label of its own takes the name of the label or check box last before it, among the rows beside it or beside the
+layout it is in, where that caption's words are fixed. `ui_snapshot_nodes` and `ui_snapshot_string` read it, and
 `ui_role_name` names a role as the tools print it.
 
 `ui_window_act` does what a node names - press, toggle, focus, set the text or the value, select, expand or collapse,

@@ -512,10 +512,11 @@ struct ui_snapshot_ctx
 	uint32_t focus;
 	ld_rect origin; /* the view's layer in its surface's pixels */
 	bool failed;
-	ld_rect clip;      /* what shows of the control being read, in its surface's pixels */
-	uint32_t id;       /* that control's id, which the nodes its kind adds carry */
-	uint32_t last;     /* the node added last, which a push makes the parent; UINT32_MAX: none */
-	uint32_t overflow; /* pushes past the stack, which their pops undo first */
+	ld_rect clip;          /* what shows of the control being read, in its surface's pixels */
+	uint32_t id;           /* that control's id, which the nodes its kind adds carry */
+	uint32_t last;         /* the node added last, which a push makes the parent; UINT32_MAX: none */
+	uint32_t overflow;     /* pushes past the stack, which their pops undo first */
+	const ui_def* caption; /* the label or check box an unnamed box after it takes its name from; NULL: none */
 };
 
 /* ---- Rows and blocks (kinds.c) -------------------------------------------------------------------------------- */

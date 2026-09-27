@@ -136,9 +136,9 @@ The platform's backends are not a table but a seam of named functions (`platform
 
 ## Accessibility and the agent
 
-- **Everything is derived from the definitions**: a control's kind gives its role, its label its name and its state its
-  value; a collection's rows are read through its field table, and commands through the command table. The result is
-  the window's snapshot.
+- **Everything is derived from the definitions**: a control's kind gives its role, its label its name - a box with none
+  takes the caption's before it - and its state its value; a collection's rows are read through its field table, and
+  commands through the command table. The result is the window's snapshot.
 - **On Windows**, `platform` answers UI Automation from the snapshot (`src/platform/win/access_win.c`,
   `uia_provider_win.c`): once a client asks, the tree takes a generation of it after each frame and each change, and an
   element that has gone answers `UIA_E_ELEMENTNOTAVAILABLE`. On Linux and macOS the snapshot is handed to

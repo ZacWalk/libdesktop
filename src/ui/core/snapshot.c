@@ -157,6 +157,41 @@ static ld_rect px_of(const ui_view* view, ld_rectf b)
 	return r;
 }
 
+/* A box that takes its name from the caption before it where it has none. */
+static bool captioned_kind(uint16_t kind)
+{
+	switch (kind)
+	{
+	case UI_EDIT:
+	case UI_NUMBER:
+	case UI_SLIDER:
+	case UI_DROPDOWN:
+	case UI_COLOR:
+	case UI_CODE: return true;
+	default: return false;
+	}
+}
+
+/* What the boxes after d take their name from. A caption whose words change, or that does not show, names nothing: the
+   one before it would be the wrong name. */
+static void read_caption(ui_snapshot_ctx* s, const ui_def* d, const ui_control* control)
+{
+	const bool shown = control == NULL || ((control->flags & UI_HIDDEN) == 0 && (control->live & UI_SHOWN) != 0);
+	if (d->kind == UI_LABEL || d->kind == UI_CHECK)
+	{
+		const bool fixed = d->buffer == 0 && d->field == 0 && (d->label != 0 || d->text.len != 0);
+		s->caption = shown && fixed ? d : NULL;
+		return;
+	}
+	/* A row's own captions have gone with it by now (read_rows). */
+	if (!shown || captioned_kind(d->kind) || d->kind == UI_BUTTON || d->kind == UI_ICON || d->kind == UI_SPACER ||
+	    (d->children != 0 && !ui_core_choices(d)))
+	{
+		return;
+	}
+	s->caption = NULL;
+}
+
 static uint32_t read_rows(ui_snapshot_ctx* s, uint32_t first, uint32_t child_count, uint8_t* base, uint32_t element);
 
 static uint32_t read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, uint32_t element, ui_control* control)
@@ -212,6 +247,10 @@ static uint32_t read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, ui
 			{
 				entry.name = ui_answer_text(r);
 			}
+		}
+		if (entry.name.len == 0 && s->caption != NULL && captioned_kind(d->kind))
+		{
+			entry.name = ui_mnemonic_parse(ui_def_label(c, s->caption), dd_slice_u8_make(storage, sizeof storage)).text;
 		}
 		entry.bounds = control->bounds;
 		entry.command = d->command;
@@ -327,6 +366,7 @@ static uint32_t read_control(ui_snapshot_ctx* s, uint32_t row, uint8_t* base, ui
 				{
 					for (e = 0; e < n && !s->failed; ++e)
 					{
+						s->caption = NULL;
 						next = read_rows(s, row + 1, d->children, ui_core_repeat_base(base, d, e), e + 1);
 					}
 				}
@@ -351,6 +391,7 @@ static uint32_t read_rows(ui_snapshot_ctx* s, uint32_t first, uint32_t child_cou
 	ui_view* view = s->base.view;
 	const ui_def* defs = view->def;
 	uint32_t count = view->count;
+	const ui_def* outer = s->caption;
 	uint32_t row = first;
 	uint32_t done = 0;
 	while (done < child_count && row < count && !s->failed)
@@ -376,7 +417,12 @@ static uint32_t read_rows(ui_snapshot_ctx* s, uint32_t first, uint32_t child_cou
 		{
 			row = ui_def_next(ui_def_list_make(defs, count), row);
 		}
+		read_caption(s, d, control);
 		done += 1;
+	}
+	if (s->caption != outer)
+	{
+		s->caption = NULL;
 	}
 	return row;
 }
@@ -393,6 +439,7 @@ static void read_view(ui_snapshot_ctx* s, ui_view* view)
 	s->origin = ui_core_layer_rect(view);
 	s->clip = s->origin;
 	s->id = 0;
+	s->caption = NULL;
 	memset(&entry, 0, sizeof entry);
 	entry.role = UI_ROLE_PANE;
 	if (p != NULL)
