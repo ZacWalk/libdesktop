@@ -262,7 +262,8 @@ type names.
   then lets it go on this way, keeping it only while what is typed is refused. A kind that takes every key
   (`UI_KIND_ALL_KEYS`: the character-cell grid, a canvas wanting `UI_CANVAS_KEYS`) keeps Tab too, though a key a
   canvas's view leaves can reach the menu bar and command keys; a canvas takes the keyboard only if it wants keys or
-  text.
+  text. A list open from a control without the keyboard, as a breadcrumb's is after a click on its chevron, takes the
+  arrows, Page Up, Page Down and Enter, and Escape closes it; any other key closes it and goes on as above.
 - **Narrow bars** keep the leading menu titles and put the full menu under More. Alt and a title's letter still open
   that menu directly. Flexible tab strips shrink document titles first, scroll the selected tab into view and offer
   More (Alt+Down when focused) to choose a tab. Fixed-width strips and sets larger than the popup's capacity scroll

@@ -712,6 +712,9 @@ void ui_core_popups_dismiss(ui_window* w);
 void ui_core_popups_reap(ui_window* w);
 /* The topmost popup that takes the keyboard - a menu - or 0. */
 uint32_t ui_core_popup_top(const ui_window* w);
+/* A key pressed while a list is open whose owner has not the keyboard, as one opened by its button or by an agent: the
+   keys that work a list work it and Escape closes it, both returning true; any other key closes it and goes on. */
+bool ui_core_list_key(ui_window* w, const ui_input* in, uint16_t via);
 /* Whether a modal dialog holds the window. */
 bool ui_core_modal(const ui_window* w);
 /* The tooltip: shown for the control the pointer rests on, or hidden. */

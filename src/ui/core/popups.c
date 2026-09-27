@@ -811,6 +811,64 @@ static void feed(ui_window* w, ui_popup_rt* p, uint16_t key, uint16_t via)
 	(void)ui_core_give(w, p->view, 0, 0, (uint8_t*)p->view, &in, via);
 }
 
+/* The front list whose owner has not the keyboard, or null. */
+static ui_popup_rt* unfocused_list(const ui_window* w)
+{
+	ui_popup_rt* best = NULL;
+	uint32_t row = 0;
+	uint32_t element = 0;
+	uint8_t* base = NULL;
+	const bool focused = w->focus != NULL && ui_core_focused(w, w->focus, &row, &element, &base);
+	uint32_t i;
+	for (i = 0; i < w->config.popups; ++i)
+	{
+		ui_popup_rt* p = &w->popups[i];
+		if (p->used == 0 || p->closing != 0 || p->custom != 0 || p->kind != (uint32_t)UI_POPUP_LIST ||
+		    p->owner_view == NULL || ui_core_view_blocked(w, p->owner_view) ||
+		    (focused && p->owner_view == w->focus && p->owner_row == row && p->owner_element == element))
+		{
+			continue;
+		}
+		if (best == NULL || p->order > best->order)
+		{
+			best = p;
+		}
+	}
+	return best;
+}
+
+bool ui_core_list_key(ui_window* w, const ui_input* in, uint16_t via)
+{
+	ui_popup_rt* p = in->kind == (uint16_t)UI_IN_KEY_DOWN ? unfocused_list(w) : NULL;
+	uint32_t i;
+	if (p == NULL)
+	{
+		return false;
+	}
+	if (ui_key_plain(in))
+	{
+		switch (in->key)
+		{
+		case UI_KEY_DOWN:
+		case UI_KEY_UP:
+		case UI_KEY_ENTER: feed(w, p, in->key, via); return true;
+		case UI_KEY_PAGE_DOWN:
+		case UI_KEY_PAGE_UP:
+			for (i = 0; i < 8u; ++i)
+			{
+				feed(w, p, in->key == UI_KEY_PAGE_DOWN ? (uint16_t)UI_KEY_DOWN : (uint16_t)UI_KEY_UP, via);
+			}
+			return true;
+		default: break;
+		}
+	}
+	/* Its owner hears now, not as the popup is reaped: the key may go on to open another list from it. */
+	close_quietly(w, p);
+	owner_news(w, p->owner_view, p->owner_row, p->owner_element, (uint32_t)UI_POPUP_DISMISSED, 0, NULL,
+	           (uint16_t)UI_VIA_NONE);
+	return in->key == UI_KEY_ESCAPE;
+}
+
 bool ui_popup_step(ui_input_ctx* ic, int32_t delta)
 {
 	ui_ctx* c = ui_input_base(ic);

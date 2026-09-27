@@ -2149,6 +2149,10 @@ static bool key(ui_window* w, const ui_input* in)
 	{
 		return menu_key(w, top, in, via);
 	}
+	if (ui_core_list_key(w, in, via))
+	{
+		return true;
+	}
 	/* In menu mode the bar's titles have every key, before the control with the keyboard. */
 	if (offer_bars(w, in, via, true))
 	{

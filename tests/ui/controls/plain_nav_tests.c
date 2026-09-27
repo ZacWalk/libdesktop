@@ -709,6 +709,82 @@ static void test_crumbs_select_and_children(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* Opens "Pictures"'s children by its chevron, or as an agent does, with the keyboard on another control. */
+static void crumbs_open_unfocused(dd_test* t, ui_test_fixture* fx, nav_view* v, bool by_agent)
+{
+	nav_node n = nav_find_in(fx, &v->view, ID_CRUMBS, UI_ROLE_BUTTON, "Pictures");
+	fx->heard.choices = nav_months;
+	fx->heard.choice_count = 2;
+	if (by_agent)
+	{
+		ui_action a = nav_action(&v->view, UI_DO_EXPAND, ID_CRUMBS);
+		a.key = 2;
+		DD_EXPECT_OK(t, ui_window_act(fx->window.w, &a));
+	}
+	else
+	{
+		(void)ui_test_click_on(&fx->window, n.node.surface, (float)(n.node.x + n.node.width) + 8.0f,
+		                       (float)n.node.y + (float)n.node.height * 0.5f);
+	}
+	DD_EXPECT(t, ui_focus(&v->view, ID_TABS));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 2, v->crumbs.open);
+	DD_EXPECT(t, nav_find(fx, &v->view, 0, UI_ROLE_MENU_ITEM, "February").found);
+}
+
+/* The list is worked and closed by the keyboard, which stays where it is. */
+static void test_crumbs_children_by_the_keyboard(dd_test* t)
+{
+	for (uint32_t by_agent = 0; by_agent < 2; ++by_agent)
+	{
+		nav_view v;
+		ui_test_fixture* fx;
+		nav_init(&v);
+		fx = nav_begin(t, NULL, &v.view);
+		if (fx == NULL)
+		{
+			return;
+		}
+		crumbs_open_unfocused(t, fx, &v, by_agent != 0);
+		(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT_EQ_U64(t, 0, v.crumbs.open);
+		DD_EXPECT(t, !nav_find(fx, &v.view, 0, UI_ROLE_MENU_ITEM, "February").found);
+		crumbs_open_unfocused(t, fx, &v, by_agent != 0);
+		(void)ui_test_key(&fx->window, UI_KEY_DOWN, 0);
+		(void)ui_test_key(&fx->window, UI_KEY_DOWN, 0);
+		(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT_EQ_U64(t, 102, nav_last(&fx->heard, UI_EV_OPEN)->item);
+		DD_EXPECT_EQ_U64(t, 0, v.crumbs.open);
+		/* Any other key closes it and goes on to the control with the keyboard. */
+		crumbs_open_unfocused(t, fx, &v, by_agent != 0);
+		v.tabs.selected = ID_GENERAL;
+		(void)ui_test_key(&fx->window, UI_KEY_RIGHT, 0);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT_EQ_U64(t, 0, v.crumbs.open);
+		DD_EXPECT_EQ_U64(t, ID_COLOURS, v.tabs.selected);
+		/* With the keyboard on the breadcrumb itself, the same. */
+		crumbs_open_unfocused(t, fx, &v, by_agent != 0);
+		DD_EXPECT(t, ui_focus(&v.view, ID_CRUMBS));
+		(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT_EQ_U64(t, 0, v.crumbs.open);
+		DD_EXPECT(t, !nav_find(fx, &v.view, 0, UI_ROLE_MENU_ITEM, "February").found);
+		/* It closes as the path changes under it, and only then. */
+		crumbs_open_unfocused(t, fx, &v, by_agent != 0);
+		ui_update(&v.view, ID_CRUMBS);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT_EQ_U64(t, 2, v.crumbs.open);
+		v.crumbs.count = 2;
+		ui_update(&v.view, ID_CRUMBS);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT_EQ_U64(t, 0, v.crumbs.open);
+		DD_EXPECT(t, !nav_find(fx, &v.view, 0, UI_ROLE_MENU_ITEM, "February").found);
+		ui_test_end(fx);
+	}
+}
+
 static void test_crumbs_overflow(dd_test* t)
 {
 	nav_view v;
@@ -1098,6 +1174,7 @@ static const dd_test_case navigation_cases[] = {
 	{"tabs_by_the_agent", test_tabs_by_the_agent},
 	{"tabs_hidden", test_tabs_hidden},
 	{"crumbs_select_and_children", test_crumbs_select_and_children},
+	{"crumbs_children_by_the_keyboard", test_crumbs_children_by_the_keyboard},
 	{"crumbs_overflow", test_crumbs_overflow},
 	{"crumbs_typed_path", test_crumbs_typed_path},
 	{"crumbs_by_the_agent", test_crumbs_by_the_agent},

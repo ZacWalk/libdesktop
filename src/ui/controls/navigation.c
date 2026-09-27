@@ -1260,9 +1260,41 @@ static bool crumbs_matches_hash(const ui_breadcrumb_state* s, dd_string text)
 	return s->text_known != 0 && s->text_hash == crumbs_hash(text);
 }
 
+static uint32_t crumbs_path_hash(const ui_ctx* c, const ui_def* d, const ui_breadcrumb_state* s)
+{
+	const uint32_t n = crumbs_count(d, s);
+	uint64_t h = 0;
+	for (uint32_t i = 0; i < n; ++i)
+	{
+		const ui_crumb_item* item = crumbs_item(c, d, i);
+		h = ui_hash_bytes(h, dd_view_u8_make((const uint8_t*)&item->key, sizeof item->key));
+		h = ui_hash_bytes(h, dd_string_bytes(crumbs_text(item)));
+	}
+	return (uint32_t)(h ^ (h >> 32));
+}
+
+static void crumbs_opened(ui_ctx* c, const ui_def* d, ui_breadcrumb_state* s, uint32_t open)
+{
+	s->open = open;
+	s->open_hash = crumbs_path_hash(c, d, s);
+	ui_ctx_dirty(c);
+}
+
+static void crumbs_shut(ui_ctx* c, ui_breadcrumb_state* s)
+{
+	ui_popup_close(c);
+	s->open = 0;
+	ui_ctx_dirty(c);
+}
+
 static void crumbs_update(ui_ctx* c, const ui_def* d, void* state)
 {
 	ui_breadcrumb_state* s = (ui_breadcrumb_state*)state;
+	/* A menu of the path that was is no menu of the path that is. */
+	if (s->editing == 0 && ui_popup_is_open(c) && (s->open == 0 || s->open_hash != crumbs_path_hash(c, d, s)))
+	{
+		crumbs_shut(c, s);
+	}
 	s->hot = 0;
 	s->arrow = 0;
 	if (s->editing != 0)
@@ -1418,8 +1450,7 @@ static void crumbs_children(ui_input_ctx* ic, const ui_def* d, ui_breadcrumb_sta
 			break;
 		}
 	}
-	s->open = i + 1;
-	ui_ctx_dirty(c);
+	crumbs_opened(c, d, s, i + 1);
 }
 
 /* Lists the segments behind the overflow button. */
@@ -1444,8 +1475,7 @@ static void crumbs_overflow(ui_input_ctx* ic, const ui_def* d, ui_breadcrumb_sta
 		}
 	}
 	s->overflow_at = lay->first;
-	s->open = CRUMB_OVERFLOW;
-	ui_ctx_dirty(c);
+	crumbs_opened(c, d, s, CRUMB_OVERFLOW);
 }
 
 /* Typing a path: the buffer's text, all of it selected. */
@@ -1631,9 +1661,7 @@ static bool crumbs_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 		if (at != 0 && (chevron || at == CRUMB_OVERFLOW) && s->open == at && ui_popup_is_open(c))
 		{
 			/* Its list, open, closes as its button is pressed again. */
-			ui_popup_close(c);
-			s->open = 0;
-			ui_ctx_dirty(c);
+			crumbs_shut(c, s);
 			return true;
 		}
 		if (at == CRUMB_OVERFLOW)
@@ -1664,6 +1692,25 @@ static bool crumbs_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 		uint16_t chord = ui_key_chord(in);
 		uint32_t n = lay.count;
 		uint32_t hot = s->hot != 0 && s->hot != CRUMB_OVERFLOW && s->hot <= n ? s->hot : n;
+		if (ui_popup_is_open(c))
+		{
+			if (ui_key_plain(in))
+			{
+				switch (in->key)
+				{
+				case UI_KEY_DOWN: return ui_popup_step(ic, 1);
+				case UI_KEY_UP: return ui_popup_step(ic, -1);
+				case UI_KEY_ENTER:
+				case UI_KEY_SPACE: return ui_popup_choose(ic);
+				default: break;
+				}
+			}
+			crumbs_shut(c, s);
+			if (in->key == UI_KEY_ESCAPE)
+			{
+				return true;
+			}
+		}
 		if (in->key == UI_KEY_F1 + 3 || chord == (uint16_t)(UI_MOD_CTRL | 'L') || chord == (uint16_t)(UI_MOD_ALT | 'D'))
 		{
 			crumbs_edit(ic, d, s);
@@ -1836,9 +1883,7 @@ static dd_status crumbs_act(ui_input_ctx* ic, const ui_def* d, void* state, cons
 	}
 	if (action->kind == UI_DO_COLLAPSE)
 	{
-		ui_popup_close(c);
-		s->open = 0;
-		ui_ctx_dirty(c);
+		crumbs_shut(c, s);
 		return DD_OK;
 	}
 	if (action->kind != UI_DO_SELECT && action->kind != UI_DO_PRESS && action->kind != UI_DO_EXPAND)

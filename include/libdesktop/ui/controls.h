@@ -573,6 +573,7 @@ typedef struct ui_breadcrumb_state
 	uint8_t text_known;   /* ui's: text_hash holds */
 	uint32_t text_hash;   /* ui's: the hash of the typed path as ui last read it */
 	uint32_t overflow_at; /* ui's: the first segment that shows while the overflow menu is open */
+	uint32_t open_hash;   /* ui's: the hash of the segments the open menu was made from */
 } ui_breadcrumb_state;
 
 /* UI_COMMANDS's style. */
