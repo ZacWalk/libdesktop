@@ -782,6 +782,33 @@ static void test_an_outputs_samples_are_queued_to_sdl(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 0, out.native);
 }
 
+static void open_and_close_an_output(void* context)
+{
+	pt_locked* const locked = context;
+	pf_audio_output out;
+	memset(&out, 0, sizeof out);
+	(void)pf_audio_output_open(dd_string_make(NULL, 0), 0.0, &locked->alloc, &out);
+	pf_audio_output_close(&out);
+}
+
+/* A player opens its output on a thread of its own, which leaves nothing of SDL's behind when it ends: what it leaves is
+   LeakSanitizer's to report. */
+static void test_an_outputs_thread_leaves_nothing_behind(dd_test* t)
+{
+	pt_locked locked;
+	pt_locked_init(&locked, t->alloc);
+	for (int i = 0; i < 3; ++i)
+	{
+		sys_thread thread;
+		memset(&thread, 0, sizeof thread);
+		if (!DD_EXPECT_OK(t, sys_thread_start(&thread, open_and_close_an_output, &locked, NULL)))
+		{
+			return;
+		}
+		sys_thread_join(&thread);
+	}
+}
+
 /* SDL's word that a device has gone loses the output open on it, and no other. */
 static void test_a_device_that_goes_loses_its_output(dd_test* t)
 {
@@ -939,6 +966,7 @@ static const dd_test_case cases[] = {
 	{"icon", test_the_window_icon_is_the_registered_bmp},
 	{"dialogs", test_the_file_dialogs_answer_through_the_loop},
 	{"audio_stream", test_an_outputs_samples_are_queued_to_sdl},
+	{"audio_thread", test_an_outputs_thread_leaves_nothing_behind},
 	{"audio_device_gone", test_a_device_that_goes_loses_its_output},
 	{"display_density", test_a_displays_density_scales_it},
 	{"timer_fired_early", test_a_timer_that_fired_early_is_armed_again},

@@ -315,7 +315,8 @@ void sdl_os_text_host_free(draw_text_host* host)
    of it (ld-draw-text.md). PulseAudio runs a thread of its own for SDL's audio, and SDL's callbacks on it set an error,
    which gives the thread a block of thread-local storage that nothing frees when libpulse ends the thread: a program
    that has asked what audio there is leaves 160 bytes of it. Nothing of the platform's own is named. */
-const char* __lsan_default_suppressions(void);
+/* Visible: a hidden one leaves the sanitizer's own, empty one in force. */
+__attribute__((visibility("default"))) const char* __lsan_default_suppressions(void);
 
 const char* __lsan_default_suppressions(void)
 {

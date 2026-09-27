@@ -423,6 +423,17 @@ static size_t output_write_locked(audio_output* o, const dd_view_u8 data)
 	return taken;
 }
 
+/* SDL keeps things for each thread that calls it - the device names it hands out, an error's text - and cleans up after
+   the threads it starts and the one that quits it, no other. A thread of the application's that has asked for audio
+   gives them back here; the main thread keeps its own, which hold the text of events it has still to read. */
+static void thread_cleanup(void)
+{
+	if (!SDL_IsMainThread())
+	{
+		SDL_CleanupTLS();
+	}
+}
+
 static dd_status output_open_internal(const SDL_AudioDeviceID device, const double ring_seconds,
                                       const dd_allocator* alloc, audio_output** out)
 {
@@ -559,6 +570,7 @@ dd_status pf_audio_devices(pf_audio_device_slice out, size_t* count)
 		SDL_free(ids);
 	}
 	sys_mutex_unlock_exclusive(&audio.lock);
+	thread_cleanup();
 
 	if (!up)
 	{
@@ -619,6 +631,7 @@ dd_status pf_audio_output_open(dd_string id, double ring_seconds, const dd_alloc
 		out->native = (uintptr_t)o;
 	}
 	sys_mutex_unlock_exclusive(&audio.lock);
+	thread_cleanup();
 	return status;
 }
 
@@ -651,6 +664,7 @@ void pf_audio_output_close(pf_audio_output* output)
 	sys_mutex_unlock_exclusive(&o->lock);
 	output_free(o);
 	output->native = 0;
+	thread_cleanup();
 }
 
 pf_audio_format pf_audio_output_format(const pf_audio_output* output)
@@ -995,10 +1009,7 @@ static void engine_run(void* context)
 		output_free(e->out);
 		e->out = NULL;
 	}
-	/* SDL keeps things for each thread that calls it - the device names it hands out, an error's text - and cleans up
-	   after the threads it starts and the one that quits it, no other: this thread is neither, so it gives them back
-	   before it ends. */
-	SDL_CleanupTLS();
+	thread_cleanup();
 }
 
 static void engine_free(audio_engine* e)
