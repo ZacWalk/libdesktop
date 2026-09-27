@@ -105,7 +105,7 @@ static void dark_theme(ui_theme* t)
 	t->selection = 0xFF7A4F1F;
 	t->selection_text = 0xFFFFFFFF;
 	t->selection_inactive = 0xFF4A4A4A;
-	t->hover = 0xFF333333;
+	t->hover = 0xFF404040;
 	t->edit = 0xFF252525;
 	t->edit_text = 0xFFE6E6E6;
 	t->placeholder = 0xFF7A7A7A;
@@ -178,7 +178,7 @@ static void light_theme(ui_theme* t)
 	t->selection = 0xFFF5D7B3;
 	t->selection_text = 0xFF000000;
 	t->selection_inactive = 0xFFE0E0E0;
-	t->hover = 0xFFF0F0F0;
+	t->hover = 0xFFE8E8E8;
 	t->edit = 0xFFFFFFFF;
 	t->edit_text = 0xFF1E1E1E;
 	t->placeholder = 0xFF8A8A8A;

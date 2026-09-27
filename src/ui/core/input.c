@@ -799,7 +799,8 @@ static void set_repeat_focus(ui_view* view, uint32_t row, uint32_t element)
 	}
 }
 
-static void focus_control(ui_window* w, ui_view* view, uint32_t row, uint32_t element, bool reveal)
+/* via is UI_VIA_KEY where a key moved the keyboard, on which an edit selects its text. */
+static void focus_control(ui_window* w, ui_view* view, uint32_t row, uint32_t element, bool reveal, uint16_t via)
 {
 	target old;
 	target now;
@@ -853,7 +854,7 @@ static void focus_control(ui_window* w, ui_view* view, uint32_t row, uint32_t el
 	memset(&in, 0, sizeof in);
 	in.kind = (uint16_t)UI_IN_FOCUS;
 	in.value = 1;
-	(void)give(w, &now, &in, (uint16_t)UI_VIA_NONE);
+	(void)give(w, &now, &in, via);
 	if (!still_in(w, view, generation) || w->focus != view || view->focus_row != row + 1)
 	{
 		return;
@@ -879,7 +880,7 @@ static void focus_control(ui_window* w, ui_view* view, uint32_t row, uint32_t el
 
 void ui_core_focus(ui_window* w, ui_view* view, uint32_t row, uint32_t element)
 {
-	focus_control(w, view, row, element, true);
+	focus_control(w, view, row, element, true, (uint16_t)UI_VIA_NONE);
 }
 
 void ui_core_default_focus(ui_window* w, ui_view* view)
@@ -1109,13 +1110,13 @@ static bool tab_move(ui_window* w, bool back)
 	if (back ? t.have_before : t.have_after)
 	{
 		const target* to = back ? &t.before : &t.after;
-		ui_core_focus(w, to->view, to->row, to->element);
+		focus_control(w, to->view, to->row, to->element, true, (uint16_t)UI_VIA_KEY);
 		return true;
 	}
 	if (!t.has_current && t.have_first)
 	{
 		const target* to = back ? &t.last : &t.first;
-		ui_core_focus(w, to->view, to->row, to->element);
+		focus_control(w, to->view, to->row, to->element, true, (uint16_t)UI_VIA_KEY);
 		return true;
 	}
 	/* Past the view's end: on to the next view that takes the keyboard, a dialog keeping it to itself. */
@@ -1135,7 +1136,7 @@ static bool tab_move(ui_window* w, bool back)
 			if (n.have_first)
 			{
 				const target* to = back ? &n.last : &n.first;
-				ui_core_focus(w, to->view, to->row, to->element);
+				focus_control(w, to->view, to->row, to->element, true, (uint16_t)UI_VIA_KEY);
 				return true;
 			}
 		}
@@ -1143,7 +1144,7 @@ static bool tab_move(ui_window* w, bool back)
 	if (t.have_first)
 	{
 		const target* to = back ? &t.last : &t.first;
-		ui_core_focus(w, to->view, to->row, to->element);
+		focus_control(w, to->view, to->row, to->element, true, (uint16_t)UI_VIA_KEY);
 		return true;
 	}
 	return false;
@@ -1670,7 +1671,7 @@ static bool pointer(ui_window* w, const ui_input* given)
 		{
 			if (focus_found)
 			{
-				focus_control(w, focus_to.view, focus_to.row, focus_to.element, false);
+				focus_control(w, focus_to.view, focus_to.row, focus_to.element, false, (uint16_t)UI_VIA_NONE);
 			}
 			else if (w->focus != view)
 			{
@@ -1965,7 +1966,7 @@ static bool mnemonic_in(ui_window* w, ui_view* view, uint16_t key, uint16_t via)
 	}
 	if (ui_core_focusable(w, m.t.view, m.t.row, m.t.base))
 	{
-		ui_core_focus(w, m.t.view, m.t.row, m.t.element);
+		focus_control(w, m.t.view, m.t.row, m.t.element, true, via);
 	}
 	return true;
 }
@@ -2614,7 +2615,7 @@ void ui_input_focus(ui_input_ctx* c)
 	ui_ctx* b = &c->base;
 	if (ui_core_focusable(c->w, b->view, b->row, b->base) || b->view->fn == ui_core_popup_fn)
 	{
-		focus_control(c->w, b->view, b->row, b->element, !c->pointer_press);
+		focus_control(c->w, b->view, b->row, b->element, !c->pointer_press, (uint16_t)UI_VIA_NONE);
 	}
 }
 

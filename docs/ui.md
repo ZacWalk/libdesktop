@@ -254,7 +254,8 @@ type names.
 - **The keyboard** goes to the control with it. The first view shown in a slot while no view has the window's keyboard
   takes it, hearing `UI_EV_FOCUS` with `id` 0, and a press or Tab gives it to a control. Tab and Shift+Tab move between
   the controls that take it, in definition order and on to the next view, and F6 (`UI_CMD_NEXT_VIEW`) between views,
-  each remembering its focused control. Keyboard focus reveals a control. A key no control takes goes in turn to an open
+  each remembering its focused control. Keyboard focus reveals a control, and Tab or a label's letter into an edit or a
+  number selects its text; `ui_focus` leaves its caret alone. A key no control takes goes in turn to an open
   menu, the view's default buttons (Enter and Escape: `UI_PRIMARY`, `UI_CANCEL`), the menu bar (Alt, F10, Alt and a
   title's letter), mnemonics (Alt and a control's underlined letter in the focused view, then the window), the commands'
   keys and chords, and last the view and the window as `UI_EV_KEY`, releases too. A `UI_NUMBER` commits on Enter and

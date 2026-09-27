@@ -982,6 +982,13 @@ void pt_app_files_remove(pt_app_files* a)
 	pt_file_remove(dd_string_cstr(a->log));
 	pt_file_remove(dd_string_cstr(a->previous));
 	pt_file_remove(dd_string_cstr(a->settings));
+	/* The settings' lock file outlives every run, and would keep the folder. */
+	if (a->settings[0] != '\0')
+	{
+		char lock[sizeof a->settings + sizeof ".lock"];
+		(void)snprintf(lock, sizeof lock, "%s.lock", a->settings);
+		pt_file_remove(dd_string_cstr(lock));
+	}
 	/* The folder goes only where the runs left it empty: a person's own data folder of the name is never touched. */
 	if (a->folder[0] != '\0')
 	{

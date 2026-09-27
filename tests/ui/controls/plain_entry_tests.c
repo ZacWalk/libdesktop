@@ -980,6 +980,36 @@ static void test_number_keys(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* Tab into a field selects what it holds, so that typing replaces it; focus given by code leaves the caret alone. */
+static void test_tab_selects_the_text(dd_test* t)
+{
+	entry_view v;
+	ui_test_fixture* fx;
+	entry_init(&v);
+	(void)snprintf(v.search_text, sizeof v.search_text, "old");
+	(void)snprintf(v.required_text, sizeof v.required_text, "here");
+	v.number.value = 95.0;
+	fx = entry_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	DD_EXPECT(t, ui_focus(&v.view, ID_NAME));
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, 0);
+	(void)ui_test_type(&fx->window, "new");
+	DD_EXPECT_STR(t, "new", entry_buffer(v.search_text));
+	DD_EXPECT(t, ui_focus(&v.view, ID_REQUIRED));
+	DD_EXPECT_EQ_U64(t, v.required.line.anchor, v.required.line.caret);
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, 0);
+	(void)ui_test_type(&fx->window, "42");
+	DD_EXPECT_STR(t, "42", entry_buffer(v.number.text));
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, UI_MOD_SHIFT);
+	DD_EXPECT_NEAR(t, 42.0, v.number.value, 1e-9);
+	(void)ui_test_type(&fx->window, "back");
+	DD_EXPECT_STR(t, "back", entry_buffer(v.required_text));
+	ui_test_end(fx);
+}
+
 static void test_number_typed(dd_test* t)
 {
 	entry_view v;
@@ -1456,6 +1486,7 @@ static const dd_test_case entry_cases[] = {
 	{"edit_by_the_agent", test_edit_by_the_agent},
 	{"number_spins", test_number_spins},
 	{"number_keys", test_number_keys},
+	{"tab_selects_the_text", test_tab_selects_the_text},
 	{"number_typed", test_number_typed},
 	{"number_held_repeats", test_number_held_repeats},
 	{"number_by_the_agent", test_number_by_the_agent},
