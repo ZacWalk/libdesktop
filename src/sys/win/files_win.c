@@ -294,7 +294,8 @@ dd_status sys_native_state(dd_string path, sys_path_state* out, dd_error* error)
 	return status;
 }
 
-// A folder that could not be enumerated: missing, not a folder, or refused for another reason.
+// A folder that could not be enumerated: missing, not a folder, or refused for another reason. A drive's root has no "."
+// entry, so an empty one finds nothing: that is a folder with no entries, DD_OK.
 static dd_status sys_files_win_folder_failure(dd_string folder, DWORD code, dd_error* error)
 {
 	sys_path_state state;
@@ -310,6 +311,10 @@ static dd_status sys_files_win_folder_failure(dd_string folder, DWORD code, dd_e
 		{
 			(void)dd_fail(error, DD_NOT_DIRECTORY, dd_string_cstr("The path is not a folder."));
 			return DD_NOT_DIRECTORY;
+		}
+		if (state.presence == SYS_PRESENCE_FOUND && code == ERROR_FILE_NOT_FOUND)
+		{
+			return DD_OK;
 		}
 	}
 	return sys_files_win_fail(error, code);
@@ -393,6 +398,13 @@ dd_status sys_native_list(dd_string folder, dd_arena* arena, sys_native_entries*
 	out->p = list;
 	out->len = n;
 	return DD_OK;
+}
+
+// Windows gives a new file the permissions of its folder.
+void sys_native_copy_mode(const sys_file* from, const sys_file* to)
+{
+	(void)from;
+	(void)to;
 }
 
 // Whether a name's text before its first dot is a device name Windows reserves: CON, COM1 and so on.

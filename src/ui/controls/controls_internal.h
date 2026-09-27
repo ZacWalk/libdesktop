@@ -163,6 +163,13 @@ static inline uint32_t ui_ctrl_tab_advance(uint32_t col, uint32_t tab_width)
 	return tab_width - (col % tab_width);
 }
 
+/* A document's minimap gives its room to the text where the document is narrow. */
+static inline float ui_ctrl_document_map(const ui_theme* theme, float width)
+{
+	const float map = (float)theme->metrics.minimap;
+	return width >= 8.0f * map ? map : 0.0f;
+}
+
 /* Decimal digits needed to format n (at least 1). */
 static inline uint32_t ui_ctrl_u64_digits(uint64_t n)
 {

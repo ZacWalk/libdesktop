@@ -1282,6 +1282,23 @@ static void viewer_agent(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* With no picture there is no scale to set: it is refused, and the picture that comes next is fitted. */
+static void viewer_agent_empty(dd_test* t)
+{
+	viewer_view v;
+	ui_test_fixture* fx;
+	viewer_view_init(&v, viewer_def);
+	fx = pic_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, pic_act(fx, &v.view, ID_VIEWER, UI_DO_SET_VALUE, 2.0, 0.0f, 0.0f));
+	DD_EXPECT_EQ_U64(t, UI_VIEWER_FIT, v.viewer.fit);
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_EV_VIEW));
+	ui_test_end(fx);
+}
+
 /* With the keyboard: plus steps in, Escape returns to Fit, and ui's zoom commands run on it. */
 static void viewer_keys_and_commands(dd_test* t)
 {
@@ -1332,6 +1349,7 @@ static const dd_test_case viewer_cases[] = {
 	{"panorama", viewer_panorama},
 	{"bound_pixels", viewer_bound_pixels},
 	{"agent", viewer_agent},
+	{"agent_empty", viewer_agent_empty},
 	{"keys_and_commands", viewer_keys_and_commands},
 };
 

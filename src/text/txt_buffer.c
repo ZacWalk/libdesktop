@@ -63,7 +63,6 @@ struct txt_buffer
 	size_t line_cap;
 	size_t line_count;
 	size_t pool_end; /* the first free byte of the pool: an offset into block */
-	size_t longest;  /* an upper bound on the longest line: a line only grows where note_length is called */
 	uint64_t revision;
 
 	txt_location cursor;
@@ -318,15 +317,6 @@ static void set_rec(txt_line_rec* rec, const size_t off, const size_t len)
 	rec->off = (uint32_t)off;
 	rec->len = (uint32_t)len;
 	rec->width = -1;
-}
-
-// Records that a line of len bytes now exists: the longest line is never longer than the bound says.
-static void note_length(txt_buffer* b, const size_t len)
-{
-	if (len > b->longest)
-	{
-		b->longest = len;
-	}
 }
 
 // Makes `at` a position in the document: its line exists, and its byte offset is within the line.
@@ -589,7 +579,6 @@ static dd_status line_insert(txt_buffer* b, const size_t y, const size_t x, cons
 		copy_bytes(p + x, ins.p, ins.len);
 		last->len = (uint32_t)new_len;
 		last->width = -1;
-		note_length(b, new_len);
 		b->pool_end += ins.len;
 		return DD_OK;
 	}
@@ -607,7 +596,6 @@ static dd_status line_insert(txt_buffer* b, const size_t y, const size_t x, cons
 	copy_bytes(dst + x, ins.p, ins.len);
 	copy_bytes(dst + x + ins.len, src + x, old_len - x);
 	set_rec(line_rec(b, y), b->pool_end, new_len);
-	note_length(b, new_len);
 	b->pool_end += new_len;
 	return DD_OK;
 }
@@ -647,7 +635,6 @@ static dd_status lines_delete_range(txt_buffer* b, const size_t sy, const size_t
 	copy_bytes(dst, start_src, sx);
 	copy_bytes(dst + sx, end_src + ex, end_len - ex);
 	set_rec(line_rec(b, sy), b->pool_end, new_len);
-	note_length(b, new_len);
 	b->pool_end += new_len;
 
 	txt_line_rec* index = index_of(b);
@@ -740,7 +727,6 @@ static dd_status prim_insert_text(txt_buffer* b, txt_location at, const dd_strin
 	copy_bytes(dst, src, x);
 	copy_bytes(dst + x, first.p, first.len);
 	set_rec(&index[y], b->pool_end, x + first.len);
-	note_length(b, x + first.len);
 	b->pool_end += x + first.len;
 
 	split = (split_state){text, 0, false, 0};
@@ -754,14 +740,12 @@ static dd_status prim_insert_text(txt_buffer* b, txt_location at, const dd_strin
 		if (k < feeds)
 		{
 			set_rec(&index[y + k], b->pool_end, piece.len);
-			note_length(b, piece.len);
 			b->pool_end += piece.len;
 		}
 		else
 		{
 			copy_bytes(out + piece.len, src + x, tail);
 			set_rec(&index[y + k], b->pool_end, piece.len + tail);
-			note_length(b, piece.len + tail);
 			b->pool_end += piece.len + tail;
 		}
 	}
@@ -973,12 +957,7 @@ static dd_status doc_replace(txt_buffer* b, const dd_string text, const size_t w
 	b->line_cap = cap_lines;
 	b->line_count = n;
 	b->pool_end = used;
-	b->longest = 0;
 	++b->revision;
-	for (size_t i = 0; i < n; ++i)
-	{
-		note_length(b, index[i].len);
-	}
 	return DD_OK;
 }
 
@@ -1126,7 +1105,6 @@ dd_status txt_buffer_append_line(txt_buffer* b, const dd_string text)
 
 	copy_bytes(b->block + b->pool_end, text.p, text.len);
 	set_rec(&index_of(b)[b->line_count], b->pool_end, text.len);
-	note_length(b, text.len);
 	b->pool_end += text.len;
 	b->line_count++;
 	++b->revision;

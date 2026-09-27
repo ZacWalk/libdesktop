@@ -468,6 +468,19 @@ static bool draw_raster_text_clear(const draw_raster_frame* f, const draw_text_l
 	return true;
 }
 
+// The glyphs of a text the atlas lacks. One it will never hold is remembered there, so it is not among them.
+static uint64_t draw_raster_glyphs_left_out(const draw_atlas* atlas, const draw_text_layout* layout)
+{
+	uint64_t n = 0;
+	for (size_t k = 0; k < layout->glyphs.len; ++k)
+	{
+		const draw_glyph* g = &layout->glyphs.p[k];
+		draw_atlas_slot slot;
+		n += g->face != 0 && draw_atlas_find(atlas, g->face, g->glyph, &slot) == DD_NOT_FOUND ? 1u : 0u;
+	}
+	return n;
+}
+
 // A text's quads, appended to the frame's, and its reach: the union of the boxes they draw into. A layout that is stale
 // draws nothing. A text the damage does not reach - by its pens and lines, or by its resident glyphs' boxes - is neither
 // resolved nor placed, so a damage repaint pays only for the text it draws. A text in a layer is always placed: a
@@ -489,10 +502,10 @@ static dd_status draw_raster_text_entry(draw_raster_frame* f, const draw_cmd* cm
 		return DD_OK;
 	}
 	// Pass one for this text: its glyphs become resident, so the quads read them. A glyph the atlas cannot fit this
-	// frame is left out, and drawn by the next.
-	if (!f->layers_only)
+	// frame is left out and counted, for the caller to draw the frame again.
+	if (!f->layers_only && draw_text_resolve(f->atlas, layout) == DD_LIMIT)
 	{
-		(void)draw_text_resolve(f->atlas, layout);
+		f->totals.glyphs_left_out += draw_raster_glyphs_left_out(f->atlas, layout);
 	}
 	// Every glyph makes at most one quad, so its glyph count is a size the first call fits.
 	need = layout->glyphs.len;
@@ -518,20 +531,28 @@ static dd_status draw_raster_text_entry(draw_raster_frame* f, const draw_cmd* cm
 		LD_CHECK(got > out.len);
 		need = got;
 	}
+	// The bands read only the quads that reach the damage, so the rest are dropped here, in order.
+	size_t kept = 0;
 	for (size_t k = 0; k < got; ++k)
 	{
-		reach = ld_rect_union(reach, f->quads[f->quad_len + k].dst);
+		const draw_glyph_quad quad = f->quads[f->quad_len + k];
+		if (culls && !ld_rect_intersects(quad.dst, f->damage))
+		{
+			continue;
+		}
+		reach = ld_rect_union(reach, quad.dst);
+		f->quads[f->quad_len + kept++] = quad;
 	}
-	if (got == 0 || (culls && !ld_rect_intersects(reach, f->damage)))
+	if (kept == 0)
 	{
 		return DD_OK;
 	}
 	e->first = f->quad_len;
-	e->count = got;
+	e->count = kept;
 	e->reach = reach;
 	if (!f->layers_only)
 	{
-		f->quad_len += got;
+		f->quad_len += kept;
 	}
 	return DD_OK;
 }
@@ -1888,6 +1909,7 @@ static dd_status draw_raster_run(const draw_frame* frame, dd_arena* scratch, con
 		stats->commands_scanned = f.totals.commands_scanned;
 		stats->text_draws = f.totals.text_draws;
 		stats->glyphs = f.totals.glyphs;
+		stats->glyphs_left_out = f.totals.glyphs_left_out;
 		stats->image_draws = f.totals.image_draws;
 		stats->image_pixels = f.totals.image_pixels;
 		stats->layers = f.totals.layers;

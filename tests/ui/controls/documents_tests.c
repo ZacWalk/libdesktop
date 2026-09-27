@@ -228,6 +228,30 @@ static void test_markdown_follows_links(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* The first click follows the link; the second selects the word under it, and does not follow it again. */
+static void test_markdown_double_click_follows_once(dd_test* t)
+{
+	md_view v;
+	ui_test_fixture* fx;
+	doc_node link;
+	md_init(&v, "See [the docs](https://example.com/docs) now");
+	fx = doc_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	link = doc_find(fx, &v.view, 0, (uint32_t)UI_ROLE_LINK, "the docs");
+	if (DD_EXPECT(t, link.found))
+	{
+		(void)ui_test_double_click(&fx->window, (float)link.node.x + 44.0f,
+		                           (float)link.node.y + (float)link.node.height * 0.5f);
+		DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_LINK));
+		(void)ui_test_key(&fx->window, 'C', UI_MOD_CTRL);
+		DD_EXPECT_STR(t, "the", doc_clipboard(fx));
+	}
+	ui_test_end(fx);
+}
+
 static void test_markdown_link_tooltip(dd_test* t)
 {
 	md_view v;
@@ -331,6 +355,7 @@ static void test_markdown_golden(dd_test* t)
 static const dd_test_case markdown_cases[] = {
 	{"markdown_lays_out_blocks", test_markdown_lays_out_blocks},
 	{"markdown_follows_links", test_markdown_follows_links},
+	{"markdown_double_click_follows_once", test_markdown_double_click_follows_once},
 	{"markdown_link_tooltip", test_markdown_link_tooltip},
 	{"markdown_selects_and_copies", test_markdown_selects_and_copies},
 	{"markdown_bound_text_and_snapshot", test_markdown_bound_text_and_snapshot},

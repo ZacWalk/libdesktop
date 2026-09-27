@@ -196,6 +196,7 @@ typedef struct tpl_row
 	float height;          /* what it asks down at that width */
 	ld_rectf rect;         /* where it lies */
 	bool empty;            /* it takes no room */
+	bool blank;            /* a label whose field has no text for this record */
 } tpl_row;
 
 typedef struct tpl_layout
@@ -316,9 +317,12 @@ static void ask_widths(tpl_layout* L, bool fitting)
 			uint32_t child = first_child(L, i);
 			uint32_t n;
 			uint32_t shown = 0;
+			const bool centred = d->kind == UI_COLUMN && (d->align & UI_JUSTIFY_MASK) == UI_JUSTIFY_CENTRE;
 			for (n = 0; n < d->children && child < L->t->count; ++n, child = next_child(L, child))
 			{
-				const tpl_row* cr = &L->rows[child];
+				tpl_row* cr = &L->rows[child];
+				/* A line with nothing to say would push the others off the centre. */
+				cr->empty = cr->empty || (centred && cr->blank);
 				if (cr->empty)
 				{
 					continue;
@@ -351,6 +355,7 @@ static void ask_widths(tpl_layout* L, bool fitting)
 				                           : label_text(L, d, r->field, &room);
 				if (text.len == 0 && r->field != NULL)
 				{
+					r->blank = !fitting;
 					w = 0.0f;
 				}
 				else

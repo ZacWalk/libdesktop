@@ -292,7 +292,6 @@ static dd_status present_surface(pf_native* n, const pf_frame* frame, bool* pres
 		}
 	}
 	*presented = true;
-	n->presented_once = true;
 	n->gpu_ready = false;
 	return DD_OK;
 }

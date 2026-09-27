@@ -82,7 +82,9 @@ enum
 	   do, and hears each drop where it lands (drag.h). */
 	PF_WINDOW_ACCEPTS_DROPS = 1u << 8,
 	/* Made hidden: pf_window_command with PF_CMD_SHOW shows it. Otherwise it is shown once its first frame is drawn. */
-	PF_WINDOW_HIDDEN = 1u << 9
+	PF_WINDOW_HIDDEN = 1u << 9,
+	/* With PF_WINDOW_ACCEPTS_DROPS: accept copy-only bitmap drops where available (Windows OLE). */
+	PF_WINDOW_DROP_IMAGES = 1u << 10
 };
 
 /* Where a window returns to when it is restored, in screen pixels, and whether it is maximised: what an application
@@ -141,7 +143,7 @@ typedef struct pf_window_info
 	bool maximised;
 	bool fullscreen;
 	bool focused;    /* it has the keyboard */
-	bool occluded;   /* nothing drawn now could reach the screen: it is minimised, or the screen is locked */
+	bool occluded;   /* nothing drawn now could reach the screen: minimised, on another desktop, or locked away */
 	bool gpu;        /* its last frame was drawn on the GPU */
 	uint64_t frames; /* frames presented since it opened */
 	ld_rect damage;  /* what the last of them drew, in client pixels */

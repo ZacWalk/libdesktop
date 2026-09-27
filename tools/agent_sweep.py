@@ -43,6 +43,7 @@ CLIPBOARD_NAME = re.compile(r"\b(cut|copy|paste)\b", re.IGNORECASE)
 PRESSED = {"button", "toggle_button", "split_button", "menu_button", "link", "tab", "menu_item", "check_box", "radio",
            "switch", "list_item", "tree_item"}
 STATE_DISABLED = 0x0001
+CAN_SELECT = 0x0020
 
 
 def slug(text, limit=60):
@@ -145,9 +146,31 @@ class Sweep:
             return False
         return True
 
+    @staticmethod
+    def identity(n):
+        return n.get("view"), n.get("id"), n.get("key"), n.get("role")
+
+    def listed(self):
+        """The controls to press, and which of them are a chart's points: those are selected, as a click does."""
+        controls = []
+        points = set()
+        chart = None
+        for n in self.snapshot():
+            if n.get("role") == "chart":
+                chart = n
+            elif chart is not None and (n.get("view"), n.get("id")) != (chart.get("view"), chart.get("id")):
+                chart = None
+            if self.pressable(n):
+                if chart is not None:
+                    if n.get("actions", 0) & CAN_SELECT == 0:
+                        continue
+                    points.add(self.identity(n))
+                controls.append(n)
+        return controls, points
+
     def sweep(self):
         home = self.signature()
-        listed = [n for n in self.snapshot() if self.pressable(n)]
+        listed, points = self.listed()
         print(f"  {len(listed)} controls to press", flush=True)
         for n in listed:
             key = n.get("key")
@@ -156,10 +179,16 @@ class Sweep:
             args = {"view": str(n.get("view")), "id": n.get("id")}
             if key:
                 args["key"] = key
-            answer = self.call("press", args)
+            # An earlier press may have turned the page this control is on.
+            if self.identity(n) not in {self.identity(c) for c in self.listed()[0]}:
+                self.enter(self.state)
+            if self.identity(n) in points:
+                answer = self.call("act", dict(args, action="select"))
+            else:
+                answer = self.call("press", args)
             detail = text_of(answer)
             is_refused = bool(answer.get("isError")) and (
-                "is refused" in detail or "needs the " in detail
+                "is refused" in detail or "needs the " in detail or "never run by an agent" in detail
             )
             self.pressed.append({"state": self.state["name"], "control": what,
                                  "error": bool(answer.get("isError")) and not is_refused})

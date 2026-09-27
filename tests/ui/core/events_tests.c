@@ -9,7 +9,8 @@
 // what is told waits and its text is kept whole, life events are never dropped, a closed view's block is not touched,
 // a close and a blur's commit wait to be asked), timers that follow a view to another window, events posted from
 // phases that may not call a view, and focus heard - and the commands suite: keys and chords, disabled commands, a
-// button's command, a context menu worked by keys, the next view, and ui's own commands run by the focused control.
+// button's command, a context menu worked by keys, the next view, ui's own commands run by the focused control, a
+// command run while a callback runs, and popups that close leaving nothing behind.
 
 #include "core_tests.h"
 
@@ -724,6 +725,97 @@ static void test_messages_translation(dd_test* t)
 	DD_EXPECT_STR(t, "Copy", ui_messages_text()->menu_copy);
 }
 
+/* A command run while a callback runs is offered to the window only where the view, asked once it returns, leaves it. */
+static void test_command_inside_a_callback(dd_test* t)
+{
+	core_view v;
+	ui_app_def tables;
+	uint8_t states[3];
+	ui_test_fixture* fx;
+	tables_init(&tables, states);
+	core_view_init(&v, ui_def_list_make(plain_def, 3), "nested");
+	fx = core_begin(t, &tables, &v.view, 400, 300);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_window* const w = fx->window.w;
+	ui_window_set_focus(w, &v.view);
+	for (uint32_t taken = 0; taken < 3; ++taken)
+	{
+		ui_test_recorder_clear(&fx->heard);
+		ui_test_recorder_clear(&fx->window_heard);
+		fx->heard.notify = taken == 1 ? UI_DONE : UI_DEFAULT;
+		w->call_depth = 1;
+		v.view.depth = 1;
+		DD_EXPECT_OK(t, ui_command_run(w, CMD_SAVE, 0, UI_VIA_KEY));
+		DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->window_heard, UI_EV_COMMAND));
+		if (taken == 2)
+		{
+			/* The view is gone before it could be asked: the window hears it. */
+			ui_view_close(&v.view);
+		}
+		w->call_depth = 0;
+		v.view.depth = 0;
+		ui_core_begin(w);
+		ui_core_end(w);
+		DD_EXPECT_EQ_U64(t, taken == 2 ? 0 : 1, ui_test_count(&fx->heard, UI_EV_COMMAND));
+		DD_EXPECT_EQ_U64(t, taken == 1 ? 0 : 1, ui_test_count(&fx->window_heard, UI_EV_COMMAND));
+	}
+	ui_test_end(fx);
+}
+
+static uint32_t shown_popup_views(const ui_window* w)
+{
+	uint32_t n = 0;
+	for (uint32_t i = w->config.slots; i < w->view_cap; ++i)
+	{
+		n += w->views[i] != NULL ? 1u : 0u;
+	}
+	return n;
+}
+
+static void test_a_closed_popup_leaves_nothing(dd_test* t)
+{
+	core_view v;
+	ui_app_def tables;
+	uint8_t states[3];
+	ui_test_fixture* fx;
+	ui_input_ctx ic;
+	const ui_choice choice = {.text = DD_STR("row")};
+	tables_init(&tables, states);
+	core_view_init(&v, ui_def_list_make(plain_def, 3), "popups");
+	fx = core_begin(t, &tables, &v.view, 400, 300);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_window* const w = fx->window.w;
+	DD_EXPECT_OK(t, ui_menu_show(&v.view, MENU_FILE, ID_BUTTON, 0, ui_pointf(20.0f, 20.0f)));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 1, shown_popup_views(w));
+	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 0, shown_popup_views(w));
+	/* A list filled again closes the one before it, and its control still has one open. */
+	ui_core_input_ctx(w, &v.view, 2, ui_core_block(&v.view), 0, (uint16_t)UI_VIA_KEY, &ic);
+	for (uint32_t round = 0; round < 2; ++round)
+	{
+		ui_core_begin(w);
+		DD_EXPECT_OK(t, ui_popup_list(&ic, core_bounds(&v.edit), 0));
+		DD_EXPECT_OK(t, ui_popup_add(&ic, &choice));
+		ui_core_end(w);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT(t, (v.edit.control.live & UI_OPEN) != 0);
+		DD_EXPECT_EQ_U64(t, 1, shown_popup_views(w));
+	}
+	ui_core_popups_dismiss(w);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, (v.edit.control.live & UI_OPEN) == 0);
+	DD_EXPECT_EQ_U64(t, 0, shown_popup_views(w));
+	ui_test_end(fx);
+}
+
 static const dd_test_case commands_cases[] = {
 	{"keys_and_chords", test_keys_and_chords},
 	{"disabled_commands", test_disabled_commands},
@@ -731,6 +823,8 @@ static const dd_test_case commands_cases[] = {
 	{"context_menu_by_keys", test_context_menu_by_keys},
 	{"next_view_and_own_commands", test_next_view_and_own_commands},
 	{"modal_dialog_keeps_the_keys", test_modal_dialog_keeps_the_keys},
+	{"command_inside_a_callback", test_command_inside_a_callback},
+	{"a_closed_popup_leaves_nothing", test_a_closed_popup_leaves_nothing},
 	{"messages_translation", test_messages_translation},
 };
 

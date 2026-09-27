@@ -623,6 +623,42 @@ static void test_command_tiers(dd_test* t)
 	                     "\"arguments\":{\"command\":\"safe\"}}}"));
 	DD_EXPECT(t, heard(&f, "\"isError\":false"));
 	DD_EXPECT(t, commands_heard(&f, CMD_SAFE) > 0);
+	/* An item keeps all 64 bits, written signed as a snapshot writes a row's key. */
+	{
+		static const struct
+		{
+			const char* item;
+			uint64_t want;
+		} items[] = {
+			{"9007199254740993", 9007199254740993u},
+			{"-9007199254740993", (uint64_t)-9007199254740993},
+			{"-1", UINT64_MAX},
+			{"7", 7},
+		};
+		for (size_t i = 0; i < sizeof items / sizeof items[0]; ++i)
+		{
+			char line[256];
+			uint64_t got = 0;
+			(void)snprintf(line, sizeof line,
+			               "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":"
+			               "\"run_command\",\"arguments\":{\"command\":\"safe\",\"item\":%s}}}",
+			               items[i].item);
+			f.fx->heard.count = 0;
+			f.fx->window_heard.count = 0;
+			DD_EXPECT(t, say(&f, line));
+			DD_EXPECT(t, heard(&f, "\"isError\":false"));
+			DD_EXPECT(t, commands_heard(&f, CMD_SAFE) > 0);
+			for (uint32_t k = 0; k < f.fx->heard.count; ++k)
+			{
+				if (f.fx->heard.heard[k].type == UI_EV_COMMAND) got = f.fx->heard.heard[k].item;
+			}
+			for (uint32_t k = 0; k < f.fx->window_heard.count; ++k)
+			{
+				if (f.fx->window_heard.heard[k].type == UI_EV_COMMAND) got = f.fx->window_heard.heard[k].item;
+			}
+			DD_EXPECT_EQ_U64(t, items[i].want, got);
+		}
+	}
 	/* The window holds a command to the tiers by its via alone: a person's press, or a test's, is not held back. */
 	DD_EXPECT_STATUS(t, DD_ACCESS_DENIED, ui_command_run(f.fx->window.w, CMD_LAUNCH, 0, UI_VIA_AGENT));
 	DD_EXPECT_EQ_U64(t, CMD_LAUNCH, ui_window_agent_refused(f.fx->window.w));

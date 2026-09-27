@@ -25,9 +25,6 @@
 
 enum
 {
-	/* The tray icon's callback, which the sink window hears: the shell's own choice of message, from the application's
-	   range. */
-	WIN_TRAY_MESSAGE = WM_APP + 0x34,
 	/* The tray icon's id on the sink: the one icon the platform shows. */
 	WIN_TRAY_ID = 1,
 	/* The languages a run has a spell checker for, each a table of its own. */
@@ -371,49 +368,57 @@ static void post_tray(const pf_tray_event what, const POINT* point, const bool k
 	}
 }
 
-/* The context menu: the screen place of the pointer, or of the icon where the keyboard asked for it. */
-static void tray_menu(const bool keyboard)
+/* The context menu the keyboard asked for, at the icon; at the pointer where the shell does not say where that is. */
+static void tray_menu_by_key(void)
 {
 	POINT point;
 	memset(&point, 0, sizeof point);
-	bool placed = false;
-	if (keyboard)
+	NOTIFYICONIDENTIFIER identifier;
+	memset(&identifier, 0, sizeof identifier);
+	identifier.cbSize = sizeof identifier;
+	identifier.hWnd = shell.sink;
+	identifier.uID = WIN_TRAY_ID;
+	RECT rect;
+	memset(&rect, 0, sizeof rect);
+	if (SUCCEEDED(Shell_NotifyIconGetRect(&identifier, &rect)))
 	{
-		NOTIFYICONIDENTIFIER identifier;
-		memset(&identifier, 0, sizeof identifier);
-		identifier.cbSize = sizeof identifier;
-		identifier.hWnd = shell.sink;
-		identifier.uID = WIN_TRAY_ID;
-		RECT rect;
-		memset(&rect, 0, sizeof rect);
-		if (SUCCEEDED(Shell_NotifyIconGetRect(&identifier, &rect)))
-		{
-			point.x = rect.left;
-			point.y = rect.bottom;
-			placed = true;
-		}
+		point.x = rect.left;
+		point.y = rect.bottom;
 	}
-	if (!placed)
+	else
 	{
 		GetCursorPos(&point);
 	}
-	post_tray(PF_TRAY_MENU, &point, keyboard);
+	post_tray(PF_TRAY_MENU, &point, true);
 }
 
-static void tray_callback(const LPARAM lparam)
+/* A version 4 callback: the event in lparam's low word, the screen place it is for in wparam. The shell sends the
+   mouse's own messages too, before the NIN_SELECT or WM_CONTEXTMENU they come to: only those two are answered, so that
+   a click is told once. */
+static void tray_callback(const WPARAM wparam, const LPARAM lparam)
 {
 	switch ((UINT)((uintptr_t)lparam & 0xFFFFu))
 	{
-	case WM_LBUTTONUP:
-	case WM_LBUTTONDBLCLK:
 	case NIN_SELECT: post_tray(PF_TRAY_ACTIVATE, NULL, false); break;
 	case WM_CONTEXTMENU:
-	case WM_RBUTTONUP: tray_menu(false); break;
-	case NIN_KEYSELECT: tray_menu(true); break;
+	{
+		const POINT at = {GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam)};
+		post_tray(PF_TRAY_MENU, &at, false);
+		break;
+	}
+	case NIN_KEYSELECT: tray_menu_by_key(); break;
 	case NIN_BALLOONUSERCLICK: post_tray(PF_TRAY_BALLOON, NULL, false); break;
 	default: break;
 	}
 }
+
+void win_shell_test_tray(struct ui_view* view, const uint64_t token, const uint64_t generation)
+{
+	shell.tray.view = view;
+	shell.tray.token = token;
+	shell.tray.generation = generation;
+}
+
 dd_status pf_tray_set(const pf_tray_desc* desc)
 {
 	if (desc == NULL)
@@ -949,10 +954,9 @@ void win_shell_detach(HWND sink)
    says the taskbar - and so the tray - was made again. */
 bool win_shell_message(const UINT message, const WPARAM wparam, const LPARAM lparam, LRESULT* result)
 {
-	(void)wparam;
 	if (message == WIN_TRAY_MESSAGE)
 	{
-		tray_callback(lparam);
+		tray_callback(wparam, lparam);
 		*result = 0;
 		return true;
 	}

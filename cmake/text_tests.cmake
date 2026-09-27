@@ -1,8 +1,8 @@
 # text's suites, in C on tests/dd_test.h. The program links libdesktop::text alone, which proves the layer stands on
 # base by itself. Its fixtures are under tests/data: the golden files of the answers an earlier implementation gave on
 # the corpora too large to write by hand, in tests/data/golden - for the three largest, the date, fuzzy and UTF corpora,
-# only their digests, the suites making those corpora again - and the sources the highlighters and the Markdown model
-# read, frozen under tests/data/golden/text_syntax.
+# only their digests, the suites making those corpora again - and the sources the lexers, the highlighters and the
+# Markdown model read, frozen under tests/data/golden/text_syntax.
 
 add_executable(libdesktop_text_tests
     tests/text/text_tests.h
@@ -18,6 +18,7 @@ add_executable(libdesktop_text_tests
     tests/text/text_number_tests.c
     tests/text/text_strings_tests.c
     tests/text/text_buffer_tests.c
+    tests/text/text_lex_tests.c
     tests/text/text_syntax_tests.c
     tests/text/text_markdown_tests.c
     tests/text/text_table_tests.c

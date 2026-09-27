@@ -835,6 +835,36 @@ static void sending_survives_the_refusal_of_each_allocation(dd_test* t)
 	web_crash_reports_free(&reports);
 }
 
+// A redirect says nothing of the report: it is not followed, and the report is kept for a later start.
+static void a_redirect_is_not_followed_and_keeps_the_report(dd_test* t)
+{
+	uint8_t storage[PATH_BYTES];
+	const dd_string folder = web_t_folder(t, "send-redirect", dd_slice_u8_make(storage, sizeof storage));
+	char name[NAME_BYTES];
+	report_name(name, "webtest", "20260101-000200");
+	if (folder.len == 0 || !write_report(t, folder, name, started_at, crashed_at))
+	{
+		return;
+	}
+	web_server_canned moved = {302, "moved", {NULL, 0}, "Location: /elsewhere\r\n"};
+	web_server_canned answer = {200, "answer", {NULL, 0}, NULL};
+	web_server* s = web_server_start(t);
+	if (s == NULL)
+	{
+		return;
+	}
+	web_server_route(s, "/crash", web_server_canned_route, &moved);
+	web_server_route(s, "/elsewhere", web_server_canned_route, &answer);
+	const web_crash_policy policy = policy_to_send();
+	const web_crash_destination to = destination_at(t, web_server_port(s), dd_string_make(NULL, 0));
+	size_t sent = 1;
+	DD_EXPECT_OK(t, read_and_send(t, folder, "webtest", &policy, &to, &sent));
+	DD_EXPECT_EQ_U64(t, 0, sent);
+	DD_EXPECT_EQ_U64(t, 1, web_server_request_count(s));
+	DD_EXPECT(t, exists_in(folder, name));
+	web_server_stop(s);
+}
+
 static const dd_test_case crash_cases[] = {
 	{"the_run_text_is_written_and_read_back", the_run_text_is_written_and_read_back},
 	{"each_report_has_its_fate", each_report_has_its_fate},
@@ -854,6 +884,7 @@ static const dd_test_case crash_cases[] = {
 	{"an_instance_holding_the_lock_leaves_the_reports", an_instance_holding_the_lock_leaves_the_reports},
 	{"a_stem_that_names_no_lock_sends_nothing", a_stem_that_names_no_lock_sends_nothing},
 	{"sending_survives_the_refusal_of_each_allocation", sending_survives_the_refusal_of_each_allocation},
+	{"a_redirect_is_not_followed_and_keeps_the_report", a_redirect_is_not_followed_and_keeps_the_report},
 };
 
 const dd_test_suite web_crash_suite = {"web.crash", crash_cases, sizeof crash_cases / sizeof crash_cases[0]};

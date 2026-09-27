@@ -33,6 +33,8 @@ enum
 	WIN_WM_WAKE = WM_APP + 1,
 	/* Posted to the sink by pf_drag_start: DoDragDrop runs when the loop dispatches it, outside any pass. */
 	WIN_WM_DRAG = WM_APP + 2,
+	/* The tray icon's callback, which the sink hears. */
+	WIN_TRAY_MESSAGE = WM_APP + 0x34,
 	/* The timer a system loop - a move, a size, a menu - leaves the loop with: it runs a pass of the platform's. */
 	WIN_TIMER_ITERATE = 0x7001,
 	WIN_ITERATE_MS = 16,
@@ -82,6 +84,7 @@ struct pf_native
 	bool active;
 	bool fullscreen;
 	bool ime_active;
+	bool ime_off; /* the window has no input context: no text is edited in it */
 	bool ime_caret_made;
 	bool dark_caption;
 	bool notified_end;
@@ -148,6 +151,7 @@ typedef struct win_state
 	bool appearance_known;
 	pf_appearance last_appearance;
 	bool session_ending_sent;
+	HWINEVENTHOOK cloak_hook; /* hears the shell cloak and uncloak a window; null where there is none */
 	UINT message_taskbar_created;
 	/* The shell's auto-hiding taskbar on each edge (ABE_LEFT ... ABE_BOTTOM), or null, as asked once and asked again
 	   after the work area or the screens change: a maximised drawn caption needs it in every WM_NCCALCSIZE. */
@@ -345,6 +349,9 @@ void* win_drag_test_target(HWND hwnd);
 void win_drag_test_stand_in(bool on);
 /* The IDataObject* a drag out of this data offers, for a test that asks it as a target does; the caller releases it. */
 void* win_drag_test_object(const pf_clip_data* data);
+
+/* Names the view the tray's callbacks are posted to, with no icon on the tray. */
+void win_shell_test_tray(struct ui_view* view, uint64_t token, uint64_t generation);
 
 /* ---- win_stdio.c ------------------------------------------------------------------------------------------------- */
 

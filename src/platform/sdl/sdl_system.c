@@ -118,14 +118,6 @@ static ld_rect screen_rect(const SDL_Rect* r, float scale)
 	return out;
 }
 
-/* Whether a window system gives its windows a pixel density of their own, so that a point is more than a pixel: macOS
-   and Wayland do, and X11 - whose scale the user sets and the interface follows - does not. */
-static bool has_density(void)
-{
-	const char* driver = SDL_GetCurrentVideoDriver();
-	return driver != NULL && (strcmp(driver, "cocoa") == 0 || strcmp(driver, "wayland") == 0);
-}
-
 /* Places the displays in screen pixels. Where they share a density, that is SDL's layout scaled; where they do not,
    each keeps its own extent in pixels and is packed against the display it touches - nearest the origin first - so that
    none overlaps another. */
@@ -274,9 +266,12 @@ size_t sdl_displays_get(sdl_display_slice room)
 		sdl_display* d = &out[count];
 		memset(d, 0, sizeof *d);
 		d->id = ids[i];
-		float scale = SDL_GetDisplayContentScale(d->id);
-		d->scale = scale < 0.5f ? 1.0f : scale;
-		d->pixel_scale = has_density() ? d->scale : 1.0f;
+		/* macOS and Wayland give the desktop's mode a density and leave the content scale 1; X11 has only the content
+		   scale. */
+		const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(d->id);
+		d->pixel_scale = mode != NULL && mode->pixel_density > 0.0f ? mode->pixel_density : 1.0f;
+		const float scale = SDL_GetDisplayContentScale(d->id);
+		d->scale = d->pixel_scale * (scale < 0.5f ? 1.0f : scale);
 		if (!SDL_GetDisplayBounds(d->id, &d->bounds))
 		{
 			continue;
@@ -526,6 +521,11 @@ void* pf_gpu_device(void)
 {
 	/* SDL's renderer keeps its device to itself: decoders make their own. */
 	return NULL;
+}
+
+dd_string pf_gpu_description(void)
+{
+	return dd_string_cstr(sdl_gpu_description());
 }
 
 dd_status pf_video_surface_create(const dd_allocator* alloc, void* texture, uint32_t slice, int32_t width,

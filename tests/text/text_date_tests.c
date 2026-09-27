@@ -403,6 +403,11 @@ static void iso_exif_and_xml_dates_read(dd_test* t)
 	DD_EXPECT_EQ_I64(t, 31, date_parsed_day("2006-01-14 15:51:31").second);
 	DD_EXPECT_EQ_I64(t, 2006, date_parsed_day("2006:01:14 15:51:31").year);
 	DD_EXPECT_EQ_I64(t, 13, date_parsed_day("2011-10-03T02:59:13.000000Z").second);
+	/* XMP may leave the seconds out. */
+	DD_EXPECT_EQ_U64(t, txt_date_from_day((txt_day){2006, 10, 26, 12, 30, 0}).intervals,
+	                 date_exif("2006-10-26T12:30").value);
+	DD_EXPECT_EQ_U64(t, txt_date_from_day((txt_day){2006, 10, 26, 12, 30, 0}).intervals,
+	                 date_parse("2006-10-26T12:30-07:00").value);
 
 	DD_EXPECT(t, !date_parse("2006-01-14 15:51:inf").ok);
 	DD_EXPECT(t, !date_parse("2006-01-14 15:51:nan").ok);

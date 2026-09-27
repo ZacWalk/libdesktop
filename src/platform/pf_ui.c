@@ -652,6 +652,7 @@ uint32_t pf_ui_drop(pf_window* w, const pf_event* e, uint32_t effects, const pf_
 	ui_input u;
 	memset(&u, 0, sizeof u);
 	u.kind = UI_IN_DROP;
+	u.drop_image = e->image;
 	u.via = UI_VIA_POINTER;
 	u.mods = e->input.mods;
 	u.effects = effects;
@@ -696,6 +697,7 @@ uint32_t pf_ui_drag(pf_window* w, const pf_event* e, uint32_t effects)
 	u.surface = w->kind == PF_WINDOW_POPUP ? w->popup_id : 0;
 	u.at.x = (float)e->at.x;
 	u.at.y = (float)e->at.y;
+	u.drop_image = e->image;
 	switch ((pf_drag_phase)e->value)
 	{
 	case PF_DRAG_ENTER:

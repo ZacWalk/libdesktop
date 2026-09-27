@@ -928,6 +928,21 @@ static void test_repeat_elements(dd_test* t)
 		DD_EXPECT_EQ_U64(t, 0, element);
 		DD_EXPECT_EQ_U64(t, 0, row);
 	}
+	/* Fewer, more, and the whole repeat hidden: just the elements it has are shown. */
+	static const uint32_t counts[] = {2, 4, 0, CORE_ELEMENTS, 1, 3};
+	for (uint32_t k = 0; k < sizeof counts / sizeof counts[0]; ++k)
+	{
+		v.repeat.count = counts[k];
+		ui_show(&v.view, ID_REPEAT, k != 3);
+		ui_update(&v.view, ID_REPEAT);
+		(void)ui_test_frame(&fx->window);
+		for (i = 0; i < CORE_ELEMENTS; ++i)
+		{
+			const bool shown = k != 3 && i < counts[k];
+			DD_EXPECT(t, ((v.element[i].label.control.live & UI_SHOWN) != 0) == shown);
+			DD_EXPECT_NEAR(t, shown ? 20.0 : 0.0, (double)(v.element[i].box.control.bounds.height), 0.01);
+		}
+	}
 	ui_test_end(fx);
 }
 

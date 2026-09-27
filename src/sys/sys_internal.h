@@ -86,4 +86,9 @@ dd_status sys_dir_next_one(sys_dir_iter* it, dd_slice_u8 name_storage, sys_dir_e
 // move may answer with a copy.
 dd_status sys_path_move_native(dd_string from, dd_string to, bool replace, bool* cross_volume, dd_error* error);
 
+// The length of the part of path that names a server and its share, which no call can make (path_win.c, path_posix.c): the
+// "\\server\share" of a UNC path, plain or with the "\\?\UNC\" prefix, and the prefix alone of another "\\?\" path. 0 for a
+// path with neither, and always on POSIX.
+size_t sys_path_share_root(dd_string path);
+
 #endif

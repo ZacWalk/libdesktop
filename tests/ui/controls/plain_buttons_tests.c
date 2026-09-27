@@ -1008,6 +1008,42 @@ static void test_button_icon_override(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* A label with no room to be read gives way to its icon alone; one with room is painted. */
+static void test_narrow_button_paints_only_its_icon(dd_test* t)
+{
+	for (int narrow = 0; narrow < 2; ++narrow)
+	{
+		const ui_def defs[] = {
+			{.kind = UI_COLUMN, .children = 1, .pad = 8},
+			{.kind = UI_BUTTON,
+		     .id = ID_FLAT,
+		     .state = offsetof(buttons_view, flat),
+		     .align = UI_ALIGN_START,
+		     .style = UI_BUTTON_FLAT,
+		     .width = narrow != 0 ? 40 : 160,
+		     .icon = 0xE002,
+		     .text = DD_STR("Go to file")},
+		};
+		uint8_t states[3] = {0, 0, 0};
+		ui_app_def tables = buttons_tables(dd_slice_of(states, sizeof states));
+		buttons_view v;
+		buttons_init(&v);
+		v.view.def = defs;
+		v.view.count = (uint32_t)(sizeof defs / sizeof defs[0]);
+		ui_test_fixture* fx = buttons_begin(t, &tables, &v.view);
+		if (fx == NULL)
+		{
+			return;
+		}
+		const uint64_t labelled = ui_test_image_hash(ui_test_pixels(&fx->window, 0));
+		v.flat.control.flags |= UI_BUTTON_ICON_ONLY;
+		ui_update(&v.view, ID_FLAT);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT(t, (labelled == ui_test_image_hash(ui_test_pixels(&fx->window, 0))) == (narrow != 0));
+		ui_test_end(fx);
+	}
+}
+
 static void test_caption_button_follows_window_state(dd_test* t)
 {
 	static const ui_def caption[] = {
@@ -1087,6 +1123,7 @@ static const dd_test_case buttons_cases[] = {
 	{"compact_menu_keeps_name_and_action", test_compact_menu_keeps_name_and_action},
 	{"button_roles", test_button_roles},
 	{"button_icon_override", test_button_icon_override},
+	{"narrow_button_paints_only_its_icon", test_narrow_button_paints_only_its_icon},
 	{"caption_button_follows_window_state", test_caption_button_follows_window_state},
 	{"wrapped_choices", test_wrapped_choices},
 	{"check_toggles", test_check_toggles},

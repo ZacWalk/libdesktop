@@ -1056,6 +1056,53 @@ static void planar_conversion_holds_to_the_reference(dd_test* t)
 	dd_arena_free(&arena);
 }
 
+/* Neutral chroma is the code 128, or 512 in ten bits, and leaves a grey with no tint; black and white of each range are
+   0 and 255. */
+static void planar_greys_are_neutral(dd_test* t)
+{
+	static const struct
+	{
+		dd_pixel_format format;
+		bool limited;
+		uint16_t luma;
+		uint8_t grey;
+	} cases[] = {{DD_PIXEL_NV12, true, 16, 0},     {DD_PIXEL_NV12, true, 126, 128}, {DD_PIXEL_NV12, true, 235, 255},
+	             {DD_PIXEL_NV12, false, 0, 0},     {DD_PIXEL_NV12, false, 77, 77},  {DD_PIXEL_NV12, false, 255, 255},
+	             {DD_PIXEL_P010, true, 64, 0},     {DD_PIXEL_P010, true, 500, 127}, {DD_PIXEL_P010, true, 940, 255},
+	             {DD_PIXEL_P010, false, 1023, 255}};
+	static const dd_yuv_matrix matrices[] = {DD_YUV_BT601, DD_YUV_BT709, DD_YUV_BT2020};
+	dd_arena arena;
+	dd_arena_init_growable(&arena, t->alloc, 0);
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		const bool wide = cases[i].format == DD_PIXEL_P010;
+		const uint16_t luma10 = (uint16_t)(cases[i].luma << 6);
+		const uint16_t chroma10[2] = {512 << 6, 512 << 6};
+		const uint8_t luma8 = (uint8_t)cases[i].luma;
+		const uint8_t chroma8[2] = {128, 128};
+		for (size_t m = 0; m < sizeof matrices / sizeof matrices[0]; ++m)
+		{
+			const dd_image_view view = {.pixels = wide ? (const uint8_t*)&luma10 : &luma8,
+			                            .stride = 2,
+			                            .width = 1,
+			                            .height = 1,
+			                            .format = cases[i].format,
+			                            .matrix = matrices[m],
+			                            .limited_range = cases[i].limited,
+			                            .chroma = wide ? (const uint8_t*)chroma10 : chroma8,
+			                            .chroma_stride = 4};
+			dd_image_view got;
+			if (DD_EXPECT_OK(t, draw_yuv_bgrx(&view, draw_kernels_plain(), NULL, &arena, &got)))
+			{
+				DD_EXPECT_EQ_U64(t, cases[i].grey, got.pixels[0]);
+				DD_EXPECT_EQ_U64(t, cases[i].grey, got.pixels[1]);
+				DD_EXPECT_EQ_U64(t, cases[i].grey, got.pixels[2]);
+			}
+		}
+	}
+	dd_arena_free(&arena);
+}
+
 static const dd_test_case kernel_cases_list[] = {
 	{"selection_follows_bits_and_level", selection_follows_bits_and_level},
 	{"alpha_rounds_and_holds", alpha_rounds_and_holds},
@@ -1067,6 +1114,7 @@ static const dd_test_case kernel_cases_list[] = {
 	{"avx2_holds_to_plain", avx2_holds_to_plain},
 	{"neon_holds_to_plain", neon_holds_to_plain},
 	{"planar_conversion_holds_to_the_reference", planar_conversion_holds_to_the_reference},
+	{"planar_greys_are_neutral", planar_greys_are_neutral},
 };
 
 const dd_test_suite draw_kernel_suite = {"draw.kernels", kernel_cases_list,

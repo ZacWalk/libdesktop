@@ -358,7 +358,10 @@ static void serve_connection(sys_instance_receiver* r, HANDLE pipe, HANDLE io_ev
 	io.error_code = 0;
 	if (pipe_write_all(&io, &reply, 1))
 	{
-		FlushFileBuffers(pipe);
+		// Closing the pipe would drop a reply the client has not read, so the client's own close is waited for, which ends
+		// this read. FlushFileBuffers would wait for that with no limit, and a stop could not end it.
+		uint8_t end;
+		(void)pipe_io(&io, (dd_slice_u8){&end, 1});
 	}
 	dd_arena_free(&arena);
 }

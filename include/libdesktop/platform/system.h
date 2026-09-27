@@ -164,6 +164,10 @@ uint32_t pf_capabilities(void);
    GPU, or when drawing in software. */
 void* pf_gpu_device(void);
 
+/* The renderer's device in words, for people to read: "Direct3D 11.1 (NVIDIA GeForce RTX 4070)". Empty when drawing
+   in software, and before the first window is drawn on the GPU. UI thread; good until the device is lost. */
+dd_string pf_gpu_description(void);
+
 /* The system's own description, for diagnostics and the agent: "Windows 11 10.0.26100". Static. */
 dd_string pf_system_description(void);
 

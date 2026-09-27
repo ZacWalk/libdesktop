@@ -117,6 +117,12 @@ dd_status sys_path_set_times(const dd_string path, const int64_t created, const 
 	return DD_OK;
 }
 
+size_t sys_path_share_root(const dd_string path)
+{
+	(void)path;
+	return 0;
+}
+
 dd_status sys_path_delete(const dd_string path, dd_error* error)
 {
 	sys_posix_path text;

@@ -110,7 +110,8 @@ dd_status ui_window_set_view(ui_window* w, uint32_t slot, ui_view* view, ui_view
 /* The view in slot, or null. */
 ui_view* ui_window_view(const ui_window* w, uint32_t slot);
 
-/* Shows or hides slot - its transition running where its ui_slot names one - and whether it shows. */
+/* Shows or hides slot - its transition running where its ui_slot names one - and whether it shows. Hiding the slot with
+   the keyboard gives the keyboard to the first view still shown. */
 void ui_window_show_slot(ui_window* w, uint32_t slot, bool shown);
 bool ui_window_slot_shown(const ui_window* w, uint32_t slot);
 

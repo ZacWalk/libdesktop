@@ -133,20 +133,19 @@ struct pf_native
 	bool gpu_refused;      /* the device was lost or failed the window too often: the CPU draws it from now on */
 	uint8_t gpu_failures;  /* frames in a row the device failed while it was still there */
 	uint64_t gpu_retry_ns; /* SDL_GetTicksNS when the device is offered the window again after a failure; 0 if not */
-	bool presented_once;
 	bool accessibility_wanted;
 };
 
 /* ---- A display --------------------------------------------------------------------------------------------------- */
 
-/* A display as SDL gives it - its bounds and usable area in SDL's points, its content scale - and where it lies in
+/* A display as SDL gives it - its bounds and usable area in SDL's points, its scale - and where it lies in
    screen pixels: displays of different scales are placed so they do not overlap, as Windows' virtual desktop does. */
 typedef struct sdl_display
 {
 	SDL_DisplayID id;
 	SDL_Rect bounds;
 	SDL_Rect usable;
-	float scale;       /* content scale: what the user wants the interface to scale by */
+	float scale;       /* pixels to a logical unit: SDL's content scale times pixel_scale, as for a window */
 	float pixel_scale; /* pixels to an SDL point: 1 where the window system has no density of its own (X11) */
 	ld_rect screen;    /* in screen pixels */
 	ld_rect screen_usable;
@@ -157,13 +156,12 @@ typedef struct sdl_display
 typedef struct sdl_state
 {
 	bool begun;
-	bool video;     /* SDL's video subsystem is up */
-	bool headless;  /* its driver is SDL's offscreen or dummy one: no window system, no GPU, no popup windows */
-	bool callbacks; /* the loop is driven by SDL's main callbacks */
-	bool quit_seen;
-	bool in_app_quit;           /* the run is ending inside SDL's AppQuit, after which SDL quits itself */
-	bool gpu_allowed;           /* pf_config.render is not PF_RENDER_SOFTWARE */
-	SDL_TimerID timer;          /* the one-shot timer that ends a wait at the loop's next deadline */
+	bool video;        /* SDL's video subsystem is up */
+	bool headless;     /* its driver is SDL's offscreen or dummy one: no window system, no GPU, no popup windows */
+	bool callbacks;    /* the loop is driven by SDL's main callbacks */
+	bool in_app_quit;  /* the run is ending inside SDL's AppQuit, after which SDL quits itself */
+	bool gpu_allowed;  /* pf_config.render is not PF_RENDER_SOFTWARE */
+	SDL_TimerID timer; /* the one-shot timer that ends a wait at the loop's next deadline */
 	uint64_t timer_deadline_ns; /* when it fires */
 	pf_appearance appearance;
 	bool appearance_known;
@@ -342,6 +340,8 @@ uint32_t sdl_access_caps(void);
    subsystem, which an application may still hold - and the tray is removed and the screen saver allowed again. */
 void sdl_audio_end(void);
 void sdl_shell_end(void);
+/* SDL says a device has gone: each output open on it is lost. */
+void sdl_audio_device_removed(SDL_AudioDeviceID device);
 /* A file dialog still open when the run ends: its answer is dropped, and its job given back. */
 void sdl_dialogs_end(void);
 /* At the start of each pass, on the loop's thread: a file dialog's answer that came on another thread is posted to its

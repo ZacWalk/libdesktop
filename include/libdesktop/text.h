@@ -6,9 +6,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: text, the umbrella of the text and data no window needs: UTF-8 and UTF-16, case, comparison, wildcards,
-// fuzzy matching, dates, base64, JSON read and written, numbers and strings, the text buffer, the syntax highlighters,
-// Markdown and table layout. It sits on base alone and makes no system call. Each header compiles alone
-// as C and as C++.
+// fuzzy matching, dates, base64, JSON read and written, numbers and strings, the text buffer, the lexers and
+// highlighters of source code, Markdown and table layout. It sits on base alone and makes no system call. Each header
+// compiles alone as C and as C++.
 
 #ifndef LIBDESKTOP_TEXT_H
 #define LIBDESKTOP_TEXT_H
@@ -24,6 +24,7 @@
 #include "libdesktop/text/json_write.h"
 #include "libdesktop/text/number.h"
 #include "libdesktop/text/strings.h"
+#include "libdesktop/text/lex.h"
 #include "libdesktop/text/syntax.h"
 #include "libdesktop/text/markdown.h"
 #include "libdesktop/text/buffer.h"

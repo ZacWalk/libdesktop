@@ -214,17 +214,7 @@ static dd_string diff_line(const ui_diff_state* st, uint32_t side, uint32_t line
 
 static txt_language diff_language(const ui_diff_state* st)
 {
-	switch (st->diff.language)
-	{
-	case TXT_LANG_MARKDOWN: return TXT_LANG_MARKDOWN;
-	case TXT_LANG_CPP: return TXT_LANG_CPP;
-	case TXT_LANG_RUST: return TXT_LANG_RUST;
-	case TXT_LANG_CSHARP: return TXT_LANG_CSHARP;
-	case TXT_LANG_TYPESCRIPT: return TXT_LANG_TYPESCRIPT;
-	case TXT_LANG_PYTHON: return TXT_LANG_PYTHON;
-	case TXT_LANG_POWERSHELL: return TXT_LANG_POWERSHELL;
-	default: return TXT_LANG_PLAIN;
-	}
+	return st->diff.language < (uint32_t)TXT_LANG_COUNT ? (txt_language)st->diff.language : TXT_LANG_PLAIN;
 }
 
 static uint32_t diff_tab(const ui_diff_state* st)
@@ -322,7 +312,7 @@ static void diff_geometry(ui_ctx* c, ui_diff_state* st, ld_rectf bounds, bool se
 	g->rows = diff_total_rows(st, g->unified);
 	if (st->minimap != 0)
 	{
-		const float width = ui_minf((float)c->theme->metrics.minimap, bounds.width * 0.25f);
+		const float width = ui_ctrl_document_map(c->theme, bounds.width);
 		bounds.width -= width;
 		g->map = ui_rectf(bounds.x + bounds.width, bounds.y, width, bounds.height);
 		g->map_row = g->rows != 0 ? ui_minf(2.0f, bounds.height / (float)g->rows) : 0.0f;
@@ -501,13 +491,13 @@ static void diff_common(dd_string a, dd_string b, size_t* prefix, size_t* suffix
 /* ---- Painting ------------------------------------------------------------------------------------------------- */
 
 /* The highlighter's cookie line of side starts with, from DIFF_COOKIE_REACH lines above it. */
-static uint32_t diff_cookie(const ui_diff_state* st, uint32_t side, uint32_t line)
+static uint64_t diff_cookie(const ui_diff_state* st, uint32_t side, uint32_t line)
 {
 	const txt_buffer* b = diff_buffer(st, side);
 	const txt_language lang = diff_language(st);
 	const size_t lines = b != NULL ? txt_buffer_line_count(b) : 0;
 	txt_block_slice none;
-	uint32_t cookie = 0;
+	uint64_t cookie = 0;
 	uint32_t l;
 	size_t count = 0;
 	none.p = NULL;
@@ -528,7 +518,7 @@ typedef struct diff_cell
 {
 	dd_string text;
 	uint32_t line;
-	uint32_t cookie;
+	uint64_t cookie;
 	ui_color ground;
 	ui_color tint;      /* the changed part's */
 	size_t change_from; /* its bytes */
@@ -537,7 +527,7 @@ typedef struct diff_cell
 } diff_cell;
 
 static void diff_paint_text(ui_paint* p, diff_work* k, const diff_geo* g, const ui_diff_state* st,
-                            const diff_cell* cell, float x, float width, float y, uint32_t* cookie)
+                            const diff_cell* cell, float x, float width, float y, uint64_t* cookie)
 {
 	ui_ctx* c = ui_paint_base(p);
 	const ui_theme* th = c->theme;
@@ -708,7 +698,7 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 	diff_geo g;
 	diff_work k;
 	uint32_t row;
-	uint32_t cookie[2] = {0, 0};
+	uint64_t cookie[2] = {0, 0};
 	uint32_t next_line[2] = {UINT32_MAX, UINT32_MAX};
 	float y;
 	(void)d;
@@ -831,7 +821,7 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 				}
 				if (ui_paint_clip_push(p, ui_rectf(x, y, w, g.rh)))
 				{
-					uint32_t* ck = &cookie[side];
+					uint64_t* ck = &cookie[side];
 					if (next_line[side] != cell.line)
 					{
 						*ck = diff_cookie(st, side, cell.line);
@@ -1050,6 +1040,16 @@ static void diff_open(ui_input_ctx* ic, const ui_diff_state* st, const diff_geo*
 	}
 }
 
+/* Tells the view where the rows now start, where that is not before. */
+static void diff_scrolled(ui_input_ctx* ic, const ui_diff_state* st, const diff_geo* g, uint32_t before)
+{
+	const uint32_t top = diff_top_row(st, g);
+	if (top != before)
+	{
+		(void)ui_emit(ic, (uint16_t)UI_EV_VIEW, (uint64_t)top + 1);
+	}
+}
+
 static void diff_map_scroll(ui_input_ctx* ic, ui_diff_state* st, const diff_geo* g, ld_pointf at)
 {
 	if (g->map_row <= 0.0f) return;
@@ -1073,22 +1073,17 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 	diff_geo g;
 	(void)d;
 	diff_geometry(c, st, st->control.bounds, true, &g);
+	const uint32_t before = diff_top_row(st, &g);
 	switch (in->kind)
 	{
 	case UI_IN_WHEEL:
-	{
-		const uint32_t before = diff_top_row(st, &g);
 		if (ui_scroller_input(ic, &st->scroll, g.bars, in))
 		{
-			if (diff_top_row(st, &g) != before)
-			{
-				(void)ui_emit(ic, (uint16_t)UI_EV_VIEW, (uint64_t)diff_top_row(st, &g) + 1);
-			}
+			diff_scrolled(ic, st, &g, before);
 			ui_ctx_dirty(c);
 			return true;
 		}
 		return false;
-	}
 	case UI_IN_POINTER_DOWN:
 	{
 		uint8_t side = 0;
@@ -1111,6 +1106,7 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		}
 		if (ui_scroller_input(ic, &st->scroll, g.bars, in))
 		{
+			diff_scrolled(ic, st, &g, before);
 			ui_ctx_dirty(c);
 			return true;
 		}
@@ -1166,6 +1162,7 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		}
 		if (st->scroll.dragging != 0 && ui_scroller_input(ic, &st->scroll, g.bars, in))
 		{
+			diff_scrolled(ic, st, &g, before);
 			ui_ctx_dirty(c);
 			return true;
 		}
@@ -1186,6 +1183,7 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 				st->caret_row = row;
 				ui_ctx_dirty(c);
 			}
+			diff_scrolled(ic, st, &g, before);
 			return true;
 		}
 		const bool over = diff_on_divider(&g, in->at);
@@ -1402,7 +1400,7 @@ static bool diff_valid(const ui_diff* diff)
 	{
 		return false;
 	}
-	if (diff->language > (uint32_t)TXT_LANG_POWERSHELL)
+	if (diff->language >= (uint32_t)TXT_LANG_COUNT)
 	{
 		return false;
 	}

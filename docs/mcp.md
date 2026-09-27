@@ -283,7 +283,9 @@ each state it is given - the window as it starts, or as a states file's tool cal
 reads its snapshot, and with `--write` presses each control a person could: every enabled button, link, tab, menu row,
 check and choice the snapshot lists. After each it checks that the process lives, that no tool failed, that the log
 shows no new error and that the window settles, and pictures what the press opened - a dialog, a menu, a page - before
-it starts the state again. It writes `report.md` and `report.json` beside the pictures:
+it starts the state again. It selects a chart's points too, and enters a state again where a press turned the page. A
+command the application never runs for an agent is reported as refused, not failed. It writes `report.md` and
+`report.json` beside the pictures:
 
 ```powershell
 python tools\agent_sweep.py --out sweep --arg=--profile=C:\tmp\profile app.exe

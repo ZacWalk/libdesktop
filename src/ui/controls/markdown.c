@@ -467,7 +467,6 @@ static bool md_table_begin(md_walk* w, size_t start)
 	size_t pos = start;
 	size_t row = 0;
 	const uint32_t links = w->links;
-	const dd_arena_mark mark = dd_arena_save(c->scratch);
 	bool ok = true;
 	for (i = 0; i < MD_COLUMNS; ++i)
 	{
@@ -485,6 +484,7 @@ static bool md_table_begin(md_walk* w, size_t start)
 		}
 		if (row != 1)
 		{
+			const dd_arena_mark mark = dd_arena_save(c->scratch);
 			dd_string* cells = (dd_string*)dd_arena_array(c->scratch, line.len + 1, sizeof(dd_string),
 			                                              _Alignof(dd_string));
 			size_t count = 0;
@@ -509,11 +509,11 @@ static bool md_table_begin(md_walk* w, size_t start)
 			{
 				columns = count > MD_COLUMNS ? (uint32_t)MD_COLUMNS : (uint32_t)count;
 			}
+			dd_arena_restore(c->scratch, mark);
 		}
 		row += 1;
 		pos = end < w->source.len ? end + 1 : end;
 	}
-	dd_arena_restore(c->scratch, mark);
 	w->links = links;
 	if (!ok || columns == 0)
 	{
@@ -1434,7 +1434,7 @@ static bool mdk_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 			return false;
 		}
 		ui_input_focus(ic);
-		st->pressed_link = link;
+		st->pressed_link = in->clicks >= 2 ? 0 : link; /* the first click followed it */
 		st->press_at = in->at;
 		if (in->clicks >= 2)
 		{

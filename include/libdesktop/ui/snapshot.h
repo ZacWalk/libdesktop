@@ -141,7 +141,7 @@ typedef enum ui_action_kind
 	UI_DO_SET_TEXT,  /* an entry's text: text, then committed as Enter would */
 	UI_DO_SET_VALUE, /* a slider's, a number's, a progress's: number, held to its range and step */
 	UI_DO_SELECT,    /* a choice by its id (number), a tab, a record by key - added to the selection with extend */
-	UI_DO_EXPAND,
+	UI_DO_EXPAND,    /* a branch, a dropdown, a menu; an edit's completions, listed for the text it holds */
 	UI_DO_COLLAPSE,
 	UI_DO_SCROLL,  /* by delta, in dips; to a record with key */
 	UI_DO_OPEN,    /* a record, as a double click opens it */

@@ -6,8 +6,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: the window's suite - its block, views shown and swapped in slots and the order their life events come in,
-// a view closed or swapped during its own callback, slots docked with a splitter dragged, timers, posts and a close
-// asked for.
+// a view closed or swapped during its own callback, slots docked with a splitter dragged, a view moved between slots, a
+// slot hidden, timers, posts and a close asked for.
 
 #include "core_tests.h"
 
@@ -239,6 +239,78 @@ static void test_slots_and_splitter(dd_test* t)
 	ui_test_end(fx);
 }
 
+static void test_view_moves_and_slot_hides(dd_test* t)
+{
+	/* Two slots over the same room, so that hiding one changes the bounds of no other. */
+	static const ui_slot slots[2] = {{1, UI_FILL, {0, 0, 0, 0}, 0, 0, 0}, {2, UI_FILL, {0, 0, 0, 0}, 0, 0, 0}};
+	core_view v;
+	core_log log;
+	ui_test_fixture* fx = core_begin(t, NULL, NULL, 320, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_window* const w = fx->window.w;
+	memset(&log, 0, sizeof log);
+	core_view_init(&v, ui_def_list_make(button_def, 2), "moved");
+	ui_window_set_slots(w, (ui_slot_list){slots, 2});
+	DD_EXPECT_OK(t, ui_window_set_view(w, 1, &v.view, core_logged, &log));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_OK(t, ui_window_set_view(w, 2, &v.view, core_logged, &log));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, ui_window_view(w, 1) == NULL);
+	DD_EXPECT(t, ui_window_view(w, 2) == &v.view);
+	DD_EXPECT_NEAR(t, 320.0, (double)v.view.bounds.width, 0.01);
+	DD_EXPECT_EQ_U64(t, CORE_LOG, core_find(&log, 'm', UI_EV_CLOSED, 0));
+	const uint64_t drawn = ui_test_image_hash(ui_test_pixels(&fx->window, 0));
+	/* What it already is asks for no frame. */
+	const uint32_t asked = fx->host.invalidated;
+	ui_enable(&v.view, button_def[1].id, true);
+	DD_EXPECT_EQ_U64(t, asked, fx->host.invalidated);
+	DD_EXPECT(t, !ui_test_frame(&fx->window));
+	/* A hidden slot's layer leaves the list, so the frame changed; shown again it is drawn whole. */
+	const uint64_t paints = w->paints;
+	ui_window_show_slot(w, 2, false);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 0, fx->window.last.layer_count);
+	DD_EXPECT(t, w->paints != paints);
+	ui_window_show_slot(w, 2, true);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, drawn, ui_test_image_hash(ui_test_pixels(&fx->window, 0)));
+	ui_test_end(fx);
+}
+
+static void test_hiding_the_focused_slot_moves_the_keyboard(dd_test* t)
+{
+	static const ui_slot slots[2] = {{1, UI_LEFT, {100, 0, 0, 0}, 0, 0, 0}, {2, UI_FILL, {0, 0, 0, 0}, 0, 0, 0}};
+	core_view left;
+	core_view fill;
+	core_log log;
+	ui_test_fixture* fx = core_begin(t, NULL, NULL, 320, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_window* const w = fx->window.w;
+	memset(&log, 0, sizeof log);
+	core_view_init(&left, ui_def_list_make(button_def, 2), "left");
+	core_view_init(&fill, ui_def_list_make(button_def, 2), "fill");
+	ui_window_set_slots(w, (ui_slot_list){slots, 2});
+	DD_EXPECT_OK(t, ui_window_set_view(w, 1, &left.view, core_logged, &log));
+	DD_EXPECT_OK(t, ui_window_set_view(w, 2, &fill.view, core_logged, &log));
+	DD_EXPECT(t, ui_focus(&fill.view, button_def[1].id));
+	DD_EXPECT(t, ui_window_focus(w) == &fill.view);
+	ui_window_show_slot(w, 2, false);
+	DD_EXPECT(t, ui_window_focus(w) == &left.view);
+	ui_window_show_slot(w, 1, false);
+	DD_EXPECT(t, ui_window_focus(w) == NULL);
+	ui_window_show_slot(w, 2, true);
+	DD_EXPECT(t, ui_window_focus(w) == &fill.view);
+	ui_window_show_slot(w, 1, true);
+	DD_EXPECT(t, ui_window_focus(w) == &fill.view);
+	ui_test_end(fx);
+}
+
 static void test_timers(dd_test* t)
 {
 	core_view v;
@@ -299,6 +371,8 @@ static const dd_test_case window_cases[] = {
 	{"close_inside_callback", test_close_inside_callback},
 	{"swap_inside_callback", test_swap_inside_callback},
 	{"slots_and_splitter", test_slots_and_splitter},
+	{"view_moves_and_slot_hides", test_view_moves_and_slot_hides},
+	{"hiding_the_focused_slot_moves_the_keyboard", test_hiding_the_focused_slot_moves_the_keyboard},
 	{"timers", test_timers},
 	{"posts_and_closing", test_posts_and_closing},
 };

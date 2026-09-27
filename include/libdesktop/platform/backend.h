@@ -105,15 +105,16 @@ typedef enum pf_drag_phase
 
 typedef struct pf_event
 {
-	uint32_t kind;        /* pf_event_kind */
-	bool flag;            /* PF_EV_FOCUS, PF_EV_ACTIVE */
-	uint32_t value;       /* PF_EV_SYSTEM, PF_EV_MENU, PF_EV_DRAG */
-	pf_input input;       /* PF_EV_INPUT; the mods of PF_EV_DROP and PF_EV_DRAG */
-	ld_rect rect;         /* PF_EV_EXPOSE: in client pixels; empty is all */
-	ld_point at;          /* PF_EV_DROP, PF_EV_DRAG */
-	uint32_t paths_kind;  /* PF_EV_DROP, PF_EV_DRAG: pf_paths_kind */
-	uint32_t effect;      /* PF_EV_DROP, PF_EV_DRAG, PF_EV_DRAG_DONE: PF_DROP_* */
-	dd_view_string items; /* PF_EV_DROP, PF_EV_DRAG: valid for the call */
+	uint32_t kind;              /* pf_event_kind */
+	bool flag;                  /* PF_EV_FOCUS, PF_EV_ACTIVE */
+	uint32_t value;             /* PF_EV_SYSTEM, PF_EV_MENU, PF_EV_DRAG */
+	pf_input input;             /* PF_EV_INPUT; the mods of PF_EV_DROP and PF_EV_DRAG */
+	ld_rect rect;               /* PF_EV_EXPOSE: in client pixels; empty is all */
+	ld_point at;                /* PF_EV_DROP, PF_EV_DRAG */
+	uint32_t paths_kind;        /* PF_EV_DROP, PF_EV_DRAG: pf_paths_kind */
+	uint32_t effect;            /* PF_EV_DROP, PF_EV_DRAG, PF_EV_DRAG_DONE: PF_DROP_* */
+	dd_view_string items;       /* PF_EV_DROP, PF_EV_DRAG: valid for the call */
+	const dd_image_view* image; /* Optional borrowed picture; empty view during drag. Never deferred. */
 } pf_event;
 
 /* Hands the loop what the system reported for window - or null for what is the session's. The loop routes it at once -

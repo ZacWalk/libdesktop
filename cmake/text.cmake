@@ -15,6 +15,7 @@ set(libdesktop_text_headers
     include/libdesktop/text/json_write.h
     include/libdesktop/text/number.h
     include/libdesktop/text/strings.h
+    include/libdesktop/text/lex.h
     include/libdesktop/text/syntax.h
     include/libdesktop/text/markdown.h
     include/libdesktop/text/buffer.h
@@ -37,6 +38,14 @@ set(libdesktop_text_sources
     src/text/txt_json_dtoa.c
     src/text/txt_number.c
     src/text/txt_strings.c
+    src/text/txt_lex_internal.h
+    src/text/txt_lex.c
+    src/text/txt_lex_code.c
+    src/text/txt_lex_js.c
+    src/text/txt_lex_script.c
+    src/text/txt_lex_data.c
+    src/text/txt_syntax_internal.h
+    src/text/txt_syntax_code.c
     src/text/txt_syntax.c
     src/text/txt_markdown.c
     src/text/txt_buffer.c

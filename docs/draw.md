@@ -65,11 +65,12 @@ text layouts go into the list's own table, so a layout must live as long as the 
 or BGRX8, treated as opaque, its fourth byte written 255. No pixel outside the `damage` is written.
 
 1. On the calling thread, each text the damage reaches is resolved into the atlas and placed as glyph quads; in a list
-   with layers, whose transforms the damage does not bound, every text is. A glyph the atlas cannot fit in this frame
-   is left out, and drawn once a generation has room for it; a glyph it will never hold - past its largest glyph side,
+   with layers, whose transforms the damage does not bound, every text is. A glyph the atlas cannot fit in this frame is
+   left out and counted in `draw_stats.glyphs_left_out`; platform then begins the atlas's next frame at once and, where
+   that retires a generation, draws the layer's damage again. A glyph it will never hold - past its largest glyph side,
    colour with no colour pages, or one the host fails - is remembered, drawn as nothing and not asked for again while
-   the atlas keeps it. A text is first held to the damage by its pens and lines, grown by twice its tallest line, so
-   one clear of the damage is not resolved; a text near it is culled glyph by glyph once its glyphs are resident.
+   the atlas keeps it. A text is first held to the damage by its pens and lines, grown by twice its tallest line, so one
+   clear of the damage is not resolved; a text near it is culled glyph by glyph once its glyphs are resident.
 2. Each layer's content is a group of commands, rendered innermost first into a buffer of the scratch over the part the
    frame needs; the frame is the last group.
 3. A group's rows are cut into bands, each replaying the commands whose reach meets it. The bands are tasks of the
@@ -166,11 +167,12 @@ at a time, and none may throw.
 The cache (`text.h`) is an instance in one block whose budget - fonts, entries and arena bytes per generation, the most
 glyphs and lines a layout holds - is fixed when it is made. It keeps measured and laid-out text in two generations and
 copies each layout it builds into the caller's arena, so a layout depends on nothing the cache may drop. The atlas
-(`atlas.h`) is an instance in one block, its pages held whole at their largest side: two generations, one page each per
-format, the older retired whole by `draw_atlas_frame_begin` when the newer fills. A generation that filled in the frame
-it began, with that frame's glyphs left out, is held for a number of frames that doubles each time it happens again (to
-64), rather than retired and refilled every frame; until a generation has room, a glyph of the older one is drawn from
-where it lies.
+(`atlas.h`) is an instance with two generations, one page each per format: in the caller's block its pages are held
+whole at their largest side, and from an allocator each is a block of the side it has reached, moved as it doubles. The
+older generation is retired whole by `draw_atlas_frame_begin` when the newer fills. A generation that filled in the
+frame it began, with that frame's glyphs left out, is held for a number of frames that doubles each time it happens
+again (to 64), rather than retired and refilled every frame; until a generation has room, a glyph of the older one is
+drawn from where it lies.
 
 | Engine | Where | Particular to it |
 |---|---|---|
@@ -192,7 +194,7 @@ The shapes are [memory.md](../../dd/docs/memory.md)'s.
 |---|---|
 | A draw list; a text layout | The arena passed to `draw_list_begin`; to `draw_text_layout_build` or `_build_runs` |
 | A frame's working storage | The scratch passed to `draw_raster`, and the `workers` arenas ([arenas](../../dd/docs/memory.md#arenas-scratch)) |
-| The texture table, the text cache, the atlas, a panorama source | [One block](../../dd/docs/memory.md#instances-one-block) each, from `_create` or in the caller's block through `_init`, sized when made; each texture copy one allocation from the table's allocator |
+| The texture table, the text cache, the atlas, a panorama source | [One block](../../dd/docs/memory.md#instances-one-block) each, from `_create` or in the caller's block through `_init`, sized when made; each texture copy, and each page of an atlas from `_create`, one allocation of its own |
 | A system text engine | One block from the allocator `draw_*_host_create` is given; the system's own objects are the system's |
 
 `draw_surface_make`, `draw_text_glyph_quads` and the host's calls answer `DD_TOO_SMALL`, writing nothing, when the

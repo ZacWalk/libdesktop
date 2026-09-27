@@ -425,6 +425,14 @@ static void test_two_fingers_and_a_pinch_are_the_wheel(dd_test* t)
 	pinch.type = SDL_EVENT_PINCH_END;
 	pt_sdl_deliver(&pinch);
 	DD_EXPECT_EQ_U64(t, 1, wheels_with(&f, PF_MOD_CTRL));
+	/* macOS names no window in a pinch: it is for the one the pointer is in. */
+	(void)SDL_ShowWindow(pt_sdl_window_of(PT_MAIN));
+	DD_EXPECT(t, SDL_GetMouseFocus() == pt_sdl_window_of(PT_MAIN));
+	pt_forget(&f);
+	pinch.pinch.windowID = 0;
+	pinch.type = SDL_EVENT_PINCH_UPDATE;
+	pt_sdl_deliver(&pinch);
+	DD_EXPECT_EQ_U64(t, 1, wheels_with(&f, PF_MOD_CTRL));
 	close_main(t, &f);
 }
 
@@ -774,6 +782,143 @@ static void test_an_outputs_samples_are_queued_to_sdl(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 0, out.native);
 }
 
+/* SDL's word that a device has gone loses the output open on it, and no other. */
+static void test_a_device_that_goes_loses_its_output(dd_test* t)
+{
+	pt_fixture f;
+	if (!open_main(t, &f, 0))
+	{
+		return;
+	}
+	pf_audio_output out;
+	memset(&out, 0, sizeof out);
+	const dd_status status = pf_audio_output_open(dd_string_make(NULL, 0), 0.0, &f.locked.alloc, &out);
+	if (status == DD_UNSUPPORTED)
+	{
+		close_main(t, &f);
+		dd_test_skip(t, "SDL has no audio device here: its dummy driver is not in use");
+		return;
+	}
+	if (DD_EXPECT_OK(t, status))
+	{
+		const SDL_AudioDeviceID device = SDL_GetAudioStreamDevice(sdl_test_audio_stream(&out));
+		SDL_Event event;
+		SDL_zero(event);
+		event.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+		event.adevice.which = device + 1000;
+		pt_sdl_deliver(&event);
+		DD_EXPECT(t, !pf_audio_output_lost(&out));
+		event.adevice.which = device;
+		pt_sdl_deliver(&event);
+		DD_EXPECT(t, pf_audio_output_lost(&out));
+		pf_audio_output_close(&out);
+	}
+	close_main(t, &f);
+}
+
+/* ---- Displays and the loop's timer ------------------------------------------------------------------------------ */
+
+/* A display whose desktop mode has a density, as macOS and Wayland give one, is that many times its points in pixels. */
+static void test_a_displays_density_scales_it(dd_test* t)
+{
+	pt_fixture f;
+	if (!open_main(t, &f, 0))
+	{
+		return;
+	}
+	sdl_display before;
+	sdl_display after;
+	memset(&before, 0, sizeof before);
+	memset(&after, 0, sizeof after);
+	if (DD_EXPECT_EQ_U64(t, 1, sdl_displays_get((sdl_display_slice){&before, 1})))
+	{
+		/* The mode is SDL's own record of the display, which its headless drivers give a density of 1. */
+		SDL_DisplayMode* mode = (SDL_DisplayMode*)(uintptr_t)SDL_GetDesktopDisplayMode(before.id);
+		const float density = mode->pixel_density;
+		mode->pixel_density = density * 2.0f;
+		DD_EXPECT_EQ_U64(t, 1, sdl_displays_get((sdl_display_slice){&after, 1}));
+		mode->pixel_density = density;
+		DD_EXPECT(t, fabsf(after.pixel_scale - before.pixel_scale * 2.0f) < 0.001f);
+		DD_EXPECT(t, fabsf(after.scale - before.scale * 2.0f) < 0.001f);
+		DD_EXPECT_EQ_I64(t, (int64_t)(before.screen.right - before.screen.left) * 2,
+		                 after.screen.right - after.screen.left);
+	}
+	close_main(t, &f);
+}
+
+static dd_status start_with_a_window(pt_fixture* f, const pf_start* start)
+{
+	(void)start;
+	/* pt_open waits for a frame, which none comes for until the start has returned. */
+	pf_window_desc desc;
+	memset(&desc, 0, sizeof desc);
+	desc.size = size_of(200, 120);
+	desc.min_size = desc.size;
+	return pt_open_desc(f, PT_MAIN, &desc);
+}
+
+/* The first tick leaves the loop's timer as one that fired before its id was stored: named as armed, its time past, and
+   no longer SDL's. The next tick comes only if the loop arms another. */
+static uint32_t lose_the_timer(pt_fixture* f, uint64_t window, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	(void)f;
+	(void)window;
+	(void)reply;
+	if (e->type == UI_EV_OPENED)
+	{
+		(void)ui_view_timer(view, 9, 40);
+	}
+	if (e->type == UI_EV_TIMER && e->id == 9)
+	{
+		if (e->in.value >= 3)
+		{
+			pf_quit(7);
+			return UI_DEFAULT;
+		}
+		if (sdl.timer != 0)
+		{
+			(void)SDL_RemoveTimer(sdl.timer);
+		}
+		sdl.timer = 0x7FFFFFFF;
+		sdl.timer_deadline_ns = 1;
+		sys_atomic_store_u32(&sdl_waker.active_timer, 0x7FFFFFFF);
+	}
+	return UI_DEFAULT;
+}
+
+/* Ends a run that has stopped waking, so that it is a failure and not a hang. */
+static void end_a_stuck_run(void* ctx)
+{
+	if (sys_event_wait((sys_event*)ctx, 10000) != DD_OK)
+	{
+		pf_quit(1);
+	}
+}
+
+static void test_a_timer_that_fired_early_is_armed_again(dd_test* t)
+{
+	pt_fixture f;
+	pt_init(&f, t);
+	f.on_start = start_with_a_window;
+	f.on_event = lose_the_timer;
+	sys_event done;
+	memset(&done, 0, sizeof done);
+	if (!DD_EXPECT_OK(t, sys_event_init(&done, true, false, NULL)))
+	{
+		return;
+	}
+	sys_thread watchdog;
+	memset(&watchdog, 0, sizeof watchdog);
+	if (DD_EXPECT_OK(t, sys_thread_start(&watchdog, end_a_stuck_run, &done, NULL)))
+	{
+		const pf_config config = pt_config(&f);
+		DD_EXPECT_EQ_I64(t, 7, pf_run(&config, &f.app));
+		sys_event_set(&done);
+		sys_thread_join(&watchdog);
+	}
+	sys_event_destroy(&done);
+}
+
 static const dd_test_case cases[] = {
 	{"pointer", test_the_pointer_presses_a_button_and_holds_the_pointer},
 	{"side_buttons", test_the_side_buttons_are_the_browser_keys},
@@ -794,6 +939,9 @@ static const dd_test_case cases[] = {
 	{"icon", test_the_window_icon_is_the_registered_bmp},
 	{"dialogs", test_the_file_dialogs_answer_through_the_loop},
 	{"audio_stream", test_an_outputs_samples_are_queued_to_sdl},
+	{"audio_device_gone", test_a_device_that_goes_loses_its_output},
+	{"display_density", test_a_displays_density_scales_it},
+	{"timer_fired_early", test_a_timer_that_fired_early_is_armed_again},
 };
 
 const dd_test_suite pt_backend_suite = {"platform_sdl", cases, sizeof cases / sizeof cases[0]};

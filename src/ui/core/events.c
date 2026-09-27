@@ -392,7 +392,16 @@ static void defer_event(ui_window* w, ui_view* view, const ui_event* e, bool tex
 		   it hears only that it closed. */
 		for (i = w->deferred_count; i-- > 0;)
 		{
-			if (w->deferred[i].view == view && w->deferred[i].event.type != (uint16_t)UI_EV_CLOSED)
+			if (w->deferred[i].view != view || w->deferred[i].event.type == (uint16_t)UI_EV_CLOSED)
+			{
+				continue;
+			}
+			if (w->deferred[i].window_too != 0)
+			{
+				w->deferred[i].view = NULL;
+				w->deferred[i].window_too = 0;
+			}
+			else
 			{
 				remove_deferred(w, i);
 			}
@@ -674,7 +683,14 @@ void ui_core_run_deferred(ui_window* w)
 		}
 		else if (still_shown(w, d.view, d.generation))
 		{
-			(void)ui_core_call(w, d.view, &d.event, NULL);
+			if (ui_core_call(w, d.view, &d.event, NULL) == UI_DEFAULT && d.window_too != 0)
+			{
+				(void)ui_core_call_window(w, &d.event, NULL);
+			}
+		}
+		else if (d.window_too != 0)
+		{
+			(void)ui_core_call_window(w, &d.event, NULL);
 		}
 		if (w->deferred_count == 0)
 		{
@@ -913,6 +929,18 @@ void ui_core_command(ui_window* w, ui_view* view, uint32_t from_id, uint32_t com
 	e.id = command;
 	e.item = item;
 	e.in.value = (int64_t)from_id;
+	if (w->call_depth > 0 && window && w->config.fn != NULL && target != NULL && target->window == w &&
+	    target->fn != NULL && !is_core_fn(target->fn))
+	{
+		/* The view's answer, which says whether the window hears it too, comes once the callback running returns. */
+		const uint32_t at = w->deferred_count;
+		defer_event(w, target, &e, false);
+		if (w->deferred_count > at)
+		{
+			w->deferred[at].window_too = 1;
+		}
+		return;
+	}
 	if ((target == NULL || ui_core_call(w, target, &e, NULL) == UI_DEFAULT) && window)
 	{
 		(void)ui_core_call_window(w, &e, NULL);

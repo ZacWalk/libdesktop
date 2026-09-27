@@ -352,6 +352,42 @@ static void test_hex_pointer(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* The bar's thumb and track, and a selection dragged past the end, scroll as the wheel does: the view hears it. */
+static void test_hex_pointer_scrolls_tell_the_view(dd_test* t)
+{
+	hex_view v;
+	ui_test_fixture* fx = hex_begin(t, &v, false);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_test_resize(&fx->window, (ld_size){800, (int32_t)(v.hex.row_height * 3.0f)}, 1.0f);
+	(void)ui_test_frame(&fx->window);
+	const ld_rectf r = ui_test_rect(&v.view, ID_HEX);
+	const ld_pointf top = {r.x + r.width - 3.0f, r.y + 3.0f};
+	const ld_pointf bottom = {top.x, r.y + r.height - 2.0f};
+	const ld_pointf text = {r.x + r.width * 0.25f, top.y};
+	(void)ui_test_drag(&fx->window, top, (ld_pointf){top.x, r.y + r.height * 4.0f}, 4);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, v.hex.first_row != 0);
+	DD_EXPECT_EQ_U64(t, v.hex.first_row + 1u, bytes_last_item(&fx->heard, UI_EV_VIEW));
+
+	(void)ui_test_drag(&fx->window, bottom, (ld_pointf){top.x, r.y - r.height * 4.0f}, 4);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 0, v.hex.first_row);
+	DD_EXPECT_EQ_U64(t, 1, bytes_last_item(&fx->heard, UI_EV_VIEW));
+	(void)ui_test_click(&fx->window, bottom.x, bottom.y);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, v.hex.first_row != 0);
+	DD_EXPECT_EQ_U64(t, v.hex.first_row + 1u, bytes_last_item(&fx->heard, UI_EV_VIEW));
+
+	(void)ui_test_drag(&fx->window, text, (ld_pointf){text.x, r.y - 20.0f}, 6);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 0, v.hex.first_row);
+	DD_EXPECT_EQ_U64(t, 1, bytes_last_item(&fx->heard, UI_EV_VIEW));
+	ui_test_end(fx);
+}
+
 static void test_hex_read_only(dd_test* t)
 {
 	hex_view v;
@@ -538,6 +574,7 @@ static const dd_test_case hex_cases[] = {
 	{"hex_navigates_and_copies", test_hex_navigates_and_copies},
 	{"hex_pastes", test_hex_pastes},
 	{"hex_pointer", test_hex_pointer},
+	{"hex_pointer_scrolls_tell_the_view", test_hex_pointer_scrolls_tell_the_view},
 	{"hex_read_only", test_hex_read_only},
 	{"hex_scrolls_with_its_parent", test_hex_scrolls_with_its_parent},
 	{"hex_scrolls_far_precisely", test_hex_scrolls_far_precisely},

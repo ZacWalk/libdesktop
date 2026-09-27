@@ -876,6 +876,20 @@ void ui_unbind(ui_view* view, uint32_t id)
 	(void)ui_core_bind(view, id, &bound);
 }
 
+/* Draws the control at row again: alone, where what it draws is only its own. */
+static void dirty_row(ui_window* w, ui_view* view, uint32_t row, ui_control* control)
+{
+	control->live |= (uint16_t)UI_DIRTY;
+	if (ui_core_draws_alone(view, row))
+	{
+		ui_core_dirty_alone(w, view);
+	}
+	else
+	{
+		ui_core_dirty(w, view);
+	}
+}
+
 void ui_changed(ui_view* view, uint32_t id, uint64_t key)
 {
 	uint32_t row = ui_core_find(view, id);
@@ -902,8 +916,7 @@ void ui_changed(ui_view* view, uint32_t id, uint64_t key)
 		ui_core_ctx(w, view, row, ui_core_block(view), 0, &c);
 		ops->changed(&c, d, control, key);
 	}
-	control->live |= (uint16_t)UI_DIRTY;
-	ui_core_dirty(w, view);
+	dirty_row(w, view, row, control);
 	ui_core_end(w);
 }
 
@@ -937,8 +950,7 @@ void ui_changed_selection(ui_view* view, uint32_t id)
 		ui_core_ctx(w, view, row, ui_core_block(view), 0, &c);
 		ops->selection(&c, d, control);
 	}
-	control->live |= (uint16_t)UI_DIRTY;
-	ui_core_dirty(w, view);
+	dirty_row(w, view, row, control);
 	ui_core_end(w);
 }
 

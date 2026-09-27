@@ -287,48 +287,7 @@ dd_status sys_app_make_folders(dd_string folder, dd_error* error)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	for (size_t i = 1; i <= folder.len; ++i)
-	{
-		const bool at_end = i == folder.len;
-		dd_error words;
-		dd_status status;
-		if (!at_end && folder.p[i] != '/' && folder.p[i] != '\\')
-		{
-			continue;
-		}
-		if (folder.p[i - 1] == ':' || folder.p[i - 1] == '/' || folder.p[i - 1] == '\\')
-		{
-			continue;
-		}
-		const dd_string prefix = dd_string_make(folder.p, i);
-		status = sys_dir_create(prefix, &words);
-		if (status == DD_EXISTS)
-		{
-			sys_file_info info;
-			if (sys_path_info(prefix, &info, NULL) == DD_OK && info.kind == SYS_KIND_DIRECTORY)
-			{
-				continue;
-			}
-			// A symlink to an existing directory (such as /var on macOS) opens as a directory.
-			sys_dir_iter it;
-			memset(&it, 0, sizeof it);
-			if (sys_dir_open(prefix, &it, NULL) == DD_OK)
-			{
-				sys_dir_close(&it);
-				continue;
-			}
-			return dd_fail(error, DD_NOT_DIRECTORY, dd_string_cstr("a file is in the way of the folder"));
-		}
-		if (status != DD_OK)
-		{
-			if (error != NULL)
-			{
-				*error = words;
-			}
-			return status;
-		}
-	}
-	return DD_OK;
+	return sys_dir_create_chain(folder, error);
 }
 
 bool sys_app_folder_writable(dd_string folder)

@@ -8,7 +8,8 @@
 // Purpose: the agent's transport. A thread reads the client's lines from the claimed standard input into one of two
 // buffers, hands a whole line over by swapping them and wakes the loop, which gives the line to the session at the
 // start of its next pass and lets the reader hand over the next: a line is never copied, never dropped, and the loop
-// never waits on the client. Lines out are written under a lock by whichever thread has one. The protocol is not here.
+// never waits for the client to write. Lines out are written under a lock by whichever thread has one, which waits
+// while the client leaves a full pipe unread. The protocol is not here.
 
 #include "pf_internal.h"
 

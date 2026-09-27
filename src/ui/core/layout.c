@@ -212,6 +212,12 @@ static const ui_def* split_scroll_def(const ui_ctx* c, const ui_def* d)
 		return NULL;
 	}
 	const ui_def* pane = &c->defs[first];
+	/* A table that fills a dock, as one with a message over it does, lies along the rail as if it were the pane. */
+	if (pane->kind == UI_DOCK && pane->pad == 0 && pane->pad_x == 0 && first + 1 < c->count &&
+	    pane[1].kind == UI_TABLE && pane[1].dock == UI_FILL)
+	{
+		++pane;
+	}
 	if (ui_core_scroll_split_rail(pane) || (pane->kind == UI_TABLE && (pane->flags & UI_SCROLL_SPLIT_RAIL) != 0))
 	{
 		return pane;
@@ -865,6 +871,22 @@ typedef struct layout_child
 static uint32_t arrange_row_next(ui_layout* l, uint32_t row, uint8_t* base, uint32_t element, ld_rectf bounds,
                                  bool disabled);
 
+/* What is kept of the repeat at row, at base, since its last arrangement; null for none. */
+static ui_repeat_rt* kept_repeat(const ui_layout* l, uint32_t row, const uint8_t* base)
+{
+	const ui_view* view = l->base.view;
+	const size_t offset = (size_t)(base - (const uint8_t*)view);
+	for (uint32_t i = 0; l->w != NULL && i < (uint32_t)UI_REPEATS; ++i)
+	{
+		ui_repeat_rt* r = &l->w->repeats[i];
+		if (r->view == view && r->row == row && r->offset == offset)
+		{
+			return r;
+		}
+	}
+	return NULL;
+}
+
 /* Takes the bounds from every control in row's subtree and returns the row index right after it. */
 static uint32_t hide_node(ui_layout* l, uint32_t row, uint8_t* base)
 {
@@ -894,15 +916,20 @@ static uint32_t hide_node(ui_layout* l, uint32_t row, uint8_t* base)
 	if (d->kind == (uint16_t)UI_REPEAT)
 	{
 		uint32_t sub_end = ui_def_next(ui_def_list_make(defs, count), row);
-		uint32_t capacity = ui_core_repeat_capacity(d);
+		ui_repeat_rt* kept = kept_repeat(l, row, base);
+		uint32_t shown = kept != NULL ? kept->shown : ui_core_repeat_capacity(d);
 		uint32_t e;
-		for (e = 0; e < capacity; ++e)
+		for (e = 0; e < shown; ++e)
 		{
 			uint32_t c = row + 1;
 			while (c < sub_end)
 			{
 				c = hide_node(l, c, ui_core_repeat_base(base, d, e));
 			}
+		}
+		if (kept != NULL)
+		{
+			kept->shown = 0;
 		}
 		return sub_end;
 	}
@@ -1779,21 +1806,14 @@ static void keep_repeat(ui_layout* l, uint32_t row, uint8_t* base)
 	ui_view* view = l->base.view;
 	const ui_def* d = &view->def[row];
 	size_t offset = (size_t)(base - (uint8_t*)view);
-	ui_repeat_rt* r = NULL;
+	ui_repeat_rt* r;
 	ld_rectf united = {0.0f, 0.0f, 0.0f, 0.0f};
 	uint32_t n = repeat_count(d, base);
 	if (w == NULL || view->window != w || offset > UINT32_MAX)
 	{
 		return;
 	}
-	for (uint32_t i = 0; i < (uint32_t)UI_REPEATS; ++i)
-	{
-		if (w->repeats[i].view == view && w->repeats[i].row == row && w->repeats[i].offset == (uint32_t)offset)
-		{
-			r = &w->repeats[i];
-			break;
-		}
-	}
+	r = kept_repeat(l, row, base);
 	if (r == NULL)
 	{
 		r = &w->repeats[w->repeats_next];
@@ -1806,6 +1826,7 @@ static void keep_repeat(ui_layout* l, uint32_t row, uint8_t* base)
 	r->view = view;
 	r->row = row;
 	r->offset = (uint32_t)offset;
+	r->shown = n;
 	r->united = united;
 }
 
@@ -1827,7 +1848,9 @@ static uint32_t arrange_repeat(ui_layout* l, uint32_t row, uint8_t* base, ld_rec
 	const ui_def* defs = l->base.defs;
 	const ui_def* d = &defs[row];
 	uint32_t n = repeat_count(d, base);
-	uint32_t capacity = ui_core_repeat_capacity(d);
+	const ui_repeat_rt* kept = kept_repeat(l, row, base);
+	/* The elements after those of the last arrangement were hidden by it: only these are visited. */
+	uint32_t visited = kept == NULL ? ui_core_repeat_capacity(d) : (kept->shown > n ? kept->shown : n);
 	uint32_t sub_end = skip_row(defs, l->base.count, row);
 	float gap = (float)d->gap;
 	bool across = d->style == UI_REPEAT_ROW;
@@ -1836,7 +1859,7 @@ static uint32_t arrange_repeat(ui_layout* l, uint32_t row, uint8_t* base, ld_rec
 	float y = inner.y;
 	float line = 0.0f;
 	uint32_t e;
-	for (e = 0; e < capacity; ++e)
+	for (e = 0; e < visited; ++e)
 	{
 		uint8_t* eb = ui_core_repeat_base(base, d, e);
 		ld_sizef es;

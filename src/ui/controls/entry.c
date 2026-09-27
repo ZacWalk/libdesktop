@@ -257,7 +257,7 @@ static ld_rectf edit_box(ui_ctx* c, const ui_def* d, const ui_edit_state* s)
 static const char* edit_check(const ui_check* k)
 {
 	const ui_def* d = &k->defs[k->row];
-	if (d->style > UI_EDIT_MULTILINE)
+	if (d->style > UI_EDIT_PICK)
 	{
 		return "an edit's style is a UI_EDIT_*";
 	}
@@ -440,8 +440,16 @@ static bool edit_complete(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s)
 		ui_ctx_dirty(c);
 		return answered;
 	}
-	if (ui_popup_list(ic, s->control.bounds, 0) != DD_OK)
+	for (size_t i = 0; i < n && s->completion == 0; ++i)
 	{
+		if ((ui_answer_choice(answer, i).flags & UI_CHOICE_DEFAULT) != 0)
+		{
+			s->completion = (uint32_t)i + 1;
+		}
+	}
+	if (ui_popup_list(ic, s->control.bounds, s->completion) != DD_OK)
+	{
+		s->completion = 0;
 		return true; /* the window's popups are all open: the edit goes on without its list */
 	}
 	for (size_t i = 0; i < n; ++i)
@@ -468,14 +476,15 @@ static void edit_changed(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s)
 	}
 	ui_ctx_dirty(c);
 	(void)ui_emit_text(ic, UI_EV_CHANGE, 0, edit_text(c, d, s));
-	if (d->style == UI_EDIT_PATH || ui_popup_is_open(c))
+	if (d->style == UI_EDIT_PATH || d->style == UI_EDIT_PICK || ui_popup_is_open(c))
 	{
 		(void)edit_complete(ic, d, s);
 	}
 }
 
-/* Commits the text where the view takes it: UI_EV_COMMIT; else it is marked refused and stays to be mended. */
-static bool edit_commit(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s)
+/* Commits the text where the view takes it: UI_EV_COMMIT, with the item of the completion chosen (0: none); else it is
+   marked refused and stays to be mended. */
+static bool edit_commit_item(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s, uint64_t item)
 {
 	ui_ctx* c = ui_input_base(ic);
 	dd_string text = edit_text(c, d, s);
@@ -488,8 +497,13 @@ static bool edit_commit(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s)
 	}
 	ui_ctrl_live(&s->control, UI_INVALID, false);
 	s->line.modified = 0;
-	(void)ui_emit_text(ic, UI_EV_COMMIT, 0, edit_text(c, d, s));
+	(void)ui_emit_text(ic, UI_EV_COMMIT, item, edit_text(c, d, s));
 	return true;
+}
+
+static bool edit_commit(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s)
+{
+	return edit_commit_item(ic, d, s, 0);
 }
 
 /* Replaces the whole text, as one step of its undo, and the view hears the change. */
@@ -504,7 +518,7 @@ static void edit_replace(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s, dd
 
 /* The keys that work an open list stay with the edit: true where one was taken. Enter and Tab with no row chosen
    by the keyboard go on to the edit, which commits, or to the window, which moves the keyboard on. */
-static bool edit_list_key(ui_input_ctx* ic, ui_edit_state* s, const ui_input* in)
+static bool edit_list_key(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s, const ui_input* in)
 {
 	ui_ctx* c = ui_input_base(ic);
 	if (!ui_popup_is_open(c) || !ui_key_plain(in))
@@ -523,7 +537,7 @@ static bool edit_list_key(ui_input_ctx* ic, ui_edit_state* s, const ui_input* in
 		ui_popup_close(c);
 		s->completion = 0;
 		ui_ctx_dirty(c);
-		return true;
+		return d->style != UI_EDIT_PICK;
 	default: return false;
 	}
 }
@@ -606,6 +620,12 @@ static bool edit_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 			}
 			break;
 		case UI_IN_FOCUS:
+			if (in->value == 0)
+			{
+				/* The line lets go of a composition: its text stays, and what is typed next does not replace it. */
+				(void)ui_line_input(ic, &s->line, ui_def_buffer(c, d), ui_def_extra(c, d), g.box, UI_FACE_BODY, flags,
+				                    in);
+			}
 			if (in->value == 0 && s->line.modified != 0)
 			{
 				s->line.modified = 0;
@@ -658,6 +678,8 @@ static bool edit_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		{
 			ui_popup_close(c);
 			s->completion = 0;
+			(void)ui_line_input(ic, &s->line, ui_def_buffer(c, d), ui_def_extra(c, d), edit_box(c, d, s), UI_FACE_BODY,
+			                    flags, in);
 			if (s->line.modified != 0)
 			{
 				(void)edit_commit(ic, d, s);
@@ -694,7 +716,7 @@ static bool edit_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		}
 		break;
 	case UI_IN_KEY_DOWN:
-		if (edit_list_key(ic, s, in))
+		if (edit_list_key(ic, d, s, in))
 		{
 			return true;
 		}
@@ -780,6 +802,8 @@ static void edit_popup(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t 
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_edit_state* s = (ui_edit_state*)state;
+	uint64_t item;
+	bool whole;
 	switch (news)
 	{
 	case UI_POPUP_CHOSEN:
@@ -792,14 +816,17 @@ static void edit_popup(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t 
 		edit_remember_text(c, d, s);
 		s->line.modified = 1;
 		ui_ctx_dirty(c);
-		(void)ui_emit_text(ic, UI_EV_CHANGE, 0, edit_text(c, d, s));
-		if (d->style == UI_EDIT_PATH && (choice->flags & UI_CHOICE_WHOLE) == 0)
+		/* What the view does as it hears the choice may close the list that holds it. */
+		item = choice->item;
+		whole = d->style != UI_EDIT_PATH || (choice->flags & UI_CHOICE_WHOLE) != 0;
+		(void)ui_emit_text(ic, UI_EV_CHANGE, item, edit_text(c, d, s));
+		if (whole)
 		{
-			(void)edit_complete(ic, d, s);
+			(void)edit_commit_item(ic, d, s, item);
 		}
 		else
 		{
-			(void)edit_commit(ic, d, s);
+			(void)edit_complete(ic, d, s);
 		}
 		break;
 	case UI_POPUP_HOT: s->completion = row + 1; break;
@@ -882,6 +909,11 @@ static dd_status edit_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 			ui_ctx_dirty(c);
 		}
 		return DD_OK;
+	}
+	if (action->kind == UI_DO_EXPAND && !edit_is_multiline(d))
+	{
+		(void)edit_complete(ic, d, s);
+		return ui_popup_is_open(c) ? DD_OK : DD_NOT_FOUND;
 	}
 	if (action->kind != UI_DO_SET_TEXT)
 	{
@@ -1082,6 +1114,15 @@ static void number_init(ui_ctx* c, const ui_def* d, void* state)
 	ui_ctx_dirty(c);
 }
 
+/* The application wrote the value, or something beside it: a held spin button goes on from there, to its commit. */
+static void number_update(ui_ctx* c, const ui_def* d, void* state)
+{
+	ui_number_state* s = (ui_number_state*)state;
+	s->value = number_snap(d, s->value);
+	number_show(s, d);
+	ui_ctx_dirty(c);
+}
+
 static void number_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
 {
 	ui_ctx* c = ui_layout_base(l);
@@ -1174,6 +1215,7 @@ static bool number_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 	bool read_only = (s->control.flags & UI_READ_ONLY) != 0;
 	uint32_t flags = UI_LINE_NUMERIC | (read_only ? (uint32_t)UI_LINE_READ_ONLY : 0u);
 	uint32_t did;
+	bool pass_on = false;
 	if (in->kind == UI_IN_CAPTURE_LOST)
 	{
 		if (s->spinning != 0)
@@ -1286,7 +1328,8 @@ static bool number_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 	}
 	if ((did & UI_LINE_COMMIT) != 0)
 	{
-		(void)number_commit(ic, d, s);
+		/* Enter goes on to the view once the number stands, for its default button; a refused one keeps it. */
+		pass_on = number_commit(ic, d, s) && in->kind == (uint16_t)UI_IN_KEY_DOWN && in->key == (uint16_t)UI_KEY_ENTER;
 	}
 	if ((did & UI_LINE_CANCEL) != 0)
 	{
@@ -1303,7 +1346,7 @@ static bool number_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 	{
 		ui_ctx_dirty(c);
 	}
-	return (did & UI_LINE_TAKEN) != 0;
+	return !pass_on && (did & UI_LINE_TAKEN) != 0;
 }
 
 static bool number_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t command, bool run)
@@ -1425,7 +1468,7 @@ static const ui_kind_ops number_ops = {
 	.role = UI_ROLE_SPIN_BOX,
 	.check = number_check,
 	.init = number_init,
-	.update = number_init,
+	.update = number_update,
 	.measure = number_measure,
 	.paint = number_paint,
 	.input = number_input,

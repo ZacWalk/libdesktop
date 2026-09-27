@@ -29,7 +29,8 @@ enum
 {
 	WEB_CRASH_DEFAULT_UPLOAD = 10 * 1024 * 1024,
 	WEB_CRASH_MAX_HEADER_BYTES = 65536,
-	WEB_CRASH_MAX_RESPONSE_BYTES = 65536
+	WEB_CRASH_MAX_RESPONSE_BYTES = 65536,
+	WEB_CRASH_TOTAL_TIMEOUT_MS = 5 * 60 * 1000
 };
 // A report's times are whole UTC seconds since 1970, as sys's reporter writes them. A file's times are sys's: 100 ns
 // intervals since 1601, which is how the zip and the log's window are compared.
@@ -1223,6 +1224,9 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 	request.body = body.body;
 	request.max_header_bytes = WEB_CRASH_MAX_HEADER_BYTES;
 	request.max_response_bytes = WEB_CRASH_MAX_RESPONSE_BYTES;
+	request.total_timeout_ms = WEB_CRASH_TOTAL_TIMEOUT_MS;
+	request
+		.no_redirects = true; // a report goes to its own host alone, and a redirected POST may arrive without its body
 
 	if (to->transport.post != NULL)
 	{
@@ -1348,8 +1352,9 @@ static dd_status deal_with(const web_report* report, const web_crash_policy* pol
 	}
 
 	// A host that answered has had its say, and a request it refused is no better the next time. One that timed the
-	// request out (408) or asked for fewer (429) would take it later, and so would one that was not reached at all.
-	const bool later = status == 408 || status == 429;
+	// request out (408) or asked for fewer (429) would take it later, and so would one that was not reached at all. A
+	// redirect, which is not followed, is not the host's answer to the report.
+	const bool later = status == 408 || status == 429 || (status >= 300 && status < 400);
 	char number[16];
 	snprintf(number, sizeof number, "%" PRId32, status);
 	if (status >= 200 && status < 500 && !later)

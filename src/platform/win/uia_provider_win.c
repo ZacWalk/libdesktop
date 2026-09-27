@@ -863,7 +863,7 @@ static HRESULT STDMETHODCALLTYPE value_SetValue(IValueProvider* This, LPCWSTR te
 	uia_el* e = el_of(This, offsetof(uia_el, value));
 	const int wide = text != NULL ? (int)wcslen(text) : 0;
 	const int bytes = wide != 0 ? WideCharToMultiByte(CP_UTF8, 0, text, wide, NULL, 0, NULL, NULL) : 0;
-	/* A client's thread: the text is made on the process heap, and the mailbox copies it. */
+	/* The text is made on the process heap, and the mailbox copies it. */
 	uint8_t* buffer = (uint8_t*)uia_heap_alloc((size_t)bytes + 1);
 	if (buffer == NULL)
 	{

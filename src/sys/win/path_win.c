@@ -302,6 +302,43 @@ static sys_file_info sys_win_find_info(const WIN32_FIND_DATAW* data)
 	return info;
 }
 
+static bool sys_win_separator(const uint8_t c)
+{
+	return c == '\\' || c == '/';
+}
+
+size_t sys_path_share_root(const dd_string path)
+{
+	size_t at = 2;
+	if (path.len < 3 || !sys_win_separator(path.p[0]) || !sys_win_separator(path.p[1]))
+	{
+		return 0;
+	}
+	if (path.len >= 4 && (path.p[2] == '?' || path.p[2] == '.') && sys_win_separator(path.p[3]))
+	{
+		const bool unc = path.len >= 8 && (path.p[4] | 0x20) == 'u' && (path.p[5] | 0x20) == 'n' &&
+		                 (path.p[6] | 0x20) == 'c' && sys_win_separator(path.p[7]);
+		if (!unc)
+		{
+			return 4;
+		}
+		at = 8;
+	}
+	for (int part = 0; part < 2; ++part)
+	{
+		at += part;
+		while (at < path.len && !sys_win_separator(path.p[at]))
+		{
+			++at;
+		}
+		if (at == path.len)
+		{
+			break;
+		}
+	}
+	return at;
+}
+
 dd_status sys_dir_open(const dd_string path, sys_dir_iter* it, dd_error* error)
 {
 	sys_win_path wide;
@@ -348,7 +385,15 @@ dd_status sys_dir_open(const dd_string path, sys_dir_iter* it, dd_error* error)
 	                                     FIND_FIRST_EX_LARGE_FETCH);
 	if (find == INVALID_HANDLE_VALUE)
 	{
-		return sys_win_fail(error, GetLastError());
+		const uint32_t code = GetLastError();
+		if (code != ERROR_FILE_NOT_FOUND)
+		{
+			return sys_win_fail(error, code);
+		}
+		// A drive's root has no "." entry, so an empty one has nothing to find.
+		it->native = 0;
+		it->done = true;
+		return DD_OK;
 	}
 
 	it->native = (uintptr_t)find;
@@ -360,13 +405,13 @@ dd_status sys_dir_next_one(sys_dir_iter* it, dd_slice_u8 name_storage, sys_dir_e
                            dd_error* error)
 {
 	*found = false;
-	if (it->native == 0)
-	{
-		return DD_INVALID_ARGUMENT;
-	}
 	if (it->done)
 	{
 		return DD_OK;
+	}
+	if (it->native == 0)
+	{
+		return DD_INVALID_ARGUMENT;
 	}
 
 	const HANDLE find = (HANDLE)it->native;

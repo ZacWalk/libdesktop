@@ -30,7 +30,7 @@ fit together. The rules they follow are dd's - [c.md](../../dd/docs/c.md), [memo
 | Layer | Prefix | Target | Stands on | Holds |
 | --- | --- | --- | --- | --- |
 | base | `ld_` | `libdesktop::base` | dd.h | the trap and `LD_CHECK`, the checked accessors of dd.h's views, a bounded text buffer, points, sizes and rectangles |
-| text | `txt_` | `libdesktop::text` | base | UTF-8 and UTF-16, case, natural order, wildcards, fuzzy matching, dates, numbers, base64, JSON; the text buffer, syntax highlighting, Markdown, table layout |
+| text | `txt_` | `libdesktop::text` | base | UTF-8 and UTF-16, case, natural order, wildcards, fuzzy matching, dates, numbers, base64, JSON; the text buffer, a source code lexer and highlighter, Markdown, table layout |
 | sys | `sys_` | `libdesktop::sys` | base | files, folders and listings, mapping, threads, locks, the pool and strands, time, processes, the environment, the CPU, settings, the log, crash capture, drives, the Trash, folder watches, shell metadata and thumbnails, encodings, locale, single instance, launching, and the system heap |
 | web | `web_` | `libdesktop::web` | base, sys | HTTP over WinHTTP or libcurl, synchronous and asynchronous; verified downloads; crash sending |
 | draw | `draw_` | `libdesktop::draw` | base | colours and paints, surfaces, the draw list, the CPU rasteriser and its kernels, the glyph atlas, text over the text seam, textures, colour grading, panoramas |

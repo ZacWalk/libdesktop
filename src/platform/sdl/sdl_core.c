@@ -144,7 +144,8 @@ static void timer_remove(void)
 /* The wait ends in ms milliseconds, or at once for 0, or never for PF_WAIT_FOREVER. A timer still armed for no later
    than that is kept: it wakes the loop in time, and one that wakes it early costs a pass that arms it again. Only a
    later deadline - or none, after one fired - arms one anew, so a steady frame or step rate does not take SDL's timer
-   lock twice a pass. */
+   lock twice a pass. One whose time has passed is not kept: it may have fired before its id was stored below, which
+   leaves it looking armed for good. */
 static void arm_timer(uint32_t ms)
 {
 	if (ms == 0)
@@ -157,8 +158,9 @@ static void arm_timer(uint32_t ms)
 		return;
 	}
 	const bool armed = sdl.timer != 0 && sys_atomic_load_u32(&sdl_waker.active_timer) == (uint32_t)sdl.timer;
-	const uint64_t deadline_ns = sys_monotonic_ns() + (uint64_t)ms * UINT64_C(1000000);
-	if (armed && sdl.timer_deadline_ns <= deadline_ns)
+	const uint64_t now_ns = sys_monotonic_ns();
+	const uint64_t deadline_ns = now_ns + (uint64_t)ms * UINT64_C(1000000);
+	if (armed && sdl.timer_deadline_ns > now_ns && sdl.timer_deadline_ns <= deadline_ns)
 	{
 		return;
 	}
@@ -463,10 +465,6 @@ dd_status pf_native_run_loop(void)
    taken for at most one frame, so a burst of input does not starve the loop's other work. */
 bool pf_native_wait(uint32_t timeout_ms)
 {
-	if (sdl.quit_seen)
-	{
-		return false;
-	}
 	/* Under SDL's callbacks, SDL has taken what the system reported and hands it over itself. */
 	if (sdl.callbacks)
 	{
@@ -496,5 +494,5 @@ bool pf_native_wait(uint32_t timeout_ms)
 			break;
 		}
 	}
-	return !sdl.quit_seen;
+	return true;
 }

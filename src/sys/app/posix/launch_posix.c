@@ -7,8 +7,8 @@
 
 // Purpose: handing things to the system on POSIX (launch.h). A file, folder or address goes to the desktop's handler by its
 // file URL or as it is - xdg-open on Linux, open on macOS - and a program starts with its arguments as they are, no shell
-// reading them. A program is started by a first child that starts it and ends at once: the program is then left to init,
-// so this process never has a child to reap, and a failure to start comes back through a pipe.
+// reading them. A program is started as a child in a session of its own and is not waited for: one that has ended is
+// reaped when the next is started.
 
 #include "app_posix.h"
 #include "libdesktop/sys/launch.h"
@@ -19,9 +19,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#if !defined(POSIX_SPAWN_SETSID)
 #include <sys/wait.h>
-#endif
 #include <unistd.h>
 
 // Whether posix_spawn can start the program in another folder: macOS 10.15 and glibc 2.29 name the call.
@@ -40,6 +38,45 @@
 #define SYS_APP_POSIX_CLOSE_FROM 1
 #endif
 #endif
+
+enum
+{
+	SYS_APP_POSIX_STARTED = 64
+};
+
+// The programs started and not yet reaped. Each is asked for by its own id, never with waitpid(-1), which would take the
+// exit codes of the children sys_process waits for. Past the table's end the oldest is forgotten.
+static sys_mutex started_lock;
+static pid_t started_ids[SYS_APP_POSIX_STARTED];
+static size_t started_count;
+
+static void reap_started(void)
+{
+	size_t kept = 0;
+	sys_mutex_lock_exclusive(&started_lock);
+	for (size_t i = 0; i < started_count; ++i)
+	{
+		int status = 0;
+		if (waitpid(started_ids[i], &status, WNOHANG) == 0)
+		{
+			started_ids[kept++] = started_ids[i];
+		}
+	}
+	started_count = kept;
+	sys_mutex_unlock_exclusive(&started_lock);
+}
+
+static void note_started(pid_t program)
+{
+	sys_mutex_lock_exclusive(&started_lock);
+	if (started_count == SYS_APP_POSIX_STARTED)
+	{
+		memmove(started_ids, started_ids + 1, (SYS_APP_POSIX_STARTED - 1) * sizeof started_ids[0]);
+		--started_count;
+	}
+	started_ids[started_count++] = program;
+	sys_mutex_unlock_exclusive(&started_lock);
+}
 
 static bool has_nul(dd_string text)
 {
@@ -159,6 +196,10 @@ static dd_status start_argv(char* const argv[], const char* folder, dd_error* er
 	{
 		pid_t program = 0;
 		code = posix_spawnp(&program, argv[0], &actions, &attributes, argv, sys_posix_environ());
+		if (code == 0)
+		{
+			note_started(program);
+		}
 	}
 	(void)posix_spawnattr_destroy(&attributes);
 	(void)posix_spawn_file_actions_destroy(&actions);
@@ -302,6 +343,7 @@ static dd_status start_argv(char* const argv[], const char* folder, dd_error* er
 		}
 		return app_posix_fail(code, error);
 	}
+	note_started(child);
 	return DD_OK;
 }
 
@@ -339,6 +381,8 @@ dd_status app_posix_start(dd_string program, dd_view_string args, dd_string work
 		return DD_UNSUPPORTED;
 	}
 #endif
+
+	reap_started();
 
 	// Everything the start passes is made here, before the fork, as C strings in scratch.
 	mark = dd_arena_save(scratch);

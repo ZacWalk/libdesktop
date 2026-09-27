@@ -173,9 +173,10 @@ static bool view_closing(const ui_view* view)
 	return p == NULL || p->closing != 0 || p->used == 0;
 }
 
-/* Tells the control that opened a popup what came of it. */
+/* Tells the control that opened a popup what came of it. What an agent chose stays the agent's, so what follows is held
+   to its tiers; any other choice has no via. */
 static void owner_news(ui_window* w, ui_view* view, uint32_t row, uint32_t element, uint32_t news, uint32_t index,
-                       const ui_choice* choice)
+                       const ui_choice* choice, uint16_t via)
 {
 	const ui_def* d;
 	ui_kind kind;
@@ -199,7 +200,8 @@ static void owner_news(ui_window* w, ui_view* view, uint32_t row, uint32_t eleme
 	{
 		return;
 	}
-	ui_core_input_ctx(w, view, row, ui_core_block_at(view, base), element, (uint16_t)UI_VIA_NONE, &ic);
+	ui_core_input_ctx(w, view, row, ui_core_block_at(view, base), element,
+	                  via == (uint16_t)UI_VIA_AGENT ? via : (uint16_t)UI_VIA_NONE, &ic);
 	ops->popup(&ic, d, state, news, index, choice);
 }
 
@@ -254,6 +256,23 @@ void ui_core_popups_dismiss(ui_window* w)
 	}
 }
 
+/* Whether a list or a menu opened since from the same control is up, as when a list is filled again. */
+static bool reopened(const ui_window* w, const ui_popup_rt* p)
+{
+	uint32_t i;
+	for (i = 0; i < w->config.popups; ++i)
+	{
+		const ui_popup_rt* q = &w->popups[i];
+		if (q != p && q->used != 0 && q->closing == 0 && q->owner_view == p->owner_view &&
+		    q->owner_row == p->owner_row && q->owner_element == p->owner_element &&
+		    (q->kind == (uint32_t)UI_POPUP_MENU || q->kind == (uint32_t)UI_POPUP_LIST))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 /* Closes p now: its window, its view, the keyboard given back, and its owner told where nothing was chosen. */
 static void finish(ui_window* w, ui_popup_rt* p)
 {
@@ -275,8 +294,16 @@ static void finish(ui_window* w, ui_popup_rt* p)
 	{
 		w->tooltip = 0;
 	}
-	owner_open(w, p, false);
+	if (!reopened(w, p))
+	{
+		owner_open(w, p, false);
+	}
 	p->opened = 0;
+	if (view == &p->builtin.view && view->window == w)
+	{
+		/* ui's own view lives in p: it leaves the window before p is cleared. */
+		ui_core_hide_view(w, view);
+	}
 	memset(p, 0, sizeof *p);
 	p->number = number;
 	if (view != NULL && view->window == w)
@@ -289,7 +316,7 @@ static void finish(ui_window* w, ui_popup_rt* p)
 	}
 	if (news)
 	{
-		owner_news(w, owner, owner_row, owner_element, (uint32_t)UI_POPUP_DISMISSED, 0, NULL);
+		owner_news(w, owner, owner_row, owner_element, (uint32_t)UI_POPUP_DISMISSED, 0, NULL, (uint16_t)UI_VIA_NONE);
 	}
 }
 
@@ -443,6 +470,14 @@ static ld_rect place_rect(ui_window* w, ui_popup_rt* p, int32_t pw, int32_t ph)
 	const int32_t shadow = bubble ? (int32_t)floorf((float)w->theme.metrics.shadow * w->scale + 0.5f) : 0;
 	pw = pw < work.right - work.left ? pw : work.right - work.left;
 	ph = ph < work.bottom - work.top ? ph : work.bottom - work.top;
+	if (p->kind == (uint32_t)UI_POPUP_LIST)
+	{
+		/* A long list scrolls in the larger room beside its control: it never covers what is typed. */
+		const int32_t below = work.bottom - a.bottom;
+		const int32_t over = a.top - work.top;
+		const int32_t room = below > over ? below : over;
+		ph = room > 0 && ph > room ? room : ph;
+	}
 	if (p->parent != 0 || p->tooltip_beside)
 	{
 		x = a.right - shadow;
@@ -1103,7 +1138,7 @@ static uint32_t answer_menu(ui_window* w, ui_popup_rt* p, const ui_event* e, ui_
 	return ui_core_call(w, root->owner_view, &q, reply);
 }
 
-static void chosen(ui_window* w, ui_popup_rt* p, uint32_t row, uint64_t item)
+static void chosen(ui_window* w, ui_popup_rt* p, uint32_t row, uint64_t item, uint16_t via)
 {
 	ui_popup_rt* root = chain_root(w, p);
 	ui_choice choice;
@@ -1117,7 +1152,7 @@ static void chosen(ui_window* w, ui_popup_rt* p, uint32_t row, uint64_t item)
 		choice.item = item;
 	}
 	root->chosen = 1;
-	owner_news(w, root->owner_view, root->owner_row, root->owner_element, (uint32_t)UI_POPUP_CHOSEN, row, &choice);
+	owner_news(w, root->owner_view, root->owner_row, root->owner_element, (uint32_t)UI_POPUP_CHOSEN, row, &choice, via);
 	ui_core_popup_close(w, root->number);
 }
 
@@ -1141,7 +1176,7 @@ uint32_t ui_core_popup_fn(void* app, ui_view* view, const ui_event* e, ui_reply*
 		}
 		return UI_DEFAULT;
 	}
-	case UI_EV_SELECT: chosen(w, p, (uint32_t)e->in.value, e->item); return UI_DONE;
+	case UI_EV_SELECT: chosen(w, p, (uint32_t)e->in.value, e->item, e->via); return UI_DONE;
 	case UI_EV_CHANGE:
 	{
 		ui_choice choice;
@@ -1155,7 +1190,8 @@ uint32_t ui_core_popup_fn(void* app, ui_view* view, const ui_event* e, ui_reply*
 		{
 			choice.item = e->item;
 		}
-		owner_news(w, p->owner_view, p->owner_row, p->owner_element, (uint32_t)UI_POPUP_HOT, row, &choice);
+		owner_news(w, p->owner_view, p->owner_row, p->owner_element, (uint32_t)UI_POPUP_HOT, row, &choice,
+		           (uint16_t)UI_VIA_NONE);
 		return UI_DONE;
 	}
 	case UI_EV_CANCEL: ui_core_popup_close(w, p->number); return UI_DONE;

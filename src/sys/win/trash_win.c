@@ -59,7 +59,9 @@ dd_status sys_native_trash_move(dd_string path, dd_arena* scratch, dd_error* err
 	memset(&op, 0, sizeof op);
 	op.wFunc = FO_DELETE;
 	op.pFrom = plain;
-	op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+	// The system asks before it deletes for good an item the bin cannot keep (too large for it, or on a drive with none):
+	// without FOF_WANTNUKEWARNING it would delete it unasked. A refusal comes back as an aborted operation.
+	op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
 	result = SHFileOperationW(&op);
 	if (result != 0)
 	{

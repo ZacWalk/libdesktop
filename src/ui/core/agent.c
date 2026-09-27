@@ -332,7 +332,7 @@ static void say_prefix(ui_agent_result* r, const char* prefix, dd_string s)
 
 static void say_wrapped(ui_agent_result* r, const char* before, dd_string s, size_t max_len, const char* after)
 {
-	size_t n = s.len < max_len ? s.len : max_len;
+	size_t n = s.len < max_len ? s.len : txt_utf8_floor(s, max_len);
 	ui_agent_result_say(r, cstr(before));
 	ui_agent_result_say(r, dd_string_make(s.p, n));
 	ui_agent_result_say(r, cstr(after));
@@ -776,6 +776,28 @@ static txt_json_node arg(const ui_agent_call* call, dd_string name)
 		return TXT_JSON_NONE;
 	}
 	return txt_json_find(call->doc, call->args, name);
+}
+
+/* A row's key or a command's item, all 64 bits of it: a snapshot writes it as a signed integer, and a double keeps only
+   the first 53. 0 where the call gives none. */
+static uint64_t arg_key(const ui_agent_call* call, dd_string name)
+{
+	const txt_json_node node = arg(call, name);
+	double number = 0.0;
+	uint64_t key = 0;
+	if (node == TXT_JSON_NONE)
+	{
+		return 0;
+	}
+	if (txt_json_is_uint64(call->doc, node))
+	{
+		return txt_json_get_uint64(call->doc, node);
+	}
+	if (txt_json_is_int64(call->doc, node))
+	{
+		return (uint64_t)txt_json_get_int64(call->doc, node);
+	}
+	return ui_agent_arg_number(call, name, &number) && double_to_u64(number, &key) ? key : 0;
 }
 
 bool ui_agent_arg_has(const ui_agent_call* call, dd_string name)
@@ -2546,8 +2568,6 @@ static void act(ui_agent_call* call, uint32_t kind)
 	target t;
 	ui_action action;
 	double number = -1.0;
-	double key = 0.0;
-	uint64_t key_u64 = 0;
 	double dx = 0.0;
 	double dy = 0.0;
 	dd_status st;
@@ -2558,14 +2578,13 @@ static void act(ui_agent_call* call, uint32_t kind)
 	}
 	memset(&action, 0, sizeof action);
 	(void)ui_agent_arg_number(call, cstr("value"), &number);
-	(void)ui_agent_arg_number(call, cstr("key"), &key);
 	(void)ui_agent_arg_number(call, cstr("dx"), &dx);
 	(void)ui_agent_arg_number(call, cstr("dy"), &dy);
 	action.kind = kind;
 	action.via = UI_VIA_AGENT;
 	action.view = t.view->index;
 	action.id = t.id;
-	action.key = double_to_u64(key, &key_u64) ? key_u64 : 0u;
+	action.key = arg_key(call, cstr("key"));
 	action.number = isfinite(number) ? number : -1.0;
 	action.text = ui_agent_arg_text(call, cstr("text"), dd_string_make(NULL, 0));
 	action.delta = ui_pointf(isfinite(dx) ? (float)dx : 0.0f, isfinite(dy) ? (float)dy : 0.0f);
@@ -2602,7 +2621,8 @@ static void act(ui_agent_call* call, uint32_t kind)
 	if (st == DD_OK)
 	{
 		say_cstr(r, "done: view ");
-		say_u64(r, t.view->index);
+		/* The action may have closed the view, so its state is not read again. */
+		say_u64(r, action.view);
 		say_cstr(r, " id ");
 		say_u64(r, t.id);
 	}
@@ -2667,7 +2687,6 @@ static void tool_run_command(void* ctx, ui_agent_call* call)
 	ui_agent* a = call->agent;
 	target t;
 	dd_string name = ui_agent_arg_text(call, cstr("command"), dd_string_make(NULL, 0));
-	double item = 0.0;
 	const ui_app_def* tables;
 	uint32_t i;
 	(void)ctx;
@@ -2676,19 +2695,17 @@ static void tool_run_command(void* ctx, ui_agent_call* call)
 		return;
 	}
 	tables = ui_window_tables(t.w);
-	(void)ui_agent_arg_number(call, cstr("item"), &item);
 	for (i = 0; i < tables->command_count; ++i)
 	{
 		const ui_command* c = &tables->commands[i];
 		if (same_text(c->name, name))
 		{
-			uint64_t item_u64 = 0;
 			dd_status st;
 			if (!command_allowed(a, c))
 			{
 				return;
 			}
-			st = ui_command_run(t.w, c->id, double_to_u64(item, &item_u64) ? item_u64 : 0u, UI_VIA_AGENT);
+			st = ui_command_run(t.w, c->id, arg_key(call, cstr("item")), UI_VIA_AGENT);
 			if (refused(a, t.w))
 			{
 				return;

@@ -192,17 +192,13 @@ static void convert(ID3D11DeviceContext* ctx, tone_pipeline* pipeline, tone_imag
 {
 	const bool wide = view->format == DD_PIXEL_P010;
 	draw_yuv_params params = draw_yuv_params_of(view);
-	/* Centre neutral chroma exactly and scale limited ten-bit studio codes (64..940, 64..960). */
-	const float scale = wide && view->limited_range ? 1023.0f / 1020.0f : 1.0f;
-	const float centre = wide ? 512.0f / 1023.0f : 128.0f / 255.0f;
-	const float norm = wide ? 65472.0f / 65535.0f : 1.0f;
+	/* A separate plane holds the ten-bit codes low-aligned, 64 times below P010's words. */
+	const float low = layout > 0 && wide ? 64.0f : 1.0f;
 	for (size_t i = 0; i < 3; ++i)
 	{
-		float* row = params.rgb[i];
-		row[3] += (row[1] + row[2]) * norm * (0.5f - centre * scale);
 		for (size_t j = 0; j < 3; ++j)
 		{
-			row[j] *= scale * (layout > 0 && wide ? 64.0f : 1.0f);
+			params.rgb[i][j] *= low;
 		}
 	}
 	params.pad[0] = layout;

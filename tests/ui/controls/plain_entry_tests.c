@@ -609,6 +609,253 @@ static void test_edit_down_goes_on_without_completions(dd_test* t)
 	ui_test_end(fx);
 }
 
+static const ui_choice entry_default_completions[] = {
+	{.text = DD_STR("alpha"), .item = 7},
+	{.text = DD_STR("alpine"), .item = 8, .flags = UI_CHOICE_DEFAULT},
+};
+
+static ui_action entry_expand(const ui_view* view, uint32_t id)
+{
+	return (ui_action){.kind = UI_DO_EXPAND, .via = UI_VIA_TEST, .view = view->index, .id = id};
+}
+
+/* Expanding an edit lists what its text completes to before a key is pressed; Enter takes the default row, and what the
+   view hears names it. */
+static void test_edit_expands_to_its_default(dd_test* t)
+{
+	entry_view v;
+	ui_test_fixture* fx;
+	ui_action expand;
+	const ui_test_heard* h;
+	entry_init(&v);
+	fx = entry_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	expand = entry_expand(&v.view, ID_NAME);
+	DD_EXPECT(t, ui_focus(&v.view, ID_NAME));
+	DD_EXPECT_EQ_I64(t, DD_NOT_FOUND, ui_window_act(fx->window.w, &expand));
+	fx->heard.choices = entry_default_completions;
+	fx->heard.choice_count = 2;
+	DD_EXPECT_EQ_I64(t, DD_OK, ui_window_act(fx->window.w, &expand));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, entry_popup(fx, UI_POPUP_LIST) != NULL);
+	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+	h = ui_test_last(&fx->heard, UI_EV_COMMIT);
+	if (DD_EXPECT(t, h != NULL))
+	{
+		DD_EXPECT_STR(t, "alpine", h->text);
+		DD_EXPECT_EQ_U64(t, 8, h->item);
+	}
+	ui_test_end(fx);
+}
+
+enum
+{
+	CMD_ENTRY_LAUNCH = 40
+};
+
+static const ui_command entry_launch_commands[] = {
+	{.id = CMD_ENTRY_LAUNCH, .text = DD_STR("Launch"), .name = DD_STR("launch"), .tier = UI_AGENT_TIER_LAUNCH},
+};
+
+static const ui_app_def entry_launch_tables = {
+	.name = DD_STR("Tiers"),
+	.command_count = 1,
+	.commands = entry_launch_commands,
+};
+
+/* A completion that stands for a command runs it as whoever chose the row: refused to an agent whose tiers do not grant
+   it, and run for the user. */
+static void test_edit_completion_keeps_the_agents_tiers(dd_test* t)
+{
+	for (uint32_t by_agent = 0; by_agent < 2; ++by_agent)
+	{
+		ld_size size = {640, 800};
+		entry_view v;
+		ui_test_fixture* fx;
+		ui_action expand;
+		entry_node row;
+		const ui_test_heard* h;
+		entry_init(&v);
+		fx = ui_test_begin(t, &entry_launch_tables, size, 1.0f);
+		if (fx == NULL)
+		{
+			return;
+		}
+		ui_test_activate(&fx->window, true);
+		DD_EXPECT_OK(t, ui_test_show(fx, &v.view));
+		ui_window_set_agent_tiers(fx->window.w, 1u << UI_AGENT_TIER_WRITE);
+		fx->heard.choices = entry_default_completions;
+		fx->heard.choice_count = 2;
+		expand = entry_expand(&v.view, ID_NAME);
+		DD_EXPECT(t, ui_focus(&v.view, ID_NAME));
+		DD_EXPECT_OK(t, ui_window_act(fx->window.w, &expand));
+		(void)ui_test_frame(&fx->window);
+		row = entry_find(fx, &v.view, 0, UI_ROLE_MENU_ITEM, "alpha");
+		if (DD_EXPECT(t, row.found))
+		{
+			if (by_agent != 0)
+			{
+				const ui_action press = {.kind = UI_DO_PRESS,
+				                         .via = UI_VIA_AGENT,
+				                         .view = row.node.view,
+				                         .id = row.node.id,
+				                         .key = row.node.key};
+				DD_EXPECT_OK(t, ui_window_act(fx->window.w, &press));
+			}
+			else
+			{
+				DD_EXPECT(t, entry_click_node(fx, &row));
+			}
+		}
+		h = ui_test_last(&fx->heard, UI_EV_COMMIT);
+		if (DD_EXPECT(t, h != NULL))
+		{
+			DD_EXPECT_EQ_U64(t, 7, h->item);
+			DD_EXPECT_STATUS(t, by_agent != 0 ? DD_ACCESS_DENIED : DD_OK,
+			                 ui_command_run(fx->window.w, CMD_ENTRY_LAUNCH, 0, h->via));
+		}
+		ui_test_end(fx);
+	}
+}
+
+typedef struct pick_view
+{
+	ui_view view;
+	ui_edit_state pick;
+	char text[32];
+} pick_view;
+
+static const ui_def pick_defs[] = {
+	{.kind = UI_COLUMN, .children = 1, .pad = 8},
+	{.kind = UI_EDIT,
+     .id = ID_NAME,
+     .state = offsetof(pick_view, pick),
+     .width = 240,
+     .style = UI_EDIT_PICK,
+     .buffer = offsetof(pick_view, text),
+     .capacity = sizeof(((pick_view*)0)->text),
+     .text = DD_STR("Go to")},
+};
+
+/* A palette's completion commits without being marked whole, and one Escape cancels the edit with its list open. */
+static void test_edit_pick_commits_and_cancels_at_once(dd_test* t)
+{
+	static pick_view v;
+	ui_test_fixture* fx;
+	const ui_test_heard* h;
+	memset(&v, 0, sizeof v);
+	v.view.def = pick_defs;
+	v.view.count = (uint32_t)(sizeof pick_defs / sizeof pick_defs[0]);
+	v.view.size = (uint32_t)sizeof v;
+	v.view.name = dd_string_cstr("pick");
+	fx = entry_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	fx->heard.choices = entry_default_completions;
+	fx->heard.choice_count = 2;
+	DD_EXPECT(t, ui_focus(&v.view, ID_NAME));
+	(void)ui_test_type(&fx->window, "al");
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, entry_popup(fx, UI_POPUP_LIST) != NULL);
+	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+	DD_EXPECT(t, entry_popup(fx, UI_POPUP_LIST) == NULL);
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_CANCEL));
+	(void)ui_test_type(&fx->window, "p");
+	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+	h = ui_test_last(&fx->heard, UI_EV_COMMIT);
+	if (DD_EXPECT(t, h != NULL))
+	{
+		DD_EXPECT_EQ_U64(t, 8, h->item);
+	}
+	ui_test_end(fx);
+}
+
+static ld_rect entry_work_area(void* ctx, ui_window* w)
+{
+	(void)ctx;
+	(void)w;
+	return (ld_rect){0, 0, 640, 300};
+}
+
+/* A list too long for the screen opens scrolled to its default row. */
+static void test_edit_opens_a_long_list_on_its_default(dd_test* t)
+{
+	enum
+	{
+		ROWS = 96,
+		CHOSEN = 80,
+	};
+	static ui_choice rows[ROWS];
+	entry_view v;
+	ui_test_fixture* fx;
+	ui_action expand;
+	entry_node first;
+	entry_node chosen;
+	for (uint32_t i = 0; i < ROWS; ++i)
+	{
+		rows[i] = (ui_choice){.text = DD_STR("row"), .item = i + 1};
+	}
+	rows[CHOSEN].text = (dd_string)DD_STR("chosen");
+	rows[CHOSEN].flags = UI_CHOICE_DEFAULT;
+	entry_init(&v);
+	fx = entry_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	fx->host.host.work_area = entry_work_area;
+	fx->heard.choices = rows;
+	fx->heard.choice_count = ROWS;
+	expand = entry_expand(&v.view, ID_NAME);
+	DD_EXPECT(t, ui_focus(&v.view, ID_NAME));
+	DD_EXPECT_EQ_I64(t, DD_OK, ui_window_act(fx->window.w, &expand));
+	(void)ui_test_frame(&fx->window);
+	first = entry_find(fx, &v.view, 0, UI_ROLE_MENU_ITEM, "row");
+	chosen = entry_find(fx, &v.view, 0, UI_ROLE_MENU_ITEM, "chosen");
+	DD_EXPECT(t, first.found && (first.node.state & UI_STATE_OFFSCREEN) != 0);
+	DD_EXPECT(t, chosen.found && (chosen.node.state & UI_STATE_OFFSCREEN) == 0);
+	ui_test_end(fx);
+}
+
+/* A list longer than the room on either side of its edit is cut to that room, and never covers the edit. */
+static void test_edit_long_list_leaves_the_edit(dd_test* t)
+{
+	static ui_choice rows[60];
+	entry_view v;
+	ui_test_fixture* fx;
+	ui_action expand;
+	const ui_test_popup* popup;
+	ld_rectf edit;
+	entry_init(&v);
+	fx = entry_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		return;
+	}
+	for (size_t i = 0; i < 60; ++i)
+	{
+		rows[i].text = dd_string_cstr("row");
+	}
+	fx->host.host.work_area = entry_work_area;
+	fx->heard.choices = rows;
+	fx->heard.choice_count = 60;
+	expand = entry_expand(&v.view, ID_NAME);
+	DD_EXPECT_EQ_I64(t, DD_OK, ui_window_act(fx->window.w, &expand));
+	(void)ui_test_frame(&fx->window);
+	popup = entry_popup(fx, UI_POPUP_LIST);
+	edit = ui_test_rect(&v.view, ID_NAME);
+	if (DD_EXPECT(t, popup != NULL))
+	{
+		DD_EXPECT(t, (float)popup->bounds.top >= edit.y + edit.height || (float)popup->bounds.bottom <= edit.y);
+	}
+	ui_test_end(fx);
+}
+
 static void test_edit_search_clears(dd_test* t)
 {
 	entry_view v;
@@ -748,13 +995,19 @@ static void test_number_typed(dd_test* t)
 	(void)ui_test_key(&fx->window, 'A', UI_MOD_CTRL);
 	(void)ui_test_type(&fx->window, "42");
 	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_EV_COMMIT));
+	uint64_t keys = ui_test_count(&fx->heard, UI_EV_KEY);
 	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
 	DD_EXPECT_NEAR(t, 42.0, v.number.value, 1e-9);
 	DD_EXPECT_NEAR(t, 42.0, entry_last_number(&fx->heard, UI_EV_COMMIT), 1e-9);
-	/* What is not a number is refused, and Escape gives the value back. */
+	/* Enter that set the number goes on to the view, its press and then its release, for what Enter does there. */
+	DD_EXPECT_EQ_U64(t, keys + 2, ui_test_count(&fx->heard, UI_EV_KEY));
+	/* What is not a number is refused and keeps Enter's press - only its release goes on - and Escape gives the
+	   value back. */
 	(void)ui_test_key(&fx->window, 'A', UI_MOD_CTRL);
 	(void)ui_test_type(&fx->window, "1e");
+	keys = ui_test_count(&fx->heard, UI_EV_KEY);
 	(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
+	DD_EXPECT_EQ_U64(t, keys + 1, ui_test_count(&fx->heard, UI_EV_KEY));
 	DD_EXPECT(t, (v.number.control.live & UI_INVALID) != 0);
 	DD_EXPECT_NEAR(t, 42.0, v.number.value, 1e-9);
 	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
@@ -1193,6 +1446,11 @@ static const dd_test_case entry_cases[] = {
 	{"edit_escape_and_focus", test_edit_escape_and_focus},
 	{"edit_completes_a_path", test_edit_completes_a_path},
 	{"edit_down_goes_on_without_completions", test_edit_down_goes_on_without_completions},
+	{"edit_expands_to_its_default", test_edit_expands_to_its_default},
+	{"edit_opens_a_long_list_on_its_default", test_edit_opens_a_long_list_on_its_default},
+	{"edit_completion_keeps_the_agents_tiers", test_edit_completion_keeps_the_agents_tiers},
+	{"edit_pick_commits_and_cancels_at_once", test_edit_pick_commits_and_cancels_at_once},
+	{"edit_long_list_leaves_the_edit", test_edit_long_list_leaves_the_edit},
 	{"edit_search_clears", test_edit_search_clears},
 	{"edit_password_hides_its_text", test_edit_password_hides_its_text},
 	{"edit_by_the_agent", test_edit_by_the_agent},

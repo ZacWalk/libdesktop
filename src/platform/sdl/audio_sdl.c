@@ -47,7 +47,6 @@ typedef struct audio_output
 #endif
 	SDL_AudioStream* stream;
 	SDL_AudioDeviceID logical;
-	SDL_AudioDeviceID physical;
 	pf_audio_format format;
 	uint32_t frame_bytes;
 	uint64_t capacity;
@@ -356,19 +355,28 @@ static void output_close_locked(audio_output* o)
 	sys_event_set(&o->signal);
 }
 
-static bool output_lost_locked(audio_output* o)
+static bool output_lost_locked(const audio_output* o)
 {
-	if (o->lost || o->stream == NULL)
+	return o->lost || o->stream == NULL;
+}
+
+/* SDL keeps a device that has gone answering, in silence, until it is closed: only this event tells. It names the
+   output's own opening of the device; an output on the default device is moved to the next one and hears none. */
+void sdl_audio_device_removed(SDL_AudioDeviceID device)
+{
+	sys_mutex_lock_exclusive(&audio.lock);
+	for (audio_output* o = audio.outputs; o != NULL; o = o->next)
 	{
-		return true;
+		sys_mutex_lock_exclusive(&o->lock);
+		if (o->stream != NULL && o->logical == device && !o->lost)
+		{
+			sdl_log("audio", "The playback device is gone");
+			o->lost = true;
+			sys_event_set(&o->signal);
+		}
+		sys_mutex_unlock_exclusive(&o->lock);
 	}
-	if (SDL_GetAudioDeviceName(o->logical) == NULL)
-	{
-		log_audio("The playback device is gone");
-		o->lost = true;
-		sys_event_set(&o->signal);
-	}
-	return o->lost;
+	sys_mutex_unlock_exclusive(&audio.lock);
 }
 
 static size_t output_write_locked(audio_output* o, const dd_view_u8 data)
@@ -482,7 +490,6 @@ static dd_status output_open_internal(const SDL_AudioDeviceID device, const doub
 	{
 		sdl_cstr(sdl_chars_make(o->id, sizeof o->id), dd_string_cstr(name));
 	}
-	o->physical = device != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? device : device_named(o->id);
 
 	*out = o;
 	return DD_OK;

@@ -1150,7 +1150,7 @@ static draw_highlight_view no_highlights(void)
 	return v;
 }
 
-/* The quads of a text drawn by hand onto canvas: what the raster's text must be. */
+/* The quads of a text drawn by hand onto canvas: what the raster's text must be. The number that reach the clip. */
 static size_t draw_quads_by_hand(dd_test* t, text_fixture* f, const draw_text_layout* layout, draw_test_picture* canvas,
                                  ld_point origin, draw_color colour, draw_highlight_view highlights, ld_rect clip)
 {
@@ -1158,6 +1158,7 @@ static size_t draw_quads_by_hand(dd_test* t, text_fixture* f, const draw_text_la
 	dd_arena scratch;
 	draw_painter painter;
 	size_t count = 0;
+	size_t reached = 0;
 	memset(&painter, 0, sizeof painter);
 	dd_arena_init_growable(&scratch, t->alloc, 0);
 	painter.canvas = draw_canvas_of(canvas->slice);
@@ -1175,6 +1176,7 @@ static size_t draw_quads_by_hand(dd_test* t, text_fixture* f, const draw_text_la
 		{
 			continue;
 		}
+		reached += ld_rect_intersects(q->dst, clip) ? 1u : 0u;
 		if (q->format == DRAW_GLYPH_COLOUR)
 		{
 			draw_paint_glyph_colour(&painter, &page, q->src, q->dst);
@@ -1185,7 +1187,7 @@ static size_t draw_quads_by_hand(dd_test* t, text_fixture* f, const draw_text_la
 		}
 	}
 	dd_arena_free(&scratch);
-	return count;
+	return reached;
 }
 
 static void text_matches_quads_drawn_by_hand(dd_test* t)
@@ -1240,7 +1242,7 @@ static void text_matches_quads_drawn_by_hand(dd_test* t)
 }
 
 /* A text drawn over damage that cuts one glyph's box by a pixel, on a warm atlas and a cold one, repaints what the
-   whole frame does inside the damage. */
+   whole frame does inside the damage, and replays only the glyphs that reach it. */
 static void text_cut_by_the_damage_matches_the_whole_frame(dd_test* t)
 {
 	static draw_glyph_quad quads[512];
@@ -1290,9 +1292,18 @@ static void text_cut_by_the_damage_matches_the_whole_frame(dd_test* t)
 				{
 					continue;
 				}
-				(void)replay_with(t, &partial, &r.list, NULL, f.atlas, damages[d], how_plain());
+				const ld_rect inside = ld_rect_intersect(damages[d], whole_rect(&full));
+				uint64_t reached = 0;
+				for (size_t k = 0; k < count; ++k)
+				{
+					reached += ld_rect_intersects(quads[k].dst, inside) ? 1u : 0u;
+				}
+				replay_how how = how_plain();
+				how.band_rows = 70;
+				const replay_result result = replay_with(t, &partial, &r.list, NULL, f.atlas, damages[d], how);
+				DD_EXPECT_EQ_U64(t, reached, result.stats.glyphs);
 				expect_region(t, "a damage that cuts a glyph's box by a pixel repaints what the whole frame does",
-				              &full, &sentinel, &partial, ld_rect_intersect(damages[d], rect(0, 0, 160, 70)));
+				              &full, &sentinel, &partial, inside);
 				draw_test_picture_free(&partial);
 			}
 		}
@@ -1413,6 +1424,50 @@ static void text_far_from_the_damage_is_never_resolved(dd_test* t)
 		draw_test_picture_free(&canvas);
 		recording_free(&r);
 	}
+	text_fixture_free(t, &f);
+}
+
+/* A glyph a full atlas leaves out is counted, and the list drawn again once a generation is retired has it. A glyph the
+   atlas will never hold is not counted: drawing again would not bring it. */
+static void glyphs_a_full_atlas_leaves_out_are_counted(dd_test* t)
+{
+	text_fixture f;
+	draw_atlas_config config = {.initial_side = 256, .max_side = 256, .max_glyph_side = 128, .entries = 16};
+	draw_atlas* small = NULL;
+	draw_atlas* tiny = NULL;
+	text_fixture_make(t, &f);
+	const draw_text_layout* first = f.ok ? layout_of(t, &f, DRAW_TEXT_SINGLE_LINE, "ABCDEFGH", 0) : NULL;
+	const draw_text_layout* second = f.ok ? layout_of(t, &f, DRAW_TEXT_SINGLE_LINE, "abcdefgh", 0) : NULL;
+	bool ok = first != NULL && second != NULL && DD_EXPECT_OK(t, draw_atlas_create(&f.host, &config, t->alloc, &small));
+	config.max_glyph_side = 4;
+	ok = ok && DD_EXPECT_OK(t, draw_atlas_create(&f.host, &config, t->alloc, &tiny));
+	if (ok)
+	{
+		recording r;
+		draw_test_picture whole = {0};
+		draw_test_picture lacking = {0};
+		draw_test_picture again = {0};
+		recording_begin(t, &r);
+		draw_list_text(&r.rec, second, draw_test_point(4, 4), rgba(0.9f, 0.9f, 0.95f, 1.0f), no_highlights());
+		recording_end(t, &r);
+		if (canvas_make(t, 160, 30, &whole) && canvas_make(t, 160, 30, &lacking) && canvas_make(t, 160, 30, &again))
+		{
+			DD_EXPECT_EQ_U64(t, 0, replay_whole(t, &whole, &r.list, NULL, f.atlas).glyphs_left_out);
+			DD_EXPECT_OK(t, draw_text_resolve(small, first));
+			/* Twelve of sixteen entries fill a generation, and the first text took eight. */
+			DD_EXPECT_EQ_U64(t, 4, replay_whole(t, &lacking, &r.list, NULL, small).glyphs_left_out);
+			draw_atlas_frame_begin(small);
+			DD_EXPECT_EQ_U64(t, 0, replay_whole(t, &again, &r.list, NULL, small).glyphs_left_out);
+			expect_canvas_equal(t, "the list drawn again has every glyph", &whole, &again);
+			DD_EXPECT_EQ_U64(t, 0, replay_whole(t, &lacking, &r.list, NULL, tiny).glyphs_left_out);
+		}
+		draw_test_picture_free(&again);
+		draw_test_picture_free(&lacking);
+		draw_test_picture_free(&whole);
+		recording_free(&r);
+	}
+	draw_atlas_destroy(tiny, t->alloc);
+	draw_atlas_destroy(small, t->alloc);
 	text_fixture_free(t, &f);
 }
 
@@ -2855,6 +2910,7 @@ static const dd_test_case raster_cases[] = {
 	{"text_cut_by_the_damage_matches_the_whole_frame", text_cut_by_the_damage_matches_the_whole_frame},
 	{"text_the_damage_misses_is_not_drawn", text_the_damage_misses_is_not_drawn},
 	{"text_far_from_the_damage_is_never_resolved", text_far_from_the_damage_is_never_resolved},
+	{"glyphs_a_full_atlas_leaves_out_are_counted", glyphs_a_full_atlas_leaves_out_are_counted},
 	{"planar_chroma_is_sited_in_software", planar_chroma_is_sited_in_software},
 	{"images_from_the_table", images_from_the_table},
 	{"refuses_bad_frames", refuses_bad_frames},

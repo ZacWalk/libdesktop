@@ -153,7 +153,8 @@ libdesktop's threads; sys makes them.
   and the work paths, retaining the stack and any process status and filtered maps.
 - **On Windows** an unhandled exception, abort, an invalid parameter and a pure virtual call are reported, and heap
   corruption, an overrun stack buffer and a raised fail-fast are caught at their first sight by a vectored handler,
-  before a handler further down can end the process unreported. A `__fastfail` itself, and an abort or invalid
+  before a handler further down can end the process unreported. While the reporter is installed, a Debug abort shows no
+  message box. A `__fastfail` itself, and an abort or invalid
   parameter in a DLL's own static C runtime, reach none of these and leave no report. Until both
   files are written the reporter takes no lock and allocates nothing: it opens them through the kernel's own calls, so
   a crash that holds the heap's lock is still reported, and the minidump is written by the system's dbghelp. The report
@@ -235,7 +236,7 @@ dd.h by itself. Each CTest carries the labels `libdesktop-sys` and `headless`; s
 | Program (CTest) | Suites |
 | --- | --- |
 | `libdesktop_sys_tests` (`libdesktop-sys`) | `alone`, `file`, `memory`, `thread`, `process`, `system`, `result`, and `platform`: the process cases only Windows or only POSIX has |
-| `libdesktop_sys_files_tests` (`libdesktop-sys-files`) | `listing`, `transfer`, `system`, `watch_trash`, and on Linux `mount`: the mount table, and where a Trash is made (Windows' and macOS' `platform` suites are empty) |
+| `libdesktop_sys_files_tests` (`libdesktop-sys-files`) | `listing`, `transfer`, `system`, `watch_trash`, and on Linux `mount`: the mount table, and where a Trash is made (macOS' `platform` suite is empty) |
 | `libdesktop_sys_app_tests` (`libdesktop-sys-app`) | `console`, `crash`, `identity`, `info`, `instance`, `launch`, `log`, `path`, `process`, `settings`, `tasks`, `text`, and `platform`: what each system answers its own way, with Windows' registry and profile stores |
 
 - **Children.** A test that needs a child starts its own program: `--sys-child <mode>` for the process tests,

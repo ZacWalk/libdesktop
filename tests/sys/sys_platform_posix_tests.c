@@ -23,6 +23,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // The wait's poll timeout for the milliseconds left (process_posix.c). Declared here rather than in a header: only this
@@ -124,6 +125,30 @@ static void platform_chain_through_a_link(dd_test* t)
 	}
 }
 
+// A copy keeps who may read, write and run the file.
+static void platform_copy_keeps_the_mode(dd_test* t)
+{
+	st_path from_path;
+	st_path to_path;
+	const dd_string from = st_path_in(t, &from_path, "mode_from");
+	const dd_string to = st_path_in(t, &to_path, "mode_to");
+	if (from.len == 0 || to.len == 0 || !st_write_text(t, from, "private") ||
+	    !DD_EXPECT(t, chmod((const char*)from.p, 0710) == 0))
+	{
+		return;
+	}
+	sys_transfer_result result;
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, t->alloc, 0);
+	DD_EXPECT_OK(t, sys_copy_file(from, to, NULL, &scratch, &result, NULL));
+	dd_arena_free(&scratch);
+	struct stat st;
+	if (DD_EXPECT(t, stat((const char*)to.p, &st) == 0))
+	{
+		DD_EXPECT_EQ_U64(t, 0710, (uint64_t)(st.st_mode & 0777));
+	}
+}
+
 bool sys_platform_child(const char* mode, int argc, char** argv, int* code)
 {
 	if (strcmp(mode, "fd") != 0 || argc < 4)
@@ -145,6 +170,7 @@ static const dd_test_case platform_cases[] = {
 	{"no_inherited_descriptors", platform_no_inherited_descriptors},
 	{"poll_steps", platform_poll_steps},
 	{"chain_through_a_link", platform_chain_through_a_link},
+	{"copy_keeps_the_mode", platform_copy_keeps_the_mode},
 };
 
 const dd_test_suite sys_platform_suite = {"platform", platform_cases, sizeof platform_cases / sizeof platform_cases[0]};

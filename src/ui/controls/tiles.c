@@ -64,6 +64,13 @@ static float adaptive_map_width(ui_ctx* c, ui_tiles_state* s, float width)
 	return ui_maxf(ui_minf(48.0f, ui_maxf(label, floorf(width / 20.0f))), ui_minf(96.0f, 2.0f * columns));
 }
 
+/* ui_tiles_state.rows_barred */
+enum
+{
+	ROWS_BARRED = 1,
+	ROWS_BARRED_FITS = 2 /* they fit in the barred width, but the full one was tried and overflows */
+};
+
 /* Frees any cached justified-rows buffer owned by s. */
 static void rows_free(ui_tiles_state* s)
 {
@@ -604,14 +611,25 @@ static void tiles_geo(ui_ctx* c, const ui_def* d, ui_tiles_state* s, ui_items_ge
 		const bool can_inset = scroll_bar && overflow_bar > 0.0f && full > overflow_bar;
 		/* Try the barred width first whenever the previous layout used it for this viewport, even across a rebuild,
 		   so a list taller than its room is not laid out twice. */
-		const bool was_barred = can_inset && s->rows_barred != 0 && s->rows_full_width == full &&
+		const uint8_t barred = s->rows_barred;
+		const bool was_barred = can_inset && barred != 0 && s->rows_full_width == full &&
 		                        s->rows_area_height == g->area.height;
+		uint8_t outcome = ROWS_BARRED;
 		if (was_barred)
 		{
-			(void)rows_at(c, s, full - overflow_bar, gap, g);
-			if (ui_items_extent(g) <= g->area.height)
+			const bool current = rows_at(c, s, full - overflow_bar, gap, g);
+			if (current && barred == ROWS_BARRED_FITS)
+			{
+				outcome = ROWS_BARRED_FITS;
+			}
+			else if (ui_items_extent(g) <= g->area.height)
 			{
 				(void)rows_at(c, s, full, gap, g);
+				if (ui_items_extent(g) > g->area.height)
+				{
+					(void)rows_at(c, s, full - overflow_bar, gap, g);
+					outcome = ROWS_BARRED_FITS;
+				}
 			}
 		}
 		else
@@ -624,7 +642,7 @@ static void tiles_geo(ui_ctx* c, const ui_def* d, ui_tiles_state* s, ui_items_ge
 		}
 		s->rows_full_width = full;
 		s->rows_area_height = g->area.height;
-		s->rows_barred = g->width < full ? 1u : 0u;
+		s->rows_barred = g->width < full ? outcome : 0u;
 	}
 	else
 	{
@@ -1347,6 +1365,11 @@ static void map_selection(map_walk* w, ui_items_call* k)
 	const uint32_t count = ui_binding_count(b);
 	/* The usual single selection needs only its cached position, even on a very dense map. */
 	const bool single = left == 1 && items->focus_at < count && ui_items_selected(items, b, items->focus_at);
+	const ui_items_geo* g = &k->geo;
+	const bool in_rows = g->mode == UI_ITEMS_ROWS && !single;
+	uint32_t row = 0;
+	uint32_t seen = UINT32_MAX;
+	bool marked = false; /* the row's pixel already has its stripe */
 	float last_y = -1.0f;
 	for (uint32_t i = single ? items->focus_at : 0; i < count && left != 0; ++i)
 	{
@@ -1355,6 +1378,27 @@ static void map_selection(map_walk* w, ui_items_call* k)
 			continue;
 		}
 		--left;
+		if (in_rows)
+		{
+			while (row < g->row_count && i >= g->rows[row].first + g->rows[row].count)
+			{
+				++row;
+			}
+			if (row == g->row_count)
+			{
+				break;
+			}
+			if (row != seen)
+			{
+				const ld_rectf line = map_block(&w->m, ui_rectf(0.0f, g->rows[row].y, 1.0f, g->rows[row].height));
+				seen = row;
+				marked = line.height < 2.0f && floorf(line.y) == last_y;
+			}
+			if (marked)
+			{
+				continue;
+			}
+		}
 		ld_rectf cell;
 		if (ui_items_rect(&k->geo, i, &cell))
 		{
@@ -1370,6 +1414,7 @@ static void map_selection(map_walk* w, ui_items_call* k)
 					continue;
 				}
 				last_y = mark.y;
+				marked = in_rows;
 				mark.height = ui_minf(2.0f, w->m.map.y + w->m.height - mark.y);
 			}
 			ui_paint_rect(w->p, mark, k->c->theme->accent);
@@ -1893,6 +1938,45 @@ static bool heading_key_visit(void* ctx, const ui_items_spot* spot)
 	return true;
 }
 
+typedef struct heading_press
+{
+	const ui_items_call* k;
+	uint64_t key;
+	ld_pointf at;
+} heading_press;
+
+static bool heading_press_visit(void* ctx, const ui_items_spot* spot)
+{
+	heading_press* press = (heading_press*)ctx;
+	const ui_items_call* k = press->k;
+	if (spot->kind == UI_ITEMS_SPOT_HEADING)
+	{
+		const ui_section* sec = &k->items->binding.sections[spot->section];
+		ld_rectf boxes[UI_SECTION_ACTIONS];
+		(void)heading_actions(k, sec, ui_items_to_view(&k->geo, spot->rect), boxes);
+		for (uint32_t i = 0; i < UI_SECTION_ACTIONS; ++i)
+		{
+			if (sec->actions[i].key == press->key && boxes[i].width > 0.0f)
+			{
+				press->at = (ld_pointf){boxes[i].x, boxes[i].y + boxes[i].height};
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/* The point says where a menu the press opens belongs: below the action, or at the control's corner when it is not
+   showing. */
+static void press_heading_action(ui_items_call* k, uint64_t key)
+{
+	heading_press press = {.k = k, .key = key, .at = {k->geo.area.x, k->geo.area.y}};
+	ui_items_visit(&k->geo, ui_rectf(k->geo.offset.x, k->geo.offset.y, k->geo.area.width, k->geo.area.height),
+	               heading_press_visit, &press);
+	const ui_event ev = {.type = UI_EV_PRESS, .item = key, .in.point = press.at};
+	(void)ui_emit_event(k->input, &ev);
+}
+
 static bool tiles_action_keys(ui_items_call* k, ui_tiles_state* s, const ui_input* in)
 {
 	const bool cycle = in->key == UI_KEY_DOWN && in->mods == UI_MOD_ALT;
@@ -1910,7 +1994,7 @@ static bool tiles_action_keys(ui_items_call* k, ui_tiles_state* s, const ui_inpu
 		}
 		if (press && keys.found)
 		{
-			(void)ui_emit(k->input, UI_EV_PRESS, s->action_focus);
+			press_heading_action(k, s->action_focus);
 			return true;
 		}
 	}
@@ -2001,7 +2085,7 @@ static bool tiles_heading_input(ui_items_call* k, ui_tiles_state* s, const ui_in
 		ui_ctx_dirty(k->c);
 		if (kind == UI_IN_POINTER_UP && hot == pressed)
 		{
-			(void)ui_emit(ic, UI_EV_PRESS, pressed);
+			press_heading_action(k, pressed);
 		}
 		return true;
 	}
@@ -2091,6 +2175,12 @@ static bool tiles_details_input(ui_items_call* k, ui_tiles_state* s, const ui_in
 	if (!band || ui_input_captured(ic) || s->items.renaming != 0)
 	{
 		return false;
+	}
+	if (kind == UI_IN_POINTER_UP && in->button == UI_POINTER_RIGHT)
+	{
+		ui_event e = {.type = UI_EV_CONTEXT, .item = cols.section->key, .in.point = in->at};
+		(void)ui_emit_event(ic, &e);
+		return true;
 	}
 	if (kind == UI_IN_POINTER_MOVE)
 	{
@@ -2567,7 +2657,7 @@ static dd_status tiles_act(ui_input_ctx* ic, const ui_def* d, void* state, const
 					{
 						return DD_ACCESS_DENIED;
 					}
-					(void)ui_emit(ic, UI_EV_PRESS, a->key);
+					press_heading_action(&k, a->key);
 					return DD_OK;
 				}
 			}

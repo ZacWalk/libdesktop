@@ -541,6 +541,10 @@ uint32_t pf_core_event(struct pf_window* window, const pf_event* event)
 	const bool session_ending = event->kind == PF_EV_SYSTEM && event->value == (uint32_t)PF_SYS_SESSION_ENDING;
 	if (pf.busy != 0 && !session_ending)
 	{
+		if ((event->kind == PF_EV_DROP || event->kind == PF_EV_DRAG) && event->image != NULL)
+		{
+			return 0;
+		}
 		(void)defer(window, event);
 		return 0;
 	}

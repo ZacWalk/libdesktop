@@ -208,14 +208,24 @@ static dd_string sys_listing_relative(dd_arena* arena, dd_string relative, dd_st
 	return relative.len == 0 ? dd_arena_string(arena, name) : sys_files_join(arena, relative, name);
 }
 
-// One folder of a selection: its matching files added to found, and its folders to pending when the walk recurses.
+// One folder of a selection: its matching files added to found, and its folders to pending when the walk recurses. A
+// subfolder that cannot be listed adds nothing; the selection's own folder must list.
 static dd_status sys_listing_select_folder(sys_listing_pending item, dd_string wildcard, bool recursive,
                                            bool show_hidden, dd_arena* scratch, sys_listing_pending** pending,
                                            size_t* pending_count, size_t* pending_cap, sys_native_entry** found,
                                            size_t* found_count, size_t* found_cap, dd_error* error)
 {
 	sys_native_entries entries = {NULL, 0};
-	dd_status status = sys_native_list(item.path, scratch, &entries, error);
+	dd_error words = {DD_OK, {0}};
+	dd_status status = sys_native_list(item.path, scratch, &entries, &words);
+	if (status != DD_OK)
+	{
+		if (status != DD_NO_MEMORY && item.relative.len != 0)
+		{
+			return DD_OK;
+		}
+		sys_error_copy(error, &words);
+	}
 	for (size_t i = 0; status == DD_OK && i < entries.len; ++i)
 	{
 		const sys_native_entry* entry = &entries.p[i];
@@ -404,10 +414,19 @@ dd_status sys_folder_summary(dd_string folder, bool show_hidden, const sys_cance
 		}
 		else if ((entry->flags & SYS_STATE_CAN_RECURSE) != 0)
 		{
-			sys_summary_level* child = sys_summary_push(scratch, top, top->path, entry->name, &status, error);
+			dd_error words = {DD_OK, {0}};
+			sys_summary_level* child = sys_summary_push(scratch, top, top->path, entry->name, &status, &words);
 			if (child != NULL)
 			{
 				top = child;
+			}
+			else if (status != DD_NO_MEMORY)
+			{
+				status = DD_OK; // a subfolder that cannot be listed counts for nothing
+			}
+			else
+			{
+				sys_error_copy(error, &words);
 			}
 		}
 	}

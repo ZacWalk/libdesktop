@@ -248,6 +248,30 @@ static void test_code_types_and_undoes(dd_test* t)
 	code_end(t, fx, b);
 }
 
+/* Ctrl+Backspace and Ctrl+Delete take a word, and nothing where there is none that way. */
+static void test_code_deletes_words(dd_test* t)
+{
+	code_view v;
+	txt_buffer* b;
+	uint64_t revision;
+	ui_test_fixture* fx = code_begin(t, &v, "one two", 0, &b);
+	if (fx == NULL)
+	{
+		return;
+	}
+	DD_EXPECT(t, ui_focus(&v.view, ID_CODE));
+	revision = txt_buffer_revision(b);
+	(void)ui_test_key(&fx->window, UI_KEY_BACKSPACE, UI_MOD_CTRL);
+	DD_EXPECT_STR(t, "one two", code_line(b, 0));
+	txt_buffer_move_to(b, (txt_location){7, 0}, false);
+	(void)ui_test_key(&fx->window, UI_KEY_DELETE, UI_MOD_CTRL);
+	DD_EXPECT_STR(t, "one two", code_line(b, 0));
+	DD_EXPECT_EQ_U64(t, revision, txt_buffer_revision(b));
+	(void)ui_test_key(&fx->window, UI_KEY_BACKSPACE, UI_MOD_CTRL);
+	DD_EXPECT_STR(t, "one ", code_line(b, 0));
+	code_end(t, fx, b);
+}
+
 static void test_code_selection_and_clipboard(dd_test* t)
 {
 	code_view v;
@@ -509,6 +533,10 @@ static void test_code_decorations_and_minimap(dd_test* t)
 	{
 		DD_EXPECT(t, plain != ui_test_image_hash(ui_test_pixels(&fx->window, 0)));
 	}
+	/* A narrow document gives the map's room to its text. */
+	ui_test_resize(&fx->window, (ld_size){500, 480}, 1.0f);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_NEAR(t, 0.0, (double)v.code.map_width, 0.01);
 	code_end(t, fx, b);
 }
 
@@ -1054,6 +1082,146 @@ static void test_code_wrapped_rows_follow_edits(dd_test* t)
 	code_end(t, fx, b);
 }
 
+/* A comment opened on the first line is drawn as one down the whole map: its last quarter has no color its second has
+   not. */
+static void test_code_minimap_colors_a_long_file_to_its_end(dd_test* t)
+{
+	static const char row[] = "int \"text\" 12 alpha\n";
+	enum
+	{
+		ROWS = 40000,
+		ROOM = 3 + ROWS * (sizeof row - 1) + 1
+	};
+	char* text = (char*)dd_alloc(t->alloc, ROOM);
+	code_view v;
+	txt_buffer* b;
+	if (!DD_EXPECT(t, text != NULL))
+	{
+		return;
+	}
+	memcpy(text, "/*\n", 3);
+	for (size_t i = 0; i < ROWS; ++i)
+	{
+		memcpy(text + 3 + i * (sizeof row - 1), row, sizeof row - 1);
+	}
+	text[ROOM - 1] = 0;
+	ui_test_fixture* fx = code_begin(t, &v, text, UI_DOC_MINIMAP, &b);
+	if (fx != NULL)
+	{
+		const ld_rectf r = ui_test_rect(&v.view, ID_CODE);
+		const dd_image_view img = ui_test_pixels(&fx->window, 0);
+		const int32_t left = (int32_t)(r.x + r.width - v.code.map_width) + 2;
+		const int32_t right = (int32_t)(r.x + r.width) - 6;
+		const int32_t top = (int32_t)r.y;
+		const int32_t quarter = (int32_t)r.height / 4;
+		uint32_t known[64];
+		size_t count = 0;
+		uint32_t strange = 0;
+		DD_EXPECT(t, v.code.map_width > 8.0f && quarter > 16);
+		for (int32_t y = top + quarter; y < top + 4 * quarter; ++y)
+		{
+			for (int32_t x = left; x < right; ++x)
+			{
+				uint32_t pixel;
+				size_t k = 0;
+				memcpy(&pixel, img.pixels + (ptrdiff_t)y * img.stride + (size_t)x * 4u, sizeof pixel);
+				while (k < count && known[k] != pixel)
+				{
+					++k;
+				}
+				if (k == count && y < top + 2 * quarter && count < sizeof known / sizeof known[0])
+				{
+					known[count++] = pixel;
+				}
+				else if (k == count && y >= top + 3 * quarter)
+				{
+					++strange;
+				}
+			}
+		}
+		DD_EXPECT(t, count >= 2);
+		DD_EXPECT_EQ_U64(t, 0, strange);
+		code_end(t, fx, b);
+	}
+	dd_free(t->alloc, text, ROOM);
+}
+
+/* A wrapped row ends after a space, the rows after the first keep the line's indent, and Down and End follow them. */
+static void test_code_wraps_by_words(dd_test* t)
+{
+	char text[512];
+	code_view v;
+	txt_buffer* b;
+	memset(text, 'x', sizeof text);
+	memcpy(text, "    ", 4);
+	for (size_t i = 4; i < 400; ++i)
+	{
+		if (i % 10 == 3)
+		{
+			text[i] = ' ';
+		}
+	}
+	memcpy(text + 400, "\nend", 5);
+	ui_test_fixture* fx = code_begin(t, &v, text, UI_DOC_WRAP, &b);
+	if (fx == NULL)
+	{
+		return;
+	}
+	const int32_t wrap = (int32_t)v.code.wrap_columns;
+	/* Words are nine letters and a space, from column 4: the first row holds whole ones, its last space past the edge at
+	   most. */
+	const int32_t first = 4 + (wrap + 1 - 4) / 10 * 10;
+	DD_EXPECT(t, ui_focus(&v.view, ID_CODE));
+	txt_buffer_move_to(b, (txt_location){6, 0}, false);
+	(void)ui_test_key(&fx->window, UI_KEY_DOWN, 0);
+	/* Column 6 of the next row is two past its indent of four. */
+	DD_EXPECT_EQ_I64(t, first + 2, txt_buffer_cursor(b).x);
+	DD_EXPECT_EQ_I64(t, 0, txt_buffer_cursor(b).y);
+	(void)ui_test_key(&fx->window, UI_KEY_UP, 0);
+	DD_EXPECT_EQ_I64(t, 6, txt_buffer_cursor(b).x);
+
+	/* A click past the first row's end stays on the row; one in the next row's indent takes its first place. */
+	const ld_rectf r = ui_test_rect(&v.view, ID_CODE);
+	(void)ui_test_click(&fx->window, r.x + r.width - 40.0f, r.y + v.code.row_height * 0.5f);
+	DD_EXPECT(t, txt_buffer_cursor(b).x < first && txt_buffer_cursor(b).x > first - 6);
+	txt_buffer_move_to(b, (txt_location){0, 0}, false);
+	(void)ui_test_key(&fx->window, UI_KEY_DOWN, 0);
+	DD_EXPECT_EQ_I64(t, first, txt_buffer_cursor(b).x);
+	code_end(t, fx, b);
+}
+
+/* A line revealed from out of view lands a third of the way down; one in view does not move. */
+static void test_code_reveal_leaves_context(dd_test* t)
+{
+	char text[1001];
+	code_view v;
+	txt_buffer* b;
+	for (size_t i = 0; i < 1000; ++i)
+	{
+		text[i] = i % 2 != 0 ? '\n' : 'a';
+	}
+	text[1000] = 0;
+	ui_test_fixture* fx = code_begin(t, &v, text, 0, &b);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_reveal(&v.view, ID_CODE, 301);
+	(void)ui_test_frame(&fx->window);
+	const double row = (double)v.code.row_height;
+	const double top = v.code.scroll.offset.y;
+	const double above = 300.0 * row - top;
+	const double height = (double)v.code.scroll.viewport.height;
+	DD_EXPECT(t, above > height / 3.0 - row - 0.5 && above < height / 3.0 + 0.5);
+	ui_reveal(&v.view, ID_CODE, 303);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, v.code.scroll.offset.y == top);
+	ui_reveal(&v.view, ID_CODE, 1);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, v.code.scroll.offset.y == 0.0);
+	code_end(t, fx, b);
+}
+
 static uint64_t code_pixels_hash(dd_image_view img)
 {
 	uint64_t h = UINT64_C(14695981039346656037);
@@ -1068,6 +1236,69 @@ static uint64_t code_pixels_hash(dd_image_view img)
 		}
 	}
 	return h;
+}
+
+/* The map draws a long line's wrapped rows as it draws lines of a row each: every row's ink at its own columns. */
+static void test_code_minimap_follows_a_long_wrapped_line(dd_test* t)
+{
+	static const char words[] = "\"text\" alpha";
+	enum
+	{
+		ROWS = 300,
+		ROOM = 65536
+	};
+	char* text = (char*)dd_alloc(t->alloc, ROOM);
+	code_view v;
+	txt_buffer* b;
+	uint64_t hash[2] = {0};
+	uint32_t wrap = 0;
+	if (!DD_EXPECT(t, text != NULL))
+	{
+		return;
+	}
+	for (uint32_t pass = 0; pass < 3; ++pass)
+	{
+		/* The first pass only finds the columns a row holds; the last breaks the line where the second's wraps. */
+		const uint32_t cols = pass == 0 ? 100u : wrap;
+		size_t used = 0;
+		for (uint32_t row = 0; row < ROWS; ++row)
+		{
+			memset(text + used, ' ', cols);
+			memcpy(text + used + row % 16, words, sizeof words - 1);
+			used += cols;
+			if (pass == 2 && row + 1 < ROWS)
+			{
+				text[used++] = '\n';
+			}
+		}
+		text[used] = 0;
+		LD_CHECK(used < ROOM);
+		ui_test_fixture* fx = code_begin(t, &v, text, UI_DOC_WRAP | UI_DOC_MINIMAP, &b);
+		if (fx == NULL)
+		{
+			break;
+		}
+		wrap = v.code.wrap_columns;
+		if (!DD_EXPECT(t, wrap > 40 && wrap < 200 && v.code.map_width > 0.0f))
+		{
+			code_end(t, fx, b);
+			break;
+		}
+		if (pass != 0)
+		{
+			const ld_rectf r = ui_test_rect(&v.view, ID_CODE);
+			dd_image_view img = ui_test_pixels(&fx->window, 0);
+			const int32_t left = (int32_t)(r.x + r.width - v.code.map_width);
+			DD_EXPECT_EQ_U64(t, ROWS, v.code.rows);
+			img.pixels += (size_t)left * 4u;
+			img.width -= left;
+			hash[pass - 1] = code_pixels_hash(img);
+		}
+		code_end(t, fx, b);
+	}
+	DD_EXPECT(t, hash[0] != 0);
+	DD_EXPECT_EQ_U64(t, hash[1], hash[0]);
+	dd_free(t->alloc, text, ROOM);
 }
 
 static void test_code_patch_ranges(dd_test* t)
@@ -1129,6 +1360,11 @@ static const dd_test_case code_cases[] = {
 	{"code_scrolls_long_documents", test_code_scrolls_long_documents},
 	{"code_highlighter_checkpoints", test_code_highlighter_checkpoints},
 	{"code_wrapped_rows_follow_edits", test_code_wrapped_rows_follow_edits},
+	{"code_wraps_by_words", test_code_wraps_by_words},
+	{"code_deletes_words", test_code_deletes_words},
+	{"code_minimap_follows_a_long_wrapped_line", test_code_minimap_follows_a_long_wrapped_line},
+	{"code_minimap_colors_a_long_file_to_its_end", test_code_minimap_colors_a_long_file_to_its_end},
+	{"code_reveal_leaves_context", test_code_reveal_leaves_context},
 	{"code_patch_ranges", test_code_patch_ranges},
 	{"code_passive_links", test_code_passive_links},
 	{"code_golden", test_code_golden},

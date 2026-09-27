@@ -106,6 +106,9 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
   only from the checkpoint before it until the state agrees with the one kept; the wrapped rows of each block of lines,
   so wrapping finds a row without walking the document; and the find bar's count of matches until the text or the
   search changes.
+- **Code layout**: word wrap breaks between words and indents a continued row as its line is. A reveal
+  (`ui_reveal`) of a line that is out of view puts it a third of the way down, and leaves one in view where it is.
+- **A document's minimap** gives its room to the text where a `UI_CODE` or `UI_DIFF` is narrower than 576 dips.
 - **A viewer**'s `measure_max_height` caps the height it measures. In `UI_COMPARE_SIDE`, a positive `gap` sets
   the space between pictures. With `overlay` enabled this gap shows a three-dot rail and sends `UI_EV_POINTER`
   to the view, with four extra dips of hit area on each side. With `UI_VIEWER_CLICK_ZOOM` a press on a fitted photo
@@ -152,7 +155,8 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
   Fit widths measure the labels and bound record text; give columns with query-only text an explicit width where
   needed. Rebind after changing the descriptor, or notify the whole collection when fitted record text changes.
   A sort or completed resize names the section in the event, and the application updates its order or widths and
-  rebinds. Escape cancels a drag; double-click asks to fit. Photo and collapsed groups have no column band.
+  rebinds. Right-clicking the band sends `UI_EV_CONTEXT` with the section key and pointer position, without selecting
+  a record. Escape cancels a drag; double-click asks to fit. Photo and collapsed groups have no column band.
 - **A `UI_LIST` with `UI_LIST_TREE` and `UI_WRAP`** shows a text `UI_USE_COLUMN` beside the title. A text leaf offers expansion
   only if wrapping reveals another line of content. Surrounding whitespace does not count.
   A nonzero `UI_USE_ASPECT` opens a picture; a `UI_USE_BODY` of type `UI_TYPE_U32` counts virtual lines
@@ -205,7 +209,8 @@ Layout runs before every input and every frame, for each view whose state asks f
   scroll at their natural height outside that budget.
 - **`UI_SCROLL_SPLIT_RAIL`** shares the divider between a scrollbar and a splitter, without shortening the viewport.
   Use it on a vertical `UI_SCROLL`, a `UI_TABLE` or the last `UI_LIST` in a column in a horizontal split's leading
-  pane, or on a vertical `UI_SCROLL` or `UI_LIST` at the edge of a resizable left slot. The top 40%
+  pane, or on a vertical `UI_SCROLL` or `UI_LIST` at the edge of a resizable left slot. The table may be the first,
+  filling child of an unpadded `UI_DOCK` pane, so a `UI_OVER` message can lie over it. The top 40%
   resizes and the bottom 60% scrolls. The 3% gaps at the ends and between the two marks remain active. When the
   content fits, the whole rail resizes. Three dots mark the resize grip on shared and standalone dividers.
   The dots and shared thumb are an odd number of physical pixels wide (at least three), centred on the one-pixel line.
@@ -252,7 +257,8 @@ type names.
   each remembering its focused control. Keyboard focus reveals a control. A key no control takes goes in turn to an open
   menu, the view's default buttons (Enter and Escape: `UI_PRIMARY`, `UI_CANCEL`), the menu bar (Alt, F10, Alt and a
   title's letter), mnemonics (Alt and a control's underlined letter in the focused view, then the window), the commands'
-  keys and chords, and last the view and the window as `UI_EV_KEY`, releases too. A kind that takes every key
+  keys and chords, and last the view and the window as `UI_EV_KEY`, releases too. A `UI_NUMBER` commits on Enter and
+  then lets it go on this way, keeping it only while what is typed is refused. A kind that takes every key
   (`UI_KIND_ALL_KEYS`: the character-cell grid, a canvas wanting `UI_CANVAS_KEYS`) keeps Tab too, though a key a
   canvas's view leaves can reach the menu bar and command keys; a canvas takes the keyboard only if it wants keys or
   text.
@@ -294,8 +300,11 @@ state is a byte in the application's array (`UI_COMMAND_DISABLED`, `_CHECKED`, `
 - **Menus are popups of ui's `UI_MENU` rows**: the menu bar's titles, menu and split buttons, context menus
   (`ui_menu_show`, for `UI_EV_CONTEXT`), submenus, and dynamic sections filled by `UI_Q_MENU`. A dropdown's list and an
   edit's completions are the same rows; a completion a path edit chooses completes on, as a folder does, unless its row
-  is `UI_CHOICE_WHOLE`, which commits. Down in an edit asks for its completions; where the view does not answer, Down
-  goes on to it as `UI_EV_KEY`, as Up does, so a list the view shows under the edit can follow the arrows.
+  is `UI_CHOICE_WHOLE`, which commits. Enter takes the completion marked `UI_CHOICE_DEFAULT` where the keyboard has
+  chosen no other, and the change and the commit carry the chosen completion's item. Down in an edit asks for its
+  completions; where the view does not answer, Down goes on to it as `UI_EV_KEY`, as Up does, so a list the view shows
+  under the edit can follow the arrows. An application lists them itself with `UI_DO_EXPAND`. `UI_EDIT_PICK` is a
+  palette's edit: each completion commits, and one Escape cancels the edit with its list.
 - **An agent's commands are held to its tiers.** `ui_window_set_agent_tiers` grants a window a bit for each
   `ui_agent_tier` - reading always, `UI_AGENT_TIER_REFUSED` never; a window starts with reading alone, and the session
   sets them before each act. A command run via `UI_VIA_AGENT` - by a press, a menu row, a key, a default button or
@@ -306,12 +315,12 @@ state is a byte in the application's array (`UI_COMMAND_DISABLED`, `_CHECKED`, `
 
 A popup is a surface of its window - a menu, a list, a tooltip, a bubble or a dialog - which the host makes a native
 window (`popup_open`), placed in the owner's client pixels and kept in the work area: a list below its control, or above
-where there is no room, a submenu beside its row. It shows ui's own view for menus and tooltips, the application's for
-dialogs and bubbles. `ui_dialog_show` shows a view in a dialog over its owner, modal where it says, so the owner takes
-no input meanwhile, and answers `DD_LIMIT` when the window's popups are all open; `ui_bubble_show` points one at a
-control, closed by a press outside. A dialog's answer is an event and nothing waits: it closes with `ui_view_close`, and
-its block may be static, a dialog of a kind being open once. Tooltips and anchored bubbles point at their anchor from
-the nearest edge, changing sides when the popup flips to stay in the work area.
+where there is no room, scrolling rather than covering it, a submenu beside its row. It shows ui's own view for menus
+and tooltips, the application's for dialogs and bubbles. `ui_dialog_show` shows a view in a dialog over its owner, modal
+where it says, so the owner takes no input meanwhile, and answers `DD_LIMIT` when the window's popups are all open;
+`ui_bubble_show` points one at a control, closed by a press outside. A dialog's answer is an event and nothing waits: it
+closes with `ui_view_close`, and its block may be static, a dialog of a kind being open once. Tooltips and anchored
+bubbles point at their anchor from the nearest edge, changing sides when the popup flips to stay in the work area.
 
 Dialogs keep the system caption unless they opt into `UI_DIALOG_DRAWN_CAPTION`. Supply a labelled client close button
 that dismisses the view, not the owner window. Mark inert layout areas with `UI_CAPTION` to move the dialog; controls
@@ -360,7 +369,8 @@ shows, and draws each from a template.
   field.
 - **A template** is a small definition whose rows name fields (`field`) for block offsets: layout kinds, labels, icons,
   pictures, checks, progress, separators and spacers. Built-in ones draw tiles, detail rows and tree rows, and a field
-  may choose one for each record.
+  may choose one for each record. In a column with `UI_JUSTIFY_CENTRE`, a label whose field is blank takes no line, so
+  the rest stay centred.
   A template picture styled `UI_PICTURE_ICON_FALLBACK` can use an icon-font glyph supplied with its `UI_Q_PICTURE`
   reply. A ready texture still wins; no glyph keeps the usual empty or pending placeholder.
   `UI_PICTURE_STACK` takes a `UI_TYPE_U8` or `UI_TYPE_U32` count field and a square side in `height`. Up to three
@@ -371,7 +381,8 @@ shows, and draws each from a template.
   bind `UI_USE_HAS_CHILDREN` and set `UI_ITEM_EXPANDED` on open parents.
 - **Tiles**: `UI_TILE_CAPTIONS`, with picture-only templates, lays the title on a photo pointed at, selected or focused,
   and always where a record has no picture dimensions. Headings bind a title link and icon buttons, named and pressed by
-  their action keys, which Alt+Down cycles; a justified section may choose its own template, `UI_TILE_TITLE_HEADINGS`
+  their action keys, which Alt+Down cycles; the press's `in.point` is the action's lower left corner, where a menu it
+  opens belongs. A justified section may choose its own template, `UI_TILE_TITLE_HEADINGS`
   gives a padded title without a count, and `UI_TILES_MINIMAP_ADAPTIVE` takes room only while the gallery scrolls,
   `UI_TILES_MINIMAP_FIXED` always. `UI_TILES_STRIP` instead shows one unsectioned row centered on `items.focus`.
   Its tiles grow with the viewport height, limited in width so an adjacent record can still be selected on either side.

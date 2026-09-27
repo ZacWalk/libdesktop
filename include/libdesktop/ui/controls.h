@@ -428,9 +428,10 @@ typedef struct ui_progress_state
 enum
 {
 	UI_EDIT_PLAIN = 0,
-	UI_EDIT_SEARCH,   /* a magnifier and a button that clears it */
-	UI_EDIT_PATH,     /* completions asked for as it is typed */
-	UI_EDIT_MULTILINE /* wrapped, scrollable lines separated by LF; Ctrl+Enter commits */
+	UI_EDIT_SEARCH,    /* a magnifier and a button that clears it */
+	UI_EDIT_PATH,      /* completions asked for as it is typed */
+	UI_EDIT_MULTILINE, /* wrapped, scrollable lines separated by LF; Ctrl+Enter commits */
+	UI_EDIT_PICK       /* a path whose every completion is whole: a palette. Escape cancels it with its list open */
 };
 
 /* UI_EDIT: its text in its buffer, its undo in its extra buffer (none: no undo). */
@@ -806,7 +807,7 @@ typedef struct ui_code_state
 	txt_location compose_at;
 	uint32_t compose_len; /* that text's bytes */
 	uint32_t cookie_line;
-	uint32_t cookie;
+	uint64_t cookie;
 	uint32_t wrap_columns; /* the columns a wrapped row holds, as laid out; 0: lines do not wrap */
 	uint32_t columns;      /* the widest line's columns, as laid out */
 	float cell_width;      /* a column's width and a row's height in the code face, in dips, as laid out */

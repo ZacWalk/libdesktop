@@ -23,7 +23,9 @@
 #include "win_internal.h"
 
 #include <dwmapi.h>
+#include <imm.h>
 #include <math.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <stdio.h>
 #include <string.h>
@@ -1537,6 +1539,21 @@ static IDataObject* words_to_drag(const wchar_t* words)
 	return data;
 }
 
+static uint32_t accept_picture(pt_fixture* f, uint64_t window, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	(void)f;
+	(void)window;
+	(void)view;
+	if ((e->type != UI_Q_DROP && e->type != UI_EV_DROP) || !e->in.drop.image) return UI_DEFAULT;
+	const dd_image_view* image = e->in.drop.image;
+	const bool valid = e->type == UI_Q_DROP
+	                       ? image->pixels == NULL
+	                       : image->width == 5 && image->height == 3 && image->format == DD_PIXEL_BGRA8 &&
+	                             memcmp(image->pixels, clip_pixels, 5 * sizeof(uint32_t)) == 0;
+	ui_reply_effect(reply, valid ? UI_EFFECT_COPY : UI_EFFECT_NONE);
+	return UI_ANSWERED;
+}
+
 /* The drop target as OLE drives it: the effects the source allows, as the keys narrow them, reach the window's ui; what
    the pointer shows is what the ui says; the drop tells the source what the ui says it did; and a source that allows
    nothing is refused before the ui hears of it. */
@@ -1553,7 +1570,7 @@ static void test_oles_drags_are_answered_by_the_ui(dd_test* t)
 		(void)pt_end(&f);
 		return;
 	}
-	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, PF_WINDOW_ACCEPTS_DROPS, size_of(480, 300)));
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, PF_WINDOW_ACCEPTS_DROPS | PF_WINDOW_DROP_IMAGES, size_of(480, 300)));
 	const HWND hwnd = pt_hwnd_of(PT_MAIN);
 	IDropTarget* target = (IDropTarget*)win_drag_test_target(hwnd);
 	IDataObject* data = words_to_drag(L"dragged words");
@@ -1585,6 +1602,23 @@ static void test_oles_drags_are_answered_by_the_ui(dd_test* t)
 		DD_EXPECT_EQ_U64(t, DROPEFFECT_NONE, effect);
 		DD_EXPECT(t, SUCCEEDED(IDropTarget_DragLeave(target)));
 		DD_EXPECT_EQ_U64(t, 1, pt_count(&f, UI_EV_DROP));
+		pf_clip_data picture = {0};
+		picture.image = clip_picture();
+		IDataObject* bitmap = win_drag_test_object(&picture);
+		if (DD_EXPECT(t, bitmap != NULL))
+		{
+			f.on_event = accept_picture;
+			effect = DROPEFFECT_MOVE;
+			DD_EXPECT(t, SUCCEEDED(IDropTarget_DragEnter(target, bitmap, 0, at, &effect)));
+			DD_EXPECT_EQ_U64(t, DROPEFFECT_NONE, effect);
+			effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+			DD_EXPECT(t, SUCCEEDED(IDropTarget_DragOver(target, 0, at, &effect)));
+			DD_EXPECT_EQ_U64(t, DROPEFFECT_COPY, effect);
+			DD_EXPECT(t, SUCCEEDED(IDropTarget_Drop(target, bitmap, 0, at, &effect)));
+			DD_EXPECT_EQ_U64(t, DROPEFFECT_COPY, effect);
+			DD_EXPECT_EQ_U64(t, 2, pt_count(&f, UI_EV_DROP));
+			IDataObject_Release(bitmap);
+		}
 	}
 	if (data != NULL)
 	{
@@ -1752,6 +1786,228 @@ static void test_an_output_follows_the_default_device(dd_test* t)
 	pf_audio_output_close(&out);
 }
 
+/* A device that goes takes its clock with it; the output still says how much was played. */
+static void test_the_clock_outlives_the_device(dd_test* t)
+{
+	pf_audio_output out;
+	memset(&out, 0, sizeof out);
+	if (pf_audio_output_open(dd_string_make(NULL, 0), 0.0, t->alloc, &out) != DD_OK)
+	{
+		dd_test_skip(t, "no playback endpoint opens here");
+		return;
+	}
+	pf_audio_output_start(&out);
+	const uint64_t start = sys_monotonic_ns();
+	while (pf_audio_output_time(&out) <= 0.05 && sys_monotonic_ns() - start < 3000000000ull)
+	{
+		pf_audio_output_silence(&out);
+		(void)pf_audio_output_wait(&out, 20);
+	}
+	const double played = pf_audio_output_time(&out);
+	DD_EXPECT(t, played > 0.05);
+	win_audio_lose_output(&out);
+	DD_EXPECT(t, pf_audio_output_lost(&out));
+	DD_EXPECT(t, pf_audio_output_time(&out) >= played);
+	pf_audio_output_close(&out);
+}
+
+static bool engine_plays_within(bool playing, uint64_t ms)
+{
+	const uint64_t start = sys_monotonic_ns();
+	while (win_audio_engine_playing() != playing)
+	{
+		if (sys_monotonic_ns() - start > ms * 1000000ull)
+		{
+			return false;
+		}
+		Sleep(5);
+	}
+	return true;
+}
+
+/* The default output's device runs while a stream has something to play, stops once it has not, and starts again. */
+static void test_a_quiet_engine_stops_its_device(dd_test* t)
+{
+	pf_audio_stream stream;
+	memset(&stream, 0, sizeof stream);
+	if (pf_audio_stream_open(48000, 2, 4, t->alloc, &stream) != DD_OK)
+	{
+		dd_test_skip(t, "no playback endpoint opens here");
+		return;
+	}
+	static uint8_t silence[4800 * 4];
+	Sleep(100);
+	DD_EXPECT(t, !win_audio_engine_playing());
+	for (int i = 0; i < 2; ++i)
+	{
+		DD_EXPECT(t, pf_audio_stream_write(&stream, dd_view_u8_make(silence, sizeof silence)));
+		DD_EXPECT(t, engine_plays_within(true, 2000));
+		DD_EXPECT(t, engine_plays_within(false, 5000));
+		DD_EXPECT_EQ_U64(t, 0, pf_audio_stream_queued(&stream));
+	}
+	pf_audio_stream_close(&stream);
+}
+
+/* ---- The IME, the tray and the shell's cloak --------------------------------------------------------------------- */
+
+static bool has_ime(HWND hwnd)
+{
+	const HIMC context = ImmGetContext(hwnd);
+	if (context != NULL)
+	{
+		ImmReleaseContext(hwnd, context);
+	}
+	return context != NULL;
+}
+
+/* A window has the IME while an edit has the focus, and only then: keys that are commands compose nothing. */
+static void test_the_ime_is_the_edits(dd_test* t)
+{
+	const HWND plain = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+	const bool available = plain != NULL && has_ime(plain);
+	if (plain != NULL)
+	{
+		DestroyWindow(plain);
+	}
+	if (!available)
+	{
+		dd_test_skip(t, "windows here have no input context");
+		return;
+	}
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(480, 300)));
+	const HWND hwnd = pt_hwnd_of(PT_MAIN);
+	pt_view* v = pt_view_of(&f, PT_MAIN);
+	DD_EXPECT(t, !has_ime(hwnd));
+	pt_os_focus(PT_MAIN, true);
+	DD_EXPECT(t, ui_focus(&v->view, PT_ID_EDIT));
+	pt_pump_for(&f, 20);
+	DD_EXPECT(t, has_ime(hwnd));
+	DD_EXPECT(t, ui_focus(&v->view, PT_ID_BUTTON));
+	pt_pump_for(&f, 20);
+	DD_EXPECT(t, !has_ime(hwnd));
+	DD_EXPECT_OK(t, pf_window_close(PT_MAIN));
+	(void)pt_end(&f);
+}
+
+/* The shell sends the mouse's own messages as well as the one they come to: a click on the tray's icon is told once,
+   and its menu is asked for where the shell says. */
+static void test_a_tray_click_is_told_once(dd_test* t)
+{
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(480, 300)));
+	win_shell_test_tray(&pt_view_of(&f, PT_MAIN)->view, 77, 0);
+	pt_forget(&f);
+	const WPARAM anchor = MAKEWPARAM((WORD)(short)-30, 40);
+	(void)SendMessageW(win.sink, WIN_TRAY_MESSAGE, anchor, MAKELPARAM(WM_LBUTTONUP, 1));
+	(void)SendMessageW(win.sink, WIN_TRAY_MESSAGE, anchor, MAKELPARAM(NIN_SELECT, 1));
+	pt_settle(&f);
+	DD_EXPECT_EQ_U64(t, 1, pt_count(&f, UI_EV_POSTED));
+	const pt_heard* heard = pt_last(&f, UI_EV_POSTED);
+	uint32_t kind = 0;
+	if (DD_EXPECT(t, heard != NULL))
+	{
+		memcpy(&kind, heard->text, sizeof kind);
+		DD_EXPECT_EQ_U64(t, 77, heard->token);
+		DD_EXPECT_EQ_U64(t, PF_TRAY_ACTIVATE, kind);
+	}
+	pt_forget(&f);
+	(void)SendMessageW(win.sink, WIN_TRAY_MESSAGE, anchor, MAKELPARAM(WM_RBUTTONUP, 1));
+	(void)SendMessageW(win.sink, WIN_TRAY_MESSAGE, anchor, MAKELPARAM(WM_CONTEXTMENU, 1));
+	pt_settle(&f);
+	DD_EXPECT_EQ_U64(t, 1, pt_count(&f, UI_EV_POSTED));
+	heard = pt_last(&f, UI_EV_POSTED);
+	if (DD_EXPECT(t, heard != NULL) && DD_EXPECT_EQ_U64(t, 16, heard->text_len))
+	{
+		int32_t at[2];
+		memcpy(&kind, heard->text, sizeof kind);
+		memcpy(at, heard->text + 4, sizeof at);
+		DD_EXPECT_EQ_U64(t, PF_TRAY_MENU, kind);
+		DD_EXPECT_EQ_I64(t, -30, at[0]);
+		DD_EXPECT_EQ_I64(t, 40, at[1]);
+	}
+	win_shell_test_tray(NULL, 0, 0);
+	DD_EXPECT_OK(t, pf_window_close(PT_MAIN));
+	(void)pt_end(&f);
+}
+
+static bool drawn_since(pt_fixture* f, void* ctx)
+{
+	(void)f;
+	return pt_frames(PT_MAIN) > *(const uint64_t*)ctx;
+}
+
+/* Another desktop's windows are cloaked and hear nothing when it is gone to; the shell's event draws them again. */
+static void test_an_uncloaked_window_draws(dd_test* t)
+{
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(480, 300)));
+	pt_settle(&f);
+	uint64_t before = pt_frames(PT_MAIN);
+	NotifyWinEvent(EVENT_OBJECT_UNCLOAKED, pt_hwnd_of(PT_MAIN), OBJID_WINDOW, CHILDID_SELF);
+	DD_EXPECT(t, pt_pump_until(&f, drawn_since, &before, PT_PATIENCE_MS));
+	DD_EXPECT_OK(t, pf_window_close(PT_MAIN));
+	(void)pt_end(&f);
+}
+
+/* A picture that is offered and cannot be read lands nowhere, and the ui it was over is left with no drop to show. */
+static void test_an_unreadable_picture_leaves(dd_test* t)
+{
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	if ((pf_capabilities() & PF_CAP_DRAG_IN) == 0)
+	{
+		dd_test_skip(t, "OLE is not up, so no window takes drops");
+		(void)pt_end(&f);
+		return;
+	}
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, PF_WINDOW_ACCEPTS_DROPS | PF_WINDOW_DROP_IMAGES, size_of(480, 300)));
+	const HWND hwnd = pt_hwnd_of(PT_MAIN);
+	IDropTarget* target = (IDropTarget*)win_drag_test_target(hwnd);
+	pf_clip_data picture = {0};
+	picture.png = dd_view_u8_make((const uint8_t*)"not a picture", 13);
+	IDataObject* data = (IDataObject*)win_drag_test_object(&picture);
+	ld_point canvas;
+	if (DD_EXPECT(t, target != NULL) && DD_EXPECT(t, data != NULL) &&
+	    DD_EXPECT(t, pt_centre(&f, PT_MAIN, PT_ID_CANVAS, &canvas)))
+	{
+		f.on_event = accept_picture;
+		const ui_window* u = pf_window_find(PT_MAIN)->ui;
+		POINT screen = {canvas.x, canvas.y};
+		(void)ClientToScreen(hwnd, &screen);
+		const POINTL at = {screen.x, screen.y};
+		DWORD effect = DROPEFFECT_COPY;
+		DD_EXPECT(t, SUCCEEDED(IDropTarget_DragEnter(target, data, 0, at, &effect)));
+		DD_EXPECT_EQ_U64(t, DROPEFFECT_COPY, effect);
+		DD_EXPECT_EQ_U64(t, UI_EFFECT_COPY, ui_window_drop_effect(u));
+		DD_EXPECT(t, SUCCEEDED(IDropTarget_Drop(target, data, 0, at, &effect)));
+		DD_EXPECT_EQ_U64(t, DROPEFFECT_NONE, effect);
+		DD_EXPECT_EQ_U64(t, 0, ui_window_drop_effect(u));
+		DD_EXPECT_EQ_U64(t, 0, pt_count(&f, UI_EV_DROP));
+	}
+	if (data != NULL)
+	{
+		IDataObject_Release(data);
+	}
+	DD_EXPECT_OK(t, pf_window_close(PT_MAIN));
+	(void)pt_end(&f);
+}
+
 static const dd_test_case cases[] = {
 	{"commands", test_the_commands_are_the_systems},
 	{"dialog_owned_and_modal", test_a_dialog_is_owned_and_modal},
@@ -1792,6 +2048,12 @@ static const dd_test_case cases[] = {
 	{"clipboard_late_picture", test_a_clipboard_picture_is_rendered_from_its_own_copy},
 	{"audio_open_times_out", test_an_open_the_system_keeps_waiting_times_out},
 	{"audio_follows_default", test_an_output_follows_the_default_device},
+	{"audio_clock_kept", test_the_clock_outlives_the_device},
+	{"audio_quiet_stops", test_a_quiet_engine_stops_its_device},
+	{"ime_context", test_the_ime_is_the_edits},
+	{"tray_click_once", test_a_tray_click_is_told_once},
+	{"uncloaked_draws", test_an_uncloaked_window_draws},
+	{"ole_unreadable_picture", test_an_unreadable_picture_leaves},
 };
 
 const dd_test_suite pt_backend_suite = {"platform_win", cases, sizeof cases / sizeof cases[0]};

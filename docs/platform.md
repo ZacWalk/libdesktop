@@ -199,6 +199,9 @@ effects the source allows - all three where the system does not say, as SDL does
 Shift a move, Ctrl a copy, both a link. The ui says what a drop there would do (`ui_window_drop_effect`), which the
 pointer shows where the system lets it, as OLE does. A drop is one `pf_paths_block` - files, text or addresses - handed
 to the ui with its point, and the source is told the effect the ui chose; a source that allows none is refused first.
+On Windows, add `PF_WINDOW_DROP_IMAGES` to `PF_WINDOW_ACCEPTS_DROPS` for copy-only PNG or DIB drops.
+Files take priority. A picture has a non-null `ui_drop.image`, empty until drop. Its BGRA pixels are borrowed
+only during the callback. An unanswered picture drop is refused. SDL offers files and text only.
 `pf_drag_start` drags files, text or a picture out from the press that is down, where the system can
 (`PF_CAP_DRAG_OUT`), and the ui hears how it ended as `UI_IN_DRAG_DONE`.
 
@@ -229,7 +232,8 @@ success it did not have.
   `ISpellChecker` and macOS's NSSpellChecker.
 - **Audio** (`audio.h`): an output in its device's mix format, with the clock of what it has played; sounds, mixed in
   voices by fixed arithmetic that makes the same samples everywhere; streams of 16-bit blocks. WASAPI on Windows, SDL's
-  audio elsewhere. On Windows an output on the default device follows it: when the system names another default, the
+  audio elsewhere. On Windows the output that plays sounds and streams stops its device a second after the last of them
+  and starts it for the next. An output on the default device follows it: when the system names another default, the
   output is lost and its owner opens it again, while the output that plays sounds and streams opens the new one itself.
   Its render thread holds no lock a writer waits on while it calls the system, and an open the system keeps waiting
   answers `DD_TIMEOUT` and leaves the thread to finish on its own.
@@ -237,10 +241,10 @@ success it did not have.
   with progress; probes of the header alone; compound-document previews; the application's icon; PNG encoding. WIC on
   Windows; elsewhere SDL's PNG and BMP, and JPEG through libjpeg-turbo on Linux and ImageIO on macOS.
 - **The system** (`system.h`): the appearance, high contrast, the screens with their work areas and scales, the refresh
-  rate of a window's screen (`pf_display_hz`), idle time, the caret's blink, a wall-clock date in the system's short form; the renderer's device for a video
-  decoder (`pf_gpu_device`, Direct3D 11 on Windows, none on SDL); and the session's reports (`PF_SYS_*`) - sleep, the
-  screen locked, the session ending, devices, screens, the appearance, a device lost - to the one listener
-  `pf_system_listen` names.
+  rate of a window's screen (`pf_display_hz`), idle time, the caret's blink, a wall-clock date in the system's short
+  form; the renderer's device for a video decoder (`pf_gpu_device`, Direct3D 11 on Windows, none on SDL) and its name
+  for people to read (`pf_gpu_description`); and the session's reports (`PF_SYS_*`) - sleep, the screen locked, the
+  session ending, devices, screens, the appearance, a device lost - to the one listener `pf_system_listen` names.
 
 ## Drawing and presenting
 
@@ -376,7 +380,8 @@ The process heap holds what the system decides the end of, in five fenced files 
 ([fenced files](../../dd/docs/c.md#the-operating-system-and-fenced-files)): OLE's drag objects (`drag_win.c`), the UI
 Automation elements clients release on threads of their own (`access_win.c`), a file dialog's job, which may be answered
 after the run (`dialogs_win.c`), an audio output's open, which may be answered after its opener stopped waiting
-(`audio_output_win.c`), and the audio probe (`audio_win.c`). No source calls the C runtime's allocator
+(`audio_output_win.c`), and the context of the thread that reads agent mode's input, which may outlive the run
+(`win_stdio.c`). No source calls the C runtime's allocator
 ([the `alloc-sites` check](../../dd/docs/build.md#the-checks)).
 
 A key not open, or a call with no run, answers `DD_NOT_FOUND`; a service the system has not got, `DD_UNSUPPORTED`; a
@@ -400,8 +405,9 @@ image service; audio's calls are for the thread that opened the handle or feeds 
   posts the sink a message, dispatched outside any pass, and while OLE's loop waits for the user a timer runs the
   platform's passes, as a system move loop's does. The next pass after it returns ends the source window's press and
   reports the result without a posted message. Closing that window discards its result.
-- **UI Automation's clients** call the provider on threads of their own; it reads its generation of the tree under a
-  lock and posts what they ask.
+- **UI Automation's clients** ask from other processes, and COM brings their calls to the loop's thread while it waits
+  or pumps. The provider still reads its generation of the tree under a lock and posts what they ask, so nothing in it
+  depends on the thread.
 
 ### Posted work
 
@@ -445,7 +451,7 @@ What a backend has is `pf_capabilities()`'s bits (`PF_CAP_*`). On SDL, `GPU`, `F
 | `TRAY` | Always | macOS; Linux where GTK 3 and an app indicator library load |
 | `TASKBAR_PROGRESS` | Where `ITaskbarList3` is made | Always |
 | `NOTIFICATIONS`, `ACCESSIBILITY` | Always | Never |
-| `AUDIO` | Where the default output opens, asked once | Where SDL's audio opens |
+| `AUDIO` | Where there is a default playback device, asked once | Where SDL's audio opens |
 | `SPELLING` | Where `ISpellChecker` has the language or en-US | macOS |
 | `GLOBAL_MENU` | Never | macOS |
 

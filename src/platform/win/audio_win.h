@@ -26,7 +26,8 @@ extern "C"
 #endif
 
 /* A source renders frames of the endpoint's format into the ring, with the output's lock held, when the ring has room
-   for them: the default output's mixer is one. The output's lock is the writers': the source's own state is under it,
+   for them, or nothing where it has nothing to play: the default output's mixer is one. An output whose source has had
+   nothing for a while stops its endpoint and sleeps until win_output_kick. The output's lock is the writers': the source's own state is under it,
    and the render thread never holds it while it calls the endpoint. */
 typedef struct win_output win_output;
 typedef void (*win_source_fn)(void* ctx, win_output* output, uint32_t frames);
@@ -59,11 +60,13 @@ pf_mix_format win_output_mix(const win_output* output);
 /* Copies bytes - whole frames - to the end of the ring. A source's, which is asked only when there is room. Under the
    lock. */
 void win_output_put_locked(win_output* output, dd_view_u8 bytes);
+/* The source has something to play again. Outside the lock. */
+void win_output_kick(win_output* output);
 
 /* ---- The default output and the mixer, audio_win.c --------------------------------------------------------------- */
 
-/* Test seams: the output's device fails - unplugged, or its driver reset - so the output reports a loss, and the
-   default output is opened again as it is when the device really goes. */
+/* Test seams: the output's device fails - unplugged, or its driver reset - so the output reports a loss, its clock no
+   longer answers, and the default output is opened again as it is when the device really goes. */
 void win_audio_lose_output(pf_audio_output* output);
 void win_audio_lose_engine(void);
 /* The system names id as the default playback device, as its notification does: an output on the default device that
@@ -74,6 +77,8 @@ void win_audio_default_changed(pf_audio_output* output, const wchar_t* id);
 void win_audio_test_connect(uint32_t delay_ms, uint32_t timeout_ms);
 /* Whether the default output that plays sounds and streams is open. */
 bool win_audio_engine_open(void);
+/* Whether that output is open and its endpoint is running. */
+bool win_audio_engine_playing(void);
 
 #ifdef __cplusplus
 }

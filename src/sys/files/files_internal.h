@@ -68,6 +68,9 @@ dd_status sys_native_state(dd_string path, sys_path_state* out, dd_error* error)
 dd_status sys_native_list(dd_string folder, dd_arena* arena, sys_native_entries* out, dd_error* error);
 // Whether name may name a file on this system (sys_name_is_valid).
 bool sys_native_name_valid(dd_string name);
+// Gives the open file to the permission bits of the open file from, where the system keeps them with the file. Best
+// effort: a file system that keeps none refuses.
+void sys_native_copy_mode(const sys_file* from, const sys_file* to);
 // The canonical form of path, written NUL-terminated into storage.
 dd_status sys_native_canonical(dd_string path, dd_slice_u8 storage, dd_string* out, dd_error* error);
 

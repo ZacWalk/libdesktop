@@ -62,6 +62,7 @@ struct sys_watch
 	size_t entry_count;
 	size_t entry_cap;
 	sys_watch_entry* entries;
+	bool rewalk;      // events were lost, perhaps of new folders: the recursive roots are walked again for them
 	dd_arena strings; // over alloc: the roots, the watched folders and their names, for the watch's life
 };
 
@@ -357,6 +358,7 @@ static void sys_watch_mark_lost_event(sys_watch* watch, const struct inotify_eve
 {
 	if ((ev->mask & IN_Q_OVERFLOW) != 0)
 	{
+		watch->rewalk = true;
 		for (size_t i = 0; i < watch->root_count; ++i)
 		{
 			watch->roots[i].reported = true;
@@ -385,6 +387,7 @@ static dd_status sys_watch_event(sys_watch* watch, const struct inotify_event* e
 	dd_status status;
 	if ((ev->mask & IN_Q_OVERFLOW) != 0)
 	{
+		watch->rewalk = true;
 		return sys_watch_pend_roots(watch, names);
 	}
 	entry = sys_watch_find(watch, ev->wd);
@@ -450,6 +453,21 @@ static dd_status sys_watch_drain(sys_watch* watch, sys_watch_names* names)
 	return status;
 }
 
+// Watches the folders made while events were lost. A folder already watched keeps its watch. A walk that memory stopped is
+// made again at the next take.
+static void sys_watch_rewalk(sys_watch* watch)
+{
+	dd_status status = DD_OK;
+	for (size_t i = 0; status != DD_NO_MEMORY && i < watch->root_count; ++i)
+	{
+		if (watch->roots[i].subfolders)
+		{
+			status = sys_watch_tree(watch, watch->roots[i].path, (uint32_t)i);
+		}
+	}
+	watch->rewalk = status == DD_NO_MEMORY;
+}
+
 dd_status sys_watch_take(sys_watch* watch, uint32_t timeout_ms, dd_arena* scratch, dd_pack* pack, const dd_block** out,
                          dd_error* error)
 {
@@ -499,6 +517,10 @@ dd_status sys_watch_take(sys_watch* watch, uint32_t timeout_ms, dd_arena* scratc
 	if (status == DD_OK && ready > 0)
 	{
 		status = sys_watch_drain(watch, &names);
+	}
+	if (watch->rewalk)
+	{
+		sys_watch_rewalk(watch);
 	}
 	if (status == DD_OK)
 	{

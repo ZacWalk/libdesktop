@@ -89,7 +89,8 @@ typedef struct ui_input
 	uint32_t effects;     /* UI_IN_DRAG_ENTER, _OVER and UI_IN_DROP: the UI_EFFECT_* the drag's source allows, one of
 	                         which the control chooses; 0: all three. A control is given those the drag allows */
 	uint32_t reserved;
-	float item_fraction; /* UI_POINTER tiles: horizontal fraction within the reported item */
+	float item_fraction;             /* UI_POINTER tiles: horizontal fraction within the reported item */
+	const dd_image_view* drop_image; /* Borrowed for this call; empty image while hovering. */
 } ui_input;
 
 /* ---- What a view hears ---------------------------------------------------------------------------------------- */
@@ -219,6 +220,7 @@ typedef struct ui_drop
 	uint16_t mods;    /* UI_MOD_* at this point in the drag */
 	bool local;       /* the drag originated in this UI window */
 	uint8_t reserved;
+	const dd_image_view* image; /* Non-null for a picture; pixels available only at drop, valid for the call. */
 } ui_drop;
 
 typedef struct ui_sort
@@ -325,7 +327,8 @@ enum
 	UI_CHOICE_DISABLED = 0x04,
 	UI_CHOICE_SEPARATOR = 0x08, /* a rule between rows: nothing else of it is read */
 	UI_CHOICE_HEADING = 0x10,   /* a title over the rows that follow, never chosen */
-	UI_CHOICE_WHOLE = 0x20      /* a completion that is whole: choosing it commits the edit rather than completing on */
+	UI_CHOICE_WHOLE = 0x20,     /* a completion that is whole: choosing it commits the edit rather than completing on */
+	UI_CHOICE_DEFAULT = 0x40    /* the completion Enter takes where the keyboard has chosen no other: shown chosen */
 };
 
 /* A part of what a canvas shows, as UI_Q_SNAPSHOT is answered. */

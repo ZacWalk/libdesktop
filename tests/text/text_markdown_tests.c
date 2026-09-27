@@ -72,6 +72,40 @@ static void source_lines_are_read(dd_test* t)
 	DD_EXPECT(t, found_link);
 }
 
+static void images_show_their_description(dd_test* t)
+{
+	static const struct
+	{
+		const char* source;
+		const char* text;
+		const char* link;
+	} cases[] = {
+		{"![A view](shot.png)", "A view", "shot.png"},
+		{"![](shot.png)", "shot.png", "shot.png"},
+		{"[![Build](badge.svg)](https://ci.test/run)", "Build", "https://ci.test/run"},
+		{"[![Build](badge.svg)](unclosed", "Build", "badge.svg"},
+		{"[docs](guide.md \"The guide\")", "docs", "guide.md"},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		bool fence = false;
+		const md_source* s = md_parse_source(cases[i].source, &fence);
+		const txt_md_span* found = NULL;
+		for (size_t j = 0; j < s->line.span_count && found == NULL; ++j)
+		{
+			found = s->spans[j].link.len != 0 ? &s->spans[j] : NULL;
+		}
+		if (DD_EXPECT(t, found != NULL))
+		{
+			DD_EXPECT_STR(t, cases[i].text, found->text);
+			DD_EXPECT_STR(t, cases[i].link, found->link);
+		}
+	}
+	bool fence = false;
+	const md_source* plain = md_parse_source("wow! [x] ![y] done", &fence);
+	DD_EXPECT_EQ_U64(t, 1, plain->line.span_count);
+}
+
 static void source_lines_are_laid_out_by_kind(dd_test* t)
 {
 	bool fence = false;
@@ -181,6 +215,7 @@ static void inline_spans_match_the_golden_file(dd_test* t)
 
 static const dd_test_case markdown_cases[] = {
 	{"source_lines_are_read", source_lines_are_read},
+	{"images_show_their_description", images_show_their_description},
 	{"source_lines_are_laid_out_by_kind", source_lines_are_laid_out_by_kind},
 	{"spans_too_small_returns_too_small", spans_too_small_returns_too_small},
 	{"inline_spans_match_the_golden_file", inline_spans_match_the_golden_file},

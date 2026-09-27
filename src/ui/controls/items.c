@@ -9,8 +9,9 @@
 // the sections alone, and a flow of lines walked from an anchor - then the selection, kept in each record's state byte
 // with the keyboard's cursor and the anchor a range extends from held by key, and what moves it: clicks, the keys,
 // type-ahead and a band dragged across the records; renaming in place, dragging out and dropping in; the range that
-// shows, the snapshot's rows and the agent's actions; and the pieces of painting the kinds share. Nothing here
-// allocates: a record's state is its byte, and the walks keep their place in the collection's state.
+// shows, the snapshot's rows and the agent's actions; and the pieces of painting the kinds share. A record's
+// state is its byte, and the walks keep their place in the collection's state; the one allocation is its cache
+// (cache_open), which the engine does without where it is refused.
 
 #include "controls_internal.h"
 #include "items.h"
@@ -1137,6 +1138,7 @@ static bool cache_lines(ui_items_cache* m, uint32_t need)
 		}
 		cache_drop_lines(m);
 		m->mark_count = 0;
+		m->line_cap = cap; /* what a refusal part way frees the others by */
 		m->sizes = (float*)cache_alloc(m, (size_t)cap * sizeof *m->sizes);
 		m->walks = (uint32_t*)cache_alloc(m, (size_t)cap * sizeof *m->walks);
 		m->opens = (uint8_t*)cache_alloc(m, (size_t)cap * sizeof *m->opens);
@@ -1145,7 +1147,6 @@ static bool cache_lines(ui_items_cache* m, uint32_t need)
 			cache_drop_lines(m);
 			return false;
 		}
-		m->line_cap = cap;
 	}
 	return true;
 }
@@ -2231,10 +2232,34 @@ static void emit_context(ui_items_call* k, uint64_t key, ld_pointf at)
 	(void)ui_emit_event(k->input, &e);
 }
 
+/* The height of the column headings pinned over a justified record's section, which cover the rows under them. */
+static float pinned_band(const ui_items_call* k, uint32_t position)
+{
+	const ui_binding* b = &k->items->binding;
+	const ui_tiles_details* spec;
+	uint32_t row;
+	if (k->geo.mode != UI_ITEMS_ROWS || b->section_count == 0)
+	{
+		return 0.0f;
+	}
+	row = rows_find_row(&k->geo, position);
+	if (row == UINT32_MAX || k->geo.rows[row].section >= b->section_count)
+	{
+		return 0.0f;
+	}
+	spec = b->sections[k->geo.rows[row].section].details;
+	if (spec == NULL || (spec->flags & UI_TILES_DETAILS_PINNED) == 0)
+	{
+		return 0.0f;
+	}
+	return (float)(spec->height != 0 ? spec->height : k->c->theme->metrics.row);
+}
+
 bool ui_items_reveal_position(ui_items_call* k, uint32_t position)
 {
 	ld_rectf r;
 	float bottom;
+	float band;
 	if (k->geo.centered_strip)
 	{
 		if (position >= positions(&k->items->binding) || position == k->geo.center_column ||
@@ -2256,6 +2281,9 @@ bool ui_items_reveal_position(ui_items_call* k, uint32_t position)
 		k->geo.area = k->control->bounds;
 		return moved;
 	}
+	band = pinned_band(k, position);
+	r.y -= band;
+	r.height += band;
 	/* A record of the first line shows with what is above it, and one of the last with the room below it, so that
 	   revealing either scrolls to the content's end. */
 	if (r.y <= k->geo.pad + k->geo.heading + 0.5f)
@@ -2712,6 +2740,10 @@ static bool type_ahead(ui_items_call* k, dd_string text)
 		memcpy(it->typed + it->typed_len, text.p, text.len);
 		it->typed_len += (uint32_t)text.len;
 	}
+	if (it->typed_len == 0)
+	{
+		return true;
+	}
 	s.c = k->c;
 	s.binding = b;
 	s.prefix = dd_string_make(it->typed, it->typed_len);
@@ -2985,6 +3017,10 @@ static bool press(ui_items_call* k, const ui_input* in)
 	const uint16_t mods = items_mods(k, in);
 	ld_pointf at;
 	ui_items_spot spot;
+	if (it->drag == UI_DRAG_BAND)
+	{
+		return true;
+	}
 	it->rename_at = 0.0;
 	if (it->renaming != 0)
 	{
@@ -3228,8 +3264,11 @@ static bool release(ui_items_call* k, const ui_input* in)
 			return true;
 		}
 	}
-	else if ((drag == UI_DRAG_PENDING || drag == UI_DRAG_BAND) && in->button != UI_POINTER_LEFT)
+	else if (drag == UI_DRAG_PENDING && in->button != UI_POINTER_LEFT)
 	{
+		/* Any button's release ends the capture, so the left one's may never come: the press is given up here, and a
+		   band ends below with what it selected. */
+		drag_cancel(k);
 		return true;
 	}
 	if (ui_input_captured(k->input))
@@ -3522,7 +3561,7 @@ static uint32_t drop_effect(ui_items_call* k, uint64_t key, const ui_drop* drop)
 {
 	ui_event q;
 	const ui_reply* answer = NULL;
-	uint32_t effect = UI_EFFECT_COPY;
+	uint32_t effect = drop->image != NULL ? UI_EFFECT_NONE : UI_EFFECT_COPY;
 	memset(&q, 0, sizeof q);
 	q.type = UI_Q_DROP;
 	q.item = key;
@@ -3554,6 +3593,7 @@ static bool dropping(ui_items_call* k, const ui_input* in)
 	}
 	memset(&drop, 0, sizeof drop);
 	drop.paths = in->paths;
+	drop.image = in->drop_image;
 	drop.text = in->text;
 	drop.at = in->at;
 	drop.effects = in->effects;
@@ -3925,6 +3965,7 @@ bool ui_items_tick(ui_items_call* k, double now)
 			const ld_pointf to = ui_pointf(it->drag_to.x, it->drag_to.y + (float)it->scroll.offset.y - k->geo.offset.y);
 			k->geo.offset = ui_scroller_offset(&it->scroll);
 			(void)band_update(k, to);
+			ui_items_range(k);
 			ui_ctx_wake(k->c, now + 0.016);
 			return true;
 		}

@@ -500,6 +500,11 @@ static void receive_main(sys_loop* loop, void* ctx)
 		const int connection = accept(listener, NULL, NULL);
 		if (connection < 0)
 		{
+			if (errno != EINTR && errno != ECONNABORTED)
+			{
+				// Out of descriptors, say: the connection still waits, so the next poll would return at once.
+				sys_sleep_ms(SYS_INSTANCE_POSIX_RETRY_MS);
+			}
 			continue;
 		}
 		if (prepare_socket(connection))

@@ -14,6 +14,7 @@
 #define LIBDESKTOP_TEXT_SYNTAX_H
 
 #include "libdesktop/base.h"
+#include "libdesktop/text/lex.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -68,19 +69,6 @@ typedef enum txt_style
 	TXT_STYLE_MD_QUOTE,
 } txt_style;
 
-/* The languages a highlighter knows. Plain styles numbers and nothing else. */
-typedef enum txt_language
-{
-	TXT_LANG_PLAIN,
-	TXT_LANG_MARKDOWN,
-	TXT_LANG_CPP,
-	TXT_LANG_RUST,
-	TXT_LANG_CSHARP,
-	TXT_LANG_TYPESCRIPT,
-	TXT_LANG_PYTHON,
-	TXT_LANG_POWERSHELL,
-} txt_language;
-
 /* One styled run: the bytes from pos up to the next run's pos are in style. */
 typedef struct txt_block
 {
@@ -103,15 +91,11 @@ static inline size_t txt_blocks_for_line(size_t line_bytes)
 	return line_bytes > (SIZE_MAX - 128) / 2 ? SIZE_MAX : line_bytes * 2 + 128;
 }
 
-/* Highlights one line in lang. cookie is what the line before it left - 0 for the first line of a document - and the
-   return value is what the line after it starts from. The runs go into runs from its start, in position order, and
-   *count is how many were written: at most runs.len, and none when runs is empty, which asks for the cookie alone.
-   line is read, not kept; count must not be null. */
-uint32_t txt_highlight_line(txt_language lang, uint32_t cookie, dd_string line, txt_block_slice runs, size_t* count);
-
-/* The language a file extension names, with or without its leading dot and in any ASCII case. Plain when unrecognised.
-   ext is read, not kept. */
-txt_language txt_language_from_extension(dd_string ext);
+/* Highlights one line in lang; plain text has its numbers styled and nothing else. cookie is what the line before it
+   left - 0 for the first line of a document - and the return value is what the line after it starts from. The runs go
+   into runs from its start, in position order, and *count is how many were written: at most runs.len, and none when runs
+   is empty, which asks for the cookie alone. line is read, not kept; count must not be null. */
+uint64_t txt_highlight_line(txt_language lang, uint64_t cookie, dd_string line, txt_block_slice runs, size_t* count);
 
 #ifdef __cplusplus
 }

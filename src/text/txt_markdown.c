@@ -121,6 +121,9 @@ typedef struct md_inline
 	size_t start;
 	bool bold;
 	bool italic;
+	size_t bracket;  // the ']' found last, or md_nowhere
+	bool no_bracket; // no ']' or no ')' is left, so a link cannot follow
+	bool no_paren;
 } md_inline;
 
 static void md_inline_push(md_inline* st, const dd_string text, const dd_string link, const bool code)
@@ -144,14 +147,85 @@ static void md_inline_flush(md_inline* st, const size_t end)
 	}
 }
 
+// The first ch from start on. Once there is none, *none says so, so no later place searches again.
+static bool md_find_close(const dd_string text, const size_t start, const uint8_t ch, bool* none, size_t* at)
+{
+	bool found = false;
+	if (!*none)
+	{
+		*at = md_find_byte(text, start, ch, &found);
+		*none = !found;
+	}
+	return found;
+}
+
+// The target in the parentheses that open at open, without a title after it, and where they end.
+static bool md_target_at(const dd_string s, const size_t open, bool* none, dd_string* target, size_t* end)
+{
+	size_t paren = 0;
+	if (open >= s.len || s.p[open] != '(' || !md_find_close(s, open + 1, ')', none, &paren))
+	{
+		return false;
+	}
+	size_t last = open + 1;
+	while (last < paren && !md_is_space(s.p[last]))
+	{
+		++last;
+	}
+	*target = (dd_string){s.p + open + 1, last - open - 1};
+	*end = paren + 1;
+	return true;
+}
+
+// The [label](target) whose bracket is at open.
+static bool md_link_at(md_inline* st, const size_t open, dd_string* label, dd_string* target, size_t* end)
+{
+	const dd_string s = st->text;
+	if (st->no_paren)
+	{
+		return false;
+	}
+	if (st->bracket == md_nowhere || st->bracket <= open)
+	{
+		size_t close = 0;
+		if (!md_find_close(s, open + 1, ']', &st->no_bracket, &close))
+		{
+			return false;
+		}
+		st->bracket = close;
+	}
+	*label = (dd_string){s.p + open + 1, st->bracket - open - 1};
+	return md_target_at(s, st->bracket + 1, &st->no_paren, target, end);
+}
+
+// A link, or an image, which shows as its description and links to its file; an image within a link shows as its
+// description and links where the link does.
+static bool md_link_or_image(md_inline* st, const size_t at, dd_string* label, dd_string* target, size_t* end)
+{
+	const dd_string s = st->text;
+	const bool image = s.p[at] == '!';
+	const bool nested = !image && at + 2 < s.len && s.p[at + 1] == '!' && s.p[at + 2] == '[';
+	if (!image && !nested)
+	{
+		return md_link_at(st, at, label, target, end);
+	}
+	if (!md_link_at(st, image ? at + 1 : at + 2, label, target, end))
+	{
+		return false;
+	}
+	if (label->len == 0)
+	{
+		*label = *target;
+	}
+	bool none = false; // the image's own ')' comes before this search, so its answer is not the line's
+	return image || (*end < s.len && s.p[*end] == ']' && md_target_at(s, *end + 1, &none, target, end));
+}
+
 static void md_parse_inline_run(md_inline* st)
 {
 	const dd_string s = st->text;
 	size_t i = 0;
 	bool no_backtick = false;
-	bool no_bracket = false;
-	size_t cached_bracket = md_nowhere;
-	bool no_paren = false;
 
 	while (i < s.len)
 	{
@@ -197,43 +271,18 @@ static void md_parse_inline_run(md_inline* st)
 			no_backtick = true;
 		}
 
-		if (s.p[i] == '[' && !no_bracket && !no_paren)
+		if (s.p[i] == '[' || (s.p[i] == '!' && i + 1 < s.len && s.p[i + 1] == '['))
 		{
-			bool found_close = false;
-			size_t close = 0;
-			if (cached_bracket != md_nowhere && i < cached_bracket)
+			dd_string label;
+			dd_string target;
+			size_t end = 0;
+			if (md_link_or_image(st, i, &label, &target, &end))
 			{
-				found_close = true;
-				close = cached_bracket;
-			}
-			else
-			{
-				close = md_find_byte(s, i + 1, ']', &found_close);
-				if (found_close)
-				{
-					cached_bracket = close;
-				}
-				else
-				{
-					no_bracket = true;
-				}
-			}
-
-			if (found_close && close + 1 < s.len && s.p[close + 1] == '(')
-			{
-				bool found_paren = false;
-				const size_t paren = md_find_byte(s, close + 2, ')', &found_paren);
-				if (found_paren)
-				{
-					md_inline_flush(st, i);
-					const dd_string label = {s.p + i + 1, close - i - 1};
-					const dd_string target = {s.p + close + 2, paren - close - 2};
-					md_inline_push(st, label, target, false);
-					i = paren + 1;
-					st->start = i;
-					continue;
-				}
-				no_paren = true;
+				md_inline_flush(st, i);
+				md_inline_push(st, label, target, false);
+				i = end;
+				st->start = i;
+				continue;
 			}
 		}
 
@@ -264,7 +313,7 @@ dd_status txt_md_parse_inline(const dd_string text, const txt_md_span_slice span
 	{
 		return DD_TOO_SMALL;
 	}
-	md_inline st = {text, spans, 0, 0, false, false};
+	md_inline st = {.text = text, .spans = spans, .bracket = md_nowhere};
 	md_parse_inline_run(&st);
 	*count = st.count;
 	return DD_OK;
@@ -412,7 +461,7 @@ dd_status txt_md_parse_source_line(dd_string text, bool* in_fence, const txt_md_
 	}
 	if (h.inline_body)
 	{
-		md_inline st = {h.body, spans, 0, 0, false, false};
+		md_inline st = {.text = h.body, .spans = spans, .bracket = md_nowhere};
 		md_parse_inline_run(&st);
 		out->span_count = st.count;
 	}

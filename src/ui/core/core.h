@@ -156,7 +156,7 @@ typedef struct ui_deferred
 	uint32_t text_at; /* its text, in ui_window.deferred_text */
 	uint32_t text_len;
 	uint32_t has_text;
-	uint32_t reserved;
+	uint32_t window_too; /* a command its view may leave to the window */
 } ui_deferred;
 
 /* A control that lost the keyboard while its view could not be asked whether its text is valid: it hears UI_IN_FOCUS 0
@@ -266,6 +266,8 @@ typedef struct ui_repeat_rt
 	const ui_view* view; /* null: unused */
 	uint32_t row;
 	uint32_t offset; /* its base, from the view's block */
+	uint32_t shown;  /* the elements it arranged: those after them hold no bounds */
+	uint32_t reserved;
 	ld_rectf united;
 } ui_repeat_rt;
 

@@ -1192,11 +1192,38 @@ static void loop_stop_from_itself(dd_test* t)
 	loop_close(&b);
 }
 
+// A held queue is served at its time though a loop that was idle has since taken a long task: the loop waiting for the
+// time may be the one that takes it, and another must then wait in its place. Which loop wakes is the system's choice, so
+// the case is played several times.
+static void tasks_hold_outlives_its_waiter(dd_test* t)
+{
+	static bench b;
+	for (int round = 0; round < 8; ++round)
+	{
+		if (!bench_open(t, &b, 2, 8))
+		{
+			return;
+		}
+		if (bench_strand(t, &b, 0, 0, 1, SYS_PRIORITY_NORMAL, 1) &&
+		    bench_strand(t, &b, 1, 1, 1, SYS_PRIORITY_NORMAL, 1))
+		{
+			sys_sleep_ms(10);
+			DD_EXPECT_OK(t, sys_queue_replace_after(&b.queues[0], 60, probe_task, &b.state, st_bytes("due")));
+			sys_sleep_ms(10);
+			(void)post(t, &b.queues[1], probe_task, &b.state, "hold");
+			DD_EXPECT_OK(t, sys_event_wait(&b.began, TASKS_BOUND_MS));
+			DD_EXPECT(t, wait_count(&b.state.done, 1, TASKS_BOUND_MS / 2));
+		}
+		bench_close(t, &b);
+	}
+}
+
 static const dd_test_case tasks_cases[] = {
 	{"strand_in_order", tasks_strand_in_order},
 	{"strand_concurrent", tasks_strand_concurrent},
 	{"replace_drops_waiting", tasks_replace_drops_waiting},
 	{"replace_after_holds", tasks_replace_after_holds},
+	{"hold_outlives_its_waiter", tasks_hold_outlives_its_waiter},
 	{"stop_waits_for_batch", tasks_stop_waits_for_batch},
 	{"stop_from_own_task", tasks_stop_from_own_task},
 	{"owned_replacement", tasks_owned_replacement},

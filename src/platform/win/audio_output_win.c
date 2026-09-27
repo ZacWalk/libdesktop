@@ -63,6 +63,7 @@ enum
 	WIN_OUTPUT_ID_MAX = 256,       /* a device id's UTF-16 units, the terminator included */
 	WIN_OUTPUT_CONNECT_MS = 20000, /* how long an open waits for its endpoint to answer */
 	WIN_OUTPUT_TICK_MS = 50,       /* the longest the render thread waits for its endpoint */
+	WIN_OUTPUT_QUIET_MS = 1000,    /* how long the default output plays on with nothing to play */
 	WIN_OUTPUT_RECONNECT_MS = 250, /* how long the default output waits before it opens its device again */
 	WIN_OUTPUT_SOURCE_CHUNKS = 2   /* what a source's ring holds, in its chunks, at least */
 };
@@ -96,6 +97,8 @@ struct win_output
 	float gain;         /* what the owner asked for */
 	float gain_applied; /* what the endpoint has, -1 before any */
 	bool playing;
+	uint64_t quiet_ms; /* when the endpoint had played all its source gave it; 0 while it has more */
+	double last_time;  /* what the clock said last, which stands once the device is gone */
 
 	/* Under lock. */
 	bool lost;
@@ -114,7 +117,7 @@ struct win_output
 	sys_mutex write_lock;    /* the writers: the ring's tail, and a source's own state */
 	sys_mutex endpoint_lock; /* the endpoint's calls */
 	sys_mutex lock;          /* the ring's head and count, and the loss: a few loads and stores at a time */
-	sys_event device;        /* automatic: the endpoint asks for data, or the default changed */
+	sys_event device;        /* automatic: the endpoint asks for data, the default changed, or a kick */
 	sys_event room;          /* automatic: the ring has room again */
 	sys_event wake;          /* automatic: pf_audio_output_wake */
 	sys_event quit;          /* manual: the output is closing */
@@ -187,6 +190,7 @@ static void mark_lost(win_output* o)
 	o->lost = true;
 	sys_mutex_unlock_exclusive(&o->lock);
 	sys_event_set(&o->room);
+	sys_event_set(&o->device);
 }
 
 /* Records a failed audio call without logging; never with lock held. An endpoint that went marks the output lost and
@@ -316,6 +320,7 @@ typedef struct endpoint
 	uint32_t buffer_frames;
 	wchar_t id[WIN_OUTPUT_ID_MAX];
 	bool on_default;
+	bool on_console; /* the console default, which the system says when it changes, not the multimedia one */
 } endpoint;
 
 static void endpoint_release(endpoint* ep)
@@ -466,6 +471,7 @@ static dd_status endpoint_open(const wchar_t* device_id, endpoint* ep, pf_mix_fo
 		status = endpoint_make(device, ep, mix, info);
 		IMMDevice_Release(device);
 		device = NULL;
+		ep->on_console = status == DD_OK;
 	}
 	if (status != DD_OK &&
 	    SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eRender, eMultimedia, &device)))
@@ -555,6 +561,8 @@ static dd_status install(win_output* o, endpoint* ep, pf_mix_format mix, pf_audi
 	copy_id(o->endpoint_id, ep->id);
 	o->on_default = ep->on_default;
 	o->playing = false;
+	o->quiet_ms = 0;
+	o->last_time = 0.0;
 	o->lost = false;
 	sys_mutex_unlock_exclusive(&o->lock);
 	if (o->volume != NULL && o->gain_applied != o->gain)
@@ -693,9 +701,10 @@ static HRESULT STDMETHODCALLTYPE notify_property(IMMNotificationClient* self, LP
 static IMMNotificationClientVtbl notify_vtbl = {notify_query,  notify_add_ref, notify_release, notify_state,
                                                 notify_device, notify_device,  notify_default, notify_property};
 
-/* Asks the system to say when the default device changes; the enumerator it is registered with, or null. On the render
-   thread. */
-static IMMDeviceEnumerator* listen_default(win_output* o)
+/* Asks the system to say when the default device changes; the enumerator it is registered with, or null. A change that
+   came while an endpoint on the console default was being opened was said to nobody, so the default is asked for then.
+   On the render thread. */
+static IMMDeviceEnumerator* listen_default(win_output* o, const bool on_console)
 {
 	IMMDeviceEnumerator* enumerator = NULL;
 	if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator,
@@ -707,6 +716,20 @@ static IMMDeviceEnumerator* listen_default(win_output* o)
 	{
 		IMMDeviceEnumerator_Release(enumerator);
 		return NULL;
+	}
+	IMMDevice* device = NULL;
+	if (on_console && SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &device)))
+	{
+		LPWSTR id = NULL;
+		if (SUCCEEDED(IMMDevice_GetId(device, &id)))
+		{
+			if (wcscmp(id, o->endpoint_id) != 0)
+			{
+				default_named(o, id);
+			}
+			CoTaskMemFree(id);
+		}
+		IMMDevice_Release(device);
 	}
 	return enumerator;
 }
@@ -809,20 +832,49 @@ static HRESULT drain(win_output* o)
 	return result;
 }
 
-/* The default output plays while it has a device: what a source renders is heard as it is rendered. */
-static HRESULT play_source(win_output* o)
+/* The default output's endpoint runs while there is something to play, and for WIN_OUTPUT_QUIET_MS after, so that a
+   stream whose producer falls behind does not stop and start it. *asleep: it is stopped with nothing to play. */
+static HRESULT play_source(win_output* o, bool* asleep)
 {
-	HRESULT result = S_OK;
+	HRESULT hr = S_OK;
+	*asleep = false;
 	sys_mutex_lock_exclusive(&o->endpoint_lock);
-	if (!o->playing && o->client != NULL && !output_lost(o))
+	if (o->client != NULL && !output_lost(o))
 	{
-		const HRESULT hr = IAudioClient_Start(o->client);
-		o->playing = SUCCEEDED(hr);
-		if (FAILED(hr))
+		sys_mutex_lock_exclusive(&o->lock);
+		bool quiet = o->ring_used == 0;
+		sys_mutex_unlock_exclusive(&o->lock);
+		UINT32 padding = 0;
+		if (quiet)
 		{
-			result = fail(o, hr);
+			hr = IAudioClient_GetCurrentPadding(o->client, &padding);
+			quiet = SUCCEEDED(hr) && padding == 0;
 		}
+		if (!quiet)
+		{
+			o->quiet_ms = 0;
+			if (SUCCEEDED(hr) && !o->playing)
+			{
+				hr = IAudioClient_Start(o->client);
+				o->playing = SUCCEEDED(hr);
+			}
+		}
+		else if (o->playing)
+		{
+			const uint64_t now = (uint64_t)GetTickCount64();
+			if (o->quiet_ms == 0)
+			{
+				o->quiet_ms = now;
+			}
+			else if (now - o->quiet_ms >= WIN_OUTPUT_QUIET_MS)
+			{
+				hr = IAudioClient_Stop(o->client);
+				o->playing = false;
+			}
+		}
+		*asleep = quiet && !o->playing;
 	}
+	const HRESULT result = SUCCEEDED(hr) ? S_OK : fail(o, hr);
 	sys_mutex_unlock_exclusive(&o->endpoint_lock);
 	return result;
 }
@@ -843,6 +895,7 @@ static void run(win_output* o)
 
 		follow_default(o);
 		HRESULT log_fail = S_OK;
+		bool asleep = false;
 		if (!output_lost(o))
 		{
 			if (o->source != NULL)
@@ -852,7 +905,7 @@ static void run(win_output* o)
 			log_fail = drain(o);
 			if (o->source != NULL)
 			{
-				const HRESULT start_fail = play_source(o);
+				const HRESULT start_fail = play_source(o, &asleep);
 				if (SUCCEEDED(log_fail))
 				{
 					log_fail = start_fail;
@@ -864,7 +917,7 @@ static void run(win_output* o)
 		if (!output_lost(o))
 		{
 			size_t index = 0;
-			(void)sys_event_wait_any(list, WIN_OUTPUT_TICK_MS, &index);
+			(void)sys_event_wait_any(list, asleep ? SYS_WAIT_INFINITE : WIN_OUTPUT_TICK_MS, &index);
 			continue;
 		}
 		if (!o->reconnect)
@@ -919,11 +972,12 @@ static DWORD WINAPI output_main(void* ctx)
 		return 0;
 	}
 
+	const bool on_console = ep.on_console;
 	if (status == DD_OK)
 	{
 		status = install(o, &ep, mix, info);
 	}
-	IMMDeviceEnumerator* enumerator = status == DD_OK ? listen_default(o) : NULL;
+	IMMDeviceEnumerator* enumerator = status == DD_OK ? listen_default(o, on_console) : NULL;
 	sys_mutex_lock_exclusive(&o->lock);
 	o->open_status = status;
 	sys_mutex_unlock_exclusive(&o->lock);
@@ -969,6 +1023,11 @@ void win_output_put_locked(win_output* output, dd_view_u8 bytes)
 		ring_put(output, tail, bytes.p, bytes.len);
 		ring_commit(output, bytes.len);
 	}
+}
+
+void win_output_kick(win_output* output)
+{
+	sys_event_set(&output->device);
 }
 
 static void output_free(win_output* o)
@@ -1183,7 +1242,6 @@ double pf_audio_output_time(const pf_audio_output* output)
 		return 0.0;
 	}
 	win_output* o = (win_output*)output->native;
-	double seconds = 0.0;
 	sys_mutex_lock_exclusive(&o->endpoint_lock);
 	if (o->clock != NULL)
 	{
@@ -1192,9 +1250,10 @@ double pf_audio_output_time(const pf_audio_output* output)
 		if (SUCCEEDED(IAudioClock_GetFrequency(o->clock, &frequency)) &&
 		    SUCCEEDED(IAudioClock_GetPosition(o->clock, &position, NULL)) && frequency != 0)
 		{
-			seconds = (double)position / (double)frequency;
+			o->last_time = (double)position / (double)frequency;
 		}
 	}
+	const double seconds = o->last_time;
 	sys_mutex_unlock_exclusive(&o->endpoint_lock);
 	return seconds;
 }
@@ -1241,6 +1300,7 @@ void pf_audio_output_reset(pf_audio_output* output)
 		}
 	}
 	o->playing = false;
+	o->last_time = 0.0;
 	sys_mutex_lock_exclusive(&o->lock);
 	o->ring_head = 0;
 	o->ring_used = 0;
@@ -1431,7 +1491,20 @@ void win_audio_lose_output(pf_audio_output* output)
 	{
 		return;
 	}
-	mark_lost((win_output*)output->native);
+	win_output* o = (win_output*)output->native;
+	sys_mutex_lock_exclusive(&o->write_lock);
+	sys_mutex_lock_exclusive(&o->endpoint_lock);
+	sys_mutex_lock_exclusive(&o->lock);
+	IAudioClock* clock = o->clock;
+	o->clock = NULL;
+	sys_mutex_unlock_exclusive(&o->lock);
+	sys_mutex_unlock_exclusive(&o->endpoint_lock);
+	sys_mutex_unlock_exclusive(&o->write_lock);
+	if (clock != NULL)
+	{
+		IAudioClock_Release(clock);
+	}
+	mark_lost(o);
 }
 
 void win_audio_default_changed(pf_audio_output* output, const wchar_t* id)

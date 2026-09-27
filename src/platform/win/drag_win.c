@@ -106,6 +106,7 @@ typedef struct win_drop_target
 	const IDropTargetVtbl* lpVtbl;
 	LONG refs;
 	HWND hwnd;
+	bool images;
 	dd_view_string items; /* the shared read's, while the drag is over this window */
 	uint32_t kind;
 } win_drop_target;
@@ -116,6 +117,7 @@ typedef struct win_drop_target
 static struct
 {
 	IDataObject* data;
+	bool images;
 	dd_arena payload;
 	dd_view_string items;
 	uint32_t kind;
@@ -203,9 +205,47 @@ static dd_status read_drop_files(IDataObject* data, dd_arena* arena, dd_view_str
 	return status;
 }
 
-/* What a drag carries, as the loop's kinds: the files first, then an address, then the text. Nothing else is what the
-   platform reports. False where it carries none of them. */
-static bool read_items(IDataObject* data, dd_arena* arena, uint32_t* kind, dd_view_string* items)
+enum
+{
+	WIN_DROP_IMAGE = 100
+};
+
+/* Hover only queries formats. GetData may cause the source to render a full-size picture. */
+static bool drag_picture(IDataObject* data, dd_arena* arena, dd_image_view* image)
+{
+	const UINT formats[] = {win_clip_format_id(WIN_CLIP_PNG), CF_DIBV5, CF_DIB};
+	for (size_t i = 0; i < sizeof formats / sizeof formats[0]; ++i)
+	{
+		FORMATETC wanted = {(CLIPFORMAT)formats[i], NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+		if (!formats[i] || IDataObject_QueryGetData(data, &wanted) != S_OK) continue;
+		if (image == NULL) return true;
+		STGMEDIUM medium = {0};
+		if (FAILED(IDataObject_GetData(data, &wanted, &medium))) continue;
+		dd_status status = DD_NOT_FOUND;
+		if (medium.tymed == TYMED_HGLOBAL && medium.hGlobal != NULL)
+		{
+			const uint8_t* bytes = GlobalLock(medium.hGlobal);
+			if (bytes != NULL)
+			{
+				dd_view_u8 raw = dd_view_u8_make(bytes, GlobalSize(medium.hGlobal));
+				dd_image_slice decoded = {0};
+				if (i == 0)
+				{
+					raw.len = win_png_length(raw);
+					if (raw.len != 0) status = win_decode_png(raw, arena, &decoded);
+				}
+				else status = win_decode_dib(raw, arena, &decoded);
+				if (status == DD_OK) *image = dd_image_slice_view(decoded);
+				GlobalUnlock(medium.hGlobal);
+			}
+		}
+		ReleaseStgMedium(&medium);
+		if (status == DD_OK) return true;
+	}
+	return false;
+}
+
+static bool read_items(IDataObject* data, bool images, dd_arena* arena, uint32_t* kind, dd_view_string* items)
 {
 	*kind = 0;
 	items->p = NULL;
@@ -218,6 +258,10 @@ static bool read_items(IDataObject* data, dd_arena* arena, uint32_t* kind, dd_vi
 	{
 		*kind = PF_PATHS_FILES;
 	}
+	else if (images && drag_picture(data, NULL, NULL))
+	{
+		*kind = WIN_DROP_IMAGE;
+	}
 	else if (read_hglobal_text(data, RegisterClipboardFormatW(L"UniformResourceLocatorW"), arena, items) == DD_OK)
 	{
 		*kind = PF_PATHS_URLS;
@@ -229,31 +273,65 @@ static bool read_items(IDataObject* data, dd_arena* arena, uint32_t* kind, dd_vi
 	return *kind != 0;
 }
 
-/* Report the drag's cached payload, position, modifiers and allowed effects; return the UI's answer as OLE names it. */
+/* The drag's end, where nothing landed: the ui it was over forgets it. */
+static void report_leave(pf_native* native)
+{
+	pf_event event;
+	memset(&event, 0, sizeof event);
+	event.kind = PF_EV_DRAG;
+	event.value = PF_DRAG_LEAVE;
+	(void)win_report(native, &event);
+}
+
+/* Report the drag's cached payload, position, modifiers and allowed effects; return the UI's answer as OLE names it. A
+   drag that may not land, and a drop whose picture cannot be read, are the ui's drag leaving. */
 static DWORD report_drag(const win_drop_target* target, const uint32_t kind, const uint32_t phase, const DWORD keys,
                          const POINTL at, const DWORD allowed)
 {
-	const bool leaving = kind == (uint32_t)PF_EV_DRAG && phase == (uint32_t)PF_DRAG_LEAVE;
-	if (target->kind == 0 || (!leaving && pf_effect_of(allowed) == 0))
+	pf_native* native = target->kind != 0 ? win_native_of(target->hwnd) : NULL;
+	if (native == NULL)
 	{
 		return DROPEFFECT_NONE;
 	}
-	pf_native* native = win_native_of(target->hwnd);
-	if (native == NULL)
+	uint32_t effects = pf_effect_of(allowed);
+	if (target->kind == WIN_DROP_IMAGE)
 	{
+		effects &= PF_DROP_COPY;
+	}
+	if (effects == 0)
+	{
+		report_leave(native);
 		return DROPEFFECT_NONE;
 	}
 	pf_event event;
 	memset(&event, 0, sizeof event);
 	event.kind = kind;
 	event.value = phase;
-	event.effect = pf_effect_of(allowed);
+	event.effect = effects;
 	event.input.mods = mods_of(keys);
 	POINT point = {at.x, at.y};
 	ScreenToClient(target->hwnd, &point);
 	event.at.x = point.x;
 	event.at.y = point.y;
-	if (!leaving)
+	dd_image_view image = {0};
+	if (target->kind == WIN_DROP_IMAGE)
+	{
+		event.image = &image;
+		if (kind == PF_EV_DROP)
+		{
+			dd_arena pixels;
+			dd_arena_init_growable(&pixels, &ole_heap, 4096);
+			const bool decoded = drag_picture(drop_read.data, &pixels, &image);
+			const DWORD done = decoded ? dropeffect_of(win_report(native, &event)) : DROPEFFECT_NONE;
+			dd_arena_free(&pixels);
+			if (!decoded)
+			{
+				report_leave(native);
+			}
+			return done;
+		}
+	}
+	else
 	{
 		event.paths_kind = target->kind;
 		event.items = target->items;
@@ -263,11 +341,12 @@ static DWORD report_drag(const win_drop_target* target, const uint32_t kind, con
 
 static void read_target_data(win_drop_target* target, IDataObject* data)
 {
-	if (drop_read.data != data)
+	if (drop_read.data != data || drop_read.images != target->images)
 	{
 		drop_read_forget();
 		dd_arena_init_growable(&drop_read.payload, &ole_heap, 4096);
-		if (!read_items(data, &drop_read.payload, &drop_read.kind, &drop_read.items))
+		drop_read.images = target->images;
+		if (!read_items(data, target->images, &drop_read.payload, &drop_read.kind, &drop_read.items))
 		{
 			dd_arena_free(&drop_read.payload);
 			memset(&drop_read, 0, sizeof drop_read);
@@ -361,13 +440,12 @@ static HRESULT STDMETHODCALLTYPE target_drop(IDropTarget* self, IDataObject* dat
 	win_drop_target* target = (win_drop_target*)self;
 	const DWORD allowed = effect != NULL ? *effect : DROPEFFECT_COPY;
 	/* The drop ends the drag: the window's ui hears it, and the source is told what it did. */
-	if (target->kind == 0 && data != NULL)
+	if (data != NULL && (target->kind == 0 || data != drop_read.data))
 	{
 		read_target_data(target, data);
 	}
 	const DWORD done = data != NULL ? report_drag(target, PF_EV_DROP, 0, keys, at, allowed) : DROPEFFECT_NONE;
-	/* A drop that could not land - its source allowing nothing - leaves the ui the drag was over. */
-	if (data == NULL || pf_effect_of(allowed) == 0)
+	if (data == NULL)
 	{
 		const POINTL nowhere = {0, 0};
 		(void)report_drag(target, PF_EV_DRAG, PF_DRAG_LEAVE, 0, nowhere, DROPEFFECT_NONE);
@@ -402,6 +480,7 @@ void win_drag_attach(pf_native* native)
 	target->lpVtbl = &drop_target_vtbl;
 	target->refs = 1;
 	target->hwnd = native->hwnd;
+	target->images = (native->flags & PF_WINDOW_DROP_IMAGES) != 0;
 	/* OLE keeps a reference of its own until RevokeDragDrop, so our one is given up here. */
 	const HRESULT registered = RegisterDragDrop(native->hwnd, (IDropTarget*)target);
 	if (SUCCEEDED(registered))
@@ -917,6 +996,8 @@ static void run_drag(void)
 	}
 	const bool ticking = SetTimer(win.sink, WIN_TIMER_ITERATE, WIN_ITERATE_MS, NULL) != 0;
 	job->result = DoDragDrop((IDataObject*)job->object, &source.iface, job->effects, &performed);
+	/* A cancelled drag drops nowhere: what the last window it was over read of its data goes with it. */
+	drop_read_forget();
 	if (ticking)
 	{
 		KillTimer(win.sink, WIN_TIMER_ITERATE);

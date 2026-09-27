@@ -835,16 +835,23 @@ static double draw_half_plane_coverage(const double dist, const double nx, const
 	return 1.0 - 0.5 * rem * rem / (a * b);
 }
 
+// A segment whose reach takes in the pixel being drawn, and the pixel its reach ends at.
+typedef struct draw_stroke_near
+{
+	const draw_segment* seg;
+	int32_t right;
+} draw_stroke_near;
+
 // A pixel's stroke coverage: each segment's analytic body, and 4x4 samples at caps and joins.
-static float draw_stroke_coverage(const int32_t x, const int32_t y, const double radius, const draw_segment* segs,
+static float draw_stroke_coverage(const int32_t x, const int32_t y, const double radius, const draw_stroke_near* near,
                                   const size_t count)
 {
 	const double cx = (double)x + 0.5;
 	const double cy = (double)y + 0.5;
 
-	if (count == 1 && segs[0].len > 0.0)
+	if (count == 1 && near[0].seg->len > 0.0)
 	{
-		const draw_segment* seg = &segs[0];
+		const draw_segment* seg = near[0].seg;
 		const double vx = cx - seg->ax;
 		const double vy = cy - seg->ay;
 		const double proj = vx * seg->ux + vy * seg->uy;
@@ -870,7 +877,7 @@ static float draw_stroke_coverage(const int32_t x, const int32_t y, const double
 	bool all_out = true;
 	for (size_t i = 0; i < count; ++i)
 	{
-		const double centre = sqrt(draw_segment_distance_sq(&segs[i], cx, cy));
+		const double centre = sqrt(draw_segment_distance_sq(near[i].seg, cx, cy));
 		if (centre + draw_sample_reach < radius - draw_decision_margin)
 		{
 			return 1.0f;
@@ -896,7 +903,7 @@ static float draw_stroke_coverage(const int32_t x, const int32_t y, const double
 			const double px = (double)x + draw_sample_offset(sx);
 			for (size_t i = 0; i < count; ++i)
 			{
-				if (draw_segment_distance_sq(&segs[i], px, py) <= radius_sq)
+				if (draw_segment_distance_sq(near[i].seg, px, py) <= radius_sq)
 				{
 					++covered;
 					break;
@@ -946,74 +953,100 @@ static bool draw_stroke_reach(const draw_polygon_point a0, const draw_polygon_po
 	return true;
 }
 
-// A segment of a polyline with the rows its stroke can reach, and its geometry.
+// A segment of a stroke: its ends, the rows its stroke can reach, the next segment starting on the same row, and its
+// geometry.
 typedef struct draw_stroke_segment
 {
-	size_t index;
+	draw_polygon_point a;
+	draw_polygon_point b;
 	int32_t top;
 	int32_t bottom;
+	struct draw_stroke_segment* next;
 	draw_segment geom;
 } draw_stroke_segment;
 
-// A segment that reaches a row, with the pixels it reaches on it.
+// A segment on the row being drawn, with the pixels it reaches there.
 typedef struct draw_stroke_entry
 {
-	draw_segment seg;
+	const draw_stroke_segment* segment;
 	int32_t left;
 	int32_t right;
 } draw_stroke_entry;
 
-typedef struct draw_stroke_run
-{
-	int32_t left;
-	int32_t right;
-} draw_stroke_run;
-
-// A row of a stroke, left to right: whole pixels as runs in the colour, the rest blended by coverage.
-// Each pixel's coverage comes from the segments whose reach takes it in; near is their scratch, one per entry.
+// A row of a stroke, left to right: whole pixels as runs in the colour, the rest blended by coverage. The entries are
+// in order of their left edges. near is their scratch, one per entry: the segments whose reach takes in the pixel,
+// worked out again only where one starts or ends.
 static void draw_stroke_row(const draw_painter* p, const draw_fill_colour* whole, const draw_stroke_entry* entries,
-                            const size_t count, draw_segment* near, const int32_t left, const int32_t right,
-                            const int32_t y, const draw_color c, const double radius)
+                            const size_t count, draw_stroke_near* near, const int32_t y, const draw_color c,
+                            const double radius)
 {
 	int32_t run = -1;
+	int32_t x = 0;
+	size_t next = 0;
+	size_t n = 0;
 
-	for (int32_t x = left; x < right; ++x)
+	for (;;)
 	{
-		size_t n = 0;
-		for (size_t i = 0; i < count; ++i)
+		size_t kept = 0;
+		for (size_t i = 0; i < n; ++i)
 		{
-			if (x >= entries[i].left && x < entries[i].right)
+			if (near[i].right > x)
 			{
-				near[n++] = entries[i].seg;
+				near[kept++] = near[i];
 			}
 		}
+		n = kept;
 
-		const float covered = draw_stroke_coverage(x, y, radius, near, n);
-
-		if (covered >= 1.0f)
+		if (n == 0 && (next == count || entries[next].left > x))
 		{
-			if (run < 0)
+			if (run >= 0)
 			{
-				run = x;
+				draw_fill_colour_run(p, whole, run, x, y);
+				run = -1;
 			}
-			continue;
+			if (next == count)
+			{
+				return;
+			}
+			x = entries[next].left;
 		}
-
-		if (run >= 0)
+		for (; next < count && entries[next].left <= x; ++next)
 		{
-			draw_fill_colour_run(p, whole, run, x, y);
-			run = -1;
+			near[n].seg = &entries[next].segment->geom;
+			near[n].right = entries[next].right;
+			++n;
 		}
 
-		if (covered > 0.0f)
+		int32_t change = next < count ? entries[next].left : INT32_MAX;
+		for (size_t i = 0; i < n; ++i)
 		{
-			draw_blend_over(draw_pixel(p, x, y), c, covered, p->canvas.opaque);
+			change = draw_mini(change, near[i].right);
 		}
-	}
 
-	if (run >= 0)
-	{
-		draw_fill_colour_run(p, whole, run, right, y);
+		for (; x < change; ++x)
+		{
+			const float covered = draw_stroke_coverage(x, y, radius, near, n);
+
+			if (covered >= 1.0f)
+			{
+				if (run < 0)
+				{
+					run = x;
+				}
+				continue;
+			}
+
+			if (run >= 0)
+			{
+				draw_fill_colour_run(p, whole, run, x, y);
+				run = -1;
+			}
+
+			if (covered > 0.0f)
+			{
+				draw_blend_over(draw_pixel(p, x, y), c, covered, p->canvas.opaque);
+			}
+		}
 	}
 }
 
@@ -1044,7 +1077,7 @@ void draw_paint_line(const draw_painter* p, const ld_pointf a0, const ld_pointf 
 	}
 
 	const draw_fill_colour whole = draw_fill_colour_make(p->canvas.opaque, c);
-	const draw_segment seg = draw_segment_make(a, b);
+	const draw_stroke_segment seg = {.a = a, .b = b, .geom = draw_segment_make(a, b)};
 
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
@@ -1062,29 +1095,25 @@ void draw_paint_line(const draw_painter* p, const ld_pointf a0, const ld_pointf 
 			continue;
 		}
 
-		draw_stroke_entry entry;
-		entry.seg = seg;
-		entry.left = left;
-		entry.right = right;
-		draw_segment near;
-		draw_stroke_row(p, &whole, &entry, 1, &near, left, right, y, c, radius);
+		const draw_stroke_entry entry = {&seg, left, right};
+		draw_stroke_near near;
+		draw_stroke_row(p, &whole, &entry, 1, &near, y, c, radius);
 	}
 }
 
-// Sorts runs by their left edge, then right, insertion-wise: a row's runs are few.
-static void draw_stroke_sort_runs(draw_stroke_run* runs, const size_t n)
+// Sorts a row's entries by their left edges. They keep the order of the row above, so this has little to move.
+static void draw_stroke_sort_entries(draw_stroke_entry* entries, const size_t n)
 {
 	for (size_t i = 1; i < n; ++i)
 	{
-		const draw_stroke_run key = runs[i];
+		const draw_stroke_entry key = entries[i];
 		size_t j = i;
-		while (j > 0 &&
-		       (runs[j - 1].left > key.left || (runs[j - 1].left == key.left && runs[j - 1].right > key.right)))
+		while (j > 0 && entries[j - 1].left > key.left)
 		{
-			runs[j] = runs[j - 1];
+			entries[j] = entries[j - 1];
 			--j;
 		}
-		runs[j] = key;
+		entries[j] = key;
 	}
 }
 
@@ -1100,21 +1129,6 @@ dd_status draw_paint_polyline(const draw_painter* p, const draw_pointf_view poin
 	const dd_arena_mark mark = dd_arena_save(p->scratch);
 	const size_t n = points.len;
 	const size_t segments = n - 1;
-	draw_polygon_point* pts = draw_arena_array_uninit(p->scratch, n, sizeof(draw_polygon_point),
-	                                                  _Alignof(draw_polygon_point));
-	draw_stroke_segment* segs = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_segment),
-	                                                    _Alignof(draw_stroke_segment));
-	draw_stroke_entry* entries = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_entry),
-	                                                     _Alignof(draw_stroke_entry));
-	draw_segment* near = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_segment), _Alignof(draw_segment));
-	draw_stroke_run* runs = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_run),
-	                                                _Alignof(draw_stroke_run));
-	if (pts == NULL || segs == NULL || entries == NULL || near == NULL || runs == NULL)
-	{
-		dd_arena_restore(p->scratch, mark);
-		return DD_NO_MEMORY;
-	}
-
 	const double radius = w * 0.5;
 	double min_x = DBL_MAX;
 	double min_y = DBL_MAX;
@@ -1122,19 +1136,18 @@ dd_status draw_paint_polyline(const draw_painter* p, const draw_pointf_view poin
 	double max_y = -DBL_MAX;
 	for (size_t i = 0; i < n; ++i)
 	{
-		pts[i] = draw_canvas_point(points.p[i]);
-		if (!isfinite(pts[i].x) || !isfinite(pts[i].y))
+		const draw_polygon_point at = draw_canvas_point(points.p[i]);
+		if (!isfinite(at.x) || !isfinite(at.y))
 		{
 			continue;
 		}
-		min_x = draw_mind(min_x, pts[i].x);
-		min_y = draw_mind(min_y, pts[i].y);
-		max_x = draw_maxd(max_x, pts[i].x);
-		max_y = draw_maxd(max_y, pts[i].y);
+		min_x = draw_mind(min_x, at.x);
+		min_y = draw_mind(min_y, at.y);
+		max_x = draw_maxd(max_x, at.x);
+		max_y = draw_maxd(max_y, at.y);
 	}
 	if (min_x > max_x)
 	{
-		dd_arena_restore(p->scratch, mark);
 		return DD_OK;
 	}
 
@@ -1143,16 +1156,31 @@ dd_status draw_paint_polyline(const draw_painter* p, const draw_pointf_view poin
 	const ld_rect r = draw_clip_rect(p, bounds);
 	if (ld_rect_is_empty(r))
 	{
-		dd_arena_restore(p->scratch, mark);
 		return DD_OK;
 	}
 
-	// Each segment's first and last rows: a superset of the rows draw_stroke_reach answers for.
+	const size_t rows = (size_t)(r.bottom - r.top);
+	draw_stroke_segment* segs = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_segment),
+	                                                    _Alignof(draw_stroke_segment));
+	draw_stroke_entry* entries = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_entry),
+	                                                     _Alignof(draw_stroke_entry));
+	draw_stroke_near* near = draw_arena_array_uninit(p->scratch, segments, sizeof(draw_stroke_near),
+	                                                 _Alignof(draw_stroke_near));
+	draw_stroke_segment** starting = draw_arena_array(p->scratch, rows, sizeof(*starting),
+	                                                  _Alignof(draw_stroke_segment*));
+	if (segs == NULL || entries == NULL || near == NULL || starting == NULL)
+	{
+		dd_arena_restore(p->scratch, mark);
+		return DD_NO_MEMORY;
+	}
+
+	// Each segment is listed by the first row it can reach. Its rows and columns are a superset of those
+	// draw_stroke_reach answers for.
 	size_t seg_count = 0;
 	for (size_t i = 1; i < n; ++i)
 	{
-		const draw_polygon_point a = pts[i - 1];
-		const draw_polygon_point b = pts[i];
+		const draw_polygon_point a = draw_canvas_point(points.p[i - 1]);
+		const draw_polygon_point b = draw_canvas_point(points.p[i]);
 		if (!isfinite(a.x) || !isfinite(a.y) || !isfinite(b.x) || !isfinite(b.y))
 		{
 			continue;
@@ -1160,72 +1188,69 @@ dd_status draw_paint_polyline(const draw_painter* p, const draw_pointf_view poin
 
 		const double top = floor(draw_mind(a.y, b.y) - radius - 1.0) - 1.0;
 		const double bottom = ceil(draw_maxd(a.y, b.y) + radius) + 2.0;
-		if (bottom <= (double)r.top || top >= (double)r.bottom)
+		if (bottom <= (double)r.top || top >= (double)r.bottom || draw_maxd(a.x, b.x) + radius + 3.0 < (double)r.left ||
+		    draw_mind(a.x, b.x) - radius - 3.0 > (double)r.right)
 		{
 			continue;
 		}
 
 		draw_stroke_segment* s = &segs[seg_count++];
-		s->index = i;
+		s->a = a;
+		s->b = b;
 		s->top = draw_clamp_to_i32(top, r.top, r.bottom);
 		s->bottom = draw_clamp_to_i32(bottom, r.top, r.bottom);
 		s->geom = draw_segment_make(a, b);
+		s->next = starting[s->top - r.top];
+		starting[s->top - r.top] = s;
 	}
 
 	const draw_fill_colour whole = draw_fill_colour_make(p->canvas.opaque, c);
 
-	// Per row: the segments that reach it with the pixels they reach, and the merged runs of those pixels.
+	// The segments the row can reach stay in entries from row to row. One that misses the row's pixels sorts past them.
+	size_t count = 0;
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
-		size_t reach_count = 0;
-		size_t run_count = 0;
-
-		for (size_t s = 0; s < seg_count; ++s)
+		size_t kept = 0;
+		for (size_t i = 0; i < count; ++i)
 		{
-			const draw_stroke_segment* sg = &segs[s];
-			if (sg->top > y || sg->bottom <= y)
+			if (entries[i].segment->bottom > y)
 			{
-				continue;
+				entries[kept++] = entries[i];
 			}
+		}
+		count = kept;
+		for (const draw_stroke_segment* s = starting[y - r.top]; s != NULL; s = s->next)
+		{
+			if (s->bottom > y)
+			{
+				entries[count++].segment = s;
+			}
+		}
 
+		size_t reached = 0;
+		for (size_t i = 0; i < count; ++i)
+		{
+			draw_stroke_entry* e = &entries[i];
 			int32_t left = 0;
 			int32_t right = 0;
-			if (!draw_stroke_reach(pts[sg->index - 1], pts[sg->index], radius, y, &left, &right))
-			{
-				continue;
-			}
+			const bool reaches = draw_stroke_reach(e->segment->a, e->segment->b, radius, y, &left, &right);
 			left = draw_maxi(left, r.left);
 			right = draw_mini(right, r.right);
-			if (left >= right)
+			if (reaches && left < right)
 			{
-				continue;
+				++reached;
 			}
-
-			entries[reach_count].seg = sg->geom;
-			entries[reach_count].left = left;
-			entries[reach_count].right = right;
-			++reach_count;
-			runs[run_count].left = left;
-			runs[run_count].right = right;
-			++run_count;
-		}
-
-		if (run_count == 0)
-		{
-			continue;
-		}
-		draw_stroke_sort_runs(runs, run_count);
-
-		for (size_t s = 0; s < run_count;)
-		{
-			const int32_t left = runs[s].left;
-			int32_t right = runs[s].right;
-			for (++s; s < run_count && runs[s].left <= right; ++s)
+			else
 			{
-				right = draw_maxi(right, runs[s].right);
+				left = INT32_MAX;
+				right = INT32_MAX;
 			}
-			draw_stroke_row(p, &whole, entries, reach_count, near, left, right, y, c, radius);
+			e->left = left;
+			e->right = right;
 		}
+
+		draw_stroke_sort_entries(entries, count);
+		draw_stroke_row(p, &whole, entries, reached, near, y, c, radius);
 	}
 
 	dd_arena_restore(p->scratch, mark);

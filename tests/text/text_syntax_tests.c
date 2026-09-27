@@ -5,10 +5,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: the highlighters suite. Cases by hand; and against an earlier implementation's highlighters, every line of
-// real source in every language - the repository's files, frozen under golden/text_syntax/ - and of generated lines
-// whose constructs carry across lines, the runs and cookie of each line hashed per text in golden/text_syntax.txt, with
-// the language of each extension.
+// Purpose: the highlighters suite. The code languages by hand, over the lexers that text.lex checks; and plain text and
+// Markdown against an earlier implementation, every line of real source - the repository's files, frozen under
+// golden/text_syntax/ - and of generated lines whose constructs carry across lines, the runs and cookie of each line
+// hashed per text in golden/text_syntax.txt, with the language of each extension.
 
 #include "text_tests.h"
 
@@ -25,10 +25,10 @@ typedef struct syntax_line
 {
 	txt_block runs[256];
 	size_t count;
-	uint32_t cookie;
+	uint64_t cookie;
 } syntax_line;
 
-static const syntax_line* syntax_highlight(const txt_language lang, const uint32_t cookie, const char* text)
+static const syntax_line* syntax_highlight(const txt_language lang, const uint64_t cookie, const char* text)
 {
 	static syntax_line line;
 	line.count = 0;
@@ -68,8 +68,8 @@ static void languages_are_named_from_extensions(dd_test* t)
 		txt_language lang;
 	} cases[] = {
 		{"cpp", TXT_LANG_CPP},         {".cpp", TXT_LANG_CPP},          {".H", TXT_LANG_CPP},
-		{"rs", TXT_LANG_RUST},         {"cs", TXT_LANG_CSHARP},         {".tsx", TXT_LANG_TYPESCRIPT},
-		{"js", TXT_LANG_TYPESCRIPT},   {"py", TXT_LANG_PYTHON},         {"ps1", TXT_LANG_POWERSHELL},
+		{"rs", TXT_LANG_RUST},         {"cs", TXT_LANG_CSHARP},         {".tsx", TXT_LANG_JAVASCRIPT},
+		{"js", TXT_LANG_JAVASCRIPT},   {"py", TXT_LANG_PYTHON},         {"ps1", TXT_LANG_POWERSHELL},
 		{"psd1", TXT_LANG_POWERSHELL}, {"txt", TXT_LANG_PLAIN},         {"", TXT_LANG_PLAIN},
 		{".", TXT_LANG_PLAIN},         {"PY", TXT_LANG_PYTHON},         {".Ps1", TXT_LANG_POWERSHELL},
 		{"RS", TXT_LANG_RUST},         {"CPP2", TXT_LANG_PLAIN},        {"md", TXT_LANG_MARKDOWN},
@@ -95,10 +95,10 @@ static void cpp_is_highlighted(dd_test* t)
 	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, syntax_style(line, 4));
 	DD_EXPECT_EQ_U64(t, 0, line->cookie);
 
-	const uint32_t open = syntax_highlight(TXT_LANG_CPP, 0, "/* start")->cookie;
+	const uint64_t open = syntax_highlight(TXT_LANG_CPP, 0, "/* start")->cookie;
 	DD_EXPECT(t, open != 0);
 	line = syntax_highlight(TXT_LANG_CPP, open, "still inside");
-	const uint32_t still_open = line->cookie;
+	const uint64_t still_open = line->cookie;
 	DD_EXPECT(t, still_open != 0);
 	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, syntax_style(line, 0));
 	DD_EXPECT_EQ_U64(t, 0, syntax_highlight(TXT_LANG_CPP, still_open, "done */ x;")->cookie);
@@ -153,6 +153,95 @@ static void cpp_names_are_told_apart(dd_test* t)
 	}
 }
 
+/* A word means what its place in its language makes it: the same name is a keyword in one line and only a name in the
+   next. */
+static void words_are_read_in_their_place(dd_test* t)
+{
+	static const struct
+	{
+		txt_language lang;
+		const char* text;
+		const char* word;
+		txt_style style;
+	} cases[] = {
+		{TXT_LANG_C, "int class;", "class", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_C, "int class(void);", "class", TXT_STYLE_CODE_FUNCTION},
+		{TXT_LANG_CPP, "class a;", "class", TXT_STYLE_CODE_KEYWORD},
+		{TXT_LANG_C, "_Static_assert(1, a);", "_Static_assert", TXT_STYLE_CODE_KEYWORD},
+		{TXT_LANG_PYTHON, "match x:", "match", TXT_STYLE_CODE_CONTROL},
+		{TXT_LANG_PYTHON, "match = 1", "match", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_TYPESCRIPT, "x = {if: 1}", "if", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_TYPESCRIPT, "a = b.return;", "return", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_TYPESCRIPT, "return a;", "return", TXT_STYLE_CODE_CONTROL},
+		{TXT_LANG_TYPESCRIPT, "a = /\"b/; c()", "c()", TXT_STYLE_CODE_FUNCTION},
+		{TXT_LANG_CSHARP, "f($\"{a} b\");", "a}", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_CSHARP, "f($\"{a} b\");", "b\"", TXT_STYLE_CODE_STRING},
+		{TXT_LANG_CSHARP, "a.OfType<T>()", "OfType", TXT_STYLE_CODE_FUNCTION},
+		{TXT_LANG_CSHARP, "a<b; c<d<e>>() f<g>()", "c<", TXT_STYLE_CODE_FUNCTION},
+		{TXT_LANG_CSHARP, "a<b; c<d<e>>() f<g>()", "f<", TXT_STYLE_CODE_FUNCTION},
+		{TXT_LANG_CSHARP, "a<b<c>(); d<e(f)", "b<", TXT_STYLE_CODE_FUNCTION},
+		{TXT_LANG_CSHARP, "a<b<c>(); d<e(f)", "d<", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_GO, "for i := range xs {", "range", TXT_STYLE_CODE_CONTROL},
+		{TXT_LANG_GO, "func a() {", "a()", TXT_STYLE_CODE_FUNCTION},
+		{TXT_LANG_JSON, "{\"a\": \"b\", \"c\": null}", "\"a\"", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_JSON, "{\"a\": \"b\", \"c\": null}", "\"b\"", TXT_STYLE_CODE_STRING},
+		{TXT_LANG_JSON, "{\"a\": \"b\", \"c\": null}", "null", TXT_STYLE_CODE_KEYWORD},
+		{TXT_LANG_CMAKE, "endif()", "endif", TXT_STYLE_CODE_CONTROL},
+		{TXT_LANG_CMAKE, "add_library(a STATIC)", "add_library", TXT_STYLE_CODE_FUNCTION},
+		{TXT_LANG_TOML, "a = true", "a", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_TOML, "a = true", "true", TXT_STYLE_CODE_KEYWORD},
+		{TXT_LANG_YAML, "a: b # c", "a", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_YAML, "a: b # c", "# c", TXT_STYLE_CODE_COMMENT},
+		{TXT_LANG_XML, "<a b=\"c\">if</a>", "<a", TXT_STYLE_CODE_KEYWORD},
+		{TXT_LANG_XML, "<a b=\"c\">if</a>", "if", TXT_STYLE_NORMAL_TEXT},
+		{TXT_LANG_HTML, "<script>if (a) {}</script>", "if", TXT_STYLE_CODE_CONTROL},
+		{TXT_LANG_CSS, "a { color: red }", "color", TXT_STYLE_CODE_IDENTIFIER},
+		{TXT_LANG_SHELL, "if a; then echo if; fi", "if a", TXT_STYLE_CODE_CONTROL},
+		{TXT_LANG_SHELL, "if a; then echo if; fi", "if;", TXT_STYLE_NORMAL_TEXT},
+		{TXT_LANG_SQL, "select A from b", "select", TXT_STYLE_CODE_KEYWORD},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		if (!DD_EXPECT_EQ_U64(t, cases[i].style, syntax_style_of(cases[i].text, cases[i].word, cases[i].lang)))
+		{
+			dd_test_note(t, cases[i].text);
+		}
+	}
+}
+
+/* What a line leaves open colours the next, and what closes it there ends it. */
+static void a_construct_carries_to_the_next_line(dd_test* t)
+{
+	static const struct
+	{
+		txt_language lang;
+		const char* first;
+		const char* second; /* in the construct up to its closing ']', code after it */
+		txt_style style;
+	} cases[] = {
+		{TXT_LANG_PYTHON, "a = \"\"\"b", "if ]\"\"\"; if", TXT_STYLE_CODE_STRING},
+		{TXT_LANG_CPP, "a = R\"x(b", "if ])x\"; if", TXT_STYLE_CODE_STRING},
+		{TXT_LANG_CSHARP, "a = @\"b", "if ]\"; if", TXT_STYLE_CODE_STRING},
+		{TXT_LANG_CSHARP, "a = \"\"\"", "if ]\"\"\"; if", TXT_STYLE_CODE_STRING},
+		{TXT_LANG_RUST, "a = r#\"b", "if ]\"#; if", TXT_STYLE_CODE_STRING},
+		{TXT_LANG_RUST, "/* /* */", "if ]*/ if", TXT_STYLE_CODE_COMMENT},
+		{TXT_LANG_TYPESCRIPT, "a = `b", "if ]`; if", TXT_STYLE_CODE_STRING},
+		{TXT_LANG_C, "/*/", "if ]*/ if", TXT_STYLE_CODE_COMMENT},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		const uint64_t open = syntax_highlight(cases[i].lang, 0, cases[i].first)->cookie;
+		const uint64_t blank = syntax_highlight(cases[i].lang, open, "")->cookie;
+		const syntax_line* line = syntax_highlight(cases[i].lang, blank, cases[i].second);
+		bool same = DD_EXPECT_EQ_U64(t, cases[i].style, syntax_style(line, 0));
+		same = DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_CONTROL, syntax_style(line, strlen(cases[i].second) - 2)) && same;
+		if (!same)
+		{
+			dd_test_note(t, cases[i].first);
+		}
+	}
+}
+
 static void languages_are_told_apart(dd_test* t)
 {
 	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_COMMENT, syntax_style(syntax_highlight(TXT_LANG_PYTHON, 0, "# a comment"), 0));
@@ -177,7 +266,7 @@ static void markdown_headings_and_bullets_are_highlighted(dd_test* t)
 /* A fenced block carries in the cookie: its lines are code, not inline Markdown, until the fence that closes it. */
 static void a_markdown_fence_continues_across_lines(dd_test* t)
 {
-	const uint32_t open = syntax_highlight(TXT_LANG_MARKDOWN, 0, "  ```c")->cookie;
+	const uint64_t open = syntax_highlight(TXT_LANG_MARKDOWN, 0, "  ```c")->cookie;
 	DD_EXPECT(t, open != 0);
 	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_CODE, syntax_style(syntax_highlight(TXT_LANG_MARKDOWN, 0, "```c"), 0));
 	const syntax_line* body = syntax_highlight(TXT_LANG_MARKDOWN, open, "**not bold** [x](y)");
@@ -218,7 +307,7 @@ static void runs_stop_at_the_room(dd_test* t)
 	}
 	const dd_string text = dd_string_make(pathological, sizeof pathological);
 	size_t count = 0;
-	const uint32_t cookie = txt_highlight_line(TXT_LANG_CPP, 0, text, (txt_block_slice){g.blocks, 64}, &count);
+	const uint64_t cookie = txt_highlight_line(TXT_LANG_CPP, 0, text, (txt_block_slice){g.blocks, 64}, &count);
 	DD_EXPECT_EQ_U64(t, UINT64_C(0xFEEDFACEFEEDFACE), g.front);
 	DD_EXPECT_EQ_U64(t, UINT64_C(0xFEEDFACEFEEDFACE), g.back);
 	DD_EXPECT(t, count <= 64);
@@ -276,7 +365,7 @@ static uint64_t syntax_hash_text(const txt_language lang, const dd_string text, 
 	static txt_block runs[1 << 16];
 	static uint8_t line_text[1 << 20];
 	uint64_t hash = UINT64_C(0xcbf29ce484222325);
-	uint32_t cookie = 0;
+	uint64_t cookie = 0;
 	size_t start = 0;
 	for (;;)
 	{
@@ -298,10 +387,10 @@ static uint64_t syntax_hash_text(const txt_language lang, const dd_string text, 
 			return 0;
 		}
 		size_t count = 0;
-		const uint32_t next = txt_highlight_line(lang, cookie, line, (txt_block_slice){runs, want}, &count);
+		const uint64_t next = txt_highlight_line(lang, cookie, line, (txt_block_slice){runs, want}, &count);
 		txt_str_out out = txt_str_out_make(dd_slice_u8_make(line_text, sizeof line_text));
 		char number[64];
-		(void)snprintf(number, sizeof number, "%" PRIu32 ">%" PRIu32 ":%zu:", cookie, next, count);
+		(void)snprintf(number, sizeof number, "%" PRIu64 ">%" PRIu64 ":%zu:", cookie, next, count);
 		txt_str_out_add(&out, syntax_cstr(number));
 		for (size_t i = 0; i < count; ++i)
 		{
@@ -381,10 +470,18 @@ static bool syntax_check(dd_test* t, const dd_string tag, dd_string* record, boo
 		*ok = txt_golden_hex(txt_golden_field(record), dd_slice_u8_make(ext, sizeof ext), &len);
 		const dd_string ext_str = dd_string_make(ext, len);
 		uint64_t expected = txt_golden_u64(txt_golden_field(record));
-		if (expected == TXT_LANG_PLAIN &&
-		    (dd_string_eq(ext_str, syntax_cstr("md")) || dd_string_eq(ext_str, syntax_cstr("markdown"))))
+		/* The languages it had no name for. */
+		static const struct
 		{
-			expected = TXT_LANG_MARKDOWN;
+			const char* ext;
+			txt_language lang;
+		} later[] = {
+			{"md", TXT_LANG_MARKDOWN},   {"markdown", TXT_LANG_MARKDOWN}, {"c", TXT_LANG_C},
+			{"js", TXT_LANG_JAVASCRIPT}, {"jsx", TXT_LANG_JAVASCRIPT},    {"tsx", TXT_LANG_JAVASCRIPT},
+		};
+		for (size_t i = 0; i < sizeof later / sizeof later[0]; ++i)
+		{
+			expected = dd_string_eq(ext_str, syntax_cstr(later[i].ext)) ? (uint64_t)later[i].lang : expected;
 		}
 		return (uint64_t)txt_language_from_extension(ext_str) == expected;
 	}
@@ -399,14 +496,14 @@ static bool syntax_check(dd_test* t, const dd_string tag, dd_string* record, boo
 		char path[128];
 		(void)snprintf(path, sizeof path, "golden/text_syntax/%.*s", (int)name.len, (const char*)name.p);
 		const dd_view_u8 bytes = dd_test_fixture(t, path);
-		*ok = bytes.len != 0 && lang <= TXT_LANG_POWERSHELL;
+		*ok = bytes.len != 0 && lang <= TXT_LANG_MARKDOWN;
 		hash = *ok ? syntax_hash_text((txt_language)lang, dd_string_make(bytes.p, bytes.len), room, &fits) : 0;
 	}
 	else if (txt_golden_is(tag, "generated"))
 	{
 		const uint64_t seed = txt_golden_u64(txt_golden_field(record));
 		lang = txt_golden_u64(txt_golden_field(record));
-		*ok = lang <= TXT_LANG_POWERSHELL;
+		*ok = lang <= TXT_LANG_MARKDOWN;
 		hash = *ok ? syntax_hash_text((txt_language)lang, syntax_generated(seed), 0, &fits) : 0;
 	}
 	else
@@ -421,7 +518,8 @@ static bool syntax_check(dd_test* t, const dd_string tag, dd_string* record, boo
      file <name under golden/text_syntax/> <language> <room, 0 for each line's own> <hash>
      generated <seed> <language> <hash>
      ext <extension hex> <language>
-   languages numbered as txt_language numbers them, hashes as syntax_hash_text makes them, 16 hex digits. */
+   languages numbered as txt_language numbers them, plain text and Markdown only but for ext, hashes as
+   syntax_hash_text makes them, 16 hex digits. */
 static void sources_and_generated_lines_match_the_golden_file(dd_test* t)
 {
 	txt_golden g;
@@ -453,6 +551,8 @@ static const dd_test_case syntax_cases[] = {
 	{"languages_are_named_from_extensions", languages_are_named_from_extensions},
 	{"cpp_is_highlighted", cpp_is_highlighted},
 	{"cpp_names_are_told_apart", cpp_names_are_told_apart},
+	{"words_are_read_in_their_place", words_are_read_in_their_place},
+	{"a_construct_carries_to_the_next_line", a_construct_carries_to_the_next_line},
 	{"languages_are_told_apart", languages_are_told_apart},
 	{"markdown_headings_and_bullets_are_highlighted", markdown_headings_and_bullets_are_highlighted},
 	{"a_markdown_fence_continues_across_lines", a_markdown_fence_continues_across_lines},

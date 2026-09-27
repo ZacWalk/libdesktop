@@ -172,6 +172,12 @@ bool ui_core_give(ui_window* w, ui_view* view, uint32_t row, uint32_t element, u
 	return taken;
 }
 
+/* Whether view is shown in w as it was before a callback ran: it may have closed, or closed and been shown again. */
+static bool still_in(const ui_window* w, const ui_view* view, uint64_t generation)
+{
+	return view->window == w && view->generation == generation;
+}
+
 static bool give(ui_window* w, const target* t, const ui_input* in, uint16_t via)
 {
 	return ui_core_give(w, t->view, t->row, t->element, t->base, in, via);
@@ -402,8 +408,9 @@ static bool hit_chain(ui_view* view, ld_pointf at, hit_walk* h, target* t)
 static bool give_up_chain(ui_window* w, ui_view* view, const hit_walk* h, const ui_input* in, uint16_t via,
                           target* taker)
 {
+	const uint64_t generation = view->generation;
 	uint32_t i = h->chain_len;
-	while (i-- > 0)
+	while (i-- > 0 && still_in(w, view, generation))
 	{
 		target at;
 		at.view = view;
@@ -529,6 +536,7 @@ static void set_repeat_hot(ui_view* view, uint32_t row, uint32_t value)
 static void set_hot(ui_window* w, const target* t, uint16_t via)
 {
 	target old;
+	const uint64_t generation = t != NULL ? t->view->generation : 0;
 	bool had = hot_target(w, &old);
 	if (t != NULL && had && old.view == t->view && old.row == t->row && old.element == t->element)
 	{
@@ -568,7 +576,7 @@ static void set_hot(ui_window* w, const target* t, uint16_t via)
 	{
 		ui_core_tooltip_hide(w);
 	}
-	if (t != NULL)
+	if (t != NULL && still_in(w, t->view, generation))
 	{
 		ui_control* c = control_of(t);
 		const ui_kind_ops* ops = ops_of(&t->view->def[t->row]);
@@ -801,6 +809,7 @@ static void focus_control(ui_window* w, ui_view* view, uint32_t row, uint32_t el
 	const ui_kind_ops* ops;
 	ui_input in;
 	const ui_host* h = w->config.host;
+	const uint64_t generation = view->generation;
 	if (view->window != w || row >= view->count)
 	{
 		return;
@@ -828,6 +837,12 @@ static void focus_control(ui_window* w, ui_view* view, uint32_t row, uint32_t el
 		old_view->flags &= ~(uint32_t)UI_VIEW_FOCUS;
 		view_focus_event(w, old_view, 0, 0);
 	}
+	/* What heard the keyboard go may have closed the view, or given the keyboard to another control: that stands. */
+	if (!still_in(w, view, generation) ||
+	    (focused_target(w, &old) && control_of(&old) != NULL && (control_of(&old)->live & UI_FOCUSED) != 0))
+	{
+		return;
+	}
 	view->focus_row = row + 1;
 	view->focus = id_of(view, row);
 	set_repeat_focus(view, row, element);
@@ -839,11 +854,19 @@ static void focus_control(ui_window* w, ui_view* view, uint32_t row, uint32_t el
 	in.kind = (uint16_t)UI_IN_FOCUS;
 	in.value = 1;
 	(void)give(w, &now, &in, (uint16_t)UI_VIA_NONE);
+	if (!still_in(w, view, generation) || w->focus != view || view->focus_row != row + 1)
+	{
+		return;
+	}
 	if (reveal)
 	{
 		ui_core_reveal_control(w, view, row, element);
 	}
 	view_focus_event(w, view, view->focus, 1);
+	if (!still_in(w, view, generation) || w->focus != view || view->focus_row != row + 1)
+	{
+		return;
+	}
 	if (h->access != NULL)
 	{
 		h->access(h->ctx, w, (uint32_t)UI_ACCESS_FOCUS, view->index, view->focus, 0);
@@ -1163,19 +1186,23 @@ void ui_window_set_focus(ui_window* w, ui_view* view)
 	{
 		target old;
 		ui_view* old_view = w->focus;
+		const uint64_t generation = view->generation;
 		if (focused_target(w, &old) && control_of(&old) != NULL && (control_of(&old)->live & UI_FOCUSED) != 0)
 		{
 			lose(w, &old);
 		}
-		if (old_view != NULL)
+		if (old_view != NULL && old_view->window == w)
 		{
 			old_view->flags &= ~(uint32_t)UI_VIEW_FOCUS;
 			view_focus_event(w, old_view, 0, 0);
 		}
-		w->focus = view;
-		view->flags |= UI_VIEW_FOCUS;
-		view_focus_event(w, view, 0, 1);
-		ime_off(w);
+		if (still_in(w, view, generation))
+		{
+			w->focus = view;
+			view->flags |= UI_VIEW_FOCUS;
+			view_focus_event(w, view, 0, 1);
+			ime_off(w);
+		}
 	}
 	ui_core_end(w);
 }
@@ -1556,6 +1583,7 @@ static bool pointer(ui_window* w, const ui_input* given)
 		return true;
 	}
 	local.at = dips;
+	const uint64_t generation = view->generation;
 	switch (in->kind)
 	{
 	case UI_IN_POINTER_MOVE:
@@ -1572,10 +1600,20 @@ static bool pointer(ui_window* w, const ui_input* given)
 				w->pointer_view = NULL;
 				(void)notify_view_pointer(w, left, &leave, ui_pointf(0.0f, 0.0f), via);
 			}
+			if (!still_in(w, view, generation))
+			{
+				apply_cursor(w);
+				return true;
+			}
 			w->pointer_view = view;
 		}
 		w->tooltip_said = 0;
 		took = have && give_up_chain(w, view, &hw, &local, via, NULL);
+		if (!still_in(w, view, generation))
+		{
+			apply_cursor(w);
+			return true;
+		}
 		if (!(have && canvas_wants_bit(&t, (uint32_t)UI_CANVAS_HOVER)) &&
 		    notify_view_pointer(w, view, &local, dips, via))
 		{
@@ -1602,9 +1640,14 @@ static bool pointer(ui_window* w, const ui_input* given)
 			apply_cursor(w);
 			return true;
 		}
+		if (!still_in(w, view, generation))
+		{
+			apply_cursor(w);
+			return true;
+		}
 		memset(&focus_to, 0, sizeof focus_to);
 		set_hot(w, have ? &t : NULL, via);
-		if (have)
+		if (have && still_in(w, view, generation))
 		{
 			/* The keyboard goes to the nearest control that takes it, before the press. */
 			uint32_t ci = hw.chain_len;
@@ -1634,6 +1677,11 @@ static bool pointer(ui_window* w, const ui_input* given)
 				ui_window_set_focus(w, view);
 			}
 		}
+		if (!still_in(w, view, generation))
+		{
+			apply_cursor(w);
+			return true;
+		}
 		took = have && give_up_chain(w, view, &hw, &local, via, NULL);
 		w->press_taken = took ? 1u : 0u;
 		apply_cursor(w);
@@ -1641,7 +1689,7 @@ static bool pointer(ui_window* w, const ui_input* given)
 	}
 	case UI_IN_POINTER_UP:
 		took = have && give_up_chain(w, view, &hw, &local, via, NULL);
-		if (!took && in->button == UI_POINTER_RIGHT && w->press_taken == 0)
+		if (!took && in->button == UI_POINTER_RIGHT && w->press_taken == 0 && still_in(w, view, generation))
 		{
 			context_event(w, view, &t, have, dips, via);
 			took = true;
@@ -2256,7 +2304,9 @@ static bool drag_in(ui_window* w, const ui_input* in)
 	w->drag_allowed = allowed;
 	local.effects = allowed;
 	/* The drop has what the last drag-over agreed unless what takes it says otherwise. */
-	agreed = drop && w->drag_effect != 0 ? w->drag_effect : one_effect((uint32_t)EFFECTS_ALL, allowed);
+	agreed = in->drop_image != NULL        ? 0
+	         : drop && w->drag_effect != 0 ? w->drag_effect
+	                                       : one_effect((uint32_t)EFFECTS_ALL, allowed);
 	if (in->kind == (uint16_t)UI_IN_DRAG_LEAVE)
 	{
 		drag_out_of_target(w, in, via);
@@ -2272,6 +2322,7 @@ static bool drag_in(ui_window* w, const ui_input* in)
 	local.at = dips;
 	{
 		target taker;
+		const uint64_t generation = view->generation;
 		/* A control that takes it may say what it would do, or did (ui_input_drop_effect). */
 		w->drag_effect = agreed;
 		if (give_up_chain(w, view, &hw, &local, via, &taker))
@@ -2283,10 +2334,17 @@ static bool drag_in(ui_window* w, const ui_input* in)
 				w->drag_effect = effect;
 			}
 			w->drag_effect = one_effect(w->drag_effect, allowed);
-			w->drag_over = drop ? NULL : taker.view;
+			/* A view closed as it heard the drag is no longer what the drag is over. */
+			w->drag_over = drop || !still_in(w, view, generation) ? NULL : taker.view;
 			w->drag_row = taker.row;
 			w->drag_element = taker.element;
 			return true;
+		}
+		if (!still_in(w, view, generation))
+		{
+			drag_out_of_target(w, in, via);
+			w->drag_effect = 0;
+			return false;
 		}
 	}
 	if (!drop_target_chain(w, view, &hw, &dt))
@@ -2307,6 +2365,7 @@ static bool drag_in(ui_window* w, const ui_input* in)
 	e.id = id_of(dt.view, dt.row);
 	e.item = dt.element != 0 ? (uint64_t)(dt.element - 1) : 0;
 	e.in.drop.paths = in->paths;
+	e.in.drop.image = in->drop_image;
 	e.in.drop.text = in->text;
 	e.in.drop.at = dips;
 	e.in.drop.effects = allowed;

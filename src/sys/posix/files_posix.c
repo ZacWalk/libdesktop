@@ -20,6 +20,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+void sys_native_copy_mode(const sys_file* from, const sys_file* to)
+{
+	struct stat status;
+	if (fstat((int)(from->native - 1), &status) == 0)
+	{
+		(void)fchmod((int)(to->native - 1), status.st_mode & 0777);
+	}
+}
+
 // Records an errno, with the system's words for it, and returns its status.
 static dd_status sys_files_posix_fail(dd_error* error, int code)
 {

@@ -7,8 +7,7 @@
 
 // Purpose: audio on Windows above the outputs: the playback devices, the default output that plays the mixer - opened
 // when the first sound or stream is made, and kept while one is held - and sounds and streams as voices of that mixer.
-// Whether audio works is what the default output does: PF_CAP_AUDIO is set when it opens. It is fenced: it calls the
-// system through audio_output_win.c.
+// PF_CAP_AUDIO is set where the system names a default playback device; nothing is opened to ask.
 
 #define COBJMACROS
 #include "win_internal.h"
@@ -308,6 +307,10 @@ dd_status pf_audio_devices(pf_audio_device_slice out, size_t* count)
 static void engine_source(void* ctx, win_output* output, uint32_t frames)
 {
 	win_engine* e = (win_engine*)ctx;
+	if (pf_mix_idle(&e->mixer))
+	{
+		return;
+	}
 	const pf_mix_format mix = win_output_mix(output);
 	const uint32_t bytes = pf_mix_frame_bytes(mix) * frames;
 	pf_mix_render(&e->mixer, mix, frames, e->chunk);
@@ -383,38 +386,39 @@ static void engine_release(win_engine* e)
 	}
 }
 
-static void* probe_alloc(void* ctx, size_t size)
-{
-	(void)ctx;
-	return HeapAlloc(GetProcessHeap(), 0, size != 0 ? size : 1);
-}
-
-static void probe_free(void* ctx, void* p, size_t size)
-{
-	(void)ctx;
-	(void)size;
-	if (p != NULL)
-	{
-		HeapFree(GetProcessHeap(), 0, p);
-	}
-}
-
 uint32_t win_audio_caps(void)
 {
-	/* The probe's output lives for the call, on any thread: its memory is the process heap's, not the run's. */
-	static const dd_allocator probe = {probe_alloc, probe_free, NULL};
-	/* Whether the default output opens is what the capability says, and it does not change for a run, so it is asked
-	   once. */
+	/* Whether there is a default playback device: no stream is made on it, which could wait on its driver. Asked once,
+	   since a capability does not change for a run. */
 	static LONG probed;
 	LONG answer = InterlockedCompareExchange(&probed, 0, 0);
 	if (answer == 0)
 	{
-		win_output_spec spec;
-		memset(&spec, 0, sizeof spec);
-		spec.alloc = &probe;
-		win_output* output = NULL;
-		answer = win_output_open(&spec, &output) == DD_OK ? 1 : 2;
-		win_output_close(output);
+		const bool joined = com_join_here();
+		IMMDeviceEnumerator* enumerator = NULL;
+		IMMDevice* device = NULL;
+		if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator,
+		                               (void**)&enumerator)))
+		{
+			if (FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &device)))
+			{
+				device = NULL;
+				if (FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eRender, eMultimedia, &device)))
+				{
+					device = NULL;
+				}
+			}
+			IMMDeviceEnumerator_Release(enumerator);
+		}
+		answer = device != NULL ? 1 : 2;
+		if (device != NULL)
+		{
+			IMMDevice_Release(device);
+		}
+		if (joined)
+		{
+			CoUninitialize();
+		}
 		InterlockedExchange(&probed, answer);
 	}
 	return answer == 1 ? PF_CAP_AUDIO : 0;
@@ -438,6 +442,20 @@ bool win_audio_engine_open(void)
 	const bool open = s_engine != NULL;
 	sys_mutex_unlock_exclusive(&engine_lock);
 	return open;
+}
+
+bool win_audio_engine_playing(void)
+{
+	bool playing = false;
+	sys_mutex_lock_exclusive(&engine_lock);
+	if (s_engine != NULL)
+	{
+		pf_audio_output output;
+		output.native = (uintptr_t)s_engine->output;
+		playing = !pf_audio_output_stopped(&output);
+	}
+	sys_mutex_unlock_exclusive(&engine_lock);
+	return playing;
 }
 
 /* ---- Sounds ------------------------------------------------------------------------------------------------------ */
@@ -521,6 +539,7 @@ void pf_sound_play(pf_sound* sound, bool loop)
 	win_output_lock(s->engine->output);
 	pf_mix_sound_play(s->mix, loop);
 	win_output_unlock(s->engine->output);
+	win_output_kick(s->engine->output);
 }
 
 void pf_sound_stop(pf_sound* sound)
@@ -794,6 +813,10 @@ bool pf_audio_stream_write(pf_audio_stream* stream, dd_view_u8 block)
 		}
 	}
 	pf_mix_stream_free_buf(s->mix, &buf);
+	if (taken)
+	{
+		win_output_kick(s->engine->output);
+	}
 	return taken;
 }
 

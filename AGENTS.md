@@ -70,9 +70,10 @@ Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./
 1. Build: `.\dd.ps1 build`. Warnings are errors.
 2. Test what the change touches - `.\dd.ps1 test-debug -L libdesktop-<layer>` - then `.\dd.ps1 test`, which includes
    `libdesktop-headers` (each public header alone, as C and as C++), `dd-h` and `alloc-sites`.
-3. Format: `.\dd.ps1 fmt`.
+3. Sanitizers, which CI does not run: `.\dd.ps1 asan`. Then format: `.\dd.ps1 fmt`.
 4. Build and test each consumer the change reaches: `.\dd.ps1 build` and `.\dd.ps1 test-debug` there.
-5. After changing a layer, `./dd test` on Linux, with the packages `.github/workflows/build.yml` installs.
+5. After changing a layer, `./dd test` and `./dd asan` on Linux or in WSL, with the packages
+   `.github/workflows/build.yml` installs.
 6. Report the commands you ran, what failed, and the platforms you did not check.
 
 ## Documents

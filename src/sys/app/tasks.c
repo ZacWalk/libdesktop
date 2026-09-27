@@ -37,12 +37,11 @@ struct sys_tasks
 	uint32_t threads; // the participants serving strands
 	uint32_t max_strands;
 	size_t strand_count;
-	sys_strand** strands;                  // the registered strands, max_strands slots
-	sys_pool pool;                         // its workers serve; the dispatching thread is the pool's caller
-	sys_thread dispatcher;                 // runs the pool's dispatch, which returns once every serve loop has ended
-	sys_mutex lock;                        // guards everything below, and each queue and strand
-	sys_event work;                        // automatic: a post or a change in what is due wakes one waiting loop
-	sys_event stop;                        // manual: set once, ending every wait
+	sys_strand** strands;  // the registered strands, max_strands slots
+	sys_pool pool;         // its workers serve; the dispatching thread is the pool's caller
+	sys_thread dispatcher; // runs the pool's dispatch, which returns once every serve loop has ended
+	sys_mutex lock;        // guards everything below, and each queue and strand
+	sys_event work;        // automatic: a post, a change in what is due or a stop wakes one waiting loop
 	sys_progress_waiter* progress_waiters; // waiters in stop/close woken when a batch or drain finishes
 	bool stopping;
 	uint32_t idle;      // serve loops waiting for work: a post sets the work event only for them
@@ -471,13 +470,24 @@ static sys_strand* pick_strand(sys_tasks* t, uint64_t now, uint64_t* release, bo
 	return best;
 }
 
-static bool any_due(const sys_tasks* t, uint64_t now)
+// Whether an idle loop has something to do: a strand is ready, or a queue's hold must be waited out, which the loop that
+// asks was perhaps the only one doing.
+static bool any_waiting(const sys_tasks* t, uint64_t now)
 {
 	for (size_t i = 0; i < t->strand_count; ++i)
 	{
-		if (strand_ready(t->strands[i], now))
+		const sys_strand* s = t->strands[i];
+		if (strand_ready(s, now))
 		{
 			return true;
+		}
+		for (size_t k = 0; !s->stopping && k < s->queues.len; ++k)
+		{
+			uint64_t at = 0;
+			if (queue_release(s->queues.p[k], now, &at))
+			{
+				return true;
+			}
 		}
 	}
 	return false;
@@ -619,7 +629,7 @@ static void serve(sys_tasks* t, uint32_t slot)
 			++strand->in_flight;
 			strand->served = ++t->turn;
 			t->running[slot] = strand;
-			if (t->idle != 0 && any_due(t, now))
+			if (t->idle != 0 && any_waiting(t, now))
 			{
 				queue_wake(t);
 			}
@@ -658,13 +668,12 @@ static void serve(sys_tasks* t, uint32_t slot)
 		const uint32_t timeout = has_release ? ms_until(release, now) : SYS_WAIT_INFINITE;
 		++t->idle;
 		sys_mutex_unlock_exclusive(&t->lock);
-		sys_event* events[2] = {&t->work, &t->stop};
-		size_t index = 0;
-		(void)sys_event_wait_any((sys_event_list){events, 2}, timeout, &index);
+		(void)sys_event_wait(&t->work, timeout);
 		sys_mutex_lock_exclusive(&t->lock);
 		--t->idle;
 	}
 	t->serving[slot] = 0;
+	sys_event_set(&t->work); // the stop passes from loop to loop
 	sys_mutex_unlock_exclusive(&t->lock);
 }
 
@@ -812,10 +821,6 @@ dd_status sys_tasks_init(dd_slice_u8 block, const sys_tasks_config* config, sys_
 	status = sys_event_init(&t->work, false, false, error);
 	if (status == DD_OK)
 	{
-		status = sys_event_init(&t->stop, true, false, error);
-	}
-	if (status == DD_OK)
-	{
 		status = sys_pool_start(&t->pool, t->threads, error);
 	}
 	if (status == DD_OK && sys_pool_participants(&t->pool) != t->threads)
@@ -831,7 +836,6 @@ dd_status sys_tasks_init(dd_slice_u8 block, const sys_tasks_config* config, sys_
 	{
 		sys_pool_stop(&t->pool);
 		sys_event_destroy(&t->work);
-		sys_event_destroy(&t->stop);
 		t->magic = 0;
 		return status;
 	}
@@ -880,7 +884,7 @@ void sys_tasks_stop(sys_tasks* t)
 		queue_retire(q);
 		q = next;
 	}
-	sys_event_set(&t->stop);
+	sys_event_set(&t->work);
 	strand_finish_ready_stops(t);
 	signal_progress(t);
 	while (t->pending != NULL)
@@ -910,7 +914,6 @@ void sys_tasks_stop(sys_tasks* t)
 	sys_mutex_unlock_exclusive(&t->lock);
 
 	sys_event_destroy(&t->work);
-	sys_event_destroy(&t->stop);
 }
 
 void sys_tasks_destroy(sys_tasks* t, const dd_allocator* alloc)

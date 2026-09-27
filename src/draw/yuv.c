@@ -22,23 +22,26 @@ draw_yuv_params draw_yuv_params_of(const dd_image_view* view)
 	const double kr = rec709 ? 0.2126 : rec2020 ? 0.2627 : 0.299;
 	const double kb = rec709 ? 0.0722 : rec2020 ? 0.0593 : 0.114;
 	const double kg = 1.0 - kr - kb;
-	const double y = full ? 1.0 : 255.0 / 219.0;
+	const bool wide = view->format == DD_PIXEL_P010;
+	/* Studio range is 16 to 235 and 240 of 255, or 64 to 940 and 960 of 1023; neutral chroma is the code 128 or 512. */
+	const double y = full ? 1.0 : wide ? 1023.0 / 876.0 : 255.0 / 219.0;
 	const double black = full ? 0.0 : 16.0 / 219.0;
-	const double chroma = full ? 1.0 : 255.0 / 224.0;
+	const double chroma = full ? 1.0 : wide ? 1023.0 / 896.0 : 255.0 / 224.0;
+	const double centre = wide ? 512.0 / 1023.0 : 128.0 / 255.0;
 	const double vr = chroma * 2.0 * (1.0 - kr);
 	const double ug = -chroma * 2.0 * kb * (1.0 - kb) / kg;
 	const double vg = -chroma * 2.0 * kr * (1.0 - kr) / kg;
 	const double ub = chroma * 2.0 * (1.0 - kb);
 	/* R16_UNORM divides the high-aligned P010 word by 65535, not 1023 * 64. */
-	const double norm = view->format == DD_PIXEL_P010 ? 65535.0 / 65472.0 : 1.0;
+	const double norm = wide ? 65535.0 / 65472.0 : 1.0;
 	const dd_chroma_siting siting = view->siting;
 	const bool left = siting == DD_CHROMA_LEFT || siting == DD_CHROMA_TOP_LEFT || siting == DD_CHROMA_BOTTOM_LEFT;
 	const bool top = siting == DD_CHROMA_TOP || siting == DD_CHROMA_TOP_LEFT;
 	const bool bottom = siting == DD_CHROMA_BOTTOM || siting == DD_CHROMA_BOTTOM_LEFT;
-	return (draw_yuv_params){{{(float)(y * norm), 0.0f, (float)(vr * norm), (float)(-black - vr * 0.5)},
+	return (draw_yuv_params){{{(float)(y * norm), 0.0f, (float)(vr * norm), (float)(-black - vr * centre)},
 	                          {(float)(y * norm), (float)(ug * norm), (float)(vg * norm),
-	                           (float)(-black - (ug + vg) * 0.5)},
-	                          {(float)(y * norm), (float)(ub * norm), 0.0f, (float)(-black - ub * 0.5)}},
+	                           (float)(-black - (ug + vg) * centre)},
+	                          {(float)(y * norm), (float)(ub * norm), 0.0f, (float)(-black - ub * centre)}},
 	                         left ? 0.5f : 0.0f,
 	                         top      ? 0.5f
 	                         : bottom ? -0.5f

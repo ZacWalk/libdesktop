@@ -545,6 +545,11 @@ void ui_core_show_view(ui_window* w, ui_view* view, ui_view_fn* fn, void* app, u
 	view->frame = 0;
 	view->index = index;
 	w->views[index] = view;
+	if (surface == 0)
+	{
+		/* A view moving from another slot was taken out of every slot, this one with them. */
+		w->slots[slot].view = view;
+	}
 	if (moving)
 	{
 		ui_core_each(view, move_reset_control, NULL);
@@ -837,11 +842,31 @@ void ui_window_show_slot(ui_window* w, uint32_t slot, bool shown)
 	if (!shown && s->view != NULL && w->focus == s->view)
 	{
 		ui_core_blur(w, s->view);
-		w->focus = NULL;
+		/* A window with no view in focus has nowhere to send a command. */
+		for (uint32_t i = 0; i < w->slot_count && w->focus == NULL; ++i)
+		{
+			if (w->slots[i].shown != 0 && w->slots[i].view != NULL)
+			{
+				ui_core_default_focus(w, w->slots[i].view);
+			}
+		}
+	}
+	else if (shown && s->view != NULL)
+	{
+		ui_core_default_focus(w, s->view);
 	}
 	w->flags |= UI_WIN_LAYOUT;
 	if (s->view != NULL)
 	{
+		if (!shown)
+		{
+			release_layer(w, s->view->layer);
+		}
+		else
+		{
+			/* Its layer may be gone: it is drawn whole. */
+			s->view->flags |= UI_VIEW_NEW;
+		}
 		ui_core_relayout(w, s->view);
 	}
 	else if (w->config.host->invalidate != NULL)
@@ -1185,7 +1210,7 @@ static void step_control(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 blo
 	e.in.step.count = walk->w->steps;
 	(void)ui_core_call(walk->w, view, &e, NULL);
 	canvas->control.live |= (uint16_t)UI_DIRTY;
-	ui_core_dirty(walk->w, view);
+	ui_core_dirty_alone(walk->w, view);
 }
 
 void ui_window_step(ui_window* w, double now)
@@ -1357,7 +1382,14 @@ void ui_update(ui_view* view, uint32_t id)
 		return;
 	}
 	ui_core_begin(w);
-	ui_core_each(view, update_control, &walk);
+	if (walk.row != UINT32_MAX && ui_core_repeat_of(view, walk.row) == UINT32_MAX)
+	{
+		update_control(&walk, view, walk.row, ui_core_block(view), 0);
+	}
+	else
+	{
+		ui_core_each(view, update_control, &walk);
+	}
 	if (walk.row == UINT32_MAX)
 	{
 		ui_core_relayout(w, view);
@@ -1442,10 +1474,16 @@ void ui_show(ui_view* view, uint32_t id, bool shown)
 {
 	uint32_t row;
 	ui_control* control = control_of(view, id, &row);
+	ui_window* const w = view->window;
 	bool was = (control->flags & UI_HIDDEN) == 0;
 	if (was == shown)
 	{
 		return;
+	}
+	/* The blur may call the application back, which may close the view: its block stays readable until the end. */
+	if (w != NULL)
+	{
+		ui_core_begin(w);
 	}
 	if (shown)
 	{
@@ -1463,12 +1501,25 @@ void ui_show(ui_view* view, uint32_t id, bool shown)
 	}
 	start_motion(view, &view->def[row], control, (uint16_t)(UI_MOTION_FADE | UI_MOTION_SLIDE));
 	ui_update(view, id);
+	if (w != NULL)
+	{
+		ui_core_end(w);
+	}
 }
 
 void ui_enable(ui_view* view, uint32_t id, bool enabled)
 {
 	uint32_t row;
 	ui_control* control = control_of(view, id, &row);
+	ui_window* const w = view->window;
+	if (((control->flags & UI_DISABLED) == 0) == enabled)
+	{
+		return;
+	}
+	if (w != NULL)
+	{
+		ui_core_begin(w);
+	}
 	if (enabled)
 	{
 		control->flags &= ~(uint64_t)UI_DISABLED;
@@ -1484,6 +1535,10 @@ void ui_enable(ui_view* view, uint32_t id, bool enabled)
 		blur_subtree_focus(view, row, end);
 	}
 	ui_update(view, id);
+	if (w != NULL)
+	{
+		ui_core_end(w);
+	}
 }
 
 bool ui_focus(ui_view* view, uint32_t id)

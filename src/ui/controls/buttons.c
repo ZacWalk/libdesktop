@@ -244,6 +244,14 @@ static void button_content(ui_paint* p, ld_rectf area, uint32_t icon, ui_face fa
 	float icon_w = icon != 0 ? (float)m->icon : 0.0f;
 	float gap = icon != 0 && text.len != 0 ? (float)m->gap : 0.0f;
 	float text_w = ui_ctrl_text_width(c, text);
+	const float room = area.width - icon_w - gap;
+	/* A letter or two of a label says less than its icon alone. */
+	if (icon != 0 && text_w > room && room < 2.0f * icon_w)
+	{
+		text = dd_string_make(NULL, 0);
+		gap = 0.0f;
+		text_w = 0.0f;
+	}
 	float x = ui_maxf(area.x, area.x + (area.width - icon_w - gap - text_w) * 0.5f);
 	if (icon != 0)
 	{

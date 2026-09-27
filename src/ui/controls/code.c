@@ -203,17 +203,7 @@ static void code_match_cache_clear(ui_code_state* st)
 }
 static txt_language code_language(const ui_code_state* st)
 {
-	switch (st->document.language)
-	{
-	case TXT_LANG_MARKDOWN: return TXT_LANG_MARKDOWN;
-	case TXT_LANG_CPP: return TXT_LANG_CPP;
-	case TXT_LANG_RUST: return TXT_LANG_RUST;
-	case TXT_LANG_CSHARP: return TXT_LANG_CSHARP;
-	case TXT_LANG_TYPESCRIPT: return TXT_LANG_TYPESCRIPT;
-	case TXT_LANG_PYTHON: return TXT_LANG_PYTHON;
-	case TXT_LANG_POWERSHELL: return TXT_LANG_POWERSHELL;
-	default: return TXT_LANG_PLAIN;
-	}
+	return st->document.language < (uint32_t)TXT_LANG_COUNT ? (txt_language)st->document.language : TXT_LANG_PLAIN;
 }
 
 static uint32_t code_line_count(const ui_code_state* st)
@@ -274,18 +264,129 @@ static uint32_t code_ann_at(const ui_code_state* st, uint32_t line)
 	return code_ann_before(st, line + 1) - code_ann_before(st, line);
 }
 
+static uint32_t code_tab(const ui_code_state* st);
+
+/* One visual row of a line: its columns, those the line's own rows after the first are set in by, and whether white
+   space ends it. The line's last row runs on to the wrap's edge. */
+typedef struct code_wrap_row
+{
+	uint32_t index;
+	uint32_t col0;
+	uint32_t col1;
+	uint32_t indent;
+	bool last;
+	bool white;
+} code_wrap_row;
+
+enum
+{
+	CODE_WRAP_COLUMNS = 8192, /* the longest line that wraps by words: a longer one breaks at the edge alone */
+};
+
+/* The row of line that is its sub-th or holds column col, whichever comes first, else its last. A row breaks after white
+   space, else after punctuation before a word, else at the edge, and the rows after the first keep the line's indent.
+   One white character may stand past the edge, so no row begins with the space between two words. */
+static code_wrap_row code_wrap_find(const ui_code_state* st, const code_geo* g, uint32_t line, uint32_t sub,
+                                    uint32_t col)
+{
+	const uint32_t wrap = g->wrap;
+	code_wrap_row row = {.col1 = wrap, .last = true};
+	if (wrap == 0 || st->document.buffer == NULL || line >= g->lines)
+	{
+		return row;
+	}
+	const int32_t len = txt_buffer_expanded_line_length(st->document.buffer, line);
+	const uint32_t cols = len > 0 ? (uint32_t)len : 0;
+	if (cols <= wrap)
+	{
+		return row;
+	}
+	if (cols > CODE_WRAP_COLUMNS)
+	{
+		const uint32_t end = (cols - 1) / wrap;
+		row.index = sub < end ? sub : end;
+		row.index = col / wrap < row.index ? col / wrap : row.index;
+		row.col0 = row.index * wrap;
+		row.col1 = row.col0 + wrap;
+		row.last = row.index == end;
+		return row;
+	}
+
+	const dd_string text = txt_buffer_line(st->document.buffer, line);
+	const uint32_t tab = code_tab(st);
+	uint32_t lead = 0;
+	size_t b = 0;
+	while (b < text.len && (text.p[b] == ' ' || text.p[b] == '\t'))
+	{
+		lead += text.p[b] == '\t' ? ui_ctrl_tab_advance(lead, tab) : 1u;
+		b += 1;
+	}
+	const uint32_t indent = lead < wrap / 2 ? lead : wrap / 2;
+	uint32_t at = 0;
+	uint32_t white = 0; /* the last places the row may break, and their bytes */
+	uint32_t other = 0;
+	size_t white_b = 0;
+	size_t other_b = 0;
+	b = 0;
+	while (b < text.len)
+	{
+		const uint32_t room = wrap - row.indent;
+		const bool space = text.p[b] == ' ' || text.p[b] == '\t';
+		const uint32_t next = at + (text.p[b] == '\t' ? ui_ctrl_tab_advance(at, tab) : 1u);
+		const size_t next_b = txt_utf8_step(text, b);
+		if (next - row.col0 <= room)
+		{
+			if (space && at >= lead)
+			{
+				white = next;
+				white_b = next_b;
+			}
+			else if (!space && !code_word_byte(text.p[b]) && next_b < text.len && code_word_byte(text.p[next_b]))
+			{
+				other = next;
+				other_b = next_b;
+			}
+			at = next;
+			b = next_b;
+			continue;
+		}
+		/* A space in the row's second half is a better end than any punctuation; one before it, only than an earlier. */
+		row.white = space || (white > row.col0 && (white - row.col0 >= room / 2 || white >= other));
+		if (space)
+		{
+			at = next;
+			b = next_b;
+		}
+		else if (row.white)
+		{
+			at = white;
+			b = white_b;
+		}
+		else if (other > row.col0)
+		{
+			at = other;
+			b = other_b;
+		}
+		row.col1 = at;
+		row.last = false;
+		if (row.index == sub || col < row.col1)
+		{
+			return row;
+		}
+		row.index += 1;
+		row.col0 = at;
+		row.indent = indent;
+	}
+	row.col1 = row.col0 + wrap - row.indent;
+	row.last = true;
+	row.white = false;
+	return row;
+}
+
 /* The rows line wraps to: one but where the document wraps. */
 static uint32_t code_line_rows(const ui_code_state* st, const code_geo* g, uint32_t line)
 {
-	int32_t len;
-	uint32_t cols;
-	if (g->wrap == 0 || st->document.buffer == NULL || line >= g->lines)
-	{
-		return 1;
-	}
-	len = txt_buffer_expanded_line_length(st->document.buffer, line);
-	cols = len > 0 ? (uint32_t)len : 0;
-	return cols <= g->wrap ? 1 : (cols + g->wrap - 1) / g->wrap;
+	return code_wrap_find(st, g, line, UINT32_MAX, UINT32_MAX).index + 1;
 }
 
 /* ---- The kind's block: the highlighter's checkpoints and the wrapped rows ----------------------------------------- */
@@ -301,7 +402,7 @@ struct ui_code_cache
 	uint32_t language;
 	/* cookies[i] begins line i * CODE_CHECKPOINT. Those below cookies_known hold; those from it to cookies_kept held
 	   before an edit within one line above them, and hold again from the first the highlighter reaches unchanged. */
-	uint32_t* cookies;
+	uint64_t* cookies;
 	uint32_t cookies_cap;
 	uint32_t cookies_known;
 	uint32_t cookies_kept;
@@ -457,7 +558,7 @@ static void code_cache_edit(ui_code_state* st, uint64_t before, uint32_t from, b
 
 /* Checkpoint index begins with cookie: kept, or where it matches the one it held before an edit above it, every
    later one held is good again. */
-static void code_cookie_keep(ui_code_cache* m, uint32_t index, uint32_t cookie)
+static void code_cookie_keep(ui_code_cache* m, uint32_t index, uint64_t cookie)
 {
 	if (index != m->cookies_known)
 	{
@@ -471,7 +572,7 @@ static void code_cookie_keep(ui_code_cache* m, uint32_t index, uint32_t cookie)
 	if (index >= m->cookies_cap)
 	{
 		const uint32_t room = code_cache_room(m->cookies_cap, index + 1);
-		uint32_t* wider = (uint32_t*)m->alloc->alloc(m->alloc->ctx, (size_t)room * sizeof *wider);
+		uint64_t* wider = (uint64_t*)m->alloc->alloc(m->alloc->ctx, (size_t)room * sizeof *wider);
 		if (wider == NULL)
 		{
 			return;
@@ -856,7 +957,7 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 	                     ui_maxf(0.0f, bounds.y + bounds.height - top));
 	if ((flags & UI_DOC_MINIMAP) != 0)
 	{
-		const float w = ui_minf((float)m->minimap, ui_maxf(0.0f, bounds.width - g->gutter.width));
+		const float w = ui_ctrl_document_map(c->theme, bounds.width);
 		g->map = ui_rectf(bounds.x + bounds.width - w, top, w, g->gutter.height);
 	}
 	text_w = ui_maxf(0.0f, bounds.width - g->gutter.width - g->map.width);
@@ -935,14 +1036,14 @@ static void code_geometry(ui_ctx* c, const ui_def* d, ui_code_state* st, ld_rect
 
 /* The cookie line starts with, from the block's checkpoints, walking at most *budget lines where budget is not NULL:
    past it, 0. The checkpoints passed on the way are kept. */
-static uint32_t code_cookie_from(ui_code_state* st, ui_code_cache* m, uint32_t line, uint32_t* budget)
+static uint64_t code_cookie_from(ui_code_state* st, ui_code_cache* m, uint32_t line, uint32_t* budget)
 {
 	txt_buffer* b = st->document.buffer;
 	const txt_language lang = code_language(st);
 	const txt_block_slice none = {NULL, 0};
 	const uint32_t lines = code_line_count(st);
 	uint32_t index = line / CODE_CHECKPOINT;
-	uint32_t cookie;
+	uint64_t cookie;
 	uint32_t l;
 	size_t count = 0;
 	if (m->cookies_known == 0)
@@ -990,14 +1091,60 @@ static uint32_t code_cookie_from(ui_code_state* st, ui_code_cache* m, uint32_t l
 	return cookie;
 }
 
-static uint32_t code_cookie_at(ui_code_state* st, uint32_t line)
+/* Where a walk down the lines has got to: the state line begins with. No line yet: UINT32_MAX. */
+typedef struct code_cookie_walk
+{
+	uint32_t line;
+	uint64_t cookie;
+} code_cookie_walk;
+
+/* code_cookie_from for lines asked for in order: it goes on from the walk where that is nearer than the checkpoint, so
+   a sample of the lines highlights each line once. The walk is good for as long as the document is not edited. */
+static uint64_t code_cookie_on(ui_code_state* st, ui_code_cache* m, code_cookie_walk* walk, uint32_t line,
+                               uint32_t* budget)
+{
+	const txt_language lang = code_language(st);
+	const txt_block_slice none = {NULL, 0};
+	const uint32_t block = line / CODE_CHECKPOINT;
+	const uint32_t known = m->cookies_known != 0 ? m->cookies_known - 1 : 0;
+	const uint32_t nearest = (block < known ? block : known) * CODE_CHECKPOINT;
+	if (walk->line > line || walk->line < nearest)
+	{
+		const uint64_t cookie = code_cookie_from(st, m, line, budget);
+		walk->line = *budget != 0 ? line : UINT32_MAX;
+		walk->cookie = cookie;
+		return cookie;
+	}
+	for (; walk->line < line; walk->line += 1)
+	{
+		size_t count = 0;
+		if (walk->line % CODE_CHECKPOINT == 0)
+		{
+			code_cookie_keep(m, walk->line / CODE_CHECKPOINT, walk->cookie);
+		}
+		if (*budget == 0)
+		{
+			return 0;
+		}
+		*budget -= 1;
+		walk->cookie = txt_highlight_line(lang, walk->cookie, txt_buffer_line(st->document.buffer, walk->line), none,
+		                                  &count);
+	}
+	if (line % CODE_CHECKPOINT == 0)
+	{
+		code_cookie_keep(m, block, walk->cookie);
+	}
+	return walk->cookie;
+}
+
+static uint64_t code_cookie_at(ui_code_state* st, uint32_t line)
 {
 	txt_buffer* b = st->document.buffer;
 	const txt_language lang = code_language(st);
 	ui_code_cache* m = code_cache_of(st);
 	txt_block_slice none;
 	uint64_t revision;
-	uint32_t cookie;
+	uint64_t cookie;
 	uint32_t l;
 	size_t count = 0;
 	if (b == NULL)
@@ -1171,14 +1318,15 @@ static uint32_t code_cols_at(const code_work* k, const code_row* r, uint32_t b)
 }
 
 /* The row's window of columns: the line's row sub where lines wrap, else the columns the viewport shows. */
-static void code_window(const code_geo* g, const ui_code_state* st, uint32_t sub, uint32_t* col0, uint32_t* col1,
-                        float* x)
+static void code_window(const code_geo* g, const ui_code_state* st, uint32_t line, uint32_t sub, uint32_t* col0,
+                        uint32_t* col1, float* x)
 {
 	if (g->wrap != 0)
 	{
-		*col0 = sub * g->wrap;
-		*col1 = *col0 + g->wrap;
-		*x = g->text.x + g->pad;
+		const code_wrap_row row = code_wrap_find(st, g, line, sub, UINT32_MAX);
+		*col0 = row.col0;
+		*col1 = row.col1;
+		*x = g->text.x + g->pad + (float)row.indent * g->cw;
 		return;
 	}
 	{
@@ -1191,11 +1339,12 @@ static void code_window(const code_geo* g, const ui_code_state* st, uint32_t sub
 }
 
 /* The columns a row of the viewport holds at most. */
-static uint32_t code_row_columns(const code_geo* g)
+static uint32_t code_row_columns(const ui_code_state* st, const code_geo* g)
 {
 	if (g->wrap != 0)
 	{
-		return g->wrap;
+		/* A space or a tab may stand past the edge. */
+		return g->wrap + code_tab(st);
 	}
 	return g->cw > 0.0f ? (uint32_t)ceilf(g->text.width / g->cw) + 2 : 2;
 }
@@ -1425,8 +1574,7 @@ static bool code_find_in(dd_string text, dd_string query, size_t from, size_t* a
 	return false;
 }
 
-static void code_paint_row(code_painter* cp, uint32_t line, dd_string text, size_t run_count, uint32_t sub,
-                           uint32_t rows, float y)
+static void code_paint_row(code_painter* cp, uint32_t line, dd_string text, size_t run_count, uint32_t sub, float y)
 {
 	ui_paint* p = cp->p;
 	ui_ctx* c = cp->c;
@@ -1445,7 +1593,7 @@ static void code_paint_row(code_painter* cp, uint32_t line, dd_string text, size
 	ld_rectf box;
 	uint32_t a = 0;
 	uint32_t z = 0;
-	code_window(g, st, sub, &col0, &col1, &x0);
+	code_window(g, st, line, sub, &col0, &col1, &x0);
 	r = code_expand(k, text, code_tab(st), col0, col1);
 
 	/* Grounds: the caret's line, the ranges, the matches, the selection. */
@@ -1612,7 +1760,7 @@ static void code_paint_row(code_painter* cp, uint32_t line, dd_string text, size
 	if (cp->caret_on && cp->caret.y == (int32_t)line)
 	{
 		const uint32_t col = code_col_of(st, cp->caret);
-		const uint32_t caret_sub = g->wrap != 0 ? (col / g->wrap < rows ? col / g->wrap : rows - 1) : 0;
+		const uint32_t caret_sub = code_wrap_find(st, g, line, UINT32_MAX, col).index;
 		if (caret_sub == sub && col >= col0)
 		{
 			const float w = ui_maxf(1.0f, (float)th->metrics.caret);
@@ -1845,7 +1993,7 @@ static void code_paint_lines(code_painter* cp)
 	uint64_t top;
 	uint32_t line;
 	double y_d;
-	uint32_t cookie;
+	uint64_t cookie;
 	if (g->lines == 0 || g->rh <= 0.0f)
 	{
 		return;
@@ -1869,7 +2017,7 @@ static void code_paint_lines(code_painter* cp)
 		txt_block_slice runs;
 		size_t run_count = 0;
 		dd_string text;
-		uint32_t next;
+		uint64_t next;
 		uint32_t sub;
 		if (ann != 0)
 		{
@@ -1896,7 +2044,7 @@ static void code_paint_lines(code_painter* cp)
 					const float ry = (float)(y_d + (double)sub * (double)g->rh);
 					if (ry < g->text.y + g->text.height && ry + g->rh > g->text.y)
 					{
-						code_paint_row(cp, line, text, run_count, sub, rows, ry);
+						code_paint_row(cp, line, text, run_count, sub, ry);
 					}
 				}
 				ui_paint_clip_pop(p);
@@ -1933,8 +2081,14 @@ static void code_paint_map(code_painter* cp)
 	ui_code_cache* cookies = code_cache_of(st);
 	const bool rows_known = g->wrap != 0 && code_rows_cache(st, g) != NULL;
 	uint32_t budget = CODE_MAP_BUDGET;
+	code_cookie_walk walk = {UINT32_MAX, 0};
 	uint32_t walk_line = 0;
 	uint64_t walk_start = 0;
+	/* The line the runs are of, and where its last row began: a long line's rows go on from there. */
+	uint32_t read_line = UINT32_MAX;
+	size_t run_count = 0;
+	size_t from_b = 0;
+	uint32_t from_col = 0;
 	float y;
 	uint32_t i;
 	ui_paint_rect(p, map, th->minimap);
@@ -1951,10 +2105,8 @@ static void code_paint_map(code_painter* cp)
 		uint32_t ann;
 		uint32_t sub;
 		dd_string text;
-		txt_block_slice runs;
-		size_t run_count = 0;
 		size_t b;
-		uint32_t col = 0;
+		uint32_t col;
 		size_t hint = 0;
 		uint32_t first;
 		uint32_t end_col;
@@ -1987,22 +2139,39 @@ static void code_paint_map(code_painter* cp)
 		}
 		sub = (uint32_t)(row - start - ann);
 		text = code_line_text(c, st, line);
-		runs.p = cp->k->runs;
-		runs.len = CODE_RUNS;
-		/* A line within a comment or a string that began above it is coloured as such where the checkpoints reach. */
-		(void)txt_highlight_line(lang, cookies != NULL ? code_cookie_from(st, cookies, line, &budget) : 0, text, runs,
-		                         &run_count);
-		first = g->wrap != 0 ? sub * g->wrap : 0;
-		end_col = g->wrap != 0 ? first + g->wrap : CODE_MAP_COLUMNS;
+		if (line != read_line)
+		{
+			/* A line within a comment or a string that began above it is coloured as such where the checkpoints
+			   reach. */
+			const uint64_t cookie = cookies != NULL ? code_cookie_on(st, cookies, &walk, line, &budget) : 0;
+			(void)txt_highlight_line(lang, cookie, text, (txt_block_slice){cp->k->runs, CODE_RUNS}, &run_count);
+			read_line = line;
+			from_b = 0;
+			from_col = 0;
+		}
+		const code_wrap_row wrapped = code_wrap_find(st, g, line, sub, UINT32_MAX);
+		first = wrapped.col0;
+		end_col = g->wrap != 0 ? wrapped.col1 : CODE_MAP_COLUMNS;
+		while (from_b < text.len)
+		{
+			const uint32_t width = text.p[from_b] == '\t' ? ui_ctrl_tab_advance(from_col, tab) : 1u;
+			if (from_col + width > first)
+			{
+				break;
+			}
+			from_col += width;
+			from_b = txt_utf8_step(text, from_b);
+		}
+		col = from_col;
 		/* Each run of ink - bytes that are not white, in one style - is one stroke of the map. */
-		for (b = 0; b <= text.len && col <= end_col;)
+		for (b = from_b; b <= text.len && col <= end_col;)
 		{
 			const bool more = b < text.len && col < end_col;
 			const bool ink = more && text.p[b] != ' ' && text.p[b] != '\t' && col >= first;
 			const uint32_t style = ink ? code_style_at((txt_block_slice){cp->k->runs, run_count}, b, &hint) : 0;
 			if (inked && (!ink || style != ink_style))
 			{
-				const float x = map.x + 2.0f + (float)(ink_from - first) * col_w;
+				const float x = map.x + 2.0f + (float)(wrapped.indent + ink_from - first) * col_w;
 				const float w = ui_minf((float)(col - ink_from) * col_w, map.x + map.width - 2.0f - x);
 				const ui_color ink_color = code_tint(code_style_color(th, ink_style), 0xB0u);
 				if (w > 0.0f)
@@ -2274,7 +2443,7 @@ static void code_paint(ui_paint* p, const ui_def* d, void* state)
 	{
 		ui_paint_rect(p, g.gutter, th->gutter);
 	}
-	work = code_work_make(c, code_row_columns(&g), &k);
+	work = code_work_make(c, code_row_columns(st, &g), &k);
 	code_painter_begin(&cp, p, c, d, st, &g, &k);
 	if (work)
 	{
@@ -2323,14 +2492,18 @@ static txt_location code_place_at(const ui_code_state* st, const code_geo* g, ui
 	const float fx = g->cw > 0.0f
 	                     ? (x - g->text.x - g->pad + (g->wrap != 0 ? 0.0f : (float)st->scroll.offset.x)) / g->cw
 	                     : 0.0f;
-	if (!nearest && (fx < 0.0f || (g->wrap != 0 && fx >= (float)g->wrap)))
+	const code_wrap_row row = code_wrap_find(st, g, line, sub, UINT32_MAX);
+	if (!nearest && (fx < (float)row.indent || (g->wrap != 0 && fx >= (float)(row.indent + row.col1 - row.col0))))
 	{
 		return code_loc(-1, (int32_t)line);
 	}
 	uint32_t col = fx > 0.0f ? (uint32_t)(fx + (nearest ? 0.5f : 0.0f)) : 0;
 	if (g->wrap != 0)
 	{
-		col = (col > g->wrap ? g->wrap : col) + sub * g->wrap;
+		/* Past a row that white space ends lies the place before it: the one after is the next row's first. */
+		const uint32_t end = row.white ? row.col1 - 1 : row.col1;
+		col = row.col0 + (col > row.indent ? col - row.indent : 0);
+		col = col < end ? col : end;
 	}
 	if (st->document.buffer == NULL)
 	{
@@ -2418,17 +2591,10 @@ static code_hit code_hit_test(const ui_code_state* st, const code_geo* g, ld_poi
 static ld_rectf code_caret_view(const ui_code_state* st, const code_geo* g, txt_location at)
 {
 	const uint32_t line = at.y > 0 ? (uint32_t)at.y : 0;
-	const uint32_t rows = code_line_rows(st, g, line);
 	const uint32_t col = code_col_of(st, at);
-	uint32_t sub = 0;
-	uint32_t x_col = col;
-	uint64_t row;
-	if (g->wrap != 0)
-	{
-		sub = col / g->wrap < rows ? col / g->wrap : rows - 1;
-		x_col = col - sub * g->wrap;
-	}
-	row = code_block_start(st, g, line) + code_ann_at(st, line) + sub;
+	const code_wrap_row wrapped = code_wrap_find(st, g, line, UINT32_MAX, col);
+	const uint32_t x_col = wrapped.indent + col - wrapped.col0;
+	const uint64_t row = code_block_start(st, g, line) + code_ann_at(st, line) + wrapped.index;
 	return ui_rectf(g->text.x + g->pad + (float)x_col * g->cw - (g->wrap != 0 ? 0.0f : (float)st->scroll.offset.x),
 	                code_row_view_y(st, g, row), g->cw, g->rh);
 }
@@ -2450,17 +2616,10 @@ static ld_rectf code_cursor_view(const ui_code_state* st, const code_geo* g)
 static ld_rectf code_caret_content(const ui_code_state* st, const code_geo* g, txt_location at, double* top)
 {
 	const uint32_t line = at.y > 0 ? (uint32_t)at.y : 0;
-	const uint32_t rows = code_line_rows(st, g, line);
 	const uint32_t col = code_col_of(st, at);
-	uint32_t sub = 0;
-	uint32_t x_col = col;
-	uint64_t row;
-	if (g->wrap != 0)
-	{
-		sub = col / g->wrap < rows ? col / g->wrap : rows - 1;
-		x_col = col - sub * g->wrap;
-	}
-	row = code_block_start(st, g, line) + code_ann_at(st, line) + sub;
+	const code_wrap_row wrapped = code_wrap_find(st, g, line, UINT32_MAX, col);
+	const uint32_t x_col = wrapped.indent + col - wrapped.col0;
+	const uint64_t row = code_block_start(st, g, line) + code_ann_at(st, line) + wrapped.index;
 	*top = (double)row * (double)g->rh;
 	return ui_rectf(g->pad + (float)x_col * g->cw, 0.0f, g->cw, g->rh);
 }
@@ -3192,10 +3351,10 @@ static void code_move_rows(ui_code_state* st, const code_geo* g, int32_t rows, b
 		const txt_location caret = txt_buffer_cursor(b);
 		uint32_t line = (uint32_t)caret.y;
 		const uint32_t col = code_col_of(st, caret);
-		uint32_t line_rows = code_line_rows(st, g, line);
-		uint32_t sub = col / g->wrap < line_rows ? col / g->wrap : line_rows - 1;
-		const float x_col = (float)(col - sub * g->wrap);
-		int64_t target = (int64_t)sub + rows;
+		code_wrap_row row = code_wrap_find(st, g, line, UINT32_MAX, col);
+		const float x_col = (float)(row.indent + col - row.col0);
+		int64_t target = (int64_t)row.index + rows;
+		uint32_t line_rows;
 		uint32_t want;
 		if (st->preferred_x <= 0.0f)
 		{
@@ -3221,8 +3380,13 @@ static void code_move_rows(ui_code_state* st, const code_geo* g, int32_t rows, b
 		{
 			target = (int64_t)line_rows - 1;
 		}
-		sub = (uint32_t)target;
-		want = sub * g->wrap + (uint32_t)(st->preferred_x - 1.0f);
+		row = code_wrap_find(st, g, line, (uint32_t)target, UINT32_MAX);
+		want = (uint32_t)(st->preferred_x - 1.0f);
+		want = row.col0 + (want > row.indent ? want - row.indent : 0);
+		if (!row.last && want >= row.col1)
+		{
+			want = row.col1 - 1; /* the column after is the next row's */
+		}
 		txt_buffer_move_to(b, code_loc(txt_buffer_calc_offset_approx(b, (int32_t)line, (int32_t)want), (int32_t)line),
 		                   selecting);
 	}
@@ -3348,6 +3512,11 @@ static void code_delete(ui_input_ctx* ic, const ui_def* d, ui_code_state* st, bo
 		else
 		{
 			txt_buffer_move_word_right(b, true);
+		}
+		/* At the document's end there is no word that way: the letter the other side of the caret stays. */
+		if (!txt_buffer_has_selection(b))
+		{
+			return;
 		}
 	}
 	status = back && !word ? txt_buffer_edit_delete_back(b) : txt_buffer_edit_delete(b);
@@ -4420,8 +4589,35 @@ static void code_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 		const uint32_t line = key - 1 < (uint64_t)g.lines ? (uint32_t)(key - 1) : g.lines - 1;
 		const uint64_t row = code_block_start(st, &g, line);
 		const uint64_t rows = (uint64_t)code_ann_at(st, line) + code_line_rows(st, &g, line);
-		if (ui_scroller_reveal_at(&st->scroll, (ui_scroll_point){0.0, (double)row * (double)g.rh},
-		                          ui_sizef(1.0f, (float)((double)rows * (double)g.rh))))
+		const double height = (double)st->scroll.viewport.height;
+		ui_scroll_point to = {st->scroll.offset.x, (double)row * (double)g.rh};
+		double tall = (double)rows * (double)g.rh;
+		float width = 0.0f;
+		if (st->document.buffer != NULL && txt_buffer_cursor(st->document.buffer).y == (int32_t)line)
+		{
+			double top = 0.0;
+			const ld_rectf caret = code_cursor_content(st, &g, &top);
+			width = caret.x + 3.0f * g.cw;
+			if (tall > height)
+			{
+				to.y = top;
+				tall = (double)g.rh;
+			}
+		}
+		/* From the line's start where that shows the caret too, else only as far along as the caret. */
+		bool moved = width > st->scroll.viewport.width
+		                 ? ui_scroller_reveal_at(&st->scroll,
+		                                         (ui_scroll_point){(double)(width - 5.0f * g.cw), st->scroll.offset.y},
+		                                         ui_sizef(5.0f * g.cw, 0.0f))
+		                 : ui_scroller_to(&st->scroll, (ui_scroll_point){0.0, st->scroll.offset.y});
+		/* A line out of view lands a third of the way down, with what leads to it above. */
+		if (to.y < st->scroll.offset.y || to.y + tall > st->scroll.offset.y + height)
+		{
+			to.x = st->scroll.offset.x;
+			to.y -= floor(height / 3.0 / (double)g.rh) * (double)g.rh;
+			moved = ui_scroller_to(&st->scroll, to) || moved;
+		}
+		if (moved)
 		{
 			ui_ctx_dirty(c);
 		}
@@ -4464,7 +4660,7 @@ static bool code_document_sorted(const ui_document* doc)
 			return false;
 		}
 	}
-	return doc->language <= (uint32_t)TXT_LANG_POWERSHELL;
+	return doc->language < (uint32_t)TXT_LANG_COUNT;
 }
 
 static dd_status code_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bound* bound)
@@ -4656,17 +4852,22 @@ static dd_status code_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 		{
 			return DD_INVALID_ARGUMENT;
 		}
-		const uint64_t before = txt_buffer_revision(b);
-		txt_buffer_select(b, txt_buffer_all(b));
-		if (text.len == 0)
+		if (text.p == NULL && action->text.len != 0)
 		{
-			if (txt_buffer_has_selection(b) && txt_buffer_edit_delete(b) == DD_OK)
-			{
-				code_edited(ic, d, st, before, 0, false);
-			}
+			return DD_NO_MEMORY;
 		}
-		else if (txt_buffer_edit_paste(b, text) == DD_OK)
+		const uint64_t before = txt_buffer_revision(b);
+		const txt_selection sel = txt_buffer_selection(b);
+		txt_buffer_select(b, txt_buffer_all(b));
+		if (text.len != 0 || txt_buffer_has_selection(b))
 		{
+			const dd_status status = text.len != 0 ? txt_buffer_edit_paste(b, text) : txt_buffer_edit_delete(b);
+			if (status != DD_OK)
+			{
+				/* An edit refused leaves the text as it was, so the selection goes back too. */
+				txt_buffer_select(b, sel);
+				return status;
+			}
 			code_edited(ic, d, st, before, 0, false);
 		}
 		st->committed = txt_buffer_revision(b);

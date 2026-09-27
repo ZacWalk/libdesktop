@@ -6,8 +6,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: the glyph atlas: the pixel pages a glyph's coverage or colour is packed into, so a GPU samples them and the
-// rasteriser blends from them. An instance in one block whose budget - entries, page sides, the largest glyph - is
-// fixed when it is made. Two generations of pages, one per format, each generation's glyphs in its own page: the older
+// rasteriser blends from them. An instance whose budget - entries, page sides, the largest glyph - is fixed when it is
+// made: in the caller's block, held whole, or from an allocator, its pages then taking memory as they grow. Two generations of pages, one per format, each generation's glyphs in its own page: the older
 // generation is retired whole when the newer fills, at the start of a frame. C17 that also compiles as C++.
 
 #ifndef LIBDESKTOP_DRAW_ATLAS_H
@@ -37,8 +37,8 @@ typedef struct draw_atlas_config
 	uint32_t entries;         /* glyph entries per generation: a power of two from 16 to 1048576 */
 } draw_atlas_config;
 
-/* The atlas's block in bytes; zero for a configuration it refuses. Its pages are held whole at their largest side, so
-   the size does not change as they grow. */
+/* The block draw_atlas_init needs, in bytes; zero for a configuration it refuses. Such an atlas's pages are held whole
+   at their largest side, so the size does not change as they grow. */
 size_t draw_atlas_size(const draw_atlas_config* config);
 
 /* An atlas in block, which the caller owns and which must outlive it; the host must outlive it too. DD_INVALID_ARGUMENT
@@ -46,11 +46,13 @@ size_t draw_atlas_size(const draw_atlas_config* config);
 dd_status draw_atlas_init(dd_slice_u8 block, const draw_text_host* host, const draw_atlas_config* config,
                           draw_atlas** out);
 
-/* An atlas in one block from alloc. */
+/* An atlas from alloc, which must outlive it: a block for its entries, and one for each page, at the side the page has
+   reached. A page that grows is moved to a larger block in draw_atlas_resolve, and keeps it when its generation is
+   retired. Where alloc refuses, the page is full at the side it has. */
 dd_status draw_atlas_create(const draw_text_host* host, const draw_atlas_config* config, const dd_allocator* alloc,
                             draw_atlas** out);
 
-/* Gives back the block of an atlas draw_atlas_create made, to alloc, the allocator it was given. Null is ignored. */
+/* Gives back the memory of an atlas draw_atlas_create made, to alloc, the allocator it was given. Null is ignored. */
 void draw_atlas_destroy(draw_atlas* atlas, const dd_allocator* alloc);
 
 /* Called once per presented frame, before the frame's glyphs are resolved. The only call that retires a generation:

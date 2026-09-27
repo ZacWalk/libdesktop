@@ -266,6 +266,27 @@ static bool cloaked_by_shell(HWND hwnd)
 	       (cloaked & DWM_CLOAKED_APP) == 0;
 }
 
+/* The input method takes a window's keys only while text is edited in it: left on, it would take a shortcut's letter
+   for a composition. */
+static void associate_ime(pf_native* n)
+{
+	if (n->ime_off != n->ime_active)
+	{
+		return;
+	}
+	HIMC context = n->ime_active ? NULL : ImmGetContext(n->hwnd);
+	if (ImmAssociateContextEx(n->hwnd, NULL, n->ime_active ? IACE_DEFAULT : 0))
+	{
+		n->ime_off = !n->ime_active;
+	}
+	if (context != NULL)
+	{
+		/* What was being composed goes with the edit, rather than wait in the context for the next one. */
+		(void)ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+		ImmReleaseContext(n->hwnd, context);
+	}
+}
+
 bool win_can_be_seen(const pf_native* n)
 {
 	if (n->hwnd == NULL || !IsWindowVisible(n->hwnd) || IsIconic(n->hwnd))
@@ -707,6 +728,7 @@ dd_status pf_native_window_create(const pf_native_desc* desc, dd_slice_u8 block,
 	{
 		win_drag_attach(n);
 	}
+	associate_ime(n);
 	*out = n;
 	return DD_OK;
 }
@@ -1026,6 +1048,7 @@ void win_apply_ime(pf_native* n)
 	{
 		return;
 	}
+	associate_ime(n);
 	const ld_rect caret = n->ime_caret;
 	const bool empty = caret.right <= caret.left || caret.bottom <= caret.top;
 	if (!n->ime_active || empty)

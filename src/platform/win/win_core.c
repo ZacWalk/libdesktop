@@ -243,6 +243,30 @@ static void win_pass(const uint64_t now_ns)
 	win_gpu_prepare_present(now_ns);
 }
 
+/* The shell cloaks the windows of a desktop left and uncloaks those of the one gone to, and sends them no message: a
+   window's own state is read again, and a frame owed is drawn once it can be seen. The system calls this from the
+   loop's own wait. */
+static void CALLBACK heard_cloak(HWINEVENTHOOK hook, DWORD id, HWND hwnd, LONG object, LONG child, DWORD thread,
+                                 DWORD time)
+{
+	(void)hook;
+	(void)id;
+	(void)child;
+	(void)thread;
+	(void)time;
+	/* Another process's window may have a procedure at the address of this one's: only the loop's own are looked at. */
+	const bool own = object == OBJID_WINDOW && hwnd != NULL &&
+	                 GetWindowThreadProcessId(hwnd, NULL) == GetCurrentThreadId();
+	pf_native* native = own ? win_native_of(hwnd) : NULL;
+	if (native != NULL)
+	{
+		pf_event event;
+		memset(&event, 0, sizeof event);
+		event.kind = PF_EV_EXPOSE;
+		(void)win_report(native, &event);
+	}
+}
+
 dd_status pf_native_begin_run(pf_native_begin* begin)
 {
 	memset(&win, 0, sizeof win);
@@ -311,6 +335,9 @@ dd_status pf_native_begin_run(pf_native_begin* begin)
 		return status;
 	}
 	WTSRegisterSessionNotification(win.sink, NOTIFY_FOR_THIS_SESSION);
+	/* Every process's, since the shell cloaks a window from its own. */
+	win.cloak_hook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, NULL, heard_cloak, 0, 0,
+	                                 WINEVENT_OUTOFCONTEXT);
 	win_clipboard_attach(win.sink);
 	win_shell_attach(win.sink);
 	win.begun = true;
@@ -333,6 +360,11 @@ void pf_native_end_run(void)
 	/* A file dialog still showing has lost its owner: it is waited for, and its answer dropped, before the wake its
 	   thread would set goes. */
 	win_dialogs_end();
+	if (win.cloak_hook != NULL)
+	{
+		UnhookWinEvent(win.cloak_hook);
+		win.cloak_hook = NULL;
+	}
 	if (win.sink != NULL)
 	{
 		win_shell_detach(win.sink);

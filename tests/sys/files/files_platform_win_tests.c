@@ -15,6 +15,10 @@
 
 #include <windows.h>
 
+// The length of the server and share, or the prefix, at the start of a path (path_win.c). Declared here rather than in a
+// header: only this test reaches it, since a test has no server to make a folder on.
+size_t sys_path_share_root(dd_string path);
+
 bool files_trash_prepare(dd_test* t)
 {
 	(void)t;
@@ -285,9 +289,95 @@ static void platform_state_agrees_with_a_handle(dd_test* t)
 	DD_EXPECT(t, state.presence == SYS_PRESENCE_NOT_FOUND);
 }
 
+// Making a chain of folders never tries to make the server, the share or the prefix a path starts with.
+static void platform_chain_below_a_root(dd_test* t)
+{
+	static const struct
+	{
+		const char* path;
+		size_t root;
+	} cases[] = {
+		{"C:\\a", 0},
+		{"\\a", 0},
+		{"\\\\server\\share\\a", 14},
+		{"//server/share/a", 14},
+		{"\\\\server\\share", 14},
+		{"\\\\server", 8},
+		{"\\\\?\\C:\\a", 4},
+		{"\\\\?\\UNC\\server\\share\\a", 20},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		DD_EXPECT_EQ_U64(t, cases[i].root, sys_path_share_root(dd_string_cstr(cases[i].path)));
+	}
+
+	st_path rp;
+	st_path p;
+	uint8_t text[1024];
+	const dd_string root = st_dir(t, &rp, "prefixed");
+	const dd_string deep = st_join(t, &p, root, "a/b");
+	if (root.len == 0 || deep.len == 0 || deep.len + 4 > sizeof text)
+	{
+		return;
+	}
+	memcpy(text, "\\\\?\\", 4);
+	for (size_t i = 0; i < deep.len; ++i)
+	{
+		text[4 + i] = deep.p[i] == '/' ? (uint8_t)'\\' : deep.p[i];
+	}
+	DD_EXPECT_OK(t, sys_dir_create_chain(dd_string_make(text, deep.len + 4), NULL));
+	DD_EXPECT(t, files_is_directory(deep));
+}
+
+// A subfolder that cannot be listed is left out of a summary and of a selection, which hold everything else.
+static void platform_unreadable_subfolder_is_left_out(dd_test* t)
+{
+	st_path rp;
+	st_path p;
+	const dd_string root = files_make_tree(t, &rp, "unreadable");
+	const dd_string deeper = st_join(t, &p, root, "sub/deeper");
+	if (root.len == 0 || deeper.len == 0)
+	{
+		return;
+	}
+	wchar_t wide[1024];
+	const int units = MultiByteToWideChar(CP_UTF8, 0, (LPCCH)deeper.p, (int)deeper.len, wide, 1023);
+	wide[units > 0 ? units : 0] = 0;
+	// Held with no sharing, the folder cannot be opened to be listed.
+	const HANDLE held = CreateFileW(wide, FILE_LIST_DIRECTORY, 0, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+	                                NULL);
+	if (!DD_EXPECT(t, held != INVALID_HANDLE_VALUE))
+	{
+		return;
+	}
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, t->alloc, 0);
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	const dd_block* listing = NULL;
+	DD_EXPECT(t, sys_listing_list(deeper, true, &scratch, &pack, &listing, NULL) != DD_OK);
+
+	sys_summary summary;
+	memset(&summary, 0, sizeof summary);
+	DD_EXPECT_OK(t, sys_folder_summary(root, true, NULL, &scratch, &summary, NULL));
+	DD_EXPECT_EQ_U64(t, 3, summary.files);
+
+	pack = dd_pack_alloc(t->alloc);
+	listing = NULL;
+	if (DD_EXPECT_OK(t,
+	                 sys_listing_select(root, dd_string_cstr("*"), true, true, NULL, &scratch, &pack, &listing, NULL)))
+	{
+		DD_EXPECT(t, files_find(listing, "a.txt") != NULL);
+		dd_block_free(listing, t->alloc);
+	}
+	dd_arena_free(&scratch);
+	CloseHandle(held);
+}
+
 static const dd_test_case platform_cases[] = {
 	{"state_agrees_with_a_handle", platform_state_agrees_with_a_handle},
 	{"lone_surrogate_name_round_trips", platform_lone_surrogate_name_round_trips},
+	{"chain_below_a_root", platform_chain_below_a_root},
+	{"unreadable_subfolder_is_left_out", platform_unreadable_subfolder_is_left_out},
 };
 
 const dd_test_suite files_platform_suite = {"platform", platform_cases,

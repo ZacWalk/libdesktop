@@ -7,7 +7,8 @@
 
 // Purpose: the input suite - a press focusing and held by its control, Tab's order, a view's default buttons,
 // mnemonics, the context menu's ask, a drop, a drawn caption's hit test, a tooltip shown and hidden, the effects a drag
-// may have and the one its drop had, and a press's pointer reaching the surface it is over.
+// may have and the one its drop had, a press's pointer reaching the surface it is over, and a view closed, or the
+// keyboard moved, by what hears the keyboard go.
 
 #include "core_tests.h"
 #include "ui_popup.h"
@@ -921,6 +922,177 @@ static void test_captured_pointer_crosses_surfaces(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* What a view does as it hears an edit's commit, which its loss of the keyboard brings. */
+typedef struct commit_answer
+{
+	bool close;
+	uint32_t focus; /* the control to focus; 0: none */
+	uint32_t commits;
+	char text[64];
+} commit_answer;
+
+static uint32_t on_commit(void* app, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	commit_answer* a = (commit_answer*)app;
+	(void)reply;
+	if (e->type != (uint16_t)UI_EV_COMMIT)
+	{
+		return UI_DEFAULT;
+	}
+	a->commits += 1;
+	if (e->in.text.len < sizeof a->text)
+	{
+		memset(a->text, 0, sizeof a->text);
+		if (e->in.text.len != 0)
+		{
+			memcpy(a->text, e->in.text.p, e->in.text.len);
+		}
+	}
+	if (a->focus != 0)
+	{
+		(void)ui_focus(view, a->focus);
+	}
+	if (a->close)
+	{
+		ui_view_close(view);
+	}
+	return UI_DONE;
+}
+
+/* A window showing v's buttons and its edit, which has the keyboard and text typed into it. */
+static ui_test_fixture* begin_typed(dd_test* t, core_view* v, commit_answer* a)
+{
+	ui_test_fixture* fx = core_begin(t, NULL, NULL, 400, 300);
+	if (fx == NULL)
+	{
+		return NULL;
+	}
+	memset(a, 0, sizeof *a);
+	core_view_init(v, ui_def_list_make(buttons_def, 4), "typed");
+	ui_window_set_slots(fx->window.w, core_one_slot());
+	DD_EXPECT_OK(t, ui_window_set_view(fx->window.w, 0, &v->view, on_commit, a));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, ui_focus(&v->view, ID_EDIT));
+	(void)ui_test_type(&fx->window, "a");
+	return fx;
+}
+
+static void test_commit_closes_the_view(dd_test* t)
+{
+	for (uint32_t pressed = 0; pressed < 2; ++pressed)
+	{
+		core_view v;
+		commit_answer a;
+		ui_test_fixture* fx = begin_typed(t, &v, &a);
+		if (fx == NULL)
+		{
+			return;
+		}
+		const ui_window* w = fx->window.w;
+		a.close = true;
+		if (pressed != 0)
+		{
+			const ld_pointf at = ui_test_centre(&v.view, ID_FIRST);
+			(void)ui_test_down(&fx->window, at.x, at.y, UI_POINTER_LEFT, 1);
+		}
+		else
+		{
+			DD_EXPECT(t, !ui_focus(&v.view, ID_FIRST));
+		}
+		DD_EXPECT_EQ_U64(t, 1, a.commits);
+		DD_EXPECT(t, !ui_view_shown(&v.view));
+		DD_EXPECT(t, w->focus == NULL && w->hot == NULL && w->capture == NULL && w->pointer_view == NULL);
+		DD_EXPECT(t, (v.button[0].control.live & UI_FOCUSED) == 0);
+		(void)ui_test_frame(&fx->window);
+		ui_test_end(fx);
+	}
+}
+
+static void test_commit_moves_the_keyboard(dd_test* t)
+{
+	core_view v;
+	commit_answer a;
+	ui_test_fixture* fx = begin_typed(t, &v, &a);
+	if (fx == NULL)
+	{
+		return;
+	}
+	a.focus = ID_SECOND;
+	(void)ui_focus(&v.view, ID_FIRST);
+	DD_EXPECT_EQ_U64(t, 1, a.commits);
+	DD_EXPECT(t, (v.button[1].control.live & UI_FOCUSED) != 0);
+	DD_EXPECT(t, (v.button[0].control.live & UI_FOCUSED) == 0);
+	ui_test_end(fx);
+}
+
+/* Hiding the control with the keyboard commits it; a view closed by that lives until the call is done. */
+static uint32_t on_commit_wipe(void* app, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	if (e->type == (uint16_t)UI_EV_CLOSED)
+	{
+		memset(view, 0, view->size);
+		return UI_DONE;
+	}
+	return on_commit(app, view, e, reply);
+}
+
+static void test_commit_closes_the_view_hidden_from(dd_test* t)
+{
+	core_view v;
+	commit_answer a;
+	ui_test_fixture* fx = begin_typed(t, &v, &a);
+	if (fx == NULL)
+	{
+		return;
+	}
+	a.close = true;
+	v.view.fn = on_commit_wipe;
+	ui_show(&v.view, ID_EDIT, false);
+	DD_EXPECT_EQ_U64(t, 1, a.commits);
+	DD_EXPECT(t, v.view.def == NULL);
+	ui_test_end(fx);
+}
+
+static void test_blur_keeps_a_composition(dd_test* t)
+{
+	static ui_def lines_def[4];
+	memcpy(lines_def, buttons_def, sizeof lines_def);
+	lines_def[3].style = UI_EDIT_MULTILINE;
+	lines_def[3].height = 60;
+	for (uint32_t lines = 0; lines < 2; ++lines)
+	{
+		core_view v;
+		commit_answer a;
+		ui_input in;
+		ui_test_fixture* fx = begin_typed(t, &v, &a);
+		if (fx == NULL)
+		{
+			return;
+		}
+		if (lines != 0)
+		{
+			ui_view_close(&v.view);
+			core_view_init(&v, ui_def_list_make(lines_def, 4), "lines");
+			DD_EXPECT_OK(t, ui_window_set_view(fx->window.w, 0, &v.view, on_commit, &a));
+			(void)ui_test_frame(&fx->window);
+			DD_EXPECT(t, ui_focus(&v.view, ID_EDIT));
+			(void)ui_test_type(&fx->window, "a");
+		}
+		memset(&in, 0, sizeof in);
+		in.kind = UI_IN_COMPOSE;
+		in.text = dd_string_cstr("xy");
+		in.value = 2;
+		(void)ui_test_input(&fx->window, &in);
+		DD_EXPECT(t, ui_focus(&v.view, ID_FIRST));
+		DD_EXPECT(t, strcmp(a.text, "axy") == 0);
+		DD_EXPECT(t, ui_focus(&v.view, ID_EDIT));
+		(void)ui_test_type(&fx->window, "b");
+		/* What was committed stays, and what is typed next comes after it. */
+		DD_EXPECT_STR(t, "axyb", dd_string_make((const uint8_t*)v.edit_text, v.edit.line.len));
+		ui_test_end(fx);
+	}
+}
+
 static const dd_test_case input_cases[] = {
 	{"press_focuses_and_holds", test_press_focuses_and_holds},
 	{"tab_order", test_tab_order},
@@ -937,6 +1109,10 @@ static const dd_test_case input_cases[] = {
 	{"tooltip_retarget_uses_the_parts_dwell", test_tooltip_retarget_uses_the_parts_dwell},
 	{"drop_effects", test_drop_effects},
 	{"captured_pointer_crosses_surfaces", test_captured_pointer_crosses_surfaces},
+	{"commit_closes_the_view", test_commit_closes_the_view},
+	{"commit_moves_the_keyboard", test_commit_moves_the_keyboard},
+	{"commit_closes_the_view_hidden_from", test_commit_closes_the_view_hidden_from},
+	{"blur_keeps_a_composition", test_blur_keeps_a_composition},
 };
 
 const dd_test_suite ui_core_input_suite = {"core_input", input_cases, sizeof input_cases / sizeof input_cases[0]};

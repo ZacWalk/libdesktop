@@ -605,8 +605,11 @@ void sdl_handle_event(const SDL_Event* e)
 		sdl_primary_hz_refresh();
 		sdl_report_system(PF_SYS_SCREENS_CHANGED);
 		break;
-	case SDL_EVENT_AUDIO_DEVICE_ADDED:
 	case SDL_EVENT_AUDIO_DEVICE_REMOVED:
+		sdl_audio_device_removed(e->adevice.which);
+		sdl_report_system(PF_SYS_DEVICES_CHANGED);
+		break;
+	case SDL_EVENT_AUDIO_DEVICE_ADDED:
 	case SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED: sdl_report_system(PF_SYS_DEVICES_CHANGED); break;
 	case SDL_EVENT_CLIPBOARD_UPDATE: (void)sdl_clipboard_event(e); break;
 	case SDL_EVENT_DROP_FILE:
@@ -686,7 +689,8 @@ void sdl_handle_event(const SDL_Event* e)
 	case SDL_EVENT_PINCH_UPDATE:
 	case SDL_EVENT_PINCH_END:
 	{
-		pf_native* n = sdl_native_of(e->pinch.windowID);
+		/* macOS names no window: the pinch is for the one under the pointer. */
+		pf_native* n = sdl_native_of(e->pinch.windowID != 0 ? e->pinch.windowID : SDL_GetWindowID(SDL_GetMouseFocus()));
 		if (n != NULL && !n->dead)
 		{
 			handle_pinch(n, &e->pinch);

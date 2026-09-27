@@ -80,6 +80,9 @@ void pf_mix_remove(pf_mixer* mixer, const void* voice);
    PF_MIX_BUS_FRAMES. */
 void pf_mix_render(pf_mixer* mixer, pf_mix_format format, uint32_t frames, uint8_t* out);
 
+/* Whether a render would add nothing but silence, and would until a sound is played or a block is queued. */
+bool pf_mix_idle(const pf_mixer* mixer);
+
 /* ---- WAV: PCM of 8, 16, 24 or 32 bits, or IEEE float of 32, in one or two channels ------------------------------- */
 
 typedef struct pf_wav

@@ -721,6 +721,16 @@ static bool hex_key(ui_input_ctx* ic, ui_hex_state* st, const hex_geo* g, const 
 	}
 }
 
+/* Tells the view where the rows now start, where that is not before. */
+static void hex_scrolled(ui_input_ctx* ic, const ui_hex_state* st, const hex_geo* g, uint64_t before)
+{
+	const uint64_t top = hex_top_row(st, g);
+	if (top != before)
+	{
+		(void)ui_emit(ic, (uint16_t)UI_EV_VIEW, top + 1u);
+	}
+}
+
 static bool hex_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
 {
 	ui_ctx* c = ui_input_base(ic);
@@ -728,31 +738,27 @@ static bool hex_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 	hex_geo g;
 	(void)d;
 	hex_geometry(c, st, st->control.bounds, true, &g);
+	const uint64_t before = hex_top_row(st, &g);
 	switch (in->kind)
 	{
 	case UI_IN_WHEEL:
-	{
 		if (g.parent_scroll)
 		{
 			return false;
 		}
-		const uint64_t top = hex_top_row(st, &g);
 		if (ui_scroller_input(ic, &st->scroll, g.bounds, in))
 		{
-			if (hex_top_row(st, &g) != top)
-			{
-				(void)ui_emit(ic, (uint16_t)UI_EV_VIEW, hex_top_row(st, &g) + 1u);
-			}
+			hex_scrolled(ic, st, &g, before);
 			ui_ctx_dirty(c);
 			return true;
 		}
 		return false;
-	}
 	case UI_IN_POINTER_DOWN:
 	{
 		hex_hit h;
 		if (ui_scroller_input(ic, &st->scroll, g.bounds, in))
 		{
+			hex_scrolled(ic, st, &g, before);
 			ui_ctx_dirty(c);
 			return true;
 		}
@@ -788,6 +794,7 @@ static bool hex_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 	case UI_IN_POINTER_MOVE:
 		if (st->scroll.dragging != 0 && ui_scroller_input(ic, &st->scroll, g.bounds, in))
 		{
+			hex_scrolled(ic, st, &g, before);
 			ui_ctx_dirty(c);
 			return true;
 		}
@@ -826,6 +833,7 @@ static bool hex_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_i
 			}
 			st->nibble = 0;
 			ui_ctx_dirty(c);
+			hex_scrolled(ic, st, &g, before);
 			return true;
 		}
 		ui_input_cursor(ic, UI_CURSOR_TEXT);

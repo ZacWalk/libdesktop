@@ -1100,6 +1100,158 @@ static void tiles_gallery_selection(dd_test* t)
 	free_items(t, items);
 }
 
+/* Another button in the middle of a band neither replaces it nor loses its answer: any release ends the capture, so the
+   band ends there with what it selected; and a press not yet a drag is given up. */
+static void tiles_band_second_button(dd_test* t)
+{
+	test_item_slice items = make_items(t, 80);
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(800, 600), 1.0f);
+	tiles_view v;
+	if (fx == NULL || items.p == NULL)
+	{
+		ui_test_end(fx);
+		free_items(t, items);
+		return;
+	}
+	tiles_view_init(&v);
+	(void)ui_test_show(fx, &v.view);
+	ui_test_activate(&fx->window, true);
+	v.tiles.gallery_selection = true;
+	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, bind_items(items, no_order)));
+	(void)ui_test_frame(&fx->window);
+
+	const ld_pointf from = tile_centre(&v, 0);
+	const ld_pointf to = tile_centre(&v, 1);
+	(void)ui_test_move(&fx->window, from.x, from.y);
+	(void)ui_test_down(&fx->window, from.x, from.y, UI_POINTER_LEFT, 1);
+	(void)ui_test_move(&fx->window, to.x, to.y);
+	DD_EXPECT_EQ_U64(t, UI_DRAG_BAND, v.tiles.items.drag);
+	DD_EXPECT_EQ_U64(t, 2, count_selected(items));
+	ui_test_recorder_clear(&fx->heard);
+	(void)ui_test_down(&fx->window, to.x, to.y, UI_POINTER_RIGHT, 1);
+	DD_EXPECT_EQ_U64(t, UI_DRAG_BAND, v.tiles.items.drag);
+	DD_EXPECT_EQ_U64(t, 2, count_selected(items));
+	(void)ui_test_up(&fx->window, to.x, to.y, UI_POINTER_RIGHT);
+	(void)ui_test_up(&fx->window, to.x, to.y, UI_POINTER_LEFT);
+	DD_EXPECT_EQ_U64(t, UI_DRAG_NONE, v.tiles.items.drag);
+	DD_EXPECT_EQ_U64(t, 2, count_selected(items));
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_SELECT));
+
+	(void)ui_test_down(&fx->window, from.x, from.y, UI_POINTER_LEFT, 1);
+	DD_EXPECT_EQ_U64(t, UI_DRAG_PENDING, v.tiles.items.drag);
+	(void)ui_test_up(&fx->window, from.x, from.y, UI_POINTER_MIDDLE);
+	DD_EXPECT_EQ_U64(t, UI_DRAG_NONE, v.tiles.items.drag);
+	(void)ui_test_up(&fx->window, from.x, from.y, UI_POINTER_LEFT);
+	ui_test_end(fx);
+	free_items(t, items);
+}
+
+/* A band held at the edge scrolls with no input at all, and the records it brings into view are asked for. */
+static void tiles_band_scroll_range(dd_test* t)
+{
+	test_item_slice items = make_items(t, 2000);
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(800, 600), 1.0f);
+	tiles_view v;
+	if (fx == NULL || items.p == NULL)
+	{
+		ui_test_end(fx);
+		free_items(t, items);
+		return;
+	}
+	tiles_view_init(&v);
+	(void)ui_test_show(fx, &v.view);
+	ui_test_activate(&fx->window, true);
+	v.tiles.gallery_selection = true;
+	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, bind_items(items, no_order)));
+	(void)ui_test_frame(&fx->window);
+
+	const ld_pointf from = tile_centre(&v, 0);
+	(void)ui_test_move(&fx->window, from.x, from.y);
+	(void)ui_test_down(&fx->window, from.x, from.y, UI_POINTER_LEFT, 1);
+	(void)ui_test_move(&fx->window, from.x, v.tiles.control.bounds.y + v.tiles.control.bounds.height - 1.0f);
+	(void)ui_test_frame(&fx->window);
+	ui_range range = {0};
+	for (int i = 0; i < 120; ++i)
+	{
+		ui_test_recorder_clear(&fx->heard); /* it keeps the first events only, and each picture asked for is one */
+		ui_test_advance(&fx->window, 0.032);
+		(void)ui_test_frame(&fx->window);
+		const ui_test_heard* asked = ui_test_last(&fx->heard, UI_EV_RANGE);
+		if (asked != NULL)
+		{
+			range = heard_range(asked);
+		}
+	}
+	const double row = v.tiles.items.scroll.offset.y / (double)(v.tiles.tile.height + (float)metrics().tile_gap);
+	DD_EXPECT(t, v.tiles.items.scroll.offset.y > (double)v.tiles.control.bounds.height);
+	DD_EXPECT_NEAR(t, floor(row) * (double)v.tiles.columns, (double)range.first, (double)v.tiles.columns);
+	DD_EXPECT(t, range.count != 0);
+	(void)ui_test_key(&fx->window, UI_KEY_ESCAPE, 0);
+	ui_test_end(fx);
+	free_items(t, items);
+}
+
+/* Text longer than the letters kept, with nothing typed before it, looks for nothing: the selection stays. */
+static void list_type_ahead_too_long(dd_test* t)
+{
+	test_item_slice items = make_items(t, 5);
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(640, 480), 1.0f);
+	list_view v;
+	if (fx == NULL || items.p == NULL)
+	{
+		ui_test_end(fx);
+		free_items(t, items);
+		return;
+	}
+	list_view_init(&v);
+	(void)ui_test_show(fx, &v.view);
+	ui_test_activate(&fx->window, true);
+	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, bind_items(items, no_order)));
+	(void)ui_test_frame(&fx->window);
+	click_with(&fx->window, row_centre(v.list.control.bounds, 0.0f, 1, 0.0f), 0);
+	click_with(&fx->window, row_centre(v.list.control.bounds, 0.0f, 3, 0.0f), UI_MOD_CTRL);
+	DD_EXPECT_EQ_U64(t, 4, v.list.items.focus);
+	DD_EXPECT_EQ_U64(t, 2, count_selected(items));
+	ui_test_recorder_clear(&fx->heard);
+	(void)ui_test_type(&fx->window, "item 00003 and more than thirty-two letters");
+	DD_EXPECT_EQ_U64(t, 4, v.list.items.focus);
+	DD_EXPECT_EQ_U64(t, 2, count_selected(items));
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_EV_SELECT));
+	ui_test_end(fx);
+	free_items(t, items);
+}
+
+/* Any one allocation refused while a tree first lays out leaves a tree that still shows its rows, and what was
+   allocated beside it is freed by its size: the tally fails a wrong one. */
+static void tree_layout_refused(dd_test* t)
+{
+	dd_tally* tally = (dd_tally*)t->alloc->ctx;
+	for (uint64_t nth = 1; nth <= 24; ++nth)
+	{
+		test_item_slice items = make_items(t, 600);
+		ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(640, 480), 1.0f);
+		tree_view v;
+		if (fx == NULL || items.p == NULL)
+		{
+			ui_test_end(fx);
+			free_items(t, items);
+			return;
+		}
+		memset(&v, 0, sizeof v);
+		view_init(&v.view, (def_list){tree_def, sizeof tree_def / sizeof tree_def[0]}, (uint32_t)sizeof v, "tree");
+		(void)ui_test_show(fx, &v.view);
+		DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, bind_items(items, no_order)));
+		dd_tally_refuse_nth(tally, nth);
+		(void)ui_test_frame(&fx->window);
+		dd_tally_refuse_nth(tally, 0);
+		ui_update(&v.view, ID_ITEMS);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT(t, v.tree.items.scroll.content.height > 600.0 * 8.0);
+		ui_test_end(fx);
+		free_items(t, items);
+	}
+}
+
 /* F2 renames the cursor's record in place, its name before the extension selected; Enter commits what was typed,
    Escape gives it up; and a slow second click on the title of the record selected alone renames it once a double
    click's time has passed. */
@@ -2739,6 +2891,8 @@ typedef struct detail_events
 	ui_column_resize resize;
 	uint32_t sorts;
 	uint32_t sizes;
+	uint32_t contexts;
+	ld_pointf point;
 } detail_events;
 
 static uint32_t record_detail_event(void* ctx, ui_view* view, const ui_event* e, ui_reply* reply)
@@ -2751,6 +2905,12 @@ static uint32_t record_detail_event(void* ctx, ui_view* view, const ui_event* e,
 		heard->sorts += 1;
 		heard->section = e->item;
 		heard->sort = e->in.sort;
+	}
+	else if (e->type == UI_EV_CONTEXT)
+	{
+		heard->contexts += 1;
+		heard->section = e->item;
+		heard->point = e->in.point;
 	}
 	else if (e->type == UI_EV_COLUMN_RESIZE)
 	{
@@ -2911,6 +3071,13 @@ static void tiles_detail_columns(dd_test* t)
 		DD_EXPECT_EQ_U64(t, theme.header, ui_test_pixel(&fx->window, 0, size.x + 10, size.y + 1));
 		DD_EXPECT(t, detail_row_right_edge(&fx->window, &v.view, &first, &size));
 		(void)ui_test_move(&fx->window, edge + 25.0f, y);
+		DD_EXPECT(t, ui_test_down(&fx->window, edge + 25.0f, y, UI_POINTER_RIGHT, 1));
+		DD_EXPECT(t, ui_test_up(&fx->window, edge + 25.0f, y, UI_POINTER_RIGHT));
+		DD_EXPECT_EQ_U64(t, 1, heard.contexts);
+		DD_EXPECT_EQ_U64(t, 21, heard.section);
+		DD_EXPECT(t, heard.point.x == edge + 25.0f && heard.point.y == y);
+		DD_EXPECT_EQ_U64(t, 0, heard.sorts);
+		DD_EXPECT_EQ_U64(t, 0, heard.sizes);
 		DD_EXPECT(t, ui_test_down(&fx->window, edge + 25.0f, y, UI_POINTER_LEFT, 1));
 		DD_EXPECT(t, v.view.capture != 0);
 		DD_EXPECT(t, ui_test_up(&fx->window, edge + 25.0f, y, UI_POINTER_LEFT));
@@ -3049,6 +3216,18 @@ static ld_rect heading_action_bounds(const ui_snapshot_node* n)
 	return (ld_rect){n->x, n->y, n->x + n->width, n->y + n->height};
 }
 
+/* A heading action's press says where its menu belongs: at the action's lower left corner. */
+static void expect_press_below(dd_test* t, const ui_test_heard* h, const ui_snapshot_node* n)
+{
+	if (h != NULL)
+	{
+		ld_pointf at;
+		memcpy(&at, &h->value, sizeof at);
+		DD_EXPECT_NEAR(t, (double)n->x, (double)at.x, 1.0);
+		DD_EXPECT_NEAR(t, (double)(n->y + n->height), (double)at.y, 1.0);
+	}
+}
+
 static tiles_heading_sample tiles_heading_sample_run(dd_test* t, uint16_t style, bool title, uint64_t key,
                                                      uint32_t flags)
 {
@@ -3131,16 +3310,19 @@ static tiles_heading_sample tiles_heading_sample_run(dd_test* t, uint16_t style,
 			                    (float)button->y + (float)button->height * 0.5f);
 			h = ui_test_last(&fx->heard, UI_EV_PRESS);
 			DD_EXPECT(t, h != NULL && h->item == 32);
+			expect_press_below(t, h, button);
 			ui_test_recorder_clear(&fx->heard);
 			(void)ui_test_key(&fx->window, UI_KEY_DOWN, UI_MOD_ALT);
 			(void)ui_test_key(&fx->window, UI_KEY_ENTER, 0);
 			h = ui_test_last(&fx->heard, UI_EV_PRESS);
 			DD_EXPECT(t, h != NULL && h->item == 31);
+			expect_press_below(t, h, link);
 			ui_test_recorder_clear(&fx->heard);
 			const ui_action act = action_of(&v.view, UI_DO_PRESS, 32);
 			DD_EXPECT_OK(t, ui_window_act(fx->window.w, &act));
 			h = ui_test_last(&fx->heard, UI_EV_PRESS);
 			DD_EXPECT(t, h != NULL && h->item == 32);
+			expect_press_below(t, h, button);
 		}
 		dd_block_free(&s->block, t->alloc);
 	}
@@ -3991,6 +4173,69 @@ static void list_picture_stack(dd_test* t)
 	ui_test_end(fx);
 }
 
+typedef struct titled_item
+{
+	uint64_t key;
+	char title[8];
+	char name[8];
+} titled_item;
+
+/* A centred column centres what a record has: a blank title takes no line, so the name stands in the middle. */
+static void list_centred_blank_label(dd_test* t)
+{
+	static const ui_field fields[] = {
+		{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = offsetof(titled_item, key)},
+		{.use = UI_USE_TITLE, .type = UI_TYPE_CHARS, .at = offsetof(titled_item, name), .size = 8},
+		{.use = UI_USE_SUBTITLE, .type = UI_TYPE_CHARS, .at = offsetof(titled_item, title), .size = 8},
+	};
+	static const ui_def rows[] = {
+		{.kind = UI_COLUMN, .children = 2, .align = UI_JUSTIFY_CENTRE},
+		{.kind = UI_LABEL, .field = 3},
+		{.kind = UI_LABEL, .field = 2},
+	};
+	static const ui_template tpl = {rows, 3, 0, 48};
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(208, 180), 1.0f);
+	if (fx == NULL)
+	{
+		return;
+	}
+	list_view v;
+	list_view_init(&v);
+	titled_item items[] = {{.key = 1, .name = "a"}, {.key = 2, .title = "T", .name = "b"}};
+	ui_binding b = bind_items((test_item_slice){0}, no_order);
+	b.records = items;
+	b.count = 2;
+	b.stride = sizeof items[0];
+	b.fields = fields;
+	b.field_count = 3;
+	b.templates = &tpl;
+	b.template_count = 1;
+	DD_EXPECT_OK(t, ui_test_show(fx, &v.view));
+	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, b));
+	DD_EXPECT(t, ui_test_frame(&fx->window));
+	double y[3] = {0};
+	size_t count = 0;
+	for (size_t i = 0; i < fx->window.last.layer_count; ++i)
+	{
+		const draw_cmd_view cmds = draw_list_commands(fx->window.last.layers[i].list);
+		for (size_t j = 0; j < cmds.len; ++j)
+		{
+			if (cmds.p[j].op == DRAW_OP_TEXT)
+			{
+				if (count < 3)
+				{
+					y[count] = (double)cmds.p[j].p.text.origin.y;
+				}
+				++count;
+			}
+		}
+	}
+	DD_EXPECT_EQ_U64(t, 3, count);
+	DD_EXPECT(t, y[1] < y[2]);
+	DD_EXPECT_NEAR(t, y[0] + 48.0, (y[1] + y[2]) * 0.5, 1.0);
+	ui_test_end(fx);
+}
+
 static void list_disclosure(dd_test* t)
 {
 	static const ui_field fields[] = {
@@ -4189,6 +4434,157 @@ static void tiles_justified_navigation(dd_test* t)
 	free_items(t, items);
 }
 
+/* Pictures that fit beside the scroll bar and overflow without it: the bar stays, and the layout is the same from one
+   frame to the next, whatever asks for it. */
+static void tiles_justified_bar_settles(dd_test* t)
+{
+	uint32_t held = 0;
+	for (int32_t height = 560; height <= 800; height += 4)
+	{
+		test_item_slice items = make_items(t, 10);
+		ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(800, height), 1.0f);
+		tiles_view v;
+		ui_def def[2];
+		if (fx == NULL || items.p == NULL)
+		{
+			ui_test_end(fx);
+			free_items(t, items);
+			return;
+		}
+		for (size_t i = 0; i < items.len; ++i)
+		{
+			items.p[i].width = 3000;
+			items.p[i].height = 2000;
+		}
+		justified_tiles_view_init(&v, def, 4);
+		v.tiles.minimap = UI_TILES_MINIMAP_ADAPTIVE;
+		(void)ui_test_show(fx, &v.view);
+		DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, bind_items(items, no_order)));
+		(void)ui_test_frame(&fx->window);
+		const double extent = v.tiles.items.scroll.content.height;
+		const float width = v.tiles.rows_width;
+		const bool fits = width < v.tiles.rows_full_width && extent <= (double)v.tiles.rows_area_height;
+		held += fits ? 1u : 0u;
+		for (int i = 0; i < 4; ++i)
+		{
+			(void)ui_test_move(&fx->window, 100.0f + (float)i * 40.0f, 100.0f);
+			DD_EXPECT_NEAR(t, (double)width, (double)v.tiles.rows_width, 0.01);
+			ui_update(&v.view, ID_ITEMS);
+			(void)ui_test_frame(&fx->window);
+			DD_EXPECT_NEAR(t, (double)width, (double)v.tiles.rows_width, 0.01);
+			DD_EXPECT_NEAR(t, extent, v.tiles.items.scroll.content.height, 0.01);
+		}
+		ui_test_end(fx);
+		free_items(t, items);
+	}
+	DD_EXPECT(t, held != 0);
+}
+
+/* A row brought into view upwards comes to rest under the headings pinned over its section, not behind them. */
+static void tiles_reveal_under_pinned(dd_test* t)
+{
+	test_item_slice items = make_items(t, 60);
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(420, 300), 1.0f);
+	tiles_view v;
+	ui_def def[2];
+	static const ui_def row[] = {{.kind = UI_ROW, .children = 1}, {.kind = UI_LABEL, .field = 2, .grow = 1}};
+	static const ui_template tpl = {.def = row, .count = 2, .width = 100, .height = 28};
+	static const ui_tiles_detail_column name = {.key = 31, .field = 2, .children = 1, .min_width = 60, .weight = 1};
+	static const ui_tiles_details pinned = {.columns = &name,
+	                                        .count = 1,
+	                                        .height = 28,
+	                                        .flags = UI_TILES_DETAILS_PINNED | UI_TILES_DETAILS_WEIGHTED};
+	const ui_section group = {.count = 60,
+	                          .key = 21,
+	                          .title = DD_STR("Pinned"),
+	                          .detail_template = 1,
+	                          .details = &pinned};
+	if (fx == NULL || items.p == NULL)
+	{
+		ui_test_end(fx);
+		free_items(t, items);
+		return;
+	}
+	justified_tiles_view_init(&v, def, 3);
+	(void)ui_test_show(fx, &v.view);
+	ui_test_activate(&fx->window, true);
+	ui_binding b = bind_items(items, no_order);
+	ui_field fields[4];
+	memcpy(fields, item_fields, sizeof fields);
+	fields[1].text = dd_string_cstr("Name");
+	b.fields = fields;
+	b.sections = &group;
+	b.section_count = 1;
+	b.templates = &tpl;
+	b.template_count = 1;
+	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, b));
+	(void)ui_test_frame(&fx->window);
+	ui_focus(&v.view, ID_ITEMS);
+	(void)ui_test_key(&fx->window, UI_KEY_END, 0);
+	ui_test_advance(&fx->window, 1.0);
+	(void)ui_test_frame(&fx->window);
+	for (int i = 0; i < 20; ++i)
+	{
+		(void)ui_test_key(&fx->window, UI_KEY_UP, 0);
+		ui_test_advance(&fx->window, 1.0);
+		(void)ui_test_frame(&fx->window);
+	}
+	DD_EXPECT_EQ_U64(t, 40, v.tiles.items.focus);
+	const ui_snapshot_node heading = detail_node(fx, UI_ROLE_COLUMN_HEADER, 31);
+	const ui_snapshot_node at = detail_node(fx, UI_ROLE_LIST_ITEM, 40);
+	DD_EXPECT(t, heading.key != 0 && at.key != 0);
+	DD_EXPECT(t, at.y >= heading.y + heading.height);
+	ui_test_end(fx);
+	free_items(t, items);
+}
+
+typedef struct spin_view
+{
+	ui_view view;
+	ui_number_state number;
+} spin_view;
+
+/* The application's update while a spin button is held - an answer to the change itself - neither stops the repeat nor
+   loses the commit. */
+static void number_update_while_held(dd_test* t)
+{
+	static const ui_def spin_def[] = {
+		{.kind = UI_COLUMN, .children = 1},
+		{.kind = UI_NUMBER,
+	     .id = ID_ITEMS,
+	     .state = offsetof(spin_view, number),
+	     .align = UI_ALIGN_START,
+	     .width = 120,
+	     .min = 0,
+	     .max = 100,
+	     .step = 1,
+	     .text = DD_STR("Count")},
+	};
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(320, 200), 1.0f);
+	spin_view v;
+	if (fx == NULL)
+	{
+		return;
+	}
+	memset(&v, 0, sizeof v);
+	view_init(&v.view, (def_list){spin_def, sizeof spin_def / sizeof spin_def[0]}, (uint32_t)sizeof v, "spin");
+	(void)ui_test_show(fx, &v.view);
+	ui_test_activate(&fx->window, true);
+	(void)ui_test_frame(&fx->window);
+	const ld_rectf r = ui_test_rect(&v.view, ID_ITEMS);
+	const ld_pointf up = point(r.x + r.width - 8.0f, r.y + r.height * 0.25f);
+	(void)ui_test_move(&fx->window, up.x, up.y);
+	(void)ui_test_down(&fx->window, up.x, up.y, UI_POINTER_LEFT, 1);
+	DD_EXPECT_NEAR(t, 1.0, v.number.value, 0.001);
+	ui_update(&v.view, ID_ITEMS);
+	ui_test_advance(&fx->window, 0.5);
+	ui_test_advance(&fx->window, 0.1);
+	DD_EXPECT(t, v.number.value >= 3.0);
+	(void)ui_test_up(&fx->window, up.x, up.y, UI_POINTER_LEFT);
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_COMMIT));
+	ui_test_end(fx);
+}
+
 /* ---- The suites ----------------------------------------------------------------------------------------------- */
 
 static const dd_test_case items_cases[] = {
@@ -4197,6 +4593,9 @@ static const dd_test_case items_cases[] = {
 	{"selection_through_sort", selection_through_sort},
 	{"selection_hidden_by_filter", selection_hidden_by_filter},
 	{"rename", list_rename},
+	{"type_ahead_too_long", list_type_ahead_too_long},
+	{"tree_layout_refused", tree_layout_refused},
+	{"number_update_while_held", number_update_while_held},
 	{"snapshot_and_agent", snapshot_and_agent},
 };
 
@@ -4259,6 +4658,10 @@ static const dd_test_case tiles_cases[] = {
 	{"keyboard", tiles_keyboard},
 	{"band", tiles_band},
 	{"gallery_selection", tiles_gallery_selection},
+	{"band_second_button", tiles_band_second_button},
+	{"band_scroll_range", tiles_band_scroll_range},
+	{"justified_bar_settles", tiles_justified_bar_settles},
+	{"reveal_under_pinned", tiles_reveal_under_pinned},
 	{"drop", tiles_drop},
 	{"sections_minimap", tiles_sections_minimap},
 	{"pictures", tiles_pictures},
@@ -4352,8 +4755,20 @@ static void table_and_history_rails(dd_test* t)
 		{.kind = UI_LIST, .id = ID_ITEMS, .grow = 1, .flags = UI_SCROLL_SPLIT_RAIL, .state = offsetof(rail_view, list)},
 		{.kind = UI_COLUMN, .height = 36, .state = offsetof(rail_view, footer)},
 	};
-	for (int docked = 0; docked <= 1; ++docked)
+	static const ui_def covered[] = {
+		{.kind = UI_SPLIT, .children = 2, .state = offsetof(rail_view, split)},
+		{.kind = UI_DOCK, .children = 2},
+		{.kind = UI_TABLE,
+	     .id = ID_ITEMS,
+	     .dock = UI_FILL,
+	     .flags = UI_SCROLL_SPLIT_RAIL,
+	     .state = offsetof(rail_view, table)},
+		{.kind = UI_COLUMN, .dock = UI_OVER, .flags = UI_HIDDEN, .state = offsetof(rail_view, footer)},
+		{.kind = UI_COLUMN},
+	};
+	for (int kind = 0; kind < 3; ++kind)
 	{
+		const bool docked = kind == 1;
 		rail_view v = {0};
 		ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(640, 400), 1.0f);
 		if (fx == NULL)
@@ -4361,7 +4776,11 @@ static void table_and_history_rails(dd_test* t)
 			return;
 		}
 		test_item_slice items = make_items(t, 60);
-		view_init(&v.view, docked ? (def_list){list, 4} : (def_list){table, 3}, (uint32_t)sizeof v, "shared rail");
+		view_init(&v.view,
+		          docked      ? (def_list){list, 4}
+		          : kind == 2 ? (def_list){covered, 5}
+		                      : (def_list){table, 3},
+		          (uint32_t)sizeof v, "shared rail");
 		if (docked)
 		{
 			ui_window_set_slots(fx->window.w, (ui_slot_list){slots, 1});
@@ -4527,6 +4946,7 @@ static const dd_test_case rows_cases[] = {
 	{"properties_inline", properties_inline},
 	{"list_templates", list_templates},
 	{"list_picture_stack", list_picture_stack},
+	{"list_centred_blank_label", list_centred_blank_label},
 	{"list_disclosure", list_disclosure},
 	{"list_template_auto_height", list_template_auto_height},
 	{"list_links", list_links},

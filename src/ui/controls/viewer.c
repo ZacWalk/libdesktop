@@ -1490,7 +1490,7 @@ static bool viewer_command(ui_input_ctx* ic, const ui_def* d, void* state, uint3
    panorama's field of view in degrees. */
 static dd_status viewer_set_value(ui_input_ctx* ic, ui_ctx* c, ui_viewer_state* v, double number)
 {
-	if (!isfinite(number))
+	if (!isfinite(number) || viewer_picture_empty(viewer_picture_of(v)))
 	{
 		return DD_INVALID_ARGUMENT;
 	}

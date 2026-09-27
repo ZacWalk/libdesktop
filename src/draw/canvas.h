@@ -31,7 +31,8 @@ extern "C"
 #endif
 
 // The pixels a painter writes: rows of BGRA, four bytes a pixel, the caller's. opaque treats them as fully opaque - a
-// BGRX8 target, presented by copy - and writes 255 into the fourth byte; otherwise alpha is straight and blended.
+// BGRX8 target, presented by copy - and writes 255 into the fourth byte, except where an opaque picture is copied
+// unscaled with the fourth byte it has; otherwise alpha is straight and blended.
 typedef struct draw_canvas
 {
 	uint8_t* pixels;
@@ -230,10 +231,12 @@ typedef struct draw_polygon_edge
 	int32_t direction;
 } draw_polygon_edge;
 
-// Where one row's sample line crosses an edge.
+// Where one row's sample line crosses an edge, and how far the crossing moves by the next line.
 typedef struct draw_polygon_crossing
 {
 	double x;
+	double step;
+	size_t edge;
 	int32_t direction;
 } draw_polygon_crossing;
 
@@ -245,8 +248,6 @@ typedef struct draw_polygon_scan
 	size_t edge_cap;
 	size_t* active;
 	draw_polygon_crossing* crossings;
-	double* cur_x;
-	double* step_x;
 	float* coverage;
 	int32_t* whole_runs;
 	uint16_t* alphas;

@@ -257,6 +257,29 @@ static bool match_user_prefix(dd_string src, size_t at, size_t* prefix_len)
 	return false;
 }
 
+// The end of the user name at begin, in a path whose separator is separator. A name may hold spaces, and so may the text
+// after a path: the words past a space belong to the name when a separator or a closing quote ends them. Text scanned past
+// the end holds no separator, so no later prefix scans it again.
+static size_t user_name_end(dd_string src, size_t begin, uint8_t separator)
+{
+	size_t end = begin;
+	while (end < src.len && !is_user_delimiter(src.p[end]))
+	{
+		++end;
+	}
+	if (end == begin || end == src.len || src.p[end] != ' ')
+	{
+		return end;
+	}
+	size_t far = end;
+	while (far < src.len && (src.p[far] == ' ' || !is_user_delimiter(src.p[far])))
+	{
+		++far;
+	}
+	const bool closed = far < src.len && src.p[far - 1] != ' ' && (src.p[far] == separator || src.p[far] == '"');
+	return closed ? far : end;
+}
+
 // Single-pass O(N) scrub from src into non-overlapping dst. Returns false if dst could not hold the scrubbed text.
 static bool scrub_copy(dd_string src, dd_slice_u8 dst, size_t* out_len)
 {
@@ -269,11 +292,7 @@ static bool scrub_copy(dd_string src, dd_slice_u8 dst, size_t* out_len)
 		if ((src.p[r] == '\\' || src.p[r] == '/') && match_user_prefix(src, r, &prefix_len))
 		{
 			const size_t begin = r + prefix_len;
-			size_t end = begin;
-			while (end < src.len && !is_user_delimiter(src.p[end]))
-			{
-				++end;
-			}
+			const size_t end = user_name_end(src, begin, src.p[begin - 1]);
 			if (end > begin)
 			{
 				if (dst.len - w < prefix_len + token.len)

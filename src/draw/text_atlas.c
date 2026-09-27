@@ -5,8 +5,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Pages are fixed blocks at their largest side, and a page grows by raising its logical side within them, so the pixels
-// a slot names never move. Pass one owns every write: resolve packs and rotates nothing it has not been asked to.
+// A page grows by raising its logical side, at first within the pixels it holds, then, in an atlas made by create, by
+// moving into a block of twice the side; a glyph keeps its place in its page, so slots stay good. An atlas in the
+// caller's block holds its pages at their largest side from the start and never allocates. Pass one owns every write:
+// resolve packs and rotates nothing it has not been asked to.
 
 #include "libdesktop/draw/atlas.h"
 
@@ -39,6 +41,8 @@ typedef struct atlas_entry
 
 typedef struct atlas_page
 {
+	uint8_t* pixels; // held rows of held pixels, or null where the atlas keeps no page of the format
+	int32_t held;    // the side the pixels have room for, at least side
 	int32_t side;
 	int32_t cur_x;
 	int32_t cur_y;
@@ -50,9 +54,9 @@ typedef struct atlas_page
 struct draw_atlas
 {
 	const draw_text_host* host;
-	void* owned_block; // the block create took, which the atlas's alignment may have moved it into
+	const dd_allocator* alloc; // create's, which a page grows from; null for an atlas in the caller's block
+	void* owned_block;         // the block create took, which the atlas's alignment may have moved it into
 	size_t owned_size;
-	bool owned;
 	uint32_t max_side[ATLAS_FORMATS];
 	uint32_t initial_side[ATLAS_FORMATS];
 	uint32_t max_glyph;
@@ -69,8 +73,6 @@ struct draw_atlas
 	uint32_t hold;    // frame begins left before a full generation is retired
 	uint32_t backoff; // the hold the next fill of a fresh generation takes
 	atlas_entry* table[ATLAS_GENERATIONS];
-	uint8_t* pixels[ATLAS_FORMATS][ATLAS_GENERATIONS];
-	ptrdiff_t stride[ATLAS_FORMATS];
 	atlas_page page[ATLAS_FORMATS][ATLAS_GENERATIONS];
 	uint8_t* scratch;
 	size_t scratch_len;
@@ -119,6 +121,23 @@ static uint32_t atlas_bytes_per_pixel(const uint32_t index)
 	return index == ATLAS_COLOUR ? 4u : 1u;
 }
 
+static size_t atlas_stride(const uint32_t index, const atlas_page* page)
+{
+	return (size_t)page->held * atlas_bytes_per_pixel(index);
+}
+
+static size_t atlas_held_bytes(const uint32_t index, const atlas_page* page)
+{
+	return atlas_stride(index, page) * (size_t)page->held;
+}
+
+// The bytes of a page its packing has written: the rows up to the bottom of its current row, at its stride.
+static size_t atlas_used_bytes(const uint32_t index, const atlas_page* page)
+{
+	const int32_t rows = page->cur_y + page->row_h;
+	return (size_t)(rows < page->side ? rows : page->side) * atlas_stride(index, page);
+}
+
 // The configuration with its defaults filled in and every limit checked.
 static dd_status atlas_check(const draw_atlas_config* config, draw_atlas_config* valid)
 {
@@ -156,8 +175,9 @@ static dd_status atlas_check(const draw_atlas_config* config, draw_atlas_config*
 	return DD_OK;
 }
 
-// The regions a block of this configuration holds. Returns false when the sizes do not fit size_t.
-static bool atlas_plan_of(const draw_atlas_config* valid, atlas_plan* plan)
+// The regions a block of this configuration holds, its pages among them or left to be allocated on their own. Returns
+// false when the sizes do not fit size_t.
+static bool atlas_plan_of(const draw_atlas_config* valid, const bool pages, atlas_plan* plan)
 {
 	const uint32_t colour = valid->colour_max_side;
 	const uint32_t glyph = valid->max_glyph_side;
@@ -182,12 +202,15 @@ static bool atlas_plan_of(const draw_atlas_config* valid, atlas_plan* plan)
 		return false;
 	}
 	plan->scratch = atlas_round(plan->scratch);
-	if (!dd_mul_size((size_t)valid->max_side * valid->max_side, ATLAS_GENERATIONS, &cov))
+	if (pages)
 	{
-		return false;
+		if (!dd_mul_size((size_t)valid->max_side * valid->max_side, ATLAS_GENERATIONS, &cov))
+		{
+			return false;
+		}
+		plan->pages[ATLAS_COVERAGE] = atlas_round(cov);
 	}
-	plan->pages[ATLAS_COVERAGE] = atlas_round(cov);
-	if (colour != 0)
+	if (pages && colour != 0)
 	{
 		if (!dd_mul_size((size_t)colour * colour * 4u, ATLAS_GENERATIONS, &col))
 		{
@@ -224,14 +247,14 @@ size_t draw_atlas_size(const draw_atlas_config* config)
 {
 	draw_atlas_config valid;
 	atlas_plan plan;
-	if (atlas_check(config, &valid) != DD_OK || !atlas_plan_of(&valid, &plan))
+	if (atlas_check(config, &valid) != DD_OK || !atlas_plan_of(&valid, true, &plan))
 	{
 		return 0;
 	}
 	return plan.total;
 }
 
-// Carves the atlas out of block, which holds draw_atlas_size bytes, and fills in its empty state.
+// Carves the atlas out of block, which holds the plan's bytes, and fills in its empty state.
 static void atlas_carve(draw_atlas* a, const atlas_plan* plan, const draw_atlas_config* valid, const dd_slice_u8 block)
 {
 	size_t at = plan->head;
@@ -257,16 +280,16 @@ static void atlas_carve(draw_atlas* a, const atlas_plan* plan, const draw_atlas_
 	for (uint32_t f = 0; f < ATLAS_FORMATS; ++f)
 	{
 		const size_t per_gen = plan->pages[f] / ATLAS_GENERATIONS;
-		const uint32_t bpp = atlas_bytes_per_pixel(f);
-		a->stride[f] = (ptrdiff_t)(f == ATLAS_COVERAGE ? valid->max_side : valid->colour_max_side) * (ptrdiff_t)bpp;
 		for (uint32_t g = 0; g < ATLAS_GENERATIONS; ++g)
 		{
-			a->pixels[f][g] = per_gen != 0 ? ld_slice_u8_sub(block, at + g * per_gen, per_gen).p : NULL;
-			if (a->pixels[f][g] != NULL)
+			atlas_page* page = &a->page[f][g];
+			page->side = (int32_t)a->initial_side[f];
+			if (per_gen != 0)
 			{
-				memset(a->pixels[f][g], 0, per_gen);
+				page->pixels = ld_slice_u8_sub(block, at + g * per_gen, per_gen).p;
+				page->held = (int32_t)a->max_side[f];
+				memset(page->pixels, 0, per_gen);
 			}
-			a->page[f][g].side = (int32_t)a->initial_side[f];
 		}
 		at += plan->pages[f];
 	}
@@ -275,14 +298,14 @@ static void atlas_carve(draw_atlas* a, const atlas_plan* plan, const draw_atlas_
 }
 
 static dd_status atlas_setup(const dd_slice_u8 block, const draw_text_host* host, const draw_atlas_config* valid,
-                             void* owned_block, bool owned, draw_atlas** out)
+                             const dd_allocator* alloc, draw_atlas** out)
 {
 	atlas_plan plan;
 	uintptr_t addr = (uintptr_t)block.p;
 	size_t pad = (size_t)((ATLAS_ALIGN - (addr & (ATLAS_ALIGN - 1))) & (ATLAS_ALIGN - 1));
 	dd_slice_u8 aligned;
 	draw_atlas* a = NULL;
-	if (!atlas_plan_of(valid, &plan))
+	if (!atlas_plan_of(valid, alloc == NULL, &plan))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
@@ -294,8 +317,12 @@ static dd_status atlas_setup(const dd_slice_u8 block, const draw_text_host* host
 	a = (draw_atlas*)(void*)aligned.p;
 	atlas_carve(a, &plan, valid, aligned);
 	a->host = host;
-	a->owned_block = owned_block;
-	a->owned = owned;
+	if (alloc != NULL)
+	{
+		a->alloc = alloc;
+		a->owned_block = block.p;
+		a->owned_size = block.len;
+	}
 	*out = a;
 	return DD_OK;
 }
@@ -319,7 +346,39 @@ dd_status draw_atlas_init(const dd_slice_u8 block, const draw_text_host* host, c
 	{
 		return status;
 	}
-	return atlas_setup(block, host, &valid, NULL, false, out);
+	return atlas_setup(block, host, &valid, NULL, out);
+}
+
+// Gives a page room for side rows of side pixels, moving what it holds. False, changing nothing, when the allocator
+// refuses.
+static bool atlas_hold(draw_atlas* a, const uint32_t index, atlas_page* page, const int32_t side)
+{
+	atlas_page grown = *page;
+	size_t used = 0;
+	if (side <= page->held)
+	{
+		return true;
+	}
+	grown.held = side;
+	grown.pixels = (uint8_t*)dd_alloc(a->alloc, atlas_held_bytes(index, &grown));
+	if (grown.pixels == NULL)
+	{
+		return false;
+	}
+	memset(grown.pixels, 0, atlas_held_bytes(index, &grown));
+	if (page->pixels != NULL)
+	{
+		const size_t from = atlas_stride(index, page);
+		const size_t to = atlas_stride(index, &grown);
+		used = atlas_used_bytes(index, page) / from;
+		for (size_t y = 0; y < used; ++y)
+		{
+			memcpy(grown.pixels + y * to, page->pixels + y * from, from);
+		}
+		dd_free(a->alloc, page->pixels, atlas_held_bytes(index, page));
+	}
+	*page = grown;
+	return true;
 }
 
 dd_status draw_atlas_create(const draw_text_host* host, const draw_atlas_config* config, const dd_allocator* alloc,
@@ -328,6 +387,7 @@ dd_status draw_atlas_create(const draw_text_host* host, const draw_atlas_config*
 	draw_atlas_config valid;
 	atlas_plan plan;
 	dd_status status = DD_OK;
+	draw_atlas* atlas = NULL;
 	uint8_t* block = NULL;
 	size_t total = 0;
 	if (out == NULL || host == NULL || alloc == NULL)
@@ -339,7 +399,8 @@ dd_status draw_atlas_create(const draw_text_host* host, const draw_atlas_config*
 	{
 		return status;
 	}
-	if (!atlas_plan_of(&valid, &plan))
+	*out = NULL;
+	if (!atlas_plan_of(&valid, false, &plan))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
@@ -349,21 +410,39 @@ dd_status draw_atlas_create(const draw_text_host* host, const draw_atlas_config*
 	{
 		return DD_NO_MEMORY;
 	}
-	status = atlas_setup(ld_slice_u8_make(block, total), host, &valid, block, true, out);
+	status = atlas_setup(ld_slice_u8_make(block, total), host, &valid, alloc, &atlas);
 	if (status != DD_OK)
 	{
 		dd_free(alloc, block, total);
 		return status;
 	}
-	(*out)->owned_size = total;
+	for (uint32_t f = 0; f < ATLAS_FORMATS; ++f)
+	{
+		for (uint32_t g = 0; g < ATLAS_GENERATIONS && atlas->max_side[f] != 0; ++g)
+		{
+			if (!atlas_hold(atlas, f, &atlas->page[f][g], atlas->page[f][g].side))
+			{
+				draw_atlas_destroy(atlas, alloc);
+				return DD_NO_MEMORY;
+			}
+		}
+	}
+	*out = atlas;
 	return DD_OK;
 }
 
 void draw_atlas_destroy(draw_atlas* atlas, const dd_allocator* alloc)
 {
-	if (atlas == NULL || !atlas->owned)
+	if (atlas == NULL || atlas->alloc == NULL)
 	{
 		return;
+	}
+	for (uint32_t f = 0; f < ATLAS_FORMATS; ++f)
+	{
+		for (uint32_t g = 0; g < ATLAS_GENERATIONS; ++g)
+		{
+			dd_free(alloc, atlas->page[f][g].pixels, atlas_held_bytes(f, &atlas->page[f][g]));
+		}
 	}
 	dd_free(alloc, atlas->owned_block, atlas->owned_size);
 }
@@ -462,8 +541,17 @@ static bool atlas_pack(draw_atlas* a, const uint32_t index, const int32_t w, con
 			page->overflow = true;
 			return false;
 		}
-		page->side = page->side * 2 > limit ? limit : page->side * 2;
-		++a->epoch;
+		{
+			const int32_t side = page->side * 2 > limit ? limit : page->side * 2;
+			if (!atlas_hold(a, index, page, side))
+			{
+				// Full at the side it has, so its generation is retired rather than left refusing glyphs.
+				page->overflow = true;
+				return false;
+			}
+			page->side = side;
+			++a->epoch;
+		}
 	}
 }
 
@@ -473,12 +561,13 @@ static void atlas_copy(draw_atlas* a, const uint32_t index, const uint32_t src, 
 {
 	const size_t bpp = atlas_bytes_per_pixel(index);
 	const size_t row = (size_t)(from.right - from.left) * bpp;
-	const ptrdiff_t stride = a->stride[index];
+	const atlas_page* source = &a->page[index][src];
+	const atlas_page* target = &a->page[index][dst];
 	for (int32_t y = 0; y < from.bottom - from.top; ++y)
 	{
-		const size_t s = (size_t)(from.top + y) * (size_t)stride + (size_t)from.left * bpp;
-		const size_t d = (size_t)(to.top + y) * (size_t)stride + (size_t)to.left * bpp;
-		memcpy(a->pixels[index][dst] + d, a->pixels[index][src] + s, row);
+		const size_t s = (size_t)(from.top + y) * atlas_stride(index, source) + (size_t)from.left * bpp;
+		const size_t d = (size_t)(to.top + y) * atlas_stride(index, target) + (size_t)to.left * bpp;
+		memcpy(target->pixels + d, source->pixels + s, row);
 	}
 	atlas_dirty(&a->page[index][dst], to);
 }
@@ -645,11 +734,11 @@ static dd_status atlas_resolve_missing(draw_atlas* a, const draw_face face, cons
 	{
 		const size_t bpp = atlas_bytes_per_pixel(index);
 		const size_t row = (size_t)raster.width * bpp;
-		const ptrdiff_t stride = a->stride[index];
+		const atlas_page* page = &a->page[index][cur];
 		for (int32_t y = 0; y < raster.height; ++y)
 		{
-			const size_t d = (size_t)(at.top + y) * (size_t)stride + (size_t)at.left * bpp;
-			memcpy(a->pixels[index][cur] + d, a->scratch + (size_t)y * row, row);
+			const size_t d = (size_t)(at.top + y) * atlas_stride(index, page) + (size_t)at.left * bpp;
+			memcpy(page->pixels + d, a->scratch + (size_t)y * row, row);
 		}
 	}
 	atlas_dirty(&a->page[index][cur], at);
@@ -692,8 +781,8 @@ dd_status draw_atlas_page(const draw_atlas* atlas, const draw_glyph_format forma
 		return DD_UNSUPPORTED;
 	}
 	memset(out, 0, sizeof *out);
-	out->pixels = atlas->pixels[index][page];
-	out->stride = atlas->stride[index];
+	out->pixels = atlas->page[index][page].pixels;
+	out->stride = (ptrdiff_t)atlas_stride(index, &atlas->page[index][page]);
 	out->width = atlas->page[index][page].side;
 	out->height = atlas->page[index][page].side;
 	out->format = index == ATLAS_COVERAGE ? DD_PIXEL_GRAY8 : DD_PIXEL_BGRA8;
@@ -718,13 +807,6 @@ ld_rect draw_atlas_take_dirty(draw_atlas* atlas, const draw_glyph_format format,
 	r = atlas->page[index][page].dirty;
 	atlas->page[index][page].dirty = (ld_rect){0, 0, 0, 0};
 	return r;
-}
-
-// The bytes of a page its packing has written: the rows up to the bottom of its current row, at the block's stride.
-static size_t atlas_used_bytes(const draw_atlas* a, const uint32_t f, const atlas_page* page)
-{
-	const int32_t rows = page->cur_y + page->row_h;
-	return (size_t)(rows < page->side ? rows : page->side) * (size_t)a->stride[f];
 }
 
 void draw_atlas_frame_begin(draw_atlas* atlas)
@@ -772,9 +854,9 @@ void draw_atlas_frame_begin(draw_atlas* atlas)
 	for (uint32_t f = 0; f < ATLAS_FORMATS; ++f)
 	{
 		atlas_page* page = &atlas->page[f][next];
-		if (atlas->pixels[f][next] != NULL && page->side > 0)
+		if (page->pixels != NULL)
 		{
-			memset(atlas->pixels[f][next], 0, atlas_used_bytes(atlas, f, page));
+			memset(page->pixels, 0, atlas_used_bytes(f, page));
 		}
 		page->side = (int32_t)atlas->initial_side[f];
 		page->cur_x = 0;
@@ -801,9 +883,9 @@ void draw_atlas_forget(draw_atlas* atlas)
 		for (uint32_t f = 0; f < ATLAS_FORMATS; ++f)
 		{
 			atlas_page* page = &atlas->page[f][g];
-			if (atlas->pixels[f][g] != NULL && page->side > 0)
+			if (page->pixels != NULL)
 			{
-				memset(atlas->pixels[f][g], 0, atlas_used_bytes(atlas, f, page));
+				memset(page->pixels, 0, atlas_used_bytes(f, page));
 			}
 			page->side = (int32_t)atlas->initial_side[f];
 			page->cur_x = 0;

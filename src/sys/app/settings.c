@@ -1234,7 +1234,8 @@ static sys_file lock_file(const sys_settings* s, uint32_t wait_ms)
 // Writes the file: what it holds now, read again under the lock every writer takes, with what is set here over it. So a
 // value another process wrote since this store last read the file is kept, and a value set here wins. A writer that keeps
 // the lock past the wait is not waited for longer: the value is written without it rather than lost. A file that holds
-// more than the store can keep is not written over, which would drop what did not fit. The caller holds io_lock.
+// more than the store can keep is not written over, which would drop what did not fit, and nor is one that is there but
+// cannot be read: the values stay pending. The caller holds io_lock.
 static dd_status flush_file(sys_settings* s, dd_error* error)
 {
 	if (!s->pending)
@@ -1249,7 +1250,23 @@ static dd_status flush_file(sys_settings* s, dd_error* error)
 	bool built = false;
 	dd_status status;
 	dd_arena_init_growable(&scratch, s->alloc, 64 * 1024);
-	status = sys_app_read_file(sys_settings_path(s), SYS_SETTINGS_FILE_LIMIT, &scratch, &bytes, NULL);
+	dd_error unread;
+	memset(&unread, 0, sizeof unread);
+	status = sys_app_read_file(sys_settings_path(s), SYS_SETTINGS_FILE_LIMIT, &scratch, &bytes, &unread);
+	if (status != DD_OK && status != DD_NOT_FOUND)
+	{
+		if (status == DD_TOO_SMALL)
+		{
+			status = dd_fail(error, DD_LIMIT, dd_string_cstr("The settings file holds more than this store can keep."));
+		}
+		else
+		{
+			sys_error_copy(error, &unread);
+		}
+		dd_arena_free(&scratch);
+		sys_file_close(&lock);
+		return status;
+	}
 
 	sys_mutex_lock_exclusive(s->lock);
 	if (status == DD_OK)
@@ -1784,7 +1801,7 @@ static bool holds_text(const sys_settings* s, dd_string key, dd_view_u8 value)
 // Stores one value under section and name: a native store by type, an overlay typed, and a file as its text, which is
 // written to the file at once unless a batch is open (sys_settings_begin), or now asks for it even then. A value that does
 // not fit is not stored, and the file is left as it was; one stored that could not be written is false, and stays to be
-// written with the next. For file-backed stores, io_lock serialises writers while s->lock is only held to change the
+// written with the next, which may set the same value again. For file-backed stores, io_lock serialises writers while s->lock is only held to change the
 // table, never across disk I/O.
 static bool set_value(sys_settings* s, dd_string section, dd_string name, sys_settings_type type,
                       sys_settings_value kind, dd_view_u8 value, bool now)
@@ -1813,7 +1830,6 @@ static bool set_value(sys_settings* s, dd_string section, dd_string name, sys_se
 
 	sys_mutex_lock_exclusive(s->io_lock);
 	bool ok = true;
-	bool changed = false;
 	sys_mutex_lock_exclusive(s->lock);
 	// A value the store already holds is not written again, so the file is not restaged and replaced for nothing.
 	if (!holds_text(s, key, value))
@@ -1825,11 +1841,10 @@ static bool set_value(sys_settings* s, dd_string section, dd_string name, sys_se
 			const size_t at = search(s, key, &found);
 			s->entries[at].dirty = 1;
 			s->pending = true;
-			changed = true;
 		}
 	}
 	sys_mutex_unlock_exclusive(s->lock);
-	if (ok && (changed || now) && (s->batch == 0 || now))
+	if (ok && (s->batch == 0 || now))
 	{
 		ok = flush_file(s, NULL) == DD_OK;
 	}

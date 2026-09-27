@@ -178,6 +178,10 @@ static void log_scrub_text(dd_test* t)
 		{"\\users\\\\double", "\\users\\\\double"},
 		{"no account here", "no account here"},
 		{"/home/a/b /users/c/d", "/home/%user%/b /users/%user%/d"},
+		// A name may hold spaces: a separator or a closing quote after the words ends it.
+		{"C:\\Users\\John Smith\\x", "C:\\Users\\%user%\\x"},
+		{"\"C:\\Users\\John Smith\" x", "\"C:\\Users\\%user%\" x"},
+		{"/home/a and /home/b", "/home/%user% and /home/%user%"},
 	};
 	uint8_t storage[128];
 	uint8_t tight[4];

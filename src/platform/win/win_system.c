@@ -401,6 +401,11 @@ void* pf_gpu_device(void)
 	return win.gpu_allowed ? win_gpu_device() : NULL;
 }
 
+dd_string pf_gpu_description(void)
+{
+	return win.gpu_allowed ? win_gpu_description() : dd_string_make(NULL, 0);
+}
+
 /* ---- Times as the user writes them ------------------------------------------------------------------------------- */
 
 enum

@@ -406,6 +406,16 @@ static void menu_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef av
 	*out = ui_sizef(ui_maxf((float)m->menu_width, width + 2.0f * menu_pad(c)), height + 2.0f * menu_pad(c));
 }
 
+/* Scrolls to row index + 1; false where it shows already or there is none. */
+static bool menu_scroll_to(ui_ctx* c, ui_menu_state* s, uint32_t hot)
+{
+	menu_row row;
+	ld_rectf rect;
+	const float top = menu_inner(c, s->control.bounds).y - (float)s->scroll.offset.y;
+	return hot != 0 && menu_row_find(c, s, hot - 1, &row, &rect) &&
+	       ui_scroller_reveal(&s->scroll, ui_rectf(0.0f, rect.y - top, rect.width, rect.height));
+}
+
 static void menu_arrange(ui_layout* l, const ui_def* d, void* state, ld_rectf bounds)
 {
 	ui_ctx* c = ui_layout_base(l);
@@ -414,12 +424,17 @@ static void menu_arrange(ui_layout* l, const ui_def* d, void* state, ld_rectf bo
 	float height;
 	float text;
 	float detail;
+	const bool opening = s->scroll.viewport.height <= 0.0f;
 	(void)d;
 	s->rows = menu_extent(c, s, &height, &text, &detail);
 	ui_scroller_set(&s->scroll, ui_sizef(inner.width, height), ui_sizef(inner.width, inner.height), UI_AXIS_Y);
 	if (s->hot > s->rows)
 	{
 		s->hot = 0;
+	}
+	if (opening)
+	{
+		(void)menu_scroll_to(c, s, s->hot); /* a list opens on the row its owner chose */
 	}
 }
 
@@ -550,9 +565,7 @@ static void menu_hot(ui_input_ctx* ic, ui_menu_state* s, uint32_t hot)
 	{
 		return;
 	}
-	if (ui_scroller_reveal(&s->scroll,
-	                       ui_rectf(0.0f, rect.y - (menu_inner(c, s->control.bounds).y - (float)s->scroll.offset.y),
-	                                rect.width, rect.height)))
+	if (menu_scroll_to(c, s, hot))
 	{
 		ui_ctx_dirty(c);
 	}
@@ -900,15 +913,8 @@ static void menu_popup(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t 
 static void menu_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 {
 	ui_menu_state* s = (ui_menu_state*)state;
-	menu_row row;
-	ld_rectf rect;
-	float top = menu_inner(c, s->control.bounds).y - (float)s->scroll.offset.y;
 	(void)d;
-	if (key == 0 || key > s->rows || !menu_row_find(c, s, (uint32_t)key - 1, &row, &rect))
-	{
-		return;
-	}
-	if (ui_scroller_reveal(&s->scroll, ui_rectf(0.0f, rect.y - top, rect.width, rect.height)))
+	if (key <= s->rows && menu_scroll_to(c, s, (uint32_t)key))
 	{
 		ui_ctx_dirty(c);
 	}

@@ -681,6 +681,139 @@ static void atlas_packs_glyphs_on_shelves_and_grows_its_page(dd_test* t)
 	fixture_free(&f);
 }
 
+/* The bytes an allocator has out, and the largest request it grants. */
+typedef struct counting_alloc
+{
+	dd_allocator base;
+	const dd_allocator* to;
+	size_t live;
+	size_t largest;
+} counting_alloc;
+
+static void* counting_take(void* ctx, size_t size)
+{
+	counting_alloc* c = (counting_alloc*)ctx;
+	void* p = size <= c->largest ? dd_alloc(c->to, size) : NULL;
+	c->live += p != NULL ? size : 0;
+	return p;
+}
+
+static void counting_give(void* ctx, void* p, size_t size)
+{
+	counting_alloc* c = (counting_alloc*)ctx;
+	c->live -= p != NULL ? size : 0;
+	dd_free(c->to, p, size);
+}
+
+/* Whether each glyph of layout has the host's pixels, so a page that moved kept what was packed in it. */
+static bool atlas_pixels_match(text_fixture* f, const draw_atlas* atlas, const draw_text_layout* layout)
+{
+	uint8_t pixels[32 * 32 * 4];
+	bool same = true;
+	for (size_t i = 0; i < layout->glyphs.len; ++i)
+	{
+		draw_atlas_slot slot;
+		dd_image_view page;
+		draw_glyph_raster raster;
+		memset(&raster, 0, sizeof raster);
+		raster.pixels = dd_slice_u8_make(pixels, sizeof pixels);
+		if (draw_atlas_find(atlas, layout->glyphs.p[i].face, layout->glyphs.p[i].glyph, &slot) != DD_OK ||
+		    f->host.glyph(f->host.ctx, layout->glyphs.p[i].face, layout->glyphs.p[i].glyph, &raster) != DD_OK ||
+		    draw_atlas_page(atlas, slot.format, slot.page, &page) != DD_OK)
+		{
+			return false;
+		}
+		for (int32_t y = 0; y < raster.height; ++y)
+		{
+			same = same && memcmp(page.pixels + (slot.rect.top + y) * page.stride + slot.rect.left,
+			                      pixels + (size_t)y * (size_t)raster.width, (size_t)raster.width) == 0;
+		}
+	}
+	return same;
+}
+
+/* An atlas from an allocator holds each page at the side it has reached, keeps the glyphs of a page it moves, and gives
+   everything back. */
+static void atlas_takes_memory_as_its_pages_grow(dd_test* t)
+{
+	text_fixture f;
+	draw_atlas_config config;
+	draw_atlas* atlas = NULL;
+	const draw_text_layout* layout;
+	counting_alloc counting;
+	dd_image_view page;
+	size_t start;
+	if (!fixture_make(t, &f, 256, 16))
+	{
+		fixture_free(&f);
+		return;
+	}
+	counting.base = (dd_allocator){counting_take, counting_give, &counting};
+	counting.to = t->alloc;
+	counting.live = 0;
+	counting.largest = SIZE_MAX;
+	memset(&config, 0, sizeof config);
+	config.initial_side = 32;
+	config.max_side = 1024;
+	config.max_glyph_side = 32;
+	config.entries = 64;
+	layout = fixture_build(&f, fixture_font(&f, 16.0f, "Test Sans"), DRAW_TEXT_SINGLE_LINE,
+	                       "abcdefghijklmnopqrstuvwxyz", INT32_MAX, 0);
+	if (DD_EXPECT_OK(t, draw_atlas_create(&f.host, &config, &counting.base, &atlas)))
+	{
+		start = counting.live;
+		DD_EXPECT(t, start < draw_atlas_size(&config) / 8);
+		DD_EXPECT_OK(t, draw_text_resolve(atlas, layout));
+		DD_EXPECT_OK(t, draw_atlas_page(atlas, DRAW_GLYPH_COVERAGE, 0, &page));
+		DD_EXPECT(t, page.width > 32 && page.width < 1024);
+		DD_EXPECT_EQ_U64(t, start - (size_t)32 * 32 + (size_t)page.width * (size_t)page.height, counting.live);
+		DD_EXPECT(t, atlas_pixels_match(&f, atlas, layout));
+	}
+	draw_atlas_destroy(atlas, &counting.base);
+	DD_EXPECT_EQ_U64(t, 0, counting.live);
+	fixture_free(&f);
+}
+
+/* A page the allocator will not grow is full at the side it has: its generation is retired and glyphs go on drawing. */
+static void atlas_goes_on_when_a_page_cannot_grow(dd_test* t)
+{
+	text_fixture f;
+	draw_atlas_config config;
+	draw_atlas* atlas = NULL;
+	const draw_text_layout* first;
+	const draw_text_layout* second;
+	counting_alloc counting;
+	draw_font font;
+	if (!fixture_make(t, &f, 256, 16))
+	{
+		fixture_free(&f);
+		return;
+	}
+	counting.base = (dd_allocator){counting_take, counting_give, &counting};
+	counting.to = t->alloc;
+	counting.live = 0;
+	counting.largest = SIZE_MAX;
+	memset(&config, 0, sizeof config);
+	config.initial_side = 32;
+	config.max_side = 64;
+	config.max_glyph_side = 32;
+	config.entries = 64;
+	font = fixture_font(&f, 16.0f, "Test Sans");
+	first = fixture_build(&f, font, DRAW_TEXT_SINGLE_LINE, "abcdefghijkl", INT32_MAX, 0);
+	second = fixture_build(&f, font, DRAW_TEXT_SINGLE_LINE, "mnop", INT32_MAX, 0);
+	if (DD_EXPECT_OK(t, draw_atlas_create(&f.host, &config, &counting.base, &atlas)))
+	{
+		counting.largest = 0;
+		DD_EXPECT_STATUS(t, DD_LIMIT, draw_text_resolve(atlas, first));
+		draw_atlas_frame_begin(atlas);
+		DD_EXPECT_OK(t, draw_text_resolve(atlas, second));
+		DD_EXPECT(t, atlas_pixels_match(&f, atlas, second));
+		counting.largest = SIZE_MAX;
+	}
+	draw_atlas_destroy(atlas, &counting.base);
+	fixture_free(&f);
+}
+
 static void atlas_keeps_a_frame_and_retires_the_older_generation_whole(dd_test* t)
 {
 	text_fixture f;
@@ -913,7 +1046,8 @@ static dd_status text_with(dd_test* t, const dd_allocator* alloc, void* ctx)
 	config.scratch_glyphs = 64;
 	config.scratch_lines = 8;
 	atlas_config.max_side = 64;
-	atlas_config.max_glyph_side = 32;
+	atlas_config.max_glyph_side = 16;
+	atlas_config.initial_side = 16; /* so the text's glyphs make the page grow */
 	/* Three quarters of the entries per generation: 24, for the text's 13 glyphs, the space among them. */
 	atlas_config.entries = 32;
 	s = draw_text_cache_create(&host, &config, alloc, &cache);
@@ -970,6 +1104,8 @@ static const dd_test_case text_cases[] = {
 	{"icon_font_reopens_faces_and_forgets_layouts", icon_font_reopens_faces_and_forgets_layouts},
 	{"icon_font_is_unsupported_without_one", icon_font_is_unsupported_without_one},
 	{"atlas_packs_glyphs_on_shelves_and_grows_its_page", atlas_packs_glyphs_on_shelves_and_grows_its_page},
+	{"atlas_takes_memory_as_its_pages_grow", atlas_takes_memory_as_its_pages_grow},
+	{"atlas_goes_on_when_a_page_cannot_grow", atlas_goes_on_when_a_page_cannot_grow},
 	{"atlas_keeps_a_frame_and_retires_the_older_generation_whole",
      atlas_keeps_a_frame_and_retires_the_older_generation_whole},
 	{"atlas_refuses_a_glyph_past_its_largest_size", atlas_refuses_a_glyph_past_its_largest_size},

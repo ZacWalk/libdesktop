@@ -765,8 +765,6 @@ typedef struct draw_polygon_sweep
 	size_t next_edge;
 	size_t* active;
 	size_t active_count;
-	double* cur_x;
-	double* step_x;
 	draw_polygon_crossing* crossings;
 	draw_polygon_row row;
 } draw_polygon_sweep;
@@ -778,15 +776,13 @@ dd_status draw_polygon_scan_alloc(dd_arena* scratch, const size_t edge_cap, cons
 	out->active = draw_arena_array_uninit(scratch, edge_cap, sizeof(size_t), _Alignof(size_t));
 	out->crossings = draw_arena_array_uninit(scratch, edge_cap, sizeof(draw_polygon_crossing),
 	                                         _Alignof(draw_polygon_crossing));
-	out->cur_x = draw_arena_array_uninit(scratch, edge_cap, sizeof(double), _Alignof(double));
-	out->step_x = draw_arena_array_uninit(scratch, edge_cap, sizeof(double), _Alignof(double));
 	out->coverage = draw_arena_array_uninit(scratch, w, sizeof(float), _Alignof(float));
 	out->whole_runs = draw_arena_array_uninit(scratch, w + 1, sizeof(int32_t), _Alignof(int32_t));
 	out->alphas = draw_arena_array_uninit(scratch, w, sizeof(uint16_t), _Alignof(uint16_t));
 	out->edge_cap = edge_cap;
 	out->width = width;
-	if (out->edges == NULL || out->active == NULL || out->crossings == NULL || out->cur_x == NULL ||
-	    out->step_x == NULL || out->coverage == NULL || out->whole_runs == NULL || out->alphas == NULL)
+	if (out->edges == NULL || out->active == NULL || out->crossings == NULL || out->coverage == NULL ||
+	    out->whole_runs == NULL || out->alphas == NULL)
 	{
 		return DD_NO_MEMORY;
 	}
@@ -931,28 +927,28 @@ static void draw_polygon_sort_edges(draw_polygon_edge* e, const size_t n)
 	}
 }
 
-// The crossings sorted by x, stably.
+static bool draw_polygon_crosses_after(const draw_polygon_crossing* a, const draw_polygon_crossing* b)
+{
+	return a->x > b->x || (a->x == b->x && a->edge > b->edge);
+}
+
+// The crossings sorted by x, and those at one x by their edges. They come in the last line's order, so there is little
+// to move.
 static void draw_polygon_sort_crossings(draw_polygon_crossing* c, const size_t n)
 {
-	if (n == 2)
-	{
-		if (c[0].x > c[1].x)
-		{
-			const draw_polygon_crossing t = c[0];
-			c[0] = c[1];
-			c[1] = t;
-		}
-		return;
-	}
 	for (size_t i = 1; i < n; ++i)
 	{
+		if (!draw_polygon_crosses_after(&c[i - 1], &c[i]))
+		{
+			continue;
+		}
 		const draw_polygon_crossing key = c[i];
 		size_t j = i;
-		while (j > 0 && c[j - 1].x > key.x)
+		do
 		{
 			c[j] = c[j - 1];
 			--j;
-		}
+		} while (j > 0 && draw_polygon_crosses_after(&c[j - 1], &key));
 		c[j] = key;
 	}
 }
@@ -1047,6 +1043,26 @@ static void draw_polygon_walk(const draw_polygon_crossing* c, const size_t n, dr
 	}
 }
 
+// The active edges' crossings with a sample line, sorted, with the edges put in the same order for the next line.
+static void draw_polygon_find_crossings(draw_polygon_sweep* s, const double sample_y)
+{
+	const size_t n = s->active_count;
+	for (size_t i = 0; i < n; ++i)
+	{
+		const size_t e = s->active[i];
+		const draw_polygon_edge* ed = &s->edges[e];
+		s->crossings[i].x = ed->x0 + (sample_y - ed->y0) * ed->dxdy;
+		s->crossings[i].step = ed->dxdy * (double)s->row.weight;
+		s->crossings[i].edge = e;
+		s->crossings[i].direction = ed->direction;
+	}
+	draw_polygon_sort_crossings(s->crossings, n);
+	for (size_t i = 0; i < n; ++i)
+	{
+		s->active[i] = s->crossings[i].edge;
+	}
+}
+
 static void draw_polygon_advance(draw_polygon_sweep* s, const double sample_y)
 {
 	while (s->next_edge < s->edge_count && s->edges[s->next_edge].y0 <= sample_y)
@@ -1103,23 +1119,20 @@ static void draw_polygon_steady(draw_polygon_sweep* s, const double first_y, con
 		return;
 	}
 
-	for (size_t i = 0; i < s->active_count; ++i)
-	{
-		const draw_polygon_edge* ed = &s->edges[s->active[i]];
-		s->cur_x[i] = ed->x0 + (first_y - ed->y0) * ed->dxdy;
-		s->step_x[i] = ed->dxdy * (double)weight;
-	}
-
-	for (int32_t k = 0; k < samples; ++k)
+	draw_polygon_find_crossings(s, first_y);
+	draw_polygon_walk(s->crossings, s->active_count, &s->row, true);
+	for (int32_t k = 1; k < samples; ++k)
 	{
 		for (size_t i = 0; i < s->active_count; ++i)
 		{
-			s->crossings[i].x = s->cur_x[i];
-			s->crossings[i].direction = s->edges[s->active[i]].direction;
-			s->cur_x[i] += s->step_x[i];
+			s->crossings[i].x += s->crossings[i].step;
 		}
 		draw_polygon_sort_crossings(s->crossings, s->active_count);
 		draw_polygon_walk(s->crossings, s->active_count, &s->row, true);
+	}
+	for (size_t i = 0; i < s->active_count; ++i)
+	{
+		s->active[i] = s->crossings[i].edge;
 	}
 }
 
@@ -1152,20 +1165,11 @@ static void draw_polygon_smooth_row(draw_polygon_sweep* s, const int32_t y, cons
 			draw_polygon_advance(s, sample_y);
 		}
 
-		size_t n = 0;
-		for (size_t i = 0; i < s->active_count; ++i)
+		if (s->active_count >= 2)
 		{
-			const draw_polygon_edge* ed = &s->edges[s->active[i]];
-			s->crossings[n].x = ed->x0 + (sample_y - ed->y0) * ed->dxdy;
-			s->crossings[n].direction = ed->direction;
-			++n;
+			draw_polygon_find_crossings(s, sample_y);
+			draw_polygon_walk(s->crossings, s->active_count, &s->row, true);
 		}
-		if (n < 2)
-		{
-			continue;
-		}
-		draw_polygon_sort_crossings(s->crossings, n);
-		draw_polygon_walk(s->crossings, n, &s->row, true);
 	}
 }
 
@@ -1174,20 +1178,11 @@ static void draw_polygon_crisp_row(draw_polygon_sweep* s, const int32_t y)
 	const double sample_y = (double)y + 0.5;
 	draw_polygon_advance(s, sample_y);
 
-	size_t n = 0;
-	for (size_t i = 0; i < s->active_count; ++i)
+	if (s->active_count >= 2)
 	{
-		const draw_polygon_edge* ed = &s->edges[s->active[i]];
-		s->crossings[n].x = ed->x0 + (sample_y - ed->y0) * ed->dxdy;
-		s->crossings[n].direction = ed->direction;
-		++n;
+		draw_polygon_find_crossings(s, sample_y);
+		draw_polygon_walk(s->crossings, s->active_count, &s->row, false);
 	}
-	if (n < 2)
-	{
-		return;
-	}
-	draw_polygon_sort_crossings(s->crossings, n);
-	draw_polygon_walk(s->crossings, n, &s->row, false);
 }
 
 void draw_polygon_fill(const draw_painter* p, draw_polygon_scan* scan, const draw_polygon_point* points,
@@ -1244,8 +1239,6 @@ void draw_polygon_fill(const draw_painter* p, draw_polygon_scan* scan, const dra
 	sweep.next_edge = 0;
 	sweep.active = scan->active;
 	sweep.active_count = 0;
-	sweep.cur_x = scan->cur_x;
-	sweep.step_x = scan->step_x;
 	sweep.crossings = scan->crossings;
 	sweep.row.area = area;
 	sweep.row.coverage = scan->coverage;

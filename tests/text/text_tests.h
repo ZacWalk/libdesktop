@@ -31,6 +31,7 @@ extern const dd_test_suite txt_json_write_suite;
 extern const dd_test_suite txt_number_suite;
 extern const dd_test_suite txt_strings_suite;
 extern const dd_test_suite txt_buffer_suite;
+extern const dd_test_suite txt_lex_suite;
 extern const dd_test_suite txt_syntax_suite;
 extern const dd_test_suite txt_markdown_suite;
 extern const dd_test_suite txt_table_suite;

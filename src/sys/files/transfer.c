@@ -182,6 +182,8 @@ static dd_status sys_files_copy_open(dd_string from, dd_string to, bool staged, 
 	}
 	if (status == DD_OK)
 	{
+		// Before the bytes, so a private file's are never in one that others may read.
+		sys_native_copy_mode(&from_file, &to_file);
 		status = sys_files_copy_bytes(&from_file, &to_file, total, options, buffer, copied, cancelled, error);
 		if (status == DD_OK && !*cancelled)
 		{
@@ -650,9 +652,11 @@ static bool sys_files_link_names_folder(dd_string path)
 dd_status sys_dir_create_chain(dd_string path, dd_error* error)
 {
 	dd_status status = sys_files_check_path(path, error);
-	// A prefix that ends at a separator or at a drive's colon is a root or a drive, which is never made; a prefix that
-	// follows a separator is not a new folder either. Every other prefix is made in turn, the whole path last.
-	for (size_t i = 1; status == DD_OK && i <= path.len; ++i)
+	// A prefix that ends at a separator or at a drive's colon is a root or a drive, which is never made, nor is a server
+	// or its share; a prefix that follows a separator is not a new folder either. Every other prefix is made in turn, the
+	// whole path last. A path that is only a share is asked for, so one that is not there still fails.
+	const size_t root = sys_path_share_root(path);
+	for (size_t i = root != 0 && root == path.len ? root : root + 1; status == DD_OK && i <= path.len; ++i)
 	{
 		const bool at_end = i == path.len;
 		dd_error words;

@@ -919,6 +919,43 @@ static void settings_sweeps_stages(dd_test* t)
 	}
 }
 
+// A file that is there and cannot be read, here because it is longer than a store reads, is not written over; the value
+// stays to be written, and setting it again writes it once the file can be read.
+static void settings_unreadable_file_kept(dd_test* t)
+{
+	enum
+	{
+		TOO_LONG = 64 * 1024 * 1024 + 1
+	};
+	st_path p;
+	uint8_t storage[1024];
+	settings_store store;
+	sys_file file;
+	sys_file_info info;
+	const dd_string path = st_path_in(t, &p, "unreadable.ini");
+	const sys_open_mode create = {SYS_ACCESS_READ | SYS_ACCESS_WRITE, SYS_CREATE_ALWAYS, SYS_SHARE_ALL, 0, false};
+	if (!open_ini(t, &store, path, 16))
+	{
+		return;
+	}
+	if (DD_EXPECT_OK(t, sys_file_open(path, create, &file, NULL)))
+	{
+		DD_EXPECT_OK(t, sys_file_set_size(&file, TOO_LONG, NULL));
+		sys_file_close(&file);
+		DD_EXPECT(t, !sys_settings_set_text(store.settings, s_("a"), s_("mine"), s_("1")));
+		DD_EXPECT(t, DD_EXPECT_OK(t, sys_path_info(path, &info, NULL)) && info.size == TOO_LONG);
+
+		if (sys_test_temp_write(t, path, st_bytes("[a]\nother=2\n")))
+		{
+			DD_EXPECT(t, sys_settings_set_text(store.settings, s_("a"), s_("mine"), s_("1")));
+			const dd_view_u8 text = file_text(t, path, storage, sizeof storage);
+			DD_EXPECT(t, bytes_hold(text, "mine=1"));
+			DD_EXPECT(t, bytes_hold(text, "other=2"));
+		}
+	}
+	store_close(&store);
+}
+
 static const dd_test_case settings_cases[] = {
 	{"round_trip", settings_round_trip},
 	{"exact_file", settings_exact_file},
@@ -942,6 +979,7 @@ static const dd_test_case settings_cases[] = {
 	{"stores_merge", settings_stores_merge},
 	{"numbers_any_locale", settings_numbers_any_locale},
 	{"sweeps_stages", settings_sweeps_stages},
+	{"unreadable_file_kept", settings_unreadable_file_kept},
 };
 
 const dd_test_suite app_settings_suite = {"settings", settings_cases, sizeof settings_cases / sizeof settings_cases[0]};

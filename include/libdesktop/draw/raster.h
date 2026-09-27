@@ -109,6 +109,9 @@ typedef struct draw_stats
 	uint64_t commands_scanned;
 	uint64_t text_draws;
 	uint64_t glyphs;
+	/* Glyphs the atlas had no room for, so the frame lacks them. Drawn again after a draw_atlas_frame_begin that retires
+	   a generation, it has them; those the atlas will never hold are not counted. */
+	uint64_t glyphs_left_out;
 	uint64_t image_draws;
 	uint64_t image_pixels;
 	/* The layers the frame drew: each one whose group was rendered, once, however many bands composited it. */

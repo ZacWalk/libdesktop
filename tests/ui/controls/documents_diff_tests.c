@@ -345,6 +345,44 @@ static void test_diff_minimap(dd_test* t)
 	}
 }
 
+/* The bar's thumb and track, and a selection dragged past the end, scroll as the wheel does: the view hears it. */
+static void test_diff_pointer_scrolls_tell_the_view(dd_test* t)
+{
+	diff_view v;
+	diff_run run;
+	if (!diff_begin(t, &v, false, &run))
+	{
+		return;
+	}
+	ui_test_window* w = &run.fx->window;
+	const ui_test_recorder* heard = &run.fx->heard;
+	ui_test_resize(w, (ld_size){640, (int32_t)(v.diff.row_height * 2.0f)}, 1.0f);
+	(void)ui_test_frame(w);
+	const ld_rectf r = ui_test_rect(&v.view, ID_DIFF);
+	const ld_pointf top = {r.x + r.width - 3.0f, r.y + 3.0f};
+	const ld_pointf bottom = {top.x, r.y + r.height - 2.0f};
+	const ld_pointf text = {r.x + r.width * 0.25f, top.y};
+	(void)ui_test_drag(w, top, (ld_pointf){top.x, r.y + r.height * 4.0f}, 4);
+	(void)ui_test_frame(w);
+	DD_EXPECT(t, v.diff.first_row >= 2);
+	DD_EXPECT_EQ_U64(t, (uint64_t)v.diff.first_row + 1, diff_last_item(heard, UI_EV_VIEW));
+
+	(void)ui_test_drag(w, bottom, (ld_pointf){top.x, r.y - r.height * 4.0f}, 4);
+	(void)ui_test_frame(w);
+	DD_EXPECT_EQ_U64(t, 0, v.diff.first_row);
+	DD_EXPECT_EQ_U64(t, 1, diff_last_item(heard, UI_EV_VIEW));
+	(void)ui_test_click(w, bottom.x, bottom.y);
+	(void)ui_test_frame(w);
+	DD_EXPECT(t, v.diff.first_row != 0);
+	DD_EXPECT_EQ_U64(t, (uint64_t)v.diff.first_row + 1, diff_last_item(heard, UI_EV_VIEW));
+
+	(void)ui_test_drag(w, text, (ld_pointf){text.x, r.y - 20.0f}, 6);
+	(void)ui_test_frame(w);
+	DD_EXPECT_EQ_U64(t, 0, v.diff.first_row);
+	DD_EXPECT_EQ_U64(t, 1, diff_last_item(heard, UI_EV_VIEW));
+	diff_end(t, &run);
+}
+
 static void test_diff_by_the_agent(dd_test* t)
 {
 	static const ui_hunk gap[] = {
@@ -456,6 +494,7 @@ static const dd_test_case diff_cases[] = {
 	{"diff_selects_and_copies_a_side", test_diff_selects_and_copies_a_side},
 	{"diff_pointer_opens_and_drags", test_diff_pointer_opens_and_drags},
 	{"diff_minimap", test_diff_minimap},
+	{"diff_pointer_scrolls_tell_the_view", test_diff_pointer_scrolls_tell_the_view},
 	{"diff_by_the_agent", test_diff_by_the_agent},
 	{"diff_horizontal_bar_reserves_vertical_gutter", test_diff_horizontal_bar_reserves_vertical_gutter},
 	{"diff_golden", test_diff_golden},

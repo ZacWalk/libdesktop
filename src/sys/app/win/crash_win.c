@@ -124,6 +124,7 @@ static struct
 	LPTOP_LEVEL_EXCEPTION_FILTER previous_filter;
 	PVOID vectored;
 	abort_fn previous_abort;
+	unsigned int previous_abort_message; // _WRITE_ABORT_MSG, where it was set
 	volatile LONG reporting_thread;
 	EXCEPTION_POINTERS* pointers;
 	DWORD crashed_thread;
@@ -1116,6 +1117,8 @@ dd_status sys_crash_platform_install(dd_error* error)
 	win_crash.previous_filter = SetUnhandledExceptionFilter(on_unhandled_exception);
 	win_crash.vectored = AddVectoredExceptionHandler(1, on_vectored_exception);
 	win_crash.previous_abort = signal(SIGABRT, on_abort);
+	// The Debug runtime shows its message box before it raises the signal: the crash would wait, unreported, for a press.
+	win_crash.previous_abort_message = _set_abort_behavior(0, _WRITE_ABORT_MSG) & _WRITE_ABORT_MSG;
 
 	// A handler of the application's own decides these; most leave them to the C runtime, which ends the process.
 	win_crash.owns_invalid_parameter = _get_invalid_parameter_handler() == NULL;
@@ -1145,6 +1148,7 @@ void sys_crash_platform_uninstall(void)
 	}
 
 	signal(SIGABRT, win_crash.previous_abort == SIG_ERR ? SIG_DFL : win_crash.previous_abort);
+	(void)_set_abort_behavior(win_crash.previous_abort_message, _WRITE_ABORT_MSG);
 	if (win_crash.owns_invalid_parameter && _get_invalid_parameter_handler() == on_invalid_parameter)
 	{
 		_set_invalid_parameter_handler(NULL);

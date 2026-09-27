@@ -89,7 +89,7 @@ static bool bench_type(txt_buffer* b, const size_t keystrokes, txt_location care
 static size_t bench_highlight(const txt_buffer* b, bool* ok)
 {
 	size_t runs = 0;
-	uint32_t cookie = 0;
+	uint64_t cookie = 0;
 	for (size_t i = 0; i < txt_buffer_line_count(b); ++i)
 	{
 		const dd_string line = txt_buffer_line(b, i);

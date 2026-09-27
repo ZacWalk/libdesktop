@@ -83,12 +83,12 @@ one's fate, and sends or removes it. It never writes one.
   `WEB_CRASH_MAX_REPORTS` (16), as many as sys keeps. One that cannot be read is removed, or it would be listed at
   every start; a read refused memory stops with `DD_NO_MEMORY`.
 - **Sending.** `web_crash_send(reports, policy, destination, &sent, error)` goes newest first, posting each report to
-  `/crash` on the destination's host as a form under `<product> CRASH report` with one zip: the report's shareable
-  text, the minidump where it fits `max_upload_bytes` (10 MiB unless set), and the crashed run's log where it is the
+  `/crash` on the destination's host as a form under `<product> CRASH report` with one zip: the report's shareable text,
+  the minidump where it fits `max_upload_bytes` (10 MiB unless set), and the crashed run's log where it is the
   destination's `previous_log` and its last write falls from five seconds before that run started to 25 seconds after
   the crash. A report the host refuses is removed; one it did not take - the transfer failed, the host could not be
-  reached, 408 or 429 - is kept, with every report after it, for the next start. It makes network calls, so a worker
-  runs it.
+  reached, 408, 429 or a redirect, which is not followed - is kept, with every report after it, for the next start. It
+  makes network calls, so a worker runs it.
 - **One instance at a time.** Sending holds sys's instance lock `<stem>.crash-reports`; where another instance holds
   it, nothing is sent and `DD_OK` answers. Spaces become underscores in the lock only. A resulting lock name too long
   or containing anything but letters, digits, '.', '_' and '-' is `DD_INVALID_ARGUMENT`.

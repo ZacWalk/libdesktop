@@ -114,7 +114,8 @@ void pf_raster_end(void)
 	dd_arena_free(&pf.scratch);
 }
 
-static dd_status raster(const draw_list* list, dd_image_slice target, ld_rect damage)
+/* Draws a list with the atlas as it is. */
+static dd_status raster_list(const draw_list* list, dd_image_slice target, ld_rect damage, draw_stats* stats)
 {
 	draw_frame f;
 	memset(&f, 0, sizeof f);
@@ -127,16 +128,26 @@ static dd_status raster(const draw_list* list, dd_image_slice target, ld_rect da
 	f.workers.p = pf.task_arenas;
 	f.workers.len = pf.pool_open ? pf.raster_threads : 1;
 	f.cpu = pf.raster_cpu;
-	if (pf.atlas != NULL)
-	{
-		draw_atlas_frame_begin(pf.atlas);
-	}
-	return draw_raster(&f, &pf.scratch, NULL);
+	return draw_raster(&f, &pf.scratch, stats);
+}
+
+static dd_status raster(const draw_list* list, dd_image_slice target, ld_rect damage, draw_stats* stats)
+{
+	draw_atlas_frame_begin(pf.atlas);
+	return raster_list(list, target, damage, stats);
+}
+
+/* Begins the atlas's next frame early for glyphs the last one left out. False where that made no room for them. */
+static bool atlas_renew(void)
+{
+	const uint64_t epoch = draw_atlas_epoch(pf.atlas);
+	draw_atlas_frame_begin(pf.atlas);
+	return draw_atlas_epoch(pf.atlas) != epoch;
 }
 
 dd_status pf_frame_raster(const pf_frame* frame, dd_image_slice target, ld_rect damage)
 {
-	return raster(frame->list, target, damage);
+	return raster(frame->list, target, damage, NULL);
 }
 
 dd_status pf_frame_resolve(const pf_frame* frame)
@@ -444,6 +455,15 @@ static uint64_t separate_video(pf_layer* l, draw_list* list, dd_arena* arena)
 	return 0;
 }
 
+static void layer_clear(pf_layer* l, ld_rect r)
+{
+	const dd_image_slice target = layer_slice(l);
+	for (int32_t y = r.top; y < r.bottom; ++y)
+	{
+		memset(l->pixels + (size_t)y * (size_t)target.stride + (size_t)r.left * 4, 0, (size_t)(r.right - r.left) * 4);
+	}
+}
+
 static dd_status layer_draw(pf_layer* l, const draw_list* list, ld_rect damage, bool whole, dd_arena* arena)
 {
 	const dd_image_slice target = layer_slice(l);
@@ -458,11 +478,15 @@ static dd_status layer_draw(pf_layer* l, const draw_list* list, ld_rect damage, 
 	{
 		return DD_OK;
 	}
-	for (int32_t y = r.top; y < r.bottom; ++y)
+	draw_stats stats;
+	layer_clear(l, r);
+	dd_status status = raster(&overlay, target, r, &stats);
+	/* A layer is drawn again only where its view changes, so glyphs a full atlas left out are drawn now. */
+	if (status == DD_OK && stats.glyphs_left_out != 0 && atlas_renew())
 	{
-		memset(l->pixels + (size_t)y * (size_t)target.stride + (size_t)r.left * 4, 0, (size_t)(r.right - r.left) * 4);
+		layer_clear(l, r);
+		status = raster_list(&overlay, target, r, &stats);
 	}
-	const dd_status status = raster(&overlay, target, r);
 	l->overlay_hash = status == DD_OK ? hash : 0;
 	/* The pixels changed in place: record the dirty sub-rectangle so a GPU backend can upload only what changed. */
 	(void)draw_textures_replace_rect(pf.textures, l->texture, dd_image_slice_view(target), r);
@@ -907,10 +931,18 @@ dd_status pf_window_compose_shot(pf_window* w, dd_image_slice target)
 	{
 		/* A window is presented by copy, its alpha ignored, and the rasteriser's blend for such a picture rounds an
 		   edge another way than the one that keeps alpha: the picture is drawn the way the window is - into BGRX8 - and
-		   handed back as BGRA8 with its fourth byte 255. */
+		   handed back as BGRA8 with its fourth byte 255, which a picture copied unscaled leaves as its own. */
 		dd_image_slice opaque = target;
 		opaque.format = DD_PIXEL_BGRX8;
-		status = raster(&list, opaque, whole);
+		status = raster(&list, opaque, whole, NULL);
+		for (int32_t y = 0; y < target.height; ++y)
+		{
+			uint8_t* row = target.pixels + (ptrdiff_t)y * target.stride;
+			for (int32_t x = 0; x < target.width; ++x)
+			{
+				row[(size_t)x * 4 + 3] = 0xff;
+			}
+		}
 	}
 	dd_arena_restore(&pf.pass, mark);
 	return status;

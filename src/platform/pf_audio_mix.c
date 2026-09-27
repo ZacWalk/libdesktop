@@ -839,3 +839,24 @@ static void stream_mix(pf_mix_stream* s, float* bus, uint32_t frames, uint32_t b
 		s->phase += step;
 	}
 }
+
+bool pf_mix_idle(const pf_mixer* mixer)
+{
+	for (uint32_t v = 0; v < mixer->count; ++v)
+	{
+		const pf_mix_voice* entry = &mixer->voices[v];
+		if (entry->kind == PF_MIX_SOUND)
+		{
+			const pf_mix_sound* sound = (const pf_mix_sound*)entry->voice;
+			if (sound->playing && sound->frames != 0)
+			{
+				return false;
+			}
+		}
+		else if (!stream_is_silent((const pf_mix_stream*)entry->voice))
+		{
+			return false;
+		}
+	}
+	return true;
+}

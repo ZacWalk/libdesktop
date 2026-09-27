@@ -1,10 +1,10 @@
 # text
 
-text is the text and data no window needs, in C17 under the prefix `txt_`: UTF-8 and UTF-16, case, comparison,
-wildcards and fuzzy matching, dates, Base64, JSON, numbers and strings, highlighting, Markdown, the text buffer and
-table layout. It stands on base alone ([the layers](design.md#the-layers)): it makes no system call, reads no
-clock and no locale, and allocates only through the allocator or arena its caller passes. Its target is
-`libdesktop-text`, alias `libdesktop::text`, and `libdesktop/text.h` includes every header.
+text is the text and data no window needs, in C17 under the prefix `txt_`: UTF-8 and UTF-16, case, comparison, wildcards
+and fuzzy matching, dates, Base64, JSON, numbers and strings, source code, highlighting, Markdown, the text buffer and
+table layout. It stands on base alone ([the layers](design.md#the-layers)): it makes no system call, reads no clock and
+no locale, and allocates only through the allocator or arena its caller passes. Its target is `libdesktop-text`, alias
+`libdesktop::text`, and `libdesktop/text.h` includes every header.
 
 ## The headers
 
@@ -21,11 +21,29 @@ clock and no locale, and allocates only through the allocator or arena its calle
 | `json_write.h` | Writing JSON into the caller's storage, with the escapes and number forms of RapidJSON's writer |
 | `number.h` | Numbers as text and from text, rounding, sizes rounded for display, and CRC-32C |
 | `strings.h` | Trimming, prefixes and suffixes, splitting, joining, replacing, quoting, hexadecimal, counts, durations, month names, URLs in text, and percent-encoding |
-| `syntax.h` | The highlighters: a line into styled runs, the cookie the next line starts from, and the language a file extension names |
+| `lex.h` | The tokens of source text in every language the library knows, and the language a file's extension or name gives |
+| `syntax.h` | The highlighter: a line into styled runs, and the cookie the next line starts from |
 | `markdown.h` | A source line analysed for display and inline Markdown spans |
 | `buffer.h` | The text buffer: a document's lines, caret and selection, movement, grouped undo and redo, and the log of what edits changed |
 | `measure.h` | The measuring host the layouts take widths from ([the host tables](design.md#the-host-tables)) |
 | `table.h` | Cell splitting for pipe rows and CSV lines, and measured text fitting with ellipsis |
+
+## The lexer
+
+`txt_lexer` reads source text into tokens. The highlighter reads a line at a time, from the state the line before it
+left; a symbol parser reads a whole file. Both see the same tokens, so a comment, a string or a regular expression is
+the same thing to each. A lexer allocates nothing.
+
+- **Languages.** C, C++, Rust, C#, TypeScript, JavaScript with JSX, Python, PowerShell, Go, JSON, CMake, TOML, YAML,
+  XML, HTML with its scripts and styles, CSS, shell and SQL. A `.h` file is read as C++. Plain text and Markdown have
+  no lexer.
+- **Tokens** are offsets into the text and never cross a line: a comment of three lines is three tokens, `continued` on
+  the second and the third.
+- **State.** What a line hands the next is 64 bits, which holds a string with code inside it, such as a template
+  literal's `${...}`, to a fixed depth: 4 levels in C# and shell, 5 in Python, 7 in JavaScript and TypeScript, 8 in
+  PowerShell. Code nested deeper than that is coloured wrongly until the outermost string ends.
+- **Where it reads less than the language.** A DOCTYPE's internal subset, a script of another `type` in HTML, and a
+  nested SCSS selector that looks like a property.
 
 ## Memory and results
 
@@ -97,6 +115,7 @@ may be read from any number, and a measuring host is called on the thread that h
   and calendar fields name the years 1601 to 30827. A field outside its range, however large or negative, names no
   date; nothing wraps. Text that holds no date is not an error: a reader answers false. The XML reader keeps the clock
   time as written and reports the time zone beside it, minutes east of UTC or `TXT_DATE_NO_ZONE`.
+- **Markdown images.** An image shows as its description, and a link or an image's title is left out.
 - **Numbers.** `txt_parse_int64` and `txt_parse_uint64` read an integer only when it is the whole text, and say when
   it is not; `txt_to_int`, `txt_to_int64` and `txt_to_uint` are lenient, never fail, and answer 0 for text with no
   number. `txt_to_double` reads leniently, accumulating its digits as doubles and scaling by repeated
@@ -111,7 +130,7 @@ each allocation in turn ([`dd_test_refuse_each`](../../dd/docs/testing.md#alloca
 
 The corpora too large to write by hand are [goldens](../../dd/docs/testing.md#a-test-that-can-fail), recorded from an
 earlier implementation, in `tests/data/golden/`: `text_*.txt`, `text_case.txt` (the mappings every host answers),
-and in `text_syntax/` the sources the highlighters read. A test finds them under the folder
+and in `text_syntax/` the sources the highlighter and the lexer read. A test finds them under the folder
 `--data` names, which CTest gives as `tests/data`. The date, fuzzy and UTF corpora are kept as digests (`*.digest`):
 the suite makes each corpus again and holds every hundred records of a section to their FNV-1a 64 hash, and when one
 differs and `--out` names a folder, it writes the corpus's records there as `<name>.txt` to compare. The answers on

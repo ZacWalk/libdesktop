@@ -615,18 +615,31 @@ static bool txt_date_camera(const dd_string r, const bool colon, txt_date_fields
 	       txt_date_read_integer(&t, &f->year, 0);
 }
 
-/* "%4d<a>%2d<a>%2d<b>%2d<c>%2d<c>%lg": numbers with separators, as the ISO and EXIF forms write them. */
+/* "%4d<a>%2d<a>%2d<b>%2d<c>%2d<c>%lg": numbers with separators, as the ISO and EXIF forms write them. An ISO
+   time after a T may leave its seconds out, as XMP writes one: "2006-10-26T12:30". */
 static bool txt_date_numeric(const dd_string r, const int32_t a, const int32_t b, const int32_t c, txt_date_fields* f)
 {
 	txt_date_cursor t = txt_date_cursor_make(r);
-	const bool read = txt_date_read_integer(&t, &f->year, 4) && txt_date_separator(&t, a) &&
-	                  txt_date_read_integer(&t, &f->month, 2) && txt_date_separator(&t, a) &&
-	                  txt_date_read_integer(&t, &f->day, 2) && txt_date_separator(&t, b) &&
-	                  txt_date_read_integer(&t, &f->hour, 2) && txt_date_separator(&t, c) &&
-	                  txt_date_read_integer(&t, &f->minute, 2) && txt_date_separator(&t, c) &&
-	                  txt_date_read_real(&t, &f->seconds);
-	f->seconds_end = read ? t.at : 0;
-	return read;
+	f->seconds_end = 0;
+	if (!txt_date_read_integer(&t, &f->year, 4) || !txt_date_separator(&t, a) ||
+	    !txt_date_read_integer(&t, &f->month, 2) || !txt_date_separator(&t, a) ||
+	    !txt_date_read_integer(&t, &f->day, 2) || !txt_date_separator(&t, b) ||
+	    !txt_date_read_integer(&t, &f->hour, 2) || !txt_date_separator(&t, c) ||
+	    !txt_date_read_integer(&t, &f->minute, 2))
+	{
+		return false;
+	}
+	if (b == 'T' && c == ':' && txt_date_peek(&t) != ':')
+	{
+		f->seconds = 0.0;
+		return true;
+	}
+	if (!txt_date_separator(&t, c) || !txt_date_read_real(&t, &f->seconds))
+	{
+		return false;
+	}
+	f->seconds_end = t.at;
+	return true;
 }
 
 /* Two decimal digits at the cursor, at most max. */
