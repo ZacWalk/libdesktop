@@ -612,7 +612,7 @@ static uint64_t lex_css_depth(const txt_lexer* l)
 // Starts a statement, inside depth braces.
 static void lex_css_statement(txt_lexer* l, const uint64_t depth)
 {
-	l->state = (l->state & LEX_EMBED_MASK) | (uint64_t)lex_min(depth, LEX_CSS_DEPTH) << LEX_UP;
+	l->state = (l->state & LEX_EMBED_MASK) | (depth < LEX_CSS_DEPTH ? depth : LEX_CSS_DEPTH) << LEX_UP;
 }
 
 static size_t lex_css_name_end(const txt_lexer* l, size_t i)

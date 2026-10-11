@@ -537,7 +537,7 @@ static bool lex_cs_string(txt_lexer* l, txt_token* t, const size_t i)
 		return false;
 	}
 	size_t j = i;
-	uint64_t dollars = 0;
+	size_t dollars = 0;
 	bool verbatim = false;
 	for (; lex_at(l, j) == '$' || lex_at(l, j) == '@'; ++j)
 	{
