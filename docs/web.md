@@ -89,6 +89,9 @@ one's fate, and sends or removes it. It never writes one.
   the crash. A report the host refuses is removed; one it did not take - the transfer failed, the host could not be
   reached, 408, 429 or a redirect, which is not followed - is kept, with every report after it, for the next start. It
   makes network calls, so a worker runs it.
+- **Cancelling.** The destination's `cancel`, where one is given, ends the post under way within a moment and starts no
+  other: the reports not yet sent are kept, and `DD_OK` answers. An application requests it as it closes, so that a slow
+  host does not hold the exit for the post's five minutes.
 - **One instance at a time.** Sending holds sys's instance lock `<stem>.crash-reports`; where another instance holds
   it, nothing is sent and `DD_OK` answers. Spaces become underscores in the lock only. A resulting lock name too long
   or containing anything but letters, digits, '.', '_' and '-' is `DD_INVALID_ARGUMENT`.

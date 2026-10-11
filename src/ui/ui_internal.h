@@ -623,6 +623,10 @@ bool ui_scroller_input(ui_input_ctx* c, ui_scroller* s, ld_rectf bounds, const u
 /* Gives the control the keyboard, scrolling it into view (ui_ctx_focused says whether it has it). */
 void ui_input_focus(ui_input_ctx* c);
 
+/* Moves the keyboard by step (1 or -1, wrapping) among the UI_CHECK_RADIO checks of this one's group, and chooses the
+   one it comes to: false where the control is in no group. The view may close as it hears of it, so it is called last. */
+bool ui_input_group_step(ui_input_ctx* c, int32_t step);
+
 /* The control holds the pointer until the release or ui_input_release: its moves and its release come to it wherever
    they are. */
 void ui_input_capture(ui_input_ctx* c);

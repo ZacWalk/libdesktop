@@ -65,7 +65,8 @@ typedef struct ui_def
 	dd_string text;    /* a literal: DD_STR("Save"); where label and text are empty, its command's text */
 	uint32_t icon;     /* a code point of the icon font; 0: none, or its command's */
 	uint32_t command;  /* the command it runs (command.h): its press is UI_EV_COMMAND */
-	uint32_t group;    /* the command group a UI_COMMANDS shows; the menu a menu bar, a menu or split button shows */
+	uint32_t group;    /* the command group a UI_COMMANDS shows; the menu a menu bar, a menu or split button shows; a
+	                      UI_CHECK_RADIO's group */
 	uint16_t style;    /* the kind's variant (controls.h) */
 	uint16_t field;    /* in a template: 1 + the index of the binding's field it shows; 0: none */
 	uint64_t flags;    /* UI_HIDDEN, UI_DISABLED, ...: how it starts */

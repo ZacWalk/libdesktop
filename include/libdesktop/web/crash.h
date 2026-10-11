@@ -137,14 +137,18 @@ typedef struct web_crash_destination
 	web_crash_deflate deflate;
 	web_crash_transport transport;
 	web_log log;
+	// Null: the sending cannot be cancelled. Once it is requested no report is posted: the post under way ends within a
+	// moment, and its report and those still to go are kept for the next start. It must outlive the call.
+	const sys_cancel* cancel;
 	// What the sending grows through: the arena each report's zip and message are built in, and the host's answers.
 	// Required.
 	const dd_allocator* alloc;
 } web_crash_destination;
 
 // Sends each report that is to be, the newest first, and removes each that is dropped or sent. A report the host did
-// not take - the transfer failed, the host could not be reached, or it asked for fewer (408, 429) - is kept and tried
-// again at the next start, and so are the reports still to go after it; one it refused is removed. What is sent is the
+// not take - the transfer failed or was cancelled, the host could not be reached, or it asked for fewer (408, 429) - is
+// kept and tried again at the next start, and so are the reports still to go after it; one it refused is removed. A
+// cancelled sending answers DD_OK. What is sent is the
 // report's shareable text, the minidump beside the report, and the crashed run's log where it is the previous log. The
 // message is the run's text, then what the report knows of the crash and the work in flight, by type and stage alone.
 // One instance deals with the reports at a time: where another holds `<stem>.crash-reports`, these are left to it and

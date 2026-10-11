@@ -32,7 +32,7 @@ typedef enum ui_field_use
 	UI_USE_TITLE,        /* its name: a row's text, a tile's caption, a tree's label, a property's name */
 	UI_USE_SUBTITLE,     /* a second line */
 	UI_USE_BODY,         /* a transcript's message, Markdown; a property's value */
-	UI_USE_ICON,         /* a code point of the icon font */
+	UI_USE_ICON,         /* a code point of the icon font; a table draws it before its title, or its first column */
 	UI_USE_ASPECT,       /* its picture's width and height (UI_TYPE_WH32): a tile's shape before the picture comes */
 	UI_USE_STATE,        /* the control's own byte in the record (UI_TYPE_U8): UI_ITEM_* */
 	UI_USE_COLUMN,       /* a table's column, a list's detail, a property's value */

@@ -1465,14 +1465,20 @@ static float table_indent(const table_call* tc, uint32_t depth)
 	                         (float)tc->k.c->theme->metrics.pad_x);
 }
 
+/* The room a row's icon takes before what its first column holds; 0 where none is bound. */
+static float table_icon_room(const ui_items_call* k)
+{
+	const ui_metrics* m = &k->c->theme->metrics;
+	return ui_binding_field(&k->items->binding, UI_USE_ICON, 0) != NULL ? (float)m->icon + (float)m->gap : 0.0f;
+}
+
 /* Where a row's title lies: the title's column, after a tree's indent and chevron, and its icon. */
 static ld_rectf table_title(const ui_items_call* k, uint32_t position, ld_rectf cell)
 {
 	const table_call* tc = (const table_call*)k->self;
 	const ui_metrics* m = &k->c->theme->metrics;
 	const float pad = (float)m->pad_x;
-	const float icon = ui_binding_field(&k->items->binding, UI_USE_ICON, 0) != NULL ? (float)m->icon + (float)m->gap
-	                                                                                : 0.0f;
+	const float icon = table_icon_room(k);
 	const float indent = tc->tree ? table_indent(tc, tree_depth(&tc->lines, position)) : 0.0f;
 	const float width = tc->column_count != 0 && tc->columns[0].slot == UINT32_MAX ? tc->columns[0].width : cell.width;
 	return ui_rectf(cell.x + pad + indent + icon, cell.y, ui_maxf(0.0f, width - 2.0f * pad - indent - icon),
@@ -1578,20 +1584,21 @@ static void paint_cell(ui_paint* p, ui_items_call* k, const table_column* col, l
 	uint8_t store[256];
 	ld_string_buf room = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
 	ui_color color = col->slot == UINT32_MAX ? look->text : look->muted;
-	if (col->slot == UINT32_MAX)
+	if (col == &((const table_call*)k->self)->columns[0])
 	{
 		const ui_field* icon = ui_binding_field(b, UI_USE_ICON, 0);
 		if (icon != NULL)
 		{
 			const float side = (float)c->theme->metrics.icon;
+			const float taken = table_icon_room(k);
 			const uint32_t glyph = (uint32_t)ui_field_u64(icon, record);
 			if (glyph != 0)
 			{
 				ui_paint_icon(p, ui_rectf(cell.x, cell.y + (cell.height - side) * 0.5f, side, side), glyph,
 				              UI_FACE_ICONS, look->muted);
 			}
-			cell.x += side + (float)c->theme->metrics.gap;
-			cell.width = ui_maxf(0.0f, cell.width - side - (float)c->theme->metrics.gap);
+			cell.x += taken;
+			cell.width = ui_maxf(0.0f, cell.width - taken);
 		}
 	}
 	if ((f->flags & UI_FIELD_BAR) != 0)
@@ -1767,8 +1774,10 @@ static bool fit_visit(void* ctx, const ui_items_spot* spot)
 	}
 	record = ui_items_record(b, spot->position);
 	text = ui_items_field_text(k->c, b, w->col->field, record, ui_record_key(b, record), &room);
-	w->widest = ui_maxf(w->widest, ui_text_size(k->c, UI_FACE_BODY, text, INFINITY, false).width +
-	                                   (w->col == &w->tc->columns[0] ? table_indent(w->tc, spot->depth) : 0.0f));
+	w->widest = ui_maxf(w->widest,
+	                    ui_text_size(k->c, UI_FACE_BODY, text, INFINITY, false).width +
+	                        (w->col == &w->tc->columns[0] ? table_indent(w->tc, spot->depth) + table_icon_room(k)
+	                                                      : 0.0f));
 	return true;
 }
 

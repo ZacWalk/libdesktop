@@ -720,6 +720,215 @@ static void test_check_by_the_agent(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* Sources that are rows of their own, one of them chosen: three of a repeat, then one after it. */
+typedef struct sources_view
+{
+	ui_view view;
+	ui_repeat_state repeat;
+	ui_check_state sources[3];
+	ui_check_state other;
+	ui_check_state apart; /* a group of its own */
+	ui_button_state before;
+	ui_button_state after;
+	ui_test_recorder* heard;
+} sources_view;
+
+enum
+{
+	ID_BEFORE = 1,
+	ID_SOURCES,
+	ID_SOURCE,
+	ID_OTHER,
+	ID_APART,
+	ID_AFTER,
+	SOURCES_GROUP = 1
+};
+
+static const ui_def sources_defs[] = {
+	{.kind = UI_COLUMN, .children = 5, .gap = 4},
+	{.kind = UI_BUTTON, .id = ID_BEFORE, .text = DD_STR("Before"), .state = offsetof(sources_view, before)},
+	{.kind = UI_REPEAT,
+     .id = ID_SOURCES,
+     .children = 1,
+     .state = offsetof(sources_view, repeat),
+     .extra = offsetof(sources_view, sources),
+     .extra_capacity = sizeof(((sources_view*)0)->sources),
+     .stride = sizeof(ui_check_state)},
+	{.kind = UI_CHECK,
+     .id = ID_SOURCE,
+     .style = UI_CHECK_RADIO,
+     .group = SOURCES_GROUP,
+     .text = DD_STR("Source"),
+     .state = offsetof(sources_view, sources)},
+	{.kind = UI_CHECK,
+     .id = ID_OTHER,
+     .style = UI_CHECK_RADIO,
+     .group = SOURCES_GROUP,
+     .text = DD_STR("Other"),
+     .state = offsetof(sources_view, other)},
+	{.kind = UI_CHECK,
+     .id = ID_APART,
+     .style = UI_CHECK_RADIO,
+     .group = SOURCES_GROUP + 1,
+     .text = DD_STR("Apart"),
+     .state = offsetof(sources_view, apart)},
+	{.kind = UI_BUTTON, .id = ID_AFTER, .text = DD_STR("After"), .state = offsetof(sources_view, after)},
+};
+
+static uint32_t sources_event(void* app, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	sources_view* v = (sources_view*)app;
+	if (e->type == UI_EV_TOGGLE && e->id != ID_APART)
+	{
+		for (uint32_t i = 0; i < 3; ++i)
+		{
+			v->sources[i].value = e->id == ID_SOURCE && e->item == i ? UI_CHECK_ON : UI_CHECK_OFF;
+		}
+		v->other.value = e->id == ID_OTHER ? UI_CHECK_ON : UI_CHECK_OFF;
+		ui_update_view(view);
+	}
+	return ui_test_record(v->heard, view, e, reply);
+}
+
+static ui_test_fixture* sources_begin(dd_test* t, sources_view* v)
+{
+	memset(v, 0, sizeof *v);
+	v->view.def = sources_defs;
+	v->view.count = (uint32_t)(sizeof sources_defs / sizeof sources_defs[0]);
+	v->view.size = (uint32_t)sizeof *v;
+	v->view.name = dd_string_cstr("sources");
+	v->repeat.count = 3;
+	v->sources[1].value = UI_CHECK_ON;
+	ui_test_fixture* fx = buttons_begin(t, NULL, &v->view);
+	if (fx == NULL)
+	{
+		return NULL;
+	}
+	v->heard = &fx->heard;
+	if (!DD_EXPECT_OK(t, ui_window_set_view(fx->window.w, 0, &v->view, sources_event, v)))
+	{
+		ui_test_end(fx);
+		return NULL;
+	}
+	(void)ui_test_frame(&fx->window);
+	return fx;
+}
+
+/* The one that is chosen, 3 the one after the repeat; UINT32_MAX for none, or more than one. */
+static uint32_t sources_chosen(const sources_view* v)
+{
+	uint32_t chosen = UINT32_MAX;
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < 4; ++i)
+	{
+		if ((i < 3 ? v->sources[i].value : v->other.value) == UI_CHECK_ON)
+		{
+			chosen = i;
+			count += 1;
+		}
+	}
+	return count == 1 ? chosen : UINT32_MAX;
+}
+
+static bool sources_focused(const ui_control* c)
+{
+	return (c->live & UI_FOCUSED) != 0;
+}
+
+/* A press chooses, and pressing what is chosen leaves it so, with nothing to hear. */
+static void test_radio_check_presses(dd_test* t)
+{
+	sources_view v;
+	ui_test_fixture* fx = sources_begin(t, &v);
+	if (fx == NULL)
+	{
+		return;
+	}
+	for (int i = 0; i < 2; ++i)
+	{
+		(void)ui_test_click_control(&fx->window, &v.view, ID_OTHER);
+		DD_EXPECT_EQ_U64(t, 3, sources_chosen(&v));
+		DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_TOGGLE));
+	}
+	(void)ui_test_key(&fx->window, UI_KEY_SPACE, 0);
+	DD_EXPECT_EQ_U64(t, 3, sources_chosen(&v));
+	(void)ui_test_frame(&fx->window);
+	const buttons_node n = buttons_find(fx, &v.view, ID_OTHER, 0, NULL);
+	DD_EXPECT_EQ_U64(t, UI_ROLE_RADIO, n.node.role);
+	DD_EXPECT(t, (n.node.state & UI_STATE_CHECKED) != 0);
+	ui_action a = buttons_action(&v.view, UI_DO_TOGGLE, ID_OTHER);
+	a.number = 0.0;
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, ui_window_act(fx->window.w, &a));
+	a.number = -1.0;
+	DD_EXPECT_OK(t, ui_window_act(fx->window.w, &a));
+	DD_EXPECT_EQ_U64(t, 3, sources_chosen(&v));
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_TOGGLE));
+	ui_test_end(fx);
+}
+
+/* The arrows choose through the repeat and what follows it, round its ends, past one that is disabled, and never into
+   the next group. */
+static void test_radio_check_arrows(dd_test* t)
+{
+	sources_view v;
+	ui_test_fixture* fx = sources_begin(t, &v);
+	if (fx == NULL)
+	{
+		return;
+	}
+	(void)ui_test_click_control(&fx->window, &v.view, ID_OTHER);
+	(void)ui_test_key(&fx->window, UI_KEY_DOWN, 0);
+	DD_EXPECT_EQ_U64(t, 0, sources_chosen(&v));
+	DD_EXPECT(t, sources_focused(&v.sources[0].control));
+	(void)ui_test_key(&fx->window, UI_KEY_RIGHT, 0);
+	DD_EXPECT_EQ_U64(t, 1, sources_chosen(&v));
+	(void)ui_test_key(&fx->window, UI_KEY_LEFT, 0);
+	(void)ui_test_key(&fx->window, UI_KEY_UP, 0);
+	DD_EXPECT_EQ_U64(t, 3, sources_chosen(&v));
+	DD_EXPECT(t, sources_focused(&v.other.control));
+	v.sources[2].control.flags |= UI_DISABLED;
+	ui_update_view(&v.view);
+	(void)ui_test_frame(&fx->window);
+	(void)ui_test_key(&fx->window, UI_KEY_UP, 0);
+	DD_EXPECT_EQ_U64(t, 1, sources_chosen(&v));
+	DD_EXPECT_EQ_U64(t, UI_CHECK_OFF, v.apart.value);
+	/* A group of one has nowhere to go, but is chosen. */
+	DD_EXPECT(t, ui_focus(&v.view, ID_APART));
+	(void)ui_test_key(&fx->window, UI_KEY_DOWN, 0);
+	DD_EXPECT_EQ_U64(t, UI_CHECK_ON, v.apart.value);
+	DD_EXPECT(t, sources_focused(&v.apart.control));
+	DD_EXPECT_EQ_U64(t, 1, sources_chosen(&v));
+	ui_test_end(fx);
+}
+
+/* Tab comes to a group once, at what is chosen or else its first, and leaves it whole. */
+static void test_radio_check_tab(dd_test* t)
+{
+	sources_view v;
+	ui_test_fixture* fx = sources_begin(t, &v);
+	if (fx == NULL)
+	{
+		return;
+	}
+	DD_EXPECT(t, ui_focus(&v.view, ID_BEFORE));
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, 0);
+	DD_EXPECT(t, sources_focused(&v.sources[1].control));
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, 0);
+	DD_EXPECT(t, sources_focused(&v.apart.control));
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, 0);
+	DD_EXPECT(t, sources_focused(&v.after.control));
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, UI_MOD_SHIFT);
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, UI_MOD_SHIFT);
+	DD_EXPECT(t, sources_focused(&v.sources[1].control));
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, UI_MOD_SHIFT);
+	DD_EXPECT(t, sources_focused(&v.before.control));
+	v.sources[1].value = UI_CHECK_OFF;
+	(void)ui_test_key(&fx->window, UI_KEY_TAB, 0);
+	DD_EXPECT(t, sources_focused(&v.sources[0].control));
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_EV_TOGGLE));
+	ui_test_end(fx);
+}
+
 static void test_radio_chooses(dd_test* t)
 {
 	buttons_view v;
@@ -1128,6 +1337,9 @@ static const dd_test_case buttons_cases[] = {
 	{"wrapped_choices", test_wrapped_choices},
 	{"check_toggles", test_check_toggles},
 	{"check_by_the_agent", test_check_by_the_agent},
+	{"radio_check_presses", test_radio_check_presses},
+	{"radio_check_arrows", test_radio_check_arrows},
+	{"radio_check_tab", test_radio_check_tab},
 	{"radio_chooses", test_radio_chooses},
 	{"radio_keys", test_radio_keys},
 	{"radio_by_the_agent", test_radio_by_the_agent},

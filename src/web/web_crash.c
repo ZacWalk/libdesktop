@@ -1225,6 +1225,7 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 	request.max_header_bytes = WEB_CRASH_MAX_HEADER_BYTES;
 	request.max_response_bytes = WEB_CRASH_MAX_RESPONSE_BYTES;
 	request.total_timeout_ms = WEB_CRASH_TOTAL_TIMEOUT_MS;
+	request.cancel = to->cancel;
 	request
 		.no_redirects = true; // a report goes to its own host alone, and a redirected POST may arrive without its body
 
@@ -1337,7 +1338,7 @@ static dd_status deal_with(const web_report* report, const web_crash_policy* pol
 	case WEB_CRASH_SEND: break;
 	}
 
-	if (*host_unavailable)
+	if (*host_unavailable || sys_cancel_requested(to->cancel))
 	{
 		const dd_string line[] = {dd_string_cstr("crash report "), name, dd_string_cstr(" is kept for the next start")};
 		note(to, arena, line, 3);

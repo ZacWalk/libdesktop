@@ -94,11 +94,15 @@ view sets at run time is there too, such as a label's `color`, which, nonzero, o
 | Family | Kinds | Files |
 | --- | --- | --- |
 | Layout | `UI_ROW`, `UI_COLUMN`, `UI_GRID`, `UI_DOCK`, `UI_SPLIT`, `UI_SWITCH`, `UI_SCROLL`, `UI_REPEAT` | `core/layout.c` |
-| Plain, entry and navigation | `UI_LABEL`, `UI_ICON`, `UI_PICTURE` (image, `UI_PICTURE_VIDEO`, pixels via `ui_bind_pixels`), `UI_SEPARATOR`, `UI_SPACER`, `UI_PROGRESS`; `UI_BUTTON` (push, icon, toggle, split, menu, flat, link), `UI_CHECK` (box, `UI_CHECK_SWITCH`), `UI_RADIO`, `UI_SLIDER`; `UI_EDIT` (single-line, `UI_EDIT_MULTILINE`), `UI_NUMBER`, `UI_DROPDOWN`, `UI_COLOR`; `UI_TABS`, `UI_BREADCRUMB`, `UI_COMMANDS`, `UI_MENU_BAR`; `UI_MENU`, the rows of every popup ui shows | `plain.c`, `buttons.c`, `entry.c`, `navigation.c`, `menu.c` |
+| Plain, entry and navigation | `UI_LABEL`, `UI_ICON`, `UI_PICTURE` (image, `UI_PICTURE_VIDEO`, pixels via `ui_bind_pixels`), `UI_SEPARATOR`, `UI_SPACER`, `UI_PROGRESS`; `UI_BUTTON` (push, icon, toggle, split, menu, flat, link), `UI_CHECK` (box, `UI_CHECK_SWITCH`, `UI_CHECK_RADIO`), `UI_RADIO`, `UI_SLIDER`; `UI_EDIT` (single-line, `UI_EDIT_MULTILINE`), `UI_NUMBER`, `UI_DROPDOWN`, `UI_COLOR`; `UI_TABS`, `UI_BREADCRUMB`, `UI_COMMANDS`, `UI_MENU_BAR`; `UI_MENU`, the rows of every popup ui shows | `plain.c`, `buttons.c`, `entry.c`, `navigation.c`, `menu.c` |
 | Collections | `UI_LIST` (plain, `UI_LIST_LINKS`, `UI_LIST_TREE`), `UI_TABLE`, `UI_TILES` (`UI_TILES_GRID`, `UI_TILES_JUSTIFIED` for aspect-preserving rows, sections and a minimap), `UI_PROPERTIES` (a table, inline), over one engine of virtualisation, selection, the keyboard, bands, rename in place and drops | `items.c`, `list.c`, `tiles.c`, `templates.c` |
 | Documents | `UI_MARKDOWN`, `UI_CODE` (gutters, decorations, a minimap, find, completion), `UI_DIFF`, `UI_HEX` | `markdown.c`, `code.c`, `diff.c`, `hex.c` |
 | Pictures, charts, forms and the canvas | `UI_VIEWER` (zoom, pan, compare, panoramas), `UI_CHART` (line, area, bar, candle, pie, histogram, timeline, spectrum; `UI_CHART_HIDE_AXES` gives the plot the axes' space), `UI_FORM`, `UI_CANVAS` | `viewer.c`, `chart.c`, `form.c`, `canvas.c` |
 
+- **Radio buttons**: `UI_RADIO` holds a fixed set of choices and its own value. Where each choice is a row of its own - an
+  element of a `UI_REPEAT`, or one with a note under it - each is a `UI_CHECK` of style `UI_CHECK_RADIO`: a press only
+  turns it on, and the view turns the others off on `UI_EV_TOGGLE`. Neighbours with the same `group` are one Tab stop.
+- **A table's icon**: `UI_USE_ICON` draws before the title, or before the first column where no title is bound.
 - **Code links**: `UI_CODE` binds `UI_RANGE_LINK` ranges or, with `UI_DOC_NAVIGATE` and `UI_DOC_QUERY_LINKS`, asks
   `UI_Q_CODE_LINK` for the span holding a UTF-8 byte offset; `UI_EV_CODE_LINK_HOVER` says the pointer entered or left
   one, and a click or Enter on one emits `UI_EV_LINK`.

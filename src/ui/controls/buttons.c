@@ -639,6 +639,11 @@ static bool check_is_switch(const ui_def* d)
 	return d->style == UI_CHECK_SWITCH;
 }
 
+static bool check_is_radio(const ui_def* d)
+{
+	return d->style == UI_CHECK_RADIO;
+}
+
 static ld_rectf check_switch_track(const ui_ctx* c, ld_rectf b)
 {
 	float w = ui_minf((float)c->theme->metrics.onoff_width, b.width);
@@ -691,12 +696,29 @@ static ld_rectf choice_caption(ui_paint* p, ld_rectf cell, dd_string text, ui_co
 	return ui_rectf(cell.x, top + (line - side) * 0.5f, side, side);
 }
 
+/* A radio button's dot, within the square choice_caption gives. */
+static void choice_dot(ui_paint* p, ld_rectf dot, bool chosen, bool off, bool hot)
+{
+	const ui_theme* t = ui_paint_base(p)->theme;
+	if (chosen)
+	{
+		ui_color ground = hot ? t->accent_hover : t->accent;
+		ui_paint_ellipse(p, dot, off ? ui_ctrl_color_fade(ground, 0.4f) : ground);
+		ui_paint_dot(p, ui_rectf_inset(dot, dot.width * 0.3f), off ? t->text_disabled : t->accent_text);
+	}
+	else
+	{
+		ui_paint_ellipse(p, dot, off ? t->text_disabled : (hot ? t->border_hover : t->border));
+		ui_paint_ellipse(p, ui_rectf_inset(dot, (float)t->metrics.border), t->edit);
+	}
+}
+
 static const char* check_check(const ui_check* k)
 {
 	const ui_def* d = &k->defs[k->row];
-	if (d->style > UI_CHECK_SWITCH)
+	if (d->style > UI_CHECK_RADIO)
 	{
-		return "a check's style is UI_CHECK_BOX or UI_CHECK_SWITCH";
+		return "a check's style is UI_CHECK_BOX, UI_CHECK_SWITCH or UI_CHECK_RADIO";
 	}
 	return buttons_check_state(k, "a check needs a state");
 }
@@ -718,7 +740,7 @@ static void check_init(ui_ctx* c, const ui_def* d, void* state)
 		s->moved_at = 0.0;
 		ui_ctx_dirty(c);
 	}
-	else if (s->value > UI_CHECK_MIXED)
+	else if (s->value > (check_is_radio(d) ? UI_CHECK_ON : UI_CHECK_MIXED))
 	{
 		s->value = UI_CHECK_ON;
 	}
@@ -810,7 +832,14 @@ static void check_paint(ui_paint* p, const ui_def* d, void* state)
 	{
 		ld_rectf box = choice_caption(p, b, text, disabled ? t->text_disabled : t->text, true);
 		float radius = ui_minf((float)t->metrics.radius, box.width * 0.25f);
-		ui_ctrl_paint_check_box(p, box, value, disabled, hot);
+		if (check_is_radio(d))
+		{
+			choice_dot(p, box, value == UI_CHECK_ON, disabled, hot);
+		}
+		else
+		{
+			ui_ctrl_paint_check_box(p, box, value, disabled, hot);
+		}
 		ui_paint_focus_ring(p, b, radius);
 	}
 }
@@ -841,6 +870,11 @@ static void check_set(ui_input_ctx* ic, const ui_def* d, ui_check_state* s, uint
 
 static void check_toggle(ui_input_ctx* ic, const ui_def* d, ui_check_state* s)
 {
+	if (check_is_radio(d))
+	{
+		check_set(ic, d, s, UI_CHECK_ON);
+		return;
+	}
 	if (d->command != 0)
 	{
 		ui_emit_command(ic, d->command, 0);
@@ -910,6 +944,14 @@ static bool check_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 			check_set(ic, d, s, (uint8_t)(in->key == UI_KEY_RIGHT ? UI_CHECK_ON : UI_CHECK_OFF));
 			return true;
 		}
+		if (check_is_radio(d) && (in->key == UI_KEY_UP || in->key == UI_KEY_LEFT))
+		{
+			return ui_input_group_step(ic, -1);
+		}
+		if (check_is_radio(d) && (in->key == UI_KEY_DOWN || in->key == UI_KEY_RIGHT))
+		{
+			return ui_input_group_step(ic, 1);
+		}
 		return false;
 	default: return false;
 	}
@@ -931,6 +973,10 @@ static void check_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui
 	{
 		node->role = UI_ROLE_SWITCH;
 	}
+	else if (check_is_radio(d))
+	{
+		node->role = UI_ROLE_RADIO;
+	}
 	if (text.len != 0)
 	{
 		node->name = buttons_keep(c, text);
@@ -951,7 +997,7 @@ static void check_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui
 	}
 	node->value = (double)value;
 	node->min = 0.0;
-	node->max = check_is_switch(d) ? 1.0 : 2.0;
+	node->max = check_is_switch(d) || check_is_radio(d) ? 1.0 : 2.0;
 	node->actions |= UI_CAN_TOGGLE | UI_CAN_PRESS;
 }
 
@@ -980,7 +1026,16 @@ static dd_status check_act(ui_input_ctx* ic, const ui_def* d, void* state, const
 			check_toggle(ic, d, s);
 			return DD_OK;
 		}
-		if (check_is_switch(d))
+		if (check_is_radio(d))
+		{
+			/* What is chosen goes off when another is chosen, never by itself. */
+			if (action->number != 1.0)
+			{
+				return DD_INVALID_ARGUMENT;
+			}
+			want = UI_CHECK_ON;
+		}
+		else if (check_is_switch(d))
 		{
 			want = action->number >= 0.5 ? (uint8_t)UI_CHECK_ON : (uint8_t)UI_CHECK_OFF;
 		}
@@ -1172,17 +1227,7 @@ static void radio_paint(ui_paint* p, const ui_def* d, void* state)
 		dd_string text = buttons_label(c, &c->defs[lay.rows[i]], dd_slice_u8_make(storage, sizeof storage));
 		ui_paint_part(p, (uint64_t)i + 1, cell);
 		const ld_rectf dot = choice_caption(p, cell, text, off ? t->text_disabled : t->text, d->style != UI_RADIO_ROW);
-		if (chosen)
-		{
-			ui_color ground = hot ? t->accent_hover : t->accent;
-			ui_paint_ellipse(p, dot, off ? ui_ctrl_color_fade(ground, 0.4f) : ground);
-			ui_paint_dot(p, ui_rectf_inset(dot, dot.width * 0.3f), off ? t->text_disabled : t->accent_text);
-		}
-		else
-		{
-			ui_paint_ellipse(p, dot, off ? t->text_disabled : (hot ? t->border_hover : t->border));
-			ui_paint_ellipse(p, ui_rectf_inset(dot, (float)t->metrics.border), t->edit);
-		}
+		choice_dot(p, dot, chosen, off, hot);
 		if (s->focus == lay.ids[i] || (s->focus == 0 && (chosen || (s->value == 0 && i == 0))))
 		{
 			ui_paint_focus_ring(p, cell, (float)t->metrics.radius);

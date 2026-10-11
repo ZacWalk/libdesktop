@@ -865,6 +865,64 @@ static void a_redirect_is_not_followed_and_keeps_the_report(dd_test* t)
 	web_server_stop(s);
 }
 
+static void cancel_later(void* ctx)
+{
+	sys_sleep_ms(300);
+	sys_cancel_request((sys_cancel*)ctx);
+}
+
+// An application that closes while a host is slow to answer does not wait for it: the post ends, and its report and the
+// one still to go are kept.
+static void a_cancelled_sending_ends_at_once_and_keeps_the_reports(dd_test* t)
+{
+	uint8_t storage[PATH_BYTES];
+	const dd_string folder = web_t_folder(t, "send-cancelled", dd_slice_u8_make(storage, sizeof storage));
+	char newer[NAME_BYTES];
+	char older[NAME_BYTES];
+	report_name(newer, "webtest", "20260101-000500");
+	report_name(older, "webtest", "20260101-000200");
+	if (folder.len == 0 || !write_report(t, folder, newer, started_at, crashed_at + 180) ||
+	    !write_report(t, folder, older, started_at, crashed_at))
+	{
+		return;
+	}
+	web_server_script stall = {{{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", 10000}}, 1};
+	web_server* s = web_server_start(t);
+	if (s == NULL)
+	{
+		return;
+	}
+	web_server_route(s, "/crash", web_server_scripted_route, &stall);
+	const web_crash_policy policy = policy_to_send();
+	web_crash_destination to = destination_at(t, web_server_port(s), dd_string_make(NULL, 0));
+	sys_cancel cancel;
+	memset(&cancel, 0, sizeof cancel);
+	to.cancel = &cancel;
+
+	sys_thread canceller;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	if (DD_EXPECT_OK(t, sys_thread_start(&canceller, cancel_later, &cancel, &error)))
+	{
+		size_t sent = 1;
+		const uint64_t started = sys_monotonic_ns();
+		DD_EXPECT_OK(t, read_and_send(t, folder, "webtest", &policy, &to, &sent));
+		const uint64_t waited = web_t_ms_since(started);
+		sys_thread_join(&canceller);
+		DD_EXPECT(t, waited < 5000);
+		DD_EXPECT_EQ_U64(t, 0, sent);
+		DD_EXPECT_EQ_U64(t, 1, post_count(s));
+
+		// Already cancelled: nothing is posted at all.
+		DD_EXPECT_OK(t, read_and_send(t, folder, "webtest", &policy, &to, &sent));
+		DD_EXPECT_EQ_U64(t, 0, sent);
+		DD_EXPECT_EQ_U64(t, 1, post_count(s));
+		DD_EXPECT(t, exists_in(folder, newer));
+		DD_EXPECT(t, exists_in(folder, older));
+	}
+	web_server_stop(s);
+}
+
 static const dd_test_case crash_cases[] = {
 	{"the_run_text_is_written_and_read_back", the_run_text_is_written_and_read_back},
 	{"each_report_has_its_fate", each_report_has_its_fate},
@@ -885,6 +943,7 @@ static const dd_test_case crash_cases[] = {
 	{"a_stem_that_names_no_lock_sends_nothing", a_stem_that_names_no_lock_sends_nothing},
 	{"sending_survives_the_refusal_of_each_allocation", sending_survives_the_refusal_of_each_allocation},
 	{"a_redirect_is_not_followed_and_keeps_the_report", a_redirect_is_not_followed_and_keeps_the_report},
+	{"a_cancelled_sending_ends_at_once_and_keeps_the_reports", a_cancelled_sending_ends_at_once_and_keeps_the_reports},
 };
 
 const dd_test_suite web_crash_suite = {"web.crash", crash_cases, sizeof crash_cases / sizeof crash_cases[0]};

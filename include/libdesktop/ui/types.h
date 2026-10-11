@@ -70,7 +70,7 @@ typedef enum ui_kind
 	UI_SEPARATOR, /* a line across its parent's main axis */
 	UI_SPACER,    /* room and nothing else */
 	UI_BUTTON,    /* a press: push, icon, toggle, split, menu, flat, link (controls.h) */
-	UI_CHECK,     /* a box (checked, unchecked or mixed) or an on/off switch (UI_CHECK_SWITCH) */
+	UI_CHECK,     /* a box (checked, unchecked or mixed), an on/off switch or one radio button (UI_CHECK_*) */
 	UI_RADIO,     /* one choice of its children, each a UI_LABEL whose id is the choice */
 	UI_SLIDER,    /* a value between min and max, in steps */
 	UI_PROGRESS,  /* a value between min and max, or work of unknown length */

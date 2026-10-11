@@ -347,7 +347,11 @@ typedef struct ui_button_state
 enum
 {
 	UI_CHECK_BOX = 0,
-	UI_CHECK_SWITCH = 1 /* an on/off toggle switch with an animated knob */
+	UI_CHECK_SWITCH = 1, /* an on/off toggle switch with an animated knob */
+	/* One choice of several that are rows of their own, as in a UI_REPEAT, where UI_RADIO's choices are fixed. A press
+	   turns it on and never off: the view hears UI_EV_TOGGLE and turns the others off. Those next to each other in Tab
+	   order with the same `group` in their ui_def are one stop for Tab, and the arrows choose among them. */
+	UI_CHECK_RADIO = 2
 };
 
 /* A check's value. */

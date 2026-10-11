@@ -1008,6 +1008,23 @@ static uint32_t walk_rows(ui_window* w, ui_view* view, uint32_t first, uint32_t 
 	return row;
 }
 
+/* A UI_CHECK_RADIO, one of a group of rows of their own (controls.h). */
+static bool in_group(const ui_view* view, uint32_t row)
+{
+	return view->def[row].kind == (uint16_t)UI_CHECK && view->def[row].style == UI_CHECK_RADIO;
+}
+
+static bool group_chosen(const target* t)
+{
+	const ui_def* d = &t->view->def[t->row];
+	const ui_check_state* s = (const ui_check_state*)ui_core_state(t->base, d);
+	if (d->command != 0)
+	{
+		return (ui_app_command_state(t->view->window->config.tables, d->command) & UI_COMMAND_CHECKED) != 0;
+	}
+	return s != NULL && s->value == UI_CHECK_ON;
+}
+
 typedef struct tab_walk
 {
 	bool has_current;
@@ -1023,22 +1040,19 @@ typedef struct tab_walk
 	target prev;
 	target before;
 	target after;
+	bool grouped;       /* a group's stop is held until its last member is seen */
+	bool group_current; /* the group has the keyboard */
+	target group;       /* its chosen member, or its first */
 } tab_walk;
 
-static bool tab_visit(void* ctx, ui_view* view, uint32_t row, uint32_t element, uint8_t* base)
+static void tab_stop(tab_walk* t, target here, bool current)
 {
-	tab_walk* t = (tab_walk*)ctx;
-	target here;
-	here.view = view;
-	here.row = row;
-	here.element = element;
-	here.base = base;
 	if (!t->have_first)
 	{
 		t->first = here;
 		t->have_first = true;
 	}
-	if (t->has_current && row == t->current_row && element == t->current_element)
+	if (current)
 	{
 		t->seen = true;
 		t->before = t->prev;
@@ -1052,12 +1066,109 @@ static bool tab_visit(void* ctx, ui_view* view, uint32_t row, uint32_t element, 
 	t->prev = here;
 	t->have_prev = true;
 	t->last = here;
+}
+
+static void tab_group_end(tab_walk* t)
+{
+	if (t->grouped)
+	{
+		t->grouped = false;
+		tab_stop(t, t->group, t->group_current);
+	}
+}
+
+static bool tab_visit(void* ctx, ui_view* view, uint32_t row, uint32_t element, uint8_t* base)
+{
+	tab_walk* t = (tab_walk*)ctx;
+	const bool current = t->has_current && row == t->current_row && element == t->current_element;
+	target here;
+	here.view = view;
+	here.row = row;
+	here.element = element;
+	here.base = base;
+	if (!in_group(view, row))
+	{
+		tab_group_end(t);
+		tab_stop(t, here, current);
+		return false;
+	}
+	if (t->grouped && view->def[t->group.row].group != view->def[row].group)
+	{
+		tab_group_end(t);
+	}
+	if (!t->grouped)
+	{
+		t->grouped = true;
+		t->group_current = current;
+		t->group = here;
+		return false;
+	}
+	t->group_current = t->group_current || current;
+	if (group_chosen(&here) && !group_chosen(&t->group))
+	{
+		t->group = here;
+	}
 	return false;
 }
 
 static void walk_view(ui_window* w, ui_view* view, tab_walk* t)
 {
 	(void)focus_rows(w, view, 0, view->count, (uint8_t*)view, 0, tab_visit, t);
+	tab_group_end(t);
+}
+
+typedef struct group_walk
+{
+	uint32_t row; /* the member stepped from */
+	uint32_t element;
+	uint32_t members; /* of the group being walked */
+	bool found;
+	bool have_before;
+	bool have_after;
+	target first;
+	target last;
+	target before;
+	target after;
+} group_walk;
+
+static bool group_visit(void* ctx, ui_view* view, uint32_t row, uint32_t element, uint8_t* base)
+{
+	group_walk* g = (group_walk*)ctx;
+	target here;
+	if (!in_group(view, row) || (g->members != 0 && view->def[g->last.row].group != view->def[row].group))
+	{
+		if (g->found)
+		{
+			return true;
+		}
+		g->members = 0;
+		if (!in_group(view, row))
+		{
+			return false;
+		}
+	}
+	here.view = view;
+	here.row = row;
+	here.element = element;
+	here.base = base;
+	if (g->members == 0)
+	{
+		g->first = here;
+	}
+	if (row == g->row && element == g->element)
+	{
+		g->found = true;
+		g->have_before = g->members != 0;
+		g->before = g->last;
+	}
+	else if (g->found && !g->have_after)
+	{
+		g->have_after = true;
+		g->after = here;
+	}
+	g->last = here;
+	g->members += 1;
+	return false;
 }
 
 /* The view after (or before) view among the slots, wrapping; null where there is none other. */
@@ -2625,6 +2736,40 @@ void ui_input_focus(ui_input_ctx* c)
 	{
 		focus_control(c->w, b->view, b->row, b->element, !c->pointer_press, (uint16_t)UI_VIA_NONE);
 	}
+}
+
+bool ui_input_group_step(ui_input_ctx* c, int32_t step)
+{
+	ui_window* w = c->w;
+	ui_view* view = c->base.view;
+	const uint64_t generation = view->generation;
+	const uint16_t via = (uint16_t)UI_VIA_KEY;
+	group_walk g;
+	target to;
+	memset(&g, 0, sizeof g);
+	g.row = c->base.row;
+	g.element = c->base.element;
+	(void)focus_rows(w, view, 0, view->count, (uint8_t*)view, 0, group_visit, &g);
+	if (!g.found)
+	{
+		return false;
+	}
+	if (step < 0)
+	{
+		to = g.have_before ? g.before : g.last;
+	}
+	else
+	{
+		to = g.have_after ? g.after : g.first;
+	}
+	focus_control(w, view, to.row, to.element, true, via);
+	/* What heard the keyboard move may have closed the view, or moved it on. */
+	if (still_in(w, view, generation) && ui_core_focused(w, view, &g.row, &g.element, &to.base) && g.row == to.row &&
+	    g.element == to.element)
+	{
+		(void)press_target(w, &to, (uint32_t)UI_DO_PRESS, -1.0, via);
+	}
+	return true;
 }
 
 void ui_input_capture(ui_input_ctx* c)

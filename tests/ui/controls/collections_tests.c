@@ -1897,6 +1897,86 @@ static void table_section_icons(dd_test* t)
 	ui_test_end(fx);
 }
 
+typedef struct action_rec
+{
+	uint64_t key;
+	uint32_t icon;
+	char action[4];
+	char path[4];
+} action_rec;
+
+/* A table without a title draws a row's icon before its first column's text, and in no other column; a row without one
+   keeps its text in line. */
+static void table_first_column_icon(dd_test* t)
+{
+	enum
+	{
+		ROW_ICON = 0xE8B7
+	};
+	static const ui_field fields[] = {
+		{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = offsetof(action_rec, key)},
+		{.use = UI_USE_COLUMN, .type = UI_TYPE_CHARS, .at = offsetof(action_rec, action), .size = 4, .width = 100},
+		{.use = UI_USE_COLUMN, .type = UI_TYPE_CHARS, .at = offsetof(action_rec, path), .size = 4, .width = 100},
+		{.use = UI_USE_ICON, .type = UI_TYPE_U32, .at = offsetof(action_rec, icon)},
+	};
+	action_rec records[] = {{.key = 1, .icon = ROW_ICON, .action = "A", .path = "P"},
+	                        {.key = 2, .action = "B", .path = "Q"}};
+	const ui_binding binding = {.fields = fields,
+	                            .field_count = sizeof fields / sizeof fields[0],
+	                            .records = records,
+	                            .count = 2,
+	                            .stride = sizeof records[0]};
+	ui_test_fixture* fx = ui_test_begin(t, NULL, window_size(640, 360), 1.0f);
+	if (fx == NULL)
+	{
+		return;
+	}
+	table_view v = {0};
+	view_init(&v.view, (def_list){table_def, 2}, (uint32_t)sizeof v, "actions");
+	DD_EXPECT_OK(t, ui_test_show(fx, &v.view));
+	DD_EXPECT_OK(t, ui_bind(&v.view, ID_ITEMS, binding));
+	DD_EXPECT(t, ui_test_frame(&fx->window));
+	ld_point at['Q' + 1] = {0};
+	ld_point icon_at = {0};
+	uint32_t icons = 0;
+	for (size_t i = 0; i < fx->window.last.layer_count; ++i)
+	{
+		const ui_layer* layer = &fx->window.last.layers[i];
+		if (layer->key != v.view.layer || layer->list == NULL)
+		{
+			continue;
+		}
+		const draw_cmd_view commands = draw_list_commands(layer->list);
+		for (size_t j = 0; j < commands.len; ++j)
+		{
+			if (commands.p[j].op != DRAW_OP_TEXT)
+			{
+				continue;
+			}
+			const draw_text_layout* text = draw_text_layouts_get(&layer->list->texts, commands.p[j].p.text.layout);
+			if (text == NULL || text->glyphs.len != 1)
+			{
+				continue;
+			}
+			const uint32_t glyph = text->glyphs.p[0].glyph;
+			if (glyph == ROW_ICON)
+			{
+				icons += 1;
+				icon_at = commands.p[j].p.text.origin;
+			}
+			else if (glyph <= 'Q')
+			{
+				at[glyph] = commands.p[j].p.text.origin;
+			}
+		}
+	}
+	DD_EXPECT_EQ_U64(t, 1, icons);
+	DD_EXPECT(t, icon_at.x > 0 && icon_at.x < at['A'].x && at['A'].x < at['P'].x);
+	DD_EXPECT(t, at['A'].x == at['B'].x && at['P'].x == at['Q'].x);
+	DD_EXPECT(t, icon_at.y < at['B'].y);
+	ui_test_end(fx);
+}
+
 /* A table's columns are its title and its column fields but the hidden one; a heading that sorts asks the view to
    sort, the same heading again the other way; a column's edge dragged sizes it; the rows read out their cells. */
 static void table_columns(dd_test* t)
@@ -4939,6 +5019,7 @@ static const dd_test_case rows_cases[] = {
 	{"tree_expanding", tree_expanding},
 	{"tree_value_expanding", tree_value_expanding},
 	{"table_section_icons", table_section_icons},
+	{"table_first_column_icon", table_first_column_icon},
 	{"table_columns", table_columns},
 	{"table_tree", table_tree},
 	{"tree_shares_the_slot_rail", tree_shares_the_slot_rail},
