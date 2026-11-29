@@ -54,6 +54,10 @@ namespace ui
 		std::string text;
 		std::string prefix;
 		std::vector<list_cell> cells;
+		// Cells at the row's right end, after its text, each in a column as wide as the widest of its place among
+		// the rows on show, so the rows' cells line up; the first given up where the text would keep less than a
+		// quarter of the row
+		std::vector<list_cell> trailing;
 		int depth = 0;
 		bool is_group = false;
 		bool expanded = false;
@@ -92,9 +96,17 @@ namespace ui
 		bool _sort_ascending = true;
 
 		bool _scroll_tracking = false;
+		// The widths of the trailing cells' columns among the rows on show, worked out as they are painted
+		mutable std::vector<int> _trailing_widths;
 
 		[[nodiscard]] int scrollbar_reserve() const;
 		[[nodiscard]] core::recti scrollbar_rect() const;
+		// Over the scrollbar the list draws: its thin bar, or its column
+		[[nodiscard]] bool on_own_scrollbar(core::pointi point) const;
+		void measure_trailing(render::draw_context& dc, render::font_face font) const;
+		// Draws the trailing cells that fit at the row's right end, and answers where the row's text has to end
+		int draw_trailing(render::draw_context& dc, const list_item& item, const core::recti& row,
+		                  render::font_face font, core::color32 bg, int text_left) const;
 		[[nodiscard]] core::color text_color(core::color32 value) const;
 		[[nodiscard]] render::font_face list_font() const;
 		void update_scrollbar();
@@ -153,6 +165,12 @@ namespace ui
 		[[nodiscard]] list_item_ptr selection_from_point(core::pointi point) const;
 		void select_list_item(const list_item_ptr& item, bool activated = true);
 
+		void scroll_column(int width) override;
+		using view_base::scroll_column;
+		void scroll_vertically_to(int position) override;
+		// The selected rows' centres
+		void scroll_marks(std::vector<int>& centres) const override;
+
 		// The list is a control: layout and painting are called by the element tree,
 		// while these event methods are called by its input manager.
 		core::sizei measure_content(render::measure_context& mc, int width_limit) const override;
@@ -161,13 +179,13 @@ namespace ui
 		void on_focus(bool focused, bool select_all) override;
 		bool on_key(char32_t key, platform::key_state keys) override;
 		bool on_text(std::string_view text) override;
-		void on_mouse_down(core::pointi loc, platform::key_state keys) override;
-		void on_mouse_move(core::pointi loc, bool captured) override;
-		void on_mouse_up(core::pointi loc, platform::key_state keys) override;
-		void on_double_click(core::pointi loc, platform::key_state keys) override;
-		void on_mouse_leave() override;
+		void on_pointer_down(const platform::pointer_event& /*e*/) override;
+		void on_pointer_move(const platform::pointer_event& /*e*/) override;
+		void on_pointer_up(const platform::pointer_event& /*e*/) override;
+		void on_double_click(const platform::pointer_event& /*e*/) override;
+		void on_pointer_leave(const platform::pointer_event& /*e*/) override;
 		void on_capture_lost() override;
-		bool on_wheel(core::pointi loc, int delta, platform::key_state keys) override;
+		bool on_wheel(const platform::wheel_event& /*e*/) override;
 		std::vector<command_ptr> context_commands(core::pointi loc) override;
 		platform::cursor cursor_at(core::pointi loc) const override;
 		void scale_changed() override;

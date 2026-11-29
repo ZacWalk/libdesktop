@@ -16,6 +16,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
@@ -79,16 +80,6 @@ namespace
 		return result;
 	}
 
-	std::vector<os::file_dialog_filter> image_save_filters()
-	{
-		return {
-			{std::string(platform::text().jpeg_best), "*.jpg;*.jpe;*.jpeg"},
-			{std::string(platform::text().png_best), "*.png"},
-			{std::string(platform::text().webp_best), "*.webp"},
-			{std::string(platform::text().jxl_best), "*.jxl"},
-			{std::string(platform::text().avif_best), "*.avif"},
-		};
-	}
 
 	class modal_dialog_host
 	{
@@ -144,6 +135,12 @@ namespace
 				{
 					auto& field = self->_definition.fields[found->second];
 					if (field.action) field.action();
+					if (field.fill)
+					{
+						auto values = self->read_values();
+						field.fill(values);
+						self->show_values(values);
+					}
 					return 0;
 				}
 			}
@@ -180,6 +177,7 @@ namespace
 				                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 170, y, 300, 24, _window,
 				                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
 				                          nullptr);
+				if (control && field.folder_completion) SHAutoComplete(control, SHACF_FILESYS_DIRS);
 				break;
 			}
 			case platform::modal_field_kind::check_box:
@@ -255,12 +253,13 @@ namespace
 			return bitmap;
 		}
 
-		void accept()
+		// Each field's value as its control holds it now, by id.
+		std::map<uint32_t, platform::modal_value> read_values() const
 		{
 			std::map<uint32_t, platform::modal_value> values;
 			for (size_t i = 0; i != _definition.fields.size(); ++i)
 			{
-				auto& field = _definition.fields[i];
+				const auto& field = _definition.fields[i];
 				const auto found = _controls.find(field.id);
 				if (found == _controls.end()) continue;
 				const auto control = found->second;
@@ -289,6 +288,41 @@ namespace
 					                       : int64_t{0};
 				}
 			}
+			return values;
+		}
+
+		// Shows the values given in the controls of the fields they name, as an action that fills the form in
+		// leaves them.
+		void show_values(const std::map<uint32_t, platform::modal_value>& values) const
+		{
+			for (const auto& field : _definition.fields)
+			{
+				const auto value = values.find(field.id);
+				const auto control = _controls.find(field.id);
+				if (value == values.end() || control == _controls.end()) continue;
+				if (const auto* const text = std::get_if<std::string>(&value->second);
+				    text && field.kind == platform::modal_field_kind::text)
+					SetWindowTextW(control->second, core::utf8_to_utf16(*text).c_str());
+				else if (const auto* const checked = std::get_if<bool>(&value->second);
+				         checked && field.kind == platform::modal_field_kind::check_box)
+					SendMessageW(control->second, BM_SETCHECK, *checked ? BST_CHECKED : BST_UNCHECKED, 0);
+				else if (const auto* const number = std::get_if<int64_t>(&value->second))
+				{
+					const auto at = std::ranges::find_if(field.choices,
+					                                     [number](const auto& c) { return c.second == *number; });
+					if (at == field.choices.end()) continue;
+					const auto index = static_cast<WPARAM>(at - field.choices.begin());
+					if (field.kind == platform::modal_field_kind::choice)
+						SendMessageW(control->second, CB_SETCURSEL, index, 0);
+					else if (field.kind == platform::modal_field_kind::search_list)
+						SendMessageW(control->second, LB_SETCURSEL, index, 0);
+				}
+			}
+		}
+
+		void accept()
+		{
+			auto values = read_values();
 			if (_definition.validate)
 			{
 				if (const auto error = _definition.validate(values))
@@ -360,6 +394,27 @@ namespace
 			const auto was_enabled = _owner && IsWindowEnabled(_owner);
 			if (_owner) EnableWindow(_owner, FALSE);
 			SetForegroundWindow(_window);
+			// The keyboard starts in the first text, with what the form names of it selected.
+			for (const auto& field : _definition.fields)
+			{
+				const auto control = _controls.find(field.id);
+				if (field.kind != platform::modal_field_kind::text || control == _controls.end()) continue;
+				SetFocus(control->second);
+				if (const auto& range = field.selection)
+				{
+					const auto* const text = std::get_if<std::string>(&field.value);
+					const auto utf16_offset = [text](const size_t bytes)
+					{
+						return text ? static_cast<LPARAM>(
+										  core::utf8_to_utf16(std::string_view(*text).substr(0, bytes)).size())
+						            : 0;
+					};
+					SendMessageW(control->second, EM_SETSEL, static_cast<WPARAM>(utf16_offset(range->first)),
+					             utf16_offset(range->second));
+				}
+				else SendMessageW(control->second, EM_SETSEL, 0, -1);
+				break;
+			}
 			platform::run_modal_loop([this] { return _window == nullptr; });
 			if (_window) DestroyWindow(_window);
 			if (_owner)
@@ -382,18 +437,26 @@ platform::message_box_result platform::message_box(platform::window* owner, cons
 		::MessageBoxW(native_owner(owner), wide_text.c_str(), wide_title.c_str(), message_box_flags(style)));
 }
 
+std::function<int(const std::vector<int>& button_ids)> platform::test_choice_dialog;
+
 int platform::show_choice(platform::window* owner, const choice_definition& definition)
 {
 	if (detail::agent_skips("a choice")) return 0;
 	if (definition.buttons.empty()) return 0;
+	// The task dialog answers Escape and its close button with IDCANCEL, 2, which an application's own button may be,
+	// so its buttons are numbered from 100 and mapped back: a cancel is no button, and answers 0.
+	constexpr int first_button = 100;
 	std::vector<std::wstring> labels;
 	std::vector<TASKDIALOG_BUTTON> buttons;
 	labels.reserve(definition.buttons.size());
 	buttons.reserve(definition.buttons.size());
+	int default_button = 0;
 	for (const auto& [id, label] : definition.buttons)
 	{
+		const auto native_id = first_button + static_cast<int>(buttons.size());
+		if (id == definition.default_id) default_button = native_id;
 		labels.push_back(core::utf8_to_utf16(label));
-		buttons.push_back({id, labels.back().c_str()});
+		buttons.push_back({native_id, labels.back().c_str()});
 	}
 	const auto title = core::utf8_to_utf16(definition.title);
 	const auto heading = core::utf8_to_utf16(definition.heading);
@@ -406,8 +469,8 @@ int platform::show_choice(platform::window* owner, const choice_definition& defi
 	config.pszContent = message.c_str();
 	config.pButtons = buttons.data();
 	config.cButtons = static_cast<UINT>(buttons.size());
-	config.nDefaultButton = definition.default_id;
-	config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+	config.nDefaultButton = default_button;
+	config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | (config.hwndParent ? TDF_POSITION_RELATIVE_TO_WINDOW : 0);
 	config.pszMainIcon = definition.warning ? TD_WARNING_ICON : TD_INFORMATION_ICON;
 	// TaskDialogIndirect exists only in Common Controls 6, which an executable gets from its manifest.
 	// Resolving it here rather than importing it keeps an executable without that manifest loadable;
@@ -419,9 +482,19 @@ int platform::show_choice(platform::window* owner, const choice_definition& defi
 		return module ? reinterpret_cast<task_dialog_indirect_fn>(GetProcAddress(module, "TaskDialogIndirect"))
 		              : nullptr;
 	}();
-	if (!task_dialog_indirect) return 0;
 	int selected = 0;
-	return SUCCEEDED(task_dialog_indirect(&config, &selected, nullptr, nullptr)) ? selected : 0;
+	if (test_choice_dialog)
+	{
+		std::vector<int> ids;
+		ids.reserve(buttons.size());
+		for (const auto& button : buttons) ids.push_back(button.nButtonID);
+		selected = test_choice_dialog(ids);
+	}
+	else if (!task_dialog_indirect || FAILED(task_dialog_indirect(&config, &selected, nullptr, nullptr)))
+		return 0;
+	return selected >= first_button && selected - first_button < static_cast<int>(definition.buttons.size())
+	           ? definition.buttons[static_cast<size_t>(selected - first_button)].first
+	           : 0;
 }
 
 std::optional<std::map<uint32_t, platform::modal_value>> platform::show_modal_dialog(
@@ -429,6 +502,24 @@ std::optional<std::map<uint32_t, platform::modal_value>> platform::show_modal_di
 {
 	if (detail::agent_skips("a dialog")) return std::nullopt;
 	return modal_dialog_host(native_owner(owner), std::move(definition)).run();
+}
+
+// The system's own dialog answers here, so none a layer above supplies is ever called.
+// NOLINTNEXTLINE(performance-unnecessary-value-param): the Linux backend keeps the dialog it is given
+void platform::set_modal_dialog(modal_dialog_function)
+{
+}
+
+// The system's own message boxes answer here, so none a layer above supplies is ever called.
+// NOLINTNEXTLINE(performance-unnecessary-value-param): the Linux backend keeps the message boxes it is given
+void platform::set_message_boxes(message_boxes)
+{
+}
+
+// The system's own pickers answer here, so none a layer above supplies is ever called.
+// NOLINTNEXTLINE(performance-unnecessary-value-param): the Linux backend keeps the pickers it is given
+void platform::set_file_pickers(file_pickers)
+{
 }
 
 bool platform::browse_for_folder(platform::window* owner, core::folder_path& path, const std::string_view title)
@@ -443,15 +534,6 @@ bool platform::browse_for_folder(platform::window* owner, core::folder_path& pat
 	return true;
 }
 
-bool platform::prompt_for_save_path(platform::window* owner, core::file_path& path)
-{
-	if (detail::agent_skips("a save picker")) return false;
-	const auto result = os::save_file_dialog(reinterpret_cast<uintptr_t>(native_owner(owner)), {}, path.pack(),
-	                                         image_save_filters());
-	if (!result.accepted()) return false;
-	path = core::file_path(result.paths.front());
-	return true;
-}
 
 bool platform::prompt_for_open_paths(platform::window* owner, std::vector<core::file_path>& paths,
                                      const std::vector<file_dialog_filter>& filters, const bool allow_multiple,

@@ -10,6 +10,14 @@
 
 #pragma once
 
+#include "libdesktop/core/strings.h"
+
+#include <format>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <vector>
+
 namespace core
 {
 	class file_path;
@@ -457,6 +465,8 @@ namespace core
 			assert_true(is_valid());
 		}
 
+		// A folder held as a path: folder() is that folder and the name is empty, as a list holding folders and files
+		// side by side keeps a folder. To name a folder within its parent, build the path from the folder's text.
 		explicit file_path(const folder_path folder) : _folder(folder) { assert_true(is_valid()); }
 
 		file_path(const folder_path folder, const std::string_view name) : _folder(folder), _name(core::cache(name))

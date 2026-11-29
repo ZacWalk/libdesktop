@@ -6,11 +6,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: The controls libdesktop-render draws itself - push, check and radio buttons, command links,
-// the slider, the toolbar, the text edit and the date field, each an element of the tree drawn where it
-// sits in it - the input manager that gives them a frame's pointer and keyboard, and the drawn menu. A
-// window layer forwards its input to its input manager, which finds the controls in its host's tree, so
-// one implementation serves every platform. The window-free models the controls edit with are here too,
-// and are tested without a window.
+// the slider, the toolbar, the text edit, the date field, the drop-down list, the progress bar and the tab
+// strip, with the tab view that shows a page under it - each an element of the tree drawn where it sits in it -
+// the input manager that gives them a frame's pointer and keyboard, and the drawn menu. A window layer forwards its
+// input to its input manager, which finds the controls in its host's tree, so one implementation serves every
+// platform. The window-free models the controls edit with are here too, and are tested without a window.
 
 #pragma once
 
@@ -679,11 +679,32 @@ namespace ui
 	// What an edit checking against this dictionary underlines; nothing without one.
 	std::vector<spelling_range> unknown_words(std::string_view text, const spelling_dictionary* dictionary);
 
+	// How an application's labels mark, with '&', the character that chooses them.
+	enum class mnemonic_rule : uint8_t
+	{
+		// Before a word '&' marks its first character - "&OK", "As &JPEG", "分析(&A)" - and anywhere else it is
+		// text, so a name or an address shown in a menu needs nothing done to it: "R&B", "Fitness & Workout". For an
+		// application whose menus show such text as it is.
+		word_start,
+		// Windows' rule, and the one labels are read by unless the application sets another: '&' marks the character
+		// after it wherever it is - "E&xit", "Cu&t" - so a name or an address shown in a menu has its ampersands
+		// doubled (escape_mnemonic), as libdesktop's own menus double theirs. One before a space, or at the end, is
+		// text.
+		anywhere,
+	};
+
+	// The rule every label of the application is read by: anywhere until the application sets another, before it makes
+	// its window.
+	void set_mnemonic_rule(mnemonic_rule rule);
+	mnemonic_rule current_mnemonic_rule();
+
+	// Text shown as it is under either rule - a file's name or an address in a menu - its ampersands doubled.
+	std::string escape_mnemonic(std::string_view text);
+
 	// A button's label as it is shown, and the character its '&' marks, which a dialog's keyboard
-	// presses the button with. A marker comes before a word and not inside one, as the application's
-	// labels are written ("&OK", "As &JPEG", "分析(&A)"); "R&B" and "Fitness & Workout" keep their
-	// ampersand, and "&&" shows one. The key is an upper-case letter or a digit, as key codes name
-	// them; zero when nothing is marked or what is marked has no key code.
+	// presses the button with, by the application's rule or the one given; "&&" shows one ampersand.
+	// The key is an upper-case letter or a digit, as key codes name them; zero when nothing is marked or
+	// what is marked has no key code.
 	struct mnemonic_label
 	{
 		std::string text;
@@ -694,6 +715,7 @@ namespace ui
 	};
 
 	mnemonic_label parse_mnemonic(std::string_view label);
+	mnemonic_label parse_mnemonic(std::string_view label, mnemonic_rule rule);
 
 	// The face the controls draw an icon in. The caption buttons' glyphs fill more of the icon font's
 	// square than the rest of the set, so they are drawn a size down to sit level with the icons beside
@@ -724,8 +746,8 @@ namespace ui
 	class menu_session;
 
 	// A row of an open menu as it shows: an item, a separator, a row of buttons - each a cell, a row of its own - or
-	// content its owner draws. Text is without its mnemonic marker; keys is the accelerator text beside it. Bounds are
-	// the level's popup's client pixels.
+	// content its owner draws. Text is without its mnemonic marker; keys is the accelerator text beside it, or in a
+	// cell's tooltip, and reason why it is dimmed. Bounds are the level's popup's client pixels.
 	struct menu_row_state
 	{
 		enum class kind
@@ -740,6 +762,7 @@ namespace ui
 		command_ptr command;
 		std::string text;
 		std::string keys;
+		std::string reason;
 		bool enabled = true;
 		bool checked = false;
 		bool submenu = false;
@@ -822,6 +845,7 @@ namespace ui
 	// Where a bubble with content of content_extent goes beside anchor, in screen pixels: above it - or
 	// to its left when horizontal - and on the other side when the work area leaves no room. The bounds
 	// take the shadow and the padding around the content; focus is the point the bubble's arrow aims at.
+	// x_focus is relative to the anchor's left edge, or -1 to use its centre.
 	struct bubble_placement
 	{
 		core::recti bounds;
@@ -868,13 +892,15 @@ namespace ui
 		virtual void keyboard_to_frame() {}
 		// Whether typing is expected, and where the caret is for an input method's candidates.
 		virtual void text_input(bool active, core::recti caret) = 0;
-		// Starts or stops the timer that calls input_manager::blink.
-		virtual void caret_timer(bool on, uint32_t interval_ms) = 0;
+		// Starts or stops the timer that calls input_manager::blink every interval.
+		virtual void caret_timer(bool on, std::chrono::milliseconds interval) = 0;
 		// Only a dialog closes on Escape and presses its default button on Return.
 		virtual bool is_dialog() const = 0;
 		virtual void close(bool cancel) = 0;
 		// Whether the toolbar button for a maximize command may answer as the window's caption button.
 		virtual bool presents_caption_button() const { return false; }
+		// What the tree shows changed - a tab view showed another page - so the window lays it out again.
+		virtual void invalidate_layout() {}
 	};
 
 	class input_manager;
@@ -885,9 +911,9 @@ namespace ui
 	// A control the module draws: an element of the tree, measured and laid out by flex like any other and
 	// drawn by its own render where it sits in the tree, then given the pointer and the keyboard by the
 	// input_manager of the frame whose host's tree it is found in. Made apart from any frame, it holds what
-	// it is given until a frame finds it. Each kind - button, edit, trackbar, toolbar and date field - has
-	// one implementation, private to the module, so what an owner asks of a control is answered directly;
-	// the virtual methods here are the behaviour the kinds differ in.
+	// it is given until a frame finds it. Each kind - button, edit, slider, toolbar, date field, drop-down list,
+	// progress bar and tab strip - has one implementation, private to the module, so what an owner asks of a control
+	// is answered directly; the virtual methods here are the behaviour the kinds differ in.
 	class control : public element, public std::enable_shared_from_this<control>
 	{
 	public:
@@ -964,15 +990,23 @@ namespace ui
 		// worked with them.
 		virtual bool claims_key(char32_t /*key*/, platform::key_state /*keys*/) const { return false; }
 		virtual bool on_text(std::string_view /*text*/) { return false; }
-		virtual void on_mouse_down(core::pointi /*loc*/, platform::key_state /*keys*/) {}
-		virtual void on_mouse_move(core::pointi /*loc*/, bool /*captured*/) {}
-		virtual void on_mouse_up(core::pointi /*loc*/, platform::key_state /*keys*/) {}
-		virtual void on_double_click(core::pointi loc, const platform::key_state keys) { on_mouse_down(loc, keys); }
-		virtual void on_mouse_leave() {}
+		// The pointer, in the control's own pixels from its bounds' corner: a press, a move - captured while its
+		// press holds the pointer - a release, a second quick press, and the pointer leaving. A control hears the
+		// presses it takes, the left button's unless it says otherwise; one it takes never reaches its frame's host -
+		// a middle click that closes a document's tab.
+		virtual bool takes(const platform::pointer_event& e) const
+		{
+			return e.button == platform::pointer_button::left;
+		}
+		virtual void on_pointer_down(const platform::pointer_event& /*e*/) {}
+		virtual void on_pointer_move(const platform::pointer_event& /*e*/) {}
+		virtual void on_pointer_up(const platform::pointer_event& /*e*/) {}
+		virtual void on_double_click(const platform::pointer_event& e) { on_pointer_down(e); }
+		virtual void on_pointer_leave(const platform::pointer_event& /*e*/) {}
 		// The pointer it held since a press was taken from it before the button was let go - by a message box,
 		// another window or the system - so whatever the press began ends here, with no release to finish it.
 		virtual void on_capture_lost() {}
-		virtual bool on_wheel(core::pointi /*loc*/, int /*delta*/, platform::key_state /*keys*/) { return false; }
+		virtual bool on_wheel(const platform::wheel_event& /*e*/) { return false; }
 		virtual std::vector<command_ptr> context_commands(core::pointi /*loc*/) { return {}; }
 		virtual platform::cursor cursor_at(core::pointi /*loc*/) const { return platform::cursor::normal; }
 		virtual core::recti caret_bounds() const { return {}; }
@@ -989,6 +1023,8 @@ namespace ui
 		double scale() const;
 		void invalidate() const;
 		void invalidate(core::recti r) const;
+		// Asks its window to lay the tree out again.
+		void invalidate_layout() const;
 		bool is_focused() const;
 		void take_focus(bool select_all);
 		// Where its own coordinates - the ones it draws and is given the pointer in - sit in its frame's
@@ -1096,10 +1132,11 @@ namespace ui
 	{
 	public:
 		// As given, with its mnemonic marker.
-		std::string window_text() const;
-		void window_text(std::string_view text);
-		bool is_checked() const;
-		void set_checked(bool checked);
+		std::string text() const;
+		void text(std::string_view words);
+		bool checked() const;
+		// Checked from code, which is not reported.
+		void checked(bool on);
 		void click();
 
 	private:
@@ -1112,15 +1149,18 @@ namespace ui
 	// A radio group is one Tab stop, entered at its checked button.
 	bool is_tab_stop(const control& c, const std::vector<control_ptr>& controls);
 
-	// Text is UTF-8 with '\n' line breaks, and offsets count its bytes. window_text(text) from code puts the
+	// Text is UTF-8 with '\n' line breaks, and offsets count its bytes. text(text) from code puts the
 	// caret at the end and, being the owner's own value, is not reported to changed; a multi-line edit without
 	// the focus shows the text from its first line, and its caret once it has the focus. A negative offset is
-	// the end of the text.
+	// the end of the text. The field is the palette's edit_background, the one installed as it is drawn, until
+	// set_background pins a colour of the application's own.
 	class edit : public control
 	{
 	public:
-		std::string window_text() const;
-		void window_text(std::string_view text);
+		std::string text() const;
+		void text(std::string_view words);
+		// What the empty box says it is for, shown while it holds nothing: edit_styles::cue.
+		std::string cue() const;
 		void select(int start, int end);
 		void select_all();
 		void set_icon(icon_index icon);
@@ -1131,14 +1171,16 @@ namespace ui
 		edit() = default;
 	};
 
-	class trackbar : public control
+	// A value from a range, chosen along a track by its thumb, the arrows, Home and End.
+	class slider_control : public control
 	{
 	public:
-		int get_pos() const;
-		void set_pos(int val);
+		int value() const;
+		// Moves the thumb from code, which is not reported.
+		void value(int position);
 
 	protected:
-		trackbar() = default;
+		slider_control() = default;
 	};
 
 	class toolbar : public control
@@ -1164,6 +1206,9 @@ namespace ui
 		core::recti button_bounds(const command_ptr& command) const;
 		// Its buttons, in order, separators left out.
 		std::vector<shown_button> buttons() const;
+		// Drops a command's button's menu down from the button, as a press on it does - for a key that opens it, as
+		// Alt+F opens a browser's - and returns once it has closed: false where no button the toolbar shows can open it.
+		bool open_menu(const command_ptr& command);
 
 	protected:
 		toolbar() = default;
@@ -1173,28 +1218,173 @@ namespace ui
 	{
 	public:
 		// The date as it is shown.
-		std::string window_text() const;
-		core::date_t date() const;
+		std::string text() const;
+		core::date_t value() const;
 		// Shows another date, as choosing it would: the owner hears of it, and anything typed but not yet
 		// finished is dropped.
-		void date(core::date_t val);
+		void value(core::date_t date);
 
 	protected:
 		date_time_control() = default;
 	};
 
-	// The controls, each made apart from any frame.
-	edit_ptr make_edit(const edit_styles& styles, std::string_view text,
-	                   std::function<void(const std::string&)> changed);
-	trackbar_ptr make_slider(int min, int max, std::function<void(int, bool)> changed);
+	// One of a list chosen, shown on a button that drops the list down in a menu. The arrows, Home, End, Page Up and
+	// Page Down choose another in place, as the wheel does while it has the keyboard; Space, F4, Alt with an arrow and a
+	// press drop the list down. What the user chooses is reported; what code chooses is not.
+	class dropdown_list : public control
+	{
+	public:
+		// The one chosen, or -1 for none.
+		[[nodiscard]] int selected() const;
+		void select(int index);
+		[[nodiscard]] const std::vector<std::string>& items() const;
+		// Another list, and the one of it chosen.
+		void items(std::vector<std::string> labels, int selected);
+		// The one chosen as it is shown; empty with none chosen.
+		[[nodiscard]] std::string text() const;
+
+	protected:
+		dropdown_list() = default;
+	};
+
+	// How far work has got: a pill that fills from 0 to 1 or, while how much is unknown, along which a third of it
+	// slides. It takes no input.
+	class progress_bar : public control
+	{
+	public:
+		// nullopt while how much is unknown.
+		[[nodiscard]] std::optional<double> value() const;
+		void value(std::optional<double> fraction);
+
+	protected:
+		progress_bar() = default;
+	};
+
+	// How a tab strip draws its tabs. Each is the looks every strip's entries share, so a selection never reads as a
+	// hover and the keyboard's ring is round what it is on.
+	enum class tab_look : uint8_t
+	{
+		// Each tab an entry of the strip: the chosen one in selection_fill and the one under the pointer in hover_fill,
+		// over a rule along the strip's foot.
+		strip,
+		// The chosen tab raised into the page it shows - the strip's ground lightened - with a line of the accent
+		// along its top, as a document's tabs are drawn.
+		page,
+	};
+
+	// How a tab strip draws its tabs and what it offers. Lengths are logical units, and a colour of 0 is the one the
+	// palette and the colours the strip is drawn in give.
+	struct tab_styles
+	{
+		tab_look look = tab_look::strip;
+		// Each tab has a button that asks to close it, as a middle click on it does: a document's tabs.
+		bool closable = false;
+		// A button after the last tab asks for a new one.
+		bool add_button = false;
+		// The strip takes the keyboard - by a press on a tab, by Tab - to choose with the keys, as a page's tabs do; a
+		// document's leave it with the document, whose application steps through them.
+		bool takes_keyboard = true;
+		// The tabs share the strip's width alike rather than each being as wide as its title; none is wider than
+		// max_tab_width where that is set.
+		bool fill = false;
+		int max_tab_width = 0;
+		// The strip's height; 0 for a line of its font with room round it.
+		int height = 0;
+		// How far the page look rounds a tab's top corners, and how far below the strip's top its tabs start.
+		int corner_radius = 0;
+		int top_inset = 4;
+		render::font_face font = render::font_face::dialog;
+		// The chosen tab's font; none for font.
+		render::font_face selected_font{};
+		// The page look's colours: the chosen tab, the line along its top, its title, the other tabs' titles, and the
+		// tab under the pointer.
+		core::color32 page = 0;
+		core::color32 accent = 0;
+		core::color32 text = 0;
+		core::color32 dim_text = 0;
+		core::color32 hover = 0;
+
+		bool operator==(const tab_styles&) const = default;
+	};
+
+	// What a tab strip tells its owner: the tab the user chose, by a press or the keys; and what the user asks of it -
+	// to close a tab, by its button or a middle click, or for a new one - which the owner does, or does not, and gives
+	// the strip its tabs again. Each member has an initializer, so a designated initializer naming only some leaves
+	// GCC's -Wextra quiet.
+	struct tab_events
+	{
+		std::function<void(int)> selected{};
+		std::function<void(int)> close{};
+		std::function<void()> add{};
+	};
+
+	// A row of tabs, one chosen: what a tab view shows over its pages, or alone over what an application shows of the
+	// tab chosen itself - a document's view. A press chooses a tab. While it has the keyboard, Left and Right, and
+	// Ctrl+Tab, Ctrl+Page Down, Ctrl+Shift+Tab and Ctrl+Page Up, choose the next and the one before, round from one end
+	// to the other, and Home and End the first and the last.
+	class tab_strip : public control
+	{
+	public:
+		// The tabs it shows and the one chosen, -1 for none, as its owner's model has them: nothing is reported.
+		void tabs(std::vector<std::string> titles, int selected);
+		[[nodiscard]] const std::vector<std::string>& titles() const;
+		[[nodiscard]] int selected() const;
+		// Chooses a tab from code, which is not reported.
+		void select(int index);
+		// How it draws its tabs and what it offers, which an application whose fonts follow its scale gives it again as
+		// the scale changes; laid out again then, it arranges its tabs anew.
+		[[nodiscard]] const tab_styles& styles() const;
+		void styles(const tab_styles& value);
+		// Where a tab is, its close button and the button that adds one, in the frame's client pixels - empty where
+		// there is none - for whoever works the strip from outside it: an agent, a test.
+		[[nodiscard]] core::recti tab_bounds(int index) const;
+		[[nodiscard]] core::recti close_bounds(int index) const;
+		[[nodiscard]] core::recti add_bounds() const;
+
+	protected:
+		tab_strip() = default;
+	};
+
+	using dropdown_list_ptr = std::shared_ptr<dropdown_list>;
+	using progress_bar_ptr = std::shared_ptr<progress_bar>;
+	using tab_strip_ptr = std::shared_ptr<tab_strip>;
+
+	// A page of a tab view: its tab's title, and what it shows while its tab is chosen.
+	struct tab_page
+	{
+		std::string title;
+		element_ptr content;
+	};
+
+	// A tab strip over the page of the tab chosen, one page shown at a time. It is as tall as its tallest page, so
+	// choosing another moves nothing round it. Ctrl+Tab and the keys beside it reach it from any control on a page that
+	// leaves them, and the keyboard on a page that is put away goes to the strip.
+	class tab_view : public element
+	{
+	public:
+		[[nodiscard]] int selected() const;
+		// Shows another page from code; the owner is not told.
+		void select(int index);
+		[[nodiscard]] size_t size() const;
+		[[nodiscard]] element_ptr page(int index) const;
+		void add(tab_page added);
+		// Takes a page out: the one after it shows where it was shown, or else the one before.
+		void remove(int index);
+		void title(int index, std::string_view text);
+		[[nodiscard]] tab_strip_ptr strip() const;
+
+	protected:
+		tab_view() = default;
+	};
+
+	using tab_view_ptr = std::shared_ptr<tab_view>;
+
+	// The chrome round what an application shows, each made apart from any frame: a toolbar of commands' buttons, and
+	// a strip of tabs over what the application shows of the one chosen. The controls content is made of come from
+	// ui/compose.h: push_button, checkbox, text_input, slider and the rest.
 	toolbar_ptr make_toolbar(const toolbar_styles& styles, const std::vector<command_ptr>& buttons);
-	button_ptr make_button(std::string_view text, std::function<void()> invoke, bool default_button = false);
-	button_ptr make_button(icon_index icon, std::string_view title, std::string_view details,
-	                       std::function<void()> invoke, bool default_button = false);
-	button_ptr make_check_button(bool val, std::string_view text, bool is_radio, std::function<void(bool)> changed,
-	                             int radio_group = radio_group_default);
-	date_time_control_ptr make_date_time_control(core::date_t val, std::function<void(core::date_t)> changed,
-	                                             bool include_time);
+	tab_strip_ptr make_tab_strip(std::vector<std::string> titles, int selected, tab_events events,
+	                             const tab_styles& styles = {});
 
 	// Calls f(element, offset, visible, ancestors_enabled) for root and everything under it, in the tree's
 	// order: offset is where content coordinates sit in the frame, visible whether it and every element
@@ -1247,15 +1437,18 @@ namespace ui
 		// Whether a shown control is at loc.
 		bool hit(core::pointi loc) const;
 		// Each answers whether a control took the event, so the window keeps it from its frame host.
-		bool mouse_move(core::pointi loc);
-		bool mouse_down(core::pointi loc, platform::key_state keys);
-		bool mouse_up(core::pointi loc, platform::key_state keys);
-		bool mouse_double_click(core::pointi loc, platform::key_state keys);
-		void mouse_leave();
+		// The pointer, in the frame's client pixels; each answers whether a control took it, which its frame's host
+		// then never hears.
+		bool pointer_move(const platform::pointer_event& e);
+		bool pointer_down(const platform::pointer_event& e);
+		bool pointer_up(const platform::pointer_event& e);
+		bool double_click(const platform::pointer_event& e);
+		void pointer_leave();
 		// The window lost the pointer while a control held it since a press: the control lets go of it, and of
 		// whatever the press began, without a release.
 		void cancel_capture();
-		bool wheel(core::pointi loc, int delta, platform::key_state keys);
+		// The vertical wheel, to the control under the pointer.
+		bool wheel(const platform::wheel_event& e);
 		bool context_menu(core::pointi loc);
 		bool key_down(char32_t key, platform::key_state keys);
 		// Whether the focused control takes key before the window offers it to its application.
@@ -1324,6 +1517,8 @@ namespace ui
 		// A focused control that has gone - its owner let go of it - lets go of the focus with it.
 		void release_gone_focus();
 		bool move_focus(bool forward);
+		// A key the focused control did not take, offered to the elements holding it, innermost first.
+		bool offer_to_holders(const control& focused, char32_t key, platform::key_state keys) const;
 		void update_text_input();
 	};
 

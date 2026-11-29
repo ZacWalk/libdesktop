@@ -84,7 +84,8 @@ namespace
 		return result;
 	}
 
-	ComPtr<IPortableDevice> open_device(const std::wstring& id)
+	// `refused` is set when the device itself would not open, as against the objects to open it with not being made.
+	ComPtr<IPortableDevice> open_device(const std::wstring& id, bool* refused = nullptr)
 	{
 		ComPtr<IPortableDeviceValues> client;
 		if (FAILED(CoCreateInstance(CLSID_PortableDeviceValues, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&client))))
@@ -114,6 +115,7 @@ namespace
 		if (FAILED(hr))
 		{
 			core::log(__FUNCTION__, std::format("Could not open a portable device ({})", describe(hr)));
+			if (refused) *refused = true;
 			return nullptr;
 		}
 
@@ -260,7 +262,7 @@ namespace
 
 	platform::file_op_result failure(std::string message)
 	{
-		return {platform::file_op_result_code::FAILED, std::move(message)};
+		return {platform::file_op_result_code::failed, std::move(message)};
 	}
 
 	// The device's times on the copy - created as well as modified, so what files a picture by when it was taken
@@ -292,7 +294,7 @@ namespace
 	struct object_copy
 	{
 		bool unread = false;
-		platform::file_op_result result{platform::file_op_result_code::OK};
+		platform::file_op_result result{platform::file_op_result_code::ok};
 	};
 
 	object_copy copy_object(IPortableDeviceResources* resources, const platform::portable_copy_t& file,
@@ -312,8 +314,8 @@ namespace
 		if (!out)
 		{
 			return {false,
-			        {platform::exists(file.destination) ? platform::file_op_result_code::ALREADY_EXISTS
-			                                            : platform::file_op_result_code::FAILED,
+			        {platform::exists(file.destination) ? platform::file_op_result_code::already_exists
+			                                            : platform::file_op_result_code::failed,
 			         std::format("Could not create {}", file.destination.str())}};
 		}
 
@@ -324,7 +326,7 @@ namespace
 		{
 			if (token.is_cancelled())
 			{
-				result.result = {platform::file_op_result_code::CANCELLED};
+				result.result = {platform::file_op_result_code::cancelled};
 				break;
 			}
 
@@ -369,16 +371,27 @@ platform::portable_devices_t platform::portable_devices()
 
 	for (const auto& id : device_ids(manager.Get()))
 	{
-		// One that will not open - a phone still locked, or asking which way to connect - is still offered, since
-		// that is the moment to say it needs unlocking; a drive always opens.
-		if (const auto device = open_device(id))
+		// One that will not open - a phone still locked, or asking which way to connect - is still offered, with why,
+		// since that is the moment to say it needs unlocking; a drive always opens.
+		auto refused = false;
+
+		if (const auto device = open_device(id, &refused))
 		{
 			const auto mass_storage = is_mass_storage(device.Get());
 			device->Close();
 			if (mass_storage) continue;
 		}
 
-		result.emplace_back(core::utf16_to_utf8(id), core::utf16_to_utf8(friendly_name(manager.Get(), id)));
+		auto& listed = result.emplace_back(core::utf16_to_utf8(id),
+		                                   core::utf16_to_utf8(friendly_name(manager.Get(), id)));
+
+		// WPD says no more than that it would not open, so one sentence covers a phone that is locked and one that is
+		// asking how to connect.
+		if (refused)
+		{
+			listed.unavailable = "The device could not be opened. It may be locked, or waiting for you to let this "
+								 "computer access its files: unlock it, allow access if it asks, and try again.";
+		}
 	}
 
 	return result;
@@ -492,7 +505,7 @@ platform::portable_copy_result platform::copy_from_portable_device(const std::st
 	{
 		if (token.is_cancelled())
 		{
-			result.stopped = {file_op_result_code::CANCELLED};
+			result.stopped = {file_op_result_code::cancelled};
 			break;
 		}
 

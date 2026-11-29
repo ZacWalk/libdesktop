@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "libdesktop/render.h"
+
 namespace ui
 {
 	namespace style
@@ -29,6 +31,8 @@ namespace ui
 			core::color32 view_selected_background = 0;
 			core::color32 view_background = 0;
 			core::color32 view_text = 0;
+			// The characters of a name that what was typed matched, in a list of completions or results.
+			core::color32 match_text = 0;
 
 			core::color32 dialog_background = 0;
 			core::color32 dialog_text = 0;
@@ -46,8 +50,8 @@ namespace ui
 			core::color32 info_background = 0;
 		};
 
-		// The colours a platform takes from the running theme. The rest of the palette is the product's own
-		// and identical on every platform.
+		// The colours a platform takes from the running theme. The rest of the palette is the product's own and
+		// identical on every platform.
 		struct system_colors
 		{
 			core::color32 edit_background = 0x00ffffff;
@@ -55,11 +59,19 @@ namespace ui
 			core::color32 desktop_background = 0x00000000;
 		};
 
+		// The field text is typed into in a dark palette an application makes its own: dark, with white text, like the
+		// bars round it. The palette install makes takes its fields from the system.
+		constexpr core::color32 dark_edit_background = 0x00202020;
+		constexpr core::color32 dark_edit_text = 0x00ffffff;
+
 		// The installed palette, which everything that draws reads.
 		extern const theme& colors;
 
 		// Installs the palette. The platform layer calls this once at startup, before anything draws.
 		void install(const system_colors& system);
+
+		// Installs an application's own complete palette, on the UI thread, in place of the one install made.
+		void set_palette(const theme& value);
 
 		// How a row reads at a glance by what it does or what became of it: as it is; nothing - left as it is, or
 		// never reached; something made, copied or added; something replaced, moved or removed; and what a run did
@@ -94,18 +106,32 @@ namespace ui
 	// 60Hz frame reproduces exactly the fixed 0.333 per frame this replaced.
 	constexpr float alpha_fade_rate = 24.33f;
 
-	// Fraction of the remaining distance a fade closes this frame, recomputed once per frame from
-	// real elapsed time. Without it a fade advances per frame, so its duration is set by how fast
-	// the machine renders - the same fade runs twice as fast on a 120Hz display as on a 60Hz one.
-	// Written by prepare_frame and read by every step() it drives, so it is UI-thread-owned like
-	// animations_enabled and the animations map beside it.
-	extern float animation_step_factor;
+	// The animations the library and the application run: each step is called once a frame until it answers false.
+	// owner keys one - starting another for the same owner replaces it - and an owner that goes away stops its own.
+	// While any runs, the library asks the platform for each frame (platform::request_frame); on the UI thread.
+	void animate(const void* owner, std::function<bool()> step);
+	void stop_animation(const void* owner);
+	// Every animation, where it stands: a test between cases, or an application closing.
+	void stop_animations();
+	bool is_animating(const void* owner);
+	size_t animation_count();
+	// Runs each animation once and drops those that finish; true while any remain. A frame lasts the real time since
+	// the last, held between 1/240 and 1/15 of a second so a stall, a breakpoint or a first frame cannot snap a fade to
+	// its end. Given seconds, the frame lasts that long: a test's frame of known length.
+	bool step_animations();
+	bool step_animations(double seconds);
+	// The fraction of the remaining distance a fade closes this frame, set by step_animations from the frame's length.
+	// Without it a fade advances per frame, so its duration is set by how fast the machine renders - the same fade
+	// runs twice as fast on a 120Hz display as on a 60Hz one.
+	float animation_step();
+	// The fraction a fade closes in a frame that lasts seconds: for a fade an application steps on its own clock.
+	float animation_step(double seconds);
 
 	inline bool step_color_alpha(core::color& value, const core::color target)
 	{
 		const auto delta = target - value;
 		if (delta.abs_sum() <= core::color::color_epsilon) return false;
-		value += render::animations_enabled ? delta * animation_step_factor : delta;
+		value += render::animations_enabled() ? delta * animation_step() : delta;
 		return true;
 	}
 
@@ -118,7 +144,7 @@ namespace ui
 
 	inline int gated_fade_alpha_step(const int current, const int target)
 	{
-		return render::animations_enabled ? fade_alpha_step(current, target) : target;
+		return render::animations_enabled() ? fade_alpha_step(current, target) : target;
 	}
 
 	class animate_alpha
@@ -140,7 +166,7 @@ namespace ui
 		void reset(const float v, const float t)
 		{
 			_target = t;
-			_val = render::animations_enabled ? v : t;
+			_val = render::animations_enabled() ? v : t;
 		}
 
 		void val(const float v) { _val = v; }
@@ -148,25 +174,26 @@ namespace ui
 		void target(const float v)
 		{
 			_target = v;
-			if (!render::animations_enabled) _val = v;
+			if (!render::animations_enabled()) _val = v;
 		}
 
-		bool step()
+		bool step() { return step(animation_step()); }
+
+		// Closes part of the distance to the target: animation_step() a frame, or animation_step(seconds) for a fade
+		// an application steps on its own clock.
+		bool step(const float part)
 		{
 			const auto dd = _target - _val;
 
-			if (!render::animations_enabled || std::abs(dd) < 0.001f)
+			if (!render::animations_enabled() || std::abs(dd) < 0.001f)
 			{
 				const auto changed = _val != _target;
 				_val = _target;
 				return changed;
 			}
 
-			_val += dd * animation_step_factor;
+			_val += dd * part;
 			return true;
 		}
 	};
-
-	extern std::unordered_map<void*, std::function<bool()>> animations;
-
 }

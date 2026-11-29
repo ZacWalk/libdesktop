@@ -72,7 +72,7 @@ namespace ui
 	class edge_scroll
 	{
 		bool _running = false;
-		uint64_t _last = 0;
+		int64_t _last = 0;
 		double _carry = 0.0;
 
 	public:
@@ -83,9 +83,9 @@ namespace ui
 		}
 
 		// How far to scroll a list running from start to end along the drag, for a pointer at `at` along it and the
-		// time `now` in milliseconds: less than 0 back towards start, more on towards end. Out of both zones it is 0,
+		// time `now` in core::now_ms: less than 0 back towards start, more on towards end. Out of both zones it is 0,
 		// and the clock stops, so the first step back in a zone starts it again rather than leaping.
-		[[nodiscard]] int step(const int at, const int start, const int end, const double scale, const uint64_t now)
+		[[nodiscard]] int step(const int at, const int start, const int end, const double scale, const int64_t now)
 		{
 			const auto length = std::max(1, end - start);
 			const auto depth_zone = zone(length, scale);
@@ -114,7 +114,7 @@ namespace ui
 
 		[[nodiscard]] int step(const int at, const int start, const int end, const double scale)
 		{
-			return step(at, start, end, scale, core::tick_count64());
+			return step(at, start, end, scale, core::now_ms());
 		}
 
 		void reset()

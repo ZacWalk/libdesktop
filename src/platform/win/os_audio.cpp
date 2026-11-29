@@ -137,7 +137,7 @@ namespace
 		// operations below, so these are atomic rather than plain bools.
 		std::atomic<bool> _device_lost = false;
 		std::atomic<bool> _playing = false;
-		double _vol = -1;
+		float _vol = -1;
 
 	public:
 		explicit wasapi_sound(const double ring_seconds) : _ring_seconds(ring_seconds) {}
@@ -534,13 +534,13 @@ namespace
 			}
 		}
 
-		void volume(const double vol) override
+		void set_volume(const float gain) override
 		{
 			std::unique_lock lock(_rw);
 
-			if (_sav && std::fabs(_vol - vol) > std::numeric_limits<double>::epsilon())
+			if (_sav && std::fabs(_vol - gain) > std::numeric_limits<float>::epsilon())
 			{
-				const auto hr = _sav->SetMasterVolume(static_cast<float>(vol), nullptr);
+				const auto hr = _sav->SetMasterVolume(gain, nullptr);
 
 				if (FAILED(hr))
 				{
@@ -548,7 +548,7 @@ namespace
 				}
 				else
 				{
-					_vol = vol;
+					_vol = gain;
 				}
 			}
 		}

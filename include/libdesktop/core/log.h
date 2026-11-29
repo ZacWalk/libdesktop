@@ -10,6 +10,11 @@
 
 #pragma once
 
+#include "libdesktop/core/strings.h"
+
+#include <format>
+#include <string_view>
+
 struct log_func
 {
 	const std::string_view context;

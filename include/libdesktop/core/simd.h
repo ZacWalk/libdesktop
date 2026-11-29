@@ -5,11 +5,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: SIMD intrinsics wrappers. Provides SSE/AVX/NEON optimized
-// implementations for image processing and CRC calculations.
+// Purpose: CRC-32C through the SSE4.2 or ARM CRC instructions where the processor has them,
+// and the portable slice-by-4 loop where it does not.
 
 #pragma once
 
+#include <array>
+#include <bit>
 #include "libdesktop/core/util.h"
 
 // Include proper SIMD intrinsics headers
@@ -192,108 +194,6 @@ inline uint32_t calc_crc32c_arm(uint32_t crc, const void* data, const size_t len
 	return calc_crc32c_c(crc, data, len);
 #endif
 }
-
-#if defined(COMPILE_SIMD_INTRINSIC)
-inline __m128i pack_bgra_sse2(const __m128 p0, const __m128 p1, const __m128 p2, const __m128 p3) noexcept
-{
-	const auto i0 = _mm_cvttps_epi32(_mm_add_ps(p0, _mm_set1_ps(0.5f)));
-	const auto i1 = _mm_cvttps_epi32(_mm_add_ps(p1, _mm_set1_ps(0.5f)));
-	const auto i2 = _mm_cvttps_epi32(_mm_add_ps(p2, _mm_set1_ps(0.5f)));
-	const auto i3 = _mm_cvttps_epi32(_mm_add_ps(p3, _mm_set1_ps(0.5f)));
-	return _mm_packus_epi16(_mm_packs_epi32(i0, i1), _mm_packs_epi32(i2, i3));
-}
-
-inline void unpack_bgra_sse2(const __m128i packed, __m128& p0, __m128& p1, __m128& p2, __m128& p3) noexcept
-{
-	const auto zero = _mm_setzero_si128();
-	const auto lo = _mm_unpacklo_epi8(packed, zero);
-	const auto hi = _mm_unpackhi_epi8(packed, zero);
-	p0 = _mm_cvtepi32_ps(_mm_unpacklo_epi16(lo, zero));
-	p1 = _mm_cvtepi32_ps(_mm_unpackhi_epi16(lo, zero));
-	p2 = _mm_cvtepi32_ps(_mm_unpacklo_epi16(hi, zero));
-	p3 = _mm_cvtepi32_ps(_mm_unpackhi_epi16(hi, zero));
-}
-
-inline __m128 blend_bgra_sse2(const __m128 dest, const __m128 src, const __m128 alpha) noexcept
-{
-	const auto blended = _mm_add_ps(_mm_mul_ps(src, alpha), _mm_mul_ps(dest, _mm_sub_ps(_mm_set1_ps(1.0f), alpha)));
-	const auto rgb_mask = _mm_set_epi32(0, -1, -1, -1);
-	const auto opaque_alpha = _mm_castps_si128(_mm_set_ps(255.0f, 0.0f, 0.0f, 0.0f));
-	return _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(_mm_castps_si128(blended), rgb_mask), opaque_alpha));
-}
-
-inline size_t blend_solid_opaque_sse2(uint8_t* dest, const size_t count, const float b, const float g, const float r,
-                                      const float alpha) noexcept
-{
-	const auto vector_count = count & ~size_t{3};
-	const auto src = _mm_set_ps(255.0f, r * 255.0f, g * 255.0f, b * 255.0f);
-	const auto a = _mm_set1_ps(alpha);
-
-	for (size_t i = 0; i < vector_count; i += 4)
-	{
-		__m128 d0, d1, d2, d3;
-		unpack_bgra_sse2(_mm_loadu_si128(std::bit_cast<const __m128i*>(dest + i * 4)), d0, d1, d2, d3);
-		_mm_storeu_si128(std::bit_cast<__m128i*>(dest + i * 4),
-		                 pack_bgra_sse2(blend_bgra_sse2(d0, src, a), blend_bgra_sse2(d1, src, a),
-		                                blend_bgra_sse2(d2, src, a), blend_bgra_sse2(d3, src, a)));
-	}
-
-	return vector_count;
-}
-
-inline size_t blend_glyph_opaque_sse2(uint8_t* dest, const uint8_t* coverage, const size_t count, const float b,
-                                      const float g, const float r, const float alpha) noexcept
-{
-	const auto vector_count = count & ~size_t{3};
-	const auto src = _mm_set_ps(255.0f, r * 255.0f, g * 255.0f, b * 255.0f);
-	constexpr float byte_scale = 1.0f / 255.0f;
-
-	for (size_t i = 0; i < vector_count; i += 4)
-	{
-		__m128 d0, d1, d2, d3;
-		unpack_bgra_sse2(_mm_loadu_si128(std::bit_cast<const __m128i*>(dest + i * 4)), d0, d1, d2, d3);
-		const auto a0 = _mm_set1_ps(alpha * coverage[i] * byte_scale);
-		const auto a1 = _mm_set1_ps(alpha * coverage[i + 1] * byte_scale);
-		const auto a2 = _mm_set1_ps(alpha * coverage[i + 2] * byte_scale);
-		const auto a3 = _mm_set1_ps(alpha * coverage[i + 3] * byte_scale);
-		_mm_storeu_si128(std::bit_cast<__m128i*>(dest + i * 4),
-		                 pack_bgra_sse2(blend_bgra_sse2(d0, src, a0), blend_bgra_sse2(d1, src, a1),
-		                                blend_bgra_sse2(d2, src, a2), blend_bgra_sse2(d3, src, a3)));
-	}
-
-	return vector_count;
-}
-
-inline size_t blend_bgra_opaque_sse2(uint8_t* dest, const uint8_t* src_bytes, const size_t count, const bool has_alpha,
-                                     const float global_alpha) noexcept
-{
-	const auto vector_count = count & ~size_t{3};
-	const auto rgb_mask = _mm_set_epi32(0, -1, -1, -1);
-	const auto opaque_alpha = _mm_castps_si128(_mm_set_ps(255.0f, 0.0f, 0.0f, 0.0f));
-	constexpr float byte_scale = 1.0f / 255.0f;
-
-	for (size_t i = 0; i < vector_count; i += 4)
-	{
-		__m128 d0, d1, d2, d3;
-		__m128 s0, s1, s2, s3;
-		unpack_bgra_sse2(_mm_loadu_si128(std::bit_cast<const __m128i*>(dest + i * 4)), d0, d1, d2, d3);
-		unpack_bgra_sse2(_mm_loadu_si128(std::bit_cast<const __m128i*>(src_bytes + i * 4)), s0, s1, s2, s3);
-		const auto a0 = _mm_set1_ps((has_alpha ? src_bytes[i * 4 + 3] * byte_scale : 1.0f) * global_alpha);
-		const auto a1 = _mm_set1_ps((has_alpha ? src_bytes[i * 4 + 7] * byte_scale : 1.0f) * global_alpha);
-		const auto a2 = _mm_set1_ps((has_alpha ? src_bytes[i * 4 + 11] * byte_scale : 1.0f) * global_alpha);
-		const auto a3 = _mm_set1_ps((has_alpha ? src_bytes[i * 4 + 15] * byte_scale : 1.0f) * global_alpha);
-		s0 = _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(_mm_castps_si128(s0), rgb_mask), opaque_alpha));
-		s1 = _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(_mm_castps_si128(s1), rgb_mask), opaque_alpha));
-		s2 = _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(_mm_castps_si128(s2), rgb_mask), opaque_alpha));
-		s3 = _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(_mm_castps_si128(s3), rgb_mask), opaque_alpha));
-		_mm_storeu_si128(std::bit_cast<__m128i*>(dest + i * 4),
-		                 pack_bgra_sse2(blend_bgra_sse2(d0, s0, a0), blend_bgra_sse2(d1, s1, a1),
-		                                blend_bgra_sse2(d2, s2, a2), blend_bgra_sse2(d3, s3, a3)));
-	}
-
-	return vector_count;
-}
-#endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////////////

@@ -112,7 +112,7 @@ namespace
 		core::surface_ptr background(const core::color clr) const
 		{
 			auto art = std::make_shared<core::surface>();
-			if (!art->alloc(_bounds.extent(), core::texture_format::ARGB)) return {};
+			if (!art->alloc(_bounds.extent(), core::pixel_format::bgra8)) return {};
 			art->make_blank();
 
 			const render::software_canvas canvas(*art);
@@ -167,7 +167,8 @@ ui::bubble_placement ui::place_bubble(const core::sizei content_extent, const co
 	const auto cx = std::min(work.width(), std::max(80, content_extent.cx) + horz_padding * 2);
 	const auto cy = std::min(work.height(), std::max(36, content_extent.cy) + vert_padding * 2);
 
-	const auto x_centered = (x_focus == -1 ? (anchor.left + anchor.right) / 2 : anchor.left + x_focus) - cx / 2;
+	const auto anchor_x = x_focus == -1 ? anchor.center().x : anchor.left + x_focus;
+	const auto x_centered = anchor_x - cx / 2;
 	const auto y_centered = (anchor.top + anchor.bottom - cy) / 2;
 
 	const auto left = anchor.left - work.left;
@@ -179,7 +180,7 @@ ui::bubble_placement ui::place_bubble(const core::sizei content_extent, const co
 	                               : std::max(above, below) < cy && std::max(left, right) >= cx;
 	auto x = beside ? anchor.left - cx : x_centered;
 	auto y = beside ? y_centered : anchor.top - cy;
-	auto focus = core::recti(x, y, x + cx, y + cy).center();
+	core::pointi focus{anchor_x, anchor.center().y};
 
 	if (beside)
 	{

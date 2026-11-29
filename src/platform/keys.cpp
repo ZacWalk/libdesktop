@@ -5,16 +5,29 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Portable keyboard label and accelerator formatting.
+// Purpose: Portable keyboard labels and accelerator formatting, and how long ago the user last acted.
 
 #include "libdesktop/platform.h"
 
 namespace
 {
+	// Read from any thread - an application deciding whether to defer background work - and written on the UI thread.
+	std::atomic<int64_t> last_user_action_us = core::now_us();
+
 	bool is_not_virt_key(const int key)
 	{
 		return (key >= '0' && key <= '9') || (key >= 'A' && key <= 'Z');
 	}
+}
+
+double platform::seconds_since_user_action()
+{
+	return static_cast<double>(core::now_us() - last_user_action_us.load(std::memory_order_relaxed)) / 1'000'000.0;
+}
+
+void platform::note_user_action()
+{
+	last_user_action_us.store(core::now_us(), std::memory_order_relaxed);
 }
 
 std::string_view platform::keys::format(const char32_t key)
@@ -65,6 +78,31 @@ std::string_view platform::keys::format(const char32_t key)
 	if (key == VOLUME_DOWN) return words.keyboard_volume_down;
 	if (key == VOLUME_MUTE) return words.keyboard_volume_mute;
 	if (key == VOLUME_UP) return words.keyboard_volume_up;
+
+	// Punctuation and the number pad, by what they type, the same in every language.
+	if (key >= NUMPAD0 && key <= NUMPAD9)
+	{
+		static constexpr std::string_view numbers[] = {"num0", "num1", "num2", "num3", "num4",
+		                                               "num5", "num6", "num7", "num8", "num9"};
+		return numbers[key - NUMPAD0];
+	}
+	if (key == ADD) return "num+";
+	if (key == SUBTRACT) return "num-";
+	if (key == MULTIPLY) return "num*";
+	if (key == DIVIDE) return "num/";
+	if (key == DECIMAL) return "num.";
+	if (key == OEM_1) return ";";
+	if (key == OEM_2) return "/";
+	if (key == OEM_3) return "`";
+	if (key == OEM_5 || key == OEM_102) return "\\";
+	if (key == OEM_7) return "'";
+	if (key == OEM_COMMA) return ",";
+	if (key == OEM_PERIOD) return ".";
+	if (key == APPS) return "apps";
+	if (key == PAUSE) return "pause";
+	if (key == CAPITAL) return "caps-lock";
+	if (key == NUMLOCK) return "num-lock";
+	if (key == SCROLL) return "scroll-lock";
 	return "?";
 }
 
@@ -86,13 +124,14 @@ std::string platform::format_keyboard_accelerator(
 			result += std::format(" {} ", words.keyboard_or);
 		}
 
-		if (ac.key_state & alt)
-		{
-			result += std::format("{}+", words.keyboard_alt);
-		}
+		// Ctrl, Alt, Shift: the order Windows names them in.
 		if (ac.key_state & control)
 		{
 			result += std::format("{}+", words.keyboard_control);
+		}
+		if (ac.key_state & alt)
+		{
+			result += std::format("{}+", words.keyboard_alt);
 		}
 		if (ac.key_state & shift)
 		{

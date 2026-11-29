@@ -319,7 +319,7 @@ namespace
 		buffer.set_text("x"sv);
 		assert_equal(0, buffer.cursor_pos().y, "clamped cursor line");
 		assert_equal(0, buffer.anchor_pos().y, "clamped anchor line");
-		assert_equal(0, buffer.selection()._end.y, "clamped selection line");
+		assert_equal(0, buffer.selection().end.y, "clamped selection line");
 
 		buffer.set_text("abcdefghij\nnext"sv);
 		buffer.cursor_pos({9, 0});
@@ -341,7 +341,7 @@ namespace
 			buffer.replace_text(group, buffer.all(), "one\ntwo");
 		}
 		assert_equal(2u, static_cast<uint32_t>(buffer.size()), "replacement line count");
-		assert_equal(true, buffer.selection()._end.y < static_cast<int>(buffer.size()),
+		assert_equal(true, buffer.selection().end.y < static_cast<int>(buffer.size()),
 		             "replacement selection is inside");
 		assert_equal(true, buffer.anchor_pos().y < static_cast<int>(buffer.size()), "replacement anchor is inside");
 		assert_equal(true, buffer.cursor_pos().y < static_cast<int>(buffer.size()), "replacement cursor is inside");
@@ -383,7 +383,7 @@ namespace
 		buffer.set_text("x");
 		assert_equal(0, buffer.cursor_pos().y, "cursor line is clamped");
 		assert_equal(0, buffer.anchor_pos().y, "anchor line is clamped");
-		assert_equal(0, buffer.selection()._end.y, "selection line is clamped");
+		assert_equal(0, buffer.selection().end.y, "selection line is clamped");
 
 		buffer.set_text("alpha\nbeta");
 		buffer.cursor_pos({2, 1});
@@ -433,6 +433,26 @@ namespace
 		};
 		const light_theme light;
 		assert_equal(core::rgba(0, 0, 0), light.style_color(style::normal_text), "theme override");
+	}
+
+	// The overview beside a document guides the eye rather than taking it: plain text and names are grey, darker than
+	// the text, and the other styles keep their hue at less than their brightness
+	void should_mute_the_overview_palette()
+	{
+		const ui::view_theme theme;
+		using style = ui::text_style;
+		const auto brightness = [](const core::color32 c) { return core::get_r(c) + core::get_g(c) + core::get_b(c); };
+		const auto plain = theme.map_color(style::normal_text);
+		assert_equal(true, core::get_r(plain) == core::get_g(plain) && core::get_g(plain) == core::get_b(plain),
+		             "plain text is grey in the overview");
+		assert_equal(true, brightness(plain) < brightness(theme.style_color(style::normal_text)),
+		             "and darker than the text itself");
+		assert_equal(plain, theme.map_color(style::code_identifier), "names are as grey as plain text");
+		for (const auto s : {style::code_keyword, style::code_string, style::code_comment, style::code_type})
+			assert_equal(true, brightness(theme.map_color(s)) < brightness(theme.style_color(s)),
+			             "every other style is dimmer in the overview");
+		assert_equal(false, theme.map_color(style::code_keyword) == theme.map_color(style::code_comment),
+		             "and still tells keywords from comments");
 	}
 
 	void should_parse_markdown_models()
@@ -579,6 +599,7 @@ void register_ui_text_tests(test_registry& tests)
 	tests.add("Should set text and revalidate locations"s, should_set_text_and_revalidate_locations);
 	tests.add("Should preserve shared text lines"s, should_keep_shared_text_lines_immutable_when_edited);
 	tests.add("Should keep the default view palette"s, should_keep_default_theme_palette);
+	tests.add("Should mute the overview palette"s, should_mute_the_overview_palette);
 	tests.add("Should parse Markdown models"s, should_parse_markdown_models);
 	tests.add("Should parse Markdown source and HTML"s, should_parse_markdown_source_and_html);
 	tests.add("Should keep Markdown document text alive"s, should_keep_markdown_document_text_alive);

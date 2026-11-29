@@ -60,10 +60,10 @@ namespace ui
 		[[nodiscard]] core::pointi text_to_client(const text_location& point) const;
 		void ensure_visible(const text_location& point);
 
-		void on_mouse_down(core::pointi point, platform::key_state keys);
-		void on_mouse_up(core::pointi point, platform::key_state keys);
-		void on_mouse_move(core::pointi point, bool captured);
-		void on_double_click(core::pointi point, platform::key_state keys) override;
+		void on_pointer_down(const platform::pointer_event& /*e*/);
+		void on_pointer_up(const platform::pointer_event& /*e*/);
+		void on_pointer_move(const platform::pointer_event& /*e*/);
+		void on_double_click(const platform::pointer_event& /*e*/) override;
 		bool on_key(char32_t key, platform::key_state keys) override;
 		void on_focus(bool focused, bool select_all) override;
 		void on_capture_lost() override;
@@ -86,13 +86,6 @@ namespace ui
 			int table = -1;
 			uint8_t heading = 0;
 			bool in_fence = false;
-		};
-
-		struct style_run
-		{
-			int start = 0;
-			int length = 0;
-			text_style style = text_style::normal_text;
 		};
 
 		struct text_run
@@ -118,7 +111,7 @@ namespace ui
 		mutable md::source_line _source_line;
 		mutable md::source_line _link_line;
 		mutable std::vector<uint8_t> _byte_style;
-		mutable std::vector<style_run> _style_runs;
+		mutable std::vector<text_block> _style_runs;
 		mutable std::vector<text_run> _runs;
 		mutable std::vector<int> _cell_breaks;
 		mutable std::vector<std::string_view> _cells;
@@ -138,6 +131,7 @@ namespace ui
 		static text_style style_for_span(const md::span& span, uint8_t heading, md::block kind);
 		static bool spell_check_style(text_style style);
 		void build_style_runs(std::string_view text, const md::source_line& parsed, uint8_t heading) const;
+		std::span<const text_block> minimap_highlight(int line, std::string_view text) const override;
 		void build_text_runs(std::string_view text, text_style style, core::color32 base_color) const;
 		void draw_run(render::draw_context& draw, const core::recti& rect, core::pointi& origin, std::string_view text,
 		              int absolute_start, render::font_face font, int font_cx, core::color32 color,

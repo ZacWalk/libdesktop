@@ -11,6 +11,12 @@
 
 #pragma once
 
+#include "libdesktop/core/geometry.h"
+
+#include <limits>
+#include <utility>
+#include <vector>
+
 // The descent and the leaf scan read only the coordinate, so coordinates are stored apart from the
 // record fields: a cache line then carries 8 candidates instead of the 2 a packed 24-byte record
 // allowed. The record fields are read once, on a hit.

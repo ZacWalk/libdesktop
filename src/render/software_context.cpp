@@ -5,17 +5,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: The CPU draw context. Records the scene, then replays it a tile at a time through one fixed
-// 512-square system-memory BGRA buffer walked across the damaged region, so the buffer does not track
-// the window size. Where that buffer comes from and where a finished tile goes is the
-// render::software_present_target seam, and text is the render::software_text_engine seam, both in
-// render_software.h; everything here is portable. Used as the fallback when hardware acceleration is
-// unavailable, for dialogs and bubble popups, and for every window on Linux.
+// Purpose: The CPU draw context. Records the scene, then replays it into one system-memory BGRA buffer as
+// large as the window, a cache-sized band of rows at a time within the damage, and presents that region once
+// when every band is drawn, so a frame appears whole. The buffer keeps its pixels from one frame to the next,
+// and a partial repaint writes only its damage. Where the buffer comes from and where a finished frame goes is
+// the render::software_present_target seam, and text is the render::software_text_engine seam, both in
+// software.h; everything here is portable. Used as the fallback when hardware acceleration is unavailable, for
+// dialogs and bubble popups, and for every window on Linux.
 
 #include "libdesktop/render.h"
 #include "libdesktop/render/software.h"
-#include "libdesktop/core/simd.h"
 #include "polygon.h"
+#include "raster.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
 
 //////////////////////////////////////////////////////////////////////////////////////////////
 // YUV -> BGRA conversion. NV12/P010 surfaces (produced by the JPEG and video decoders for the
@@ -26,6 +33,148 @@
 
 namespace
 {
+	// Nanoseconds on a monotonic clock: draws take a few microseconds each, which whole microseconds would round away.
+	int64_t now_ns()
+	{
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+		    .count();
+	}
+
+	// Threads that replay a frame's bands beside the thread rendering it. Made on the first frame worth sharing and
+	// kept for the process - a frame is a few milliseconds, far too short to start threads for - and never destroyed,
+	// so nothing depends on the order of static teardown.
+	class band_workers final
+	{
+		std::vector<std::thread> _threads;
+		std::mutex _mutex;
+		std::condition_variable _wake;
+		std::condition_variable _finished;
+		const std::function<void(int)>* _job = nullptr;
+		std::atomic_int _next = 0;
+		int _count = 0;
+		int _running = 0;
+		uint64_t _generation = 0;
+		std::atomic_bool _busy = false;
+
+		void work()
+		{
+			uint64_t seen = 0;
+			std::unique_lock lock(_mutex);
+
+			for (;;)
+			{
+				_wake.wait(lock, [&] { return _generation != seen; });
+				seen = _generation;
+				const auto* const job = _job;
+				const auto count = _count;
+				lock.unlock();
+
+				for (auto i = _next.fetch_add(1); i < count; i = _next.fetch_add(1)) (*job)(i);
+
+				lock.lock();
+				if (--_running == 0) _finished.notify_one();
+			}
+		}
+
+	public:
+		explicit band_workers(const int threads)
+		{
+			for (auto i = 0; i < threads; ++i)
+			{
+				_threads.emplace_back([this]
+				{
+					core::set_thread_description("software render");
+					work();
+				});
+			}
+		}
+
+		int threads() const { return static_cast<int>(_threads.size()) + 1; }
+
+		// Runs job(i) for every i below count on the workers and the calling thread, and returns once every one has
+		// run; false, having run none, while another thread's frame has them.
+		bool run(const int count, const std::function<void(int)>& job)
+		{
+			if (_busy.exchange(true)) return false;
+
+			{
+				const std::lock_guard lock(_mutex);
+				_job = &job;
+				_count = count;
+				_next = 0;
+				_running = static_cast<int>(_threads.size());
+				++_generation;
+			}
+
+			_wake.notify_all();
+			for (auto i = _next.fetch_add(1); i < count; i = _next.fetch_add(1)) job(i);
+
+			{
+				std::unique_lock lock(_mutex);
+				_finished.wait(lock, [&] { return _running == 0; });
+				_job = nullptr;
+			}
+
+			_busy = false;
+			return true;
+		}
+	};
+
+	// The threads to replay a frame on, the rendering one included: half the processor's, up to eight - bands are
+	// memory-bound, and the rest of the machine has work of its own - or LIBDESKTOP_RENDER_THREADS.
+	std::atomic_int forced_threads = 0;
+
+	int render_threads()
+	{
+		if (const auto forced = forced_threads.load(std::memory_order_relaxed); forced > 0) return forced;
+
+		static const int threads = []
+		{
+			if (const auto setting = platform::environment_variable("LIBDESKTOP_RENDER_THREADS"))
+			{
+				const auto asked = std::atoi(setting->c_str());
+				if (asked > 0) return std::min(asked, 64);
+			}
+
+			return static_cast<int>(std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u));
+		}();
+
+		return threads;
+	}
+
+	band_workers* workers_for(const int threads)
+	{
+		if (threads < 2) return nullptr;
+		static std::mutex made;
+		static band_workers* pool = nullptr;
+		const std::lock_guard lock(made);
+		if (!pool) pool = new band_workers(std::max(1, render_threads() - 1));
+		return pool;
+	}
+
+	// Below this many pixels, work is done on the thread that asks: waking the others costs more than it saves.
+	constexpr int64_t shared_pixels = 512 * 512;
+
+	// Runs rows(first, last) over ranges that together cover [0, count) once each: on the band threads, where there
+	// are pixels enough to repay waking them and they are free, else on this one.
+	template <typename Rows> void share_rows(const int count, const int64_t pixels, Rows&& rows)
+	{
+		const auto threads = pixels >= shared_pixels ? render_threads() : 1;
+
+		if (auto* const workers = workers_for(threads))
+		{
+			const auto chunk = std::max(16, count / (threads * 4));
+			const auto chunks = (count + chunk - 1) / chunk;
+			const std::function<void(int)> job = [&](const int i)
+			{
+				rows(i * chunk, std::min(count, (i + 1) * chunk));
+			};
+			if (chunks > 1 && workers->run(chunks, job)) return;
+		}
+
+		rows(0, count);
+	}
+
 	// Convert an NV12 or P010 4:2:0 surface to a top-down BGRA surface (straight alpha, opaque).
 	// The chroma plane follows the full-resolution luma plane at half height, with 2x1-packed
 	// interleaved U,V samples shared across each 2x2 luma block (nearest-neighbour chroma upsample).
@@ -36,58 +185,58 @@ namespace
 		const int h = dims.cy;
 		const auto stride = src.stride();
 		const auto mat = core::compute_yuv_matrix(src.color_space());
-		const bool p010 = src.format() == core::texture_format::P010;
+		const bool p010 = src.format() == core::pixel_format::p010;
 		// P010 keeps its 10 significant bits at the top of each 16 bit word, so full scale is
 		// 1023 << 6 = 65472, not 65535. Normalising by 65535 leaves every sample 0.096% low.
 		const float norm = p010 ? (1.0f / 65472.0f) : (1.0f / 255.0f);
+		const auto& kernels = render::raster::best();
 
 		const auto* const y_base = src.pixels();
 		const auto* const c_base = y_base + stride * h; // chroma plane follows luma
 
-		for (int y = 0; y < h; ++y)
+		share_rows(h, static_cast<int64_t>(w) * h, [&](const int first, const int last)
 		{
-			auto* const out = dst.pixels_line(y);
-			const auto* const c_row = c_base + (y >> 1) * stride;
-
-			if (p010)
+			for (int y = first; y < last; ++y)
 			{
-				const auto* const y_row = std::bit_cast<const uint16_t*>(y_base + y * stride);
-				const auto* const cp = std::bit_cast<const uint16_t*>(c_row);
-
-				for (int x = 0; x < w; ++x)
-				{
-					const int cx = (x >> 1) * 2;
-					const float yy = static_cast<float>(y_row[x]) * norm;
-					const float u = static_cast<float>(cp[cx]) * norm;
-					const float v = static_cast<float>(cp[cx + 1]) * norm;
-
-					auto* const px = out + x * 4;
-					px[0] = render::to_byte(mat.m[8] * yy + mat.m[9] * u + mat.m[10] * v + mat.m[11]);
-					px[1] = render::to_byte(mat.m[4] * yy + mat.m[5] * u + mat.m[6] * v + mat.m[7]);
-					px[2] = render::to_byte(mat.m[0] * yy + mat.m[1] * u + mat.m[2] * v + mat.m[3]);
-					px[3] = 255;
-				}
-			}
-			else
-			{
+				auto* const out = std::bit_cast<uint32_t*>(dst.pixels_line(y));
+				const auto* const c_row = c_base + (y >> 1) * stride;
 				const auto* const y_row = y_base + y * stride;
 
-				for (int x = 0; x < w; ++x)
+				if (p010)
 				{
-					const int cx = (x >> 1) * 2;
-					const float yy = static_cast<float>(y_row[x]) * norm;
-					const float u = static_cast<float>(c_row[cx]) * norm;
-					const float v = static_cast<float>(c_row[cx + 1]) * norm;
-
-					auto* const px = out + x * 4;
-					px[0] = render::to_byte(mat.m[8] * yy + mat.m[9] * u + mat.m[10] * v + mat.m[11]);
-					px[1] = render::to_byte(mat.m[4] * yy + mat.m[5] * u + mat.m[6] * v + mat.m[7]);
-					px[2] = render::to_byte(mat.m[0] * yy + mat.m[1] * u + mat.m[2] * v + mat.m[3]);
-					px[3] = 255;
+					kernels.p010_row(out, std::bit_cast<const uint16_t*>(y_row), std::bit_cast<const uint16_t*>(c_row),
+					                 w, mat.m, norm);
+				}
+				else
+				{
+					kernels.nv12_row(out, y_row, c_row, w, mat.m, norm);
 				}
 			}
-		}
+		});
 	}
+
+	// Times a texture update into the upload counters.
+	class upload_timer final
+	{
+		const int64_t _start = now_ns();
+		int64_t _pixels = 0;
+
+	public:
+		explicit upload_timer(const core::sizei dimensions) :
+			_pixels(static_cast<int64_t>(dimensions.cx) * dimensions.cy)
+		{
+		}
+
+		~upload_timer()
+		{
+			core::bump(render::software_perf.uploads);
+			core::bump(render::software_perf.upload_pixels, static_cast<uint64_t>(std::max<int64_t>(0, _pixels)));
+			core::bump(render::software_perf.upload_us, static_cast<uint64_t>((now_ns() - _start) / 1000));
+		}
+
+		upload_timer(const upload_timer&) = delete;
+		upload_timer& operator=(const upload_timer&) = delete;
+	};
 }
 
 namespace
@@ -124,6 +273,7 @@ namespace
 		// for planes; what still arrives is a video frame, or a surface decoded before the device was lost.
 		render::texture_update_result update_yuv(const core::surface& src)
 		{
+			const upload_timer timer(src.dimensions());
 			_display_valid = false; // source changed - drop the display-scaled cache
 			if (!_scaler && render::make_surface_scaler) _scaler = render::make_surface_scaler();
 
@@ -136,7 +286,7 @@ namespace
 			{
 				// alloc returns null rather than throwing when the buffer cannot be reserved, and the
 				// conversion below writes straight into it.
-				if (!_surface->alloc(dimensions, core::texture_format::RGB, src.orientation(), src.time()))
+				if (!_surface->alloc(dimensions, core::pixel_format::bgrx8, src.orientation(), src.time()))
 				{
 					return render::texture_update_result::failed;
 				}
@@ -146,12 +296,12 @@ namespace
 			}
 
 			_dimensions = dimensions;
-			_format = core::texture_format::RGB;
+			_format = core::pixel_format::bgrx8;
 			_orientation = src.orientation();
 			return result;
 		}
 
-		render::texture_update_result update(const core::sizei dimensions, const core::texture_format format,
+		render::texture_update_result update(const core::sizei dimensions, const core::pixel_format format,
 		                                     const core::orientation orientation, const uint8_t* pixels,
 		                                     const size_t stride, const size_t buffer_size) override
 		{
@@ -177,6 +327,7 @@ namespace
 				return update(core::const_surface_ptr(std::move(wide)));
 			}
 
+			const upload_timer timer(dimensions);
 			_wide.reset();
 			_display_valid = false; // source changed - drop the display-scaled cache
 
@@ -192,13 +343,16 @@ namespace
 			}
 
 			const auto copy_stride = std::min(_surface->stride(), stride);
-			const auto rows = std::min(static_cast<size_t>(dimensions.cy),
-			                           buffer_size ? buffer_size / stride : dimensions.cy);
+			const auto rows = static_cast<int>(
+				std::min(static_cast<size_t>(dimensions.cy), buffer_size ? buffer_size / stride : dimensions.cy));
 
-			for (size_t y = 0; y < rows; ++y)
+			share_rows(rows, static_cast<int64_t>(dimensions.cx) * rows, [&](const int first, const int last)
 			{
-				memcpy(_surface->pixels_line(static_cast<int>(y)), pixels + y * stride, copy_stride);
-			}
+				for (auto y = first; y < last; ++y)
+				{
+					memcpy(_surface->pixels_line(y), pixels + static_cast<size_t>(y) * stride, copy_stride);
+				}
+			});
 
 			_dimensions = dimensions;
 			_format = format;
@@ -231,8 +385,11 @@ namespace
 			// be drawn at all.
 			const auto was_empty = _surface->empty();
 
-			if (_scaler && _scaler->scale_surface(*frame, _surface))
+			if (_scaler)
 			{
+				const upload_timer timer({frame->picture().width, frame->picture().height});
+				if (!_scaler->scale_surface(*frame, _surface)) return render::texture_update_result::failed;
+
 				const auto created = was_empty || _dimensions != _surface->dimensions();
 				_dimensions = _surface->dimensions();
 				_format = _surface->format();
@@ -252,7 +409,7 @@ namespace
 			{
 				const auto fmt = s->format();
 
-				if (fmt == core::texture_format::NV12 || fmt == core::texture_format::P010)
+				if (fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010)
 				{
 					_wide.reset();
 					return update_yuv(*s);
@@ -333,8 +490,8 @@ namespace
 	// software_polygon - a polygon as the CPU rasterizer draws it.
 	//////////////////////////////////////////////////////////////////////////////////////////////
 
-	// Its outline and its border's pieces, worked out once when it is recorded or updated rather than for
-	// every tile it is replayed into.
+	// Its outline and its border's pieces, worked out once when it is recorded or updated rather than
+	// each time it is replayed.
 	class software_polygon
 	{
 	public:
@@ -435,10 +592,54 @@ namespace
 	// software_draw_context
 	//////////////////////////////////////////////////////////////////////////////////////////////
 
-	// Edge of the fixed scratch tile the software backend rasterises into. The scene is retained, so
-	// render() replays it once per tile instead of keeping a buffer the size of the window: 512x512 is
-	// 1 MiB, the largest power-of-two square that stays resident in a typical per-core L2.
-	constexpr int software_tile_extent = 512;
+	// The buffer is asked for in steps of this many pixels, so dragging a window's edge reuses it rather than
+	// reallocating at every step; 64 is 256 bytes a row, whole cache lines, for at most 63 spare pixels an edge.
+	constexpr int buffer_quantum = 64;
+
+	// A band is about this much of the buffer, which a core keeps in its cache across the commands drawn into it.
+	constexpr int band_bytes = 1 << 20;
+	constexpr int min_band_rows = 16;
+
+	// The rows of a band in place of that size, for a test that needs several in a small frame; zero is none.
+	std::atomic_int forced_band_rows = 0;
+
+	core::sizei quantise_buffer_extent(const core::sizei client)
+	{
+		const auto round_up = [](const int value)
+		{
+			return std::max(buffer_quantum, (value + buffer_quantum - 1) / buffer_quantum * buffer_quantum);
+		};
+
+		return {round_up(client.cx), round_up(client.cy)};
+	}
+
+	class software_draw_context;
+
+	// What a band's replay changes as it goes - its own canvas, the context's with the band's clip, and the clips
+	// pushed on the way - so bands replay on several threads at once, and what it cost.
+	struct replay_state
+	{
+		const software_draw_context* owner = nullptr;
+		render::software_canvas canvas;
+		std::vector<core::recti> clip_stack;
+		int64_t text_ns = 0;
+		int64_t image_ns = 0;
+		uint64_t text_draws = 0;
+		uint64_t image_draws = 0;
+		uint64_t commands = 0;
+
+		void reset()
+		{
+			owner = nullptr;
+			clip_stack.clear();
+			text_ns = image_ns = 0;
+			text_draws = image_draws = commands = 0;
+		}
+	};
+
+	// The band this thread is replaying, for a draw that re-enters the context during replay - a text engine painting
+	// the box behind its text - to draw into at once.
+	thread_local replay_state* current_replay = nullptr;
 
 	class software_draw_context final :
 		public render::draw_context_device,
@@ -451,6 +652,8 @@ namespace
 		int _base_font_size = render::default_font_size;
 		int _layer_alpha = 255;
 
+		// Recording's canvas: the buffer, and the clip as the scene being recorded sees it. Each band replays on a
+		// copy of it.
 		render::software_canvas _canvas;
 		std::vector<core::recti> _clip_stack;
 
@@ -458,25 +661,35 @@ namespace
 		// them into the buffer. This lets redraw() re-present a frame - re-sampling textures updated in
 		// place (e.g. video) - without re-running the host's paint logic, matching the Direct3D
 		// backend's behaviour so the software renderer is a drop-in replacement.
+		// What a command spends its time on, as the counters divide a frame.
+		enum class stage : uint8_t
+		{
+			raster,
+			text,
+			image
+		};
+
 		struct scene_command
 		{
-			// What the command can touch, so a tile beyond it is spared the call; empty for one every tile
-			// must run, as a clip change must.
+			// What the command can touch, so one beyond the band being replayed is spared the call;
+			// empty for one that must always run, as a clip change must.
 			core::recti bounds;
-			std::function<void()> run;
+			std::function<void(replay_state&)> run;
+			stage kind = stage::raster;
 		};
 
 		std::vector<scene_command> _scene;
-		// True while replay_scene() is running. Some draw paths re-enter the context during replay
-		// (e.g. a text engine paints a text background with draw_rounded_rect); when replaying those
-		// calls must rasterise immediately rather than append to _scene, which is being iterated.
-		bool _replaying = false;
+		// One for each band of a frame replayed on several threads, and one for a frame replayed on this one.
+		std::vector<replay_state> _band_states;
+		replay_state _serial_state;
+		// A text engine draws one string at a time, whichever thread's band asks; and the display-sized copy
+		// of a texture is made by one thread at a time.
+		mutable std::mutex _text_mutex;
+		mutable std::mutex _texture_mutex;
 
-		// The scratch tile, not the window: one tile edge of software_tile_extent unless the client is
-		// smaller, or the whole client for a layered surface (which cannot be tiled - see render).
+		// The whole client, in the extent and stride the target gave: a quantised one, or the client exactly for a
+		// layered surface. It keeps its pixels from one frame to the next, so a partial repaint writes only its damage.
 		render::software_buffer _buffer;
-		// Window-space position of the tile currently being rasterised.
-		core::pointi _buffer_origin;
 		// The window client size, which is the space the recorded scene is laid out in.
 		core::sizei _client_extent;
 
@@ -484,6 +697,15 @@ namespace
 		// opens with an opaque clear of the whole client, which leaves the neutral pre-clear nothing to show.
 		core::recti _damage;
 		bool _scene_opens_opaque = false;
+		// Where the scene has text the engine draws as each band replays, rather than glyphs it placed when recorded.
+		core::recti _engine_text;
+		// The glyphs of the scene's placed text, which its text commands index: one vector, kept from frame to frame.
+		render::placed_glyphs _placed;
+		// Laying out the text recorded since the last frame was published.
+		int64_t _layout_ns = 0;
+		// The buffer does not hold the last frame, so the next render repaints the whole client whatever the
+		// damage: set when the target says it replaced the buffer, and until a frame has been presented.
+		bool _repaint_client = true;
 
 		software_draw_context(render::software_text_engine_ptr text, render::software_present_target_ptr target,
 		                      const int base_font_size) :
@@ -499,14 +721,8 @@ namespace
 		{
 			if (_target) _target->release_buffer();
 			_buffer = {};
-			_buffer_origin = {};
+			_repaint_client = true;
 			sync_canvas();
-		}
-
-		core::recti tile_bounds() const noexcept
-		{
-			return {_buffer_origin.x, _buffer_origin.y, _buffer_origin.x + _buffer.extent.cx,
-			        _buffer_origin.y + _buffer.extent.cy};
 		}
 
 		// The canvas is a view onto the target's buffer, so it must be re-pointed wherever that buffer
@@ -517,30 +733,25 @@ namespace
 			_canvas._bits = _buffer.bits;
 			_canvas._stride = _buffer.stride;
 			_canvas._buffer_extent = _buffer.extent;
-			_canvas._origin = _buffer_origin;
-			_canvas._clip = tile_bounds();
+			_canvas._clip = core::recti(0, 0, _buffer.extent.cx, _buffer.extent.cy);
 			_canvas._opaque = !_layered;
 		}
 
-		void set_tile_origin(const core::pointi origin)
-		{
-			_buffer_origin = origin;
-			_canvas._origin = origin;
-		}
-
+		// What to ask the target for. A layered surface is the window itself, so its buffer is the client. Any
+		// other is rounded up, then kept while the client fits and is not under half of it in both dimensions
+		// - the Direct3D swap chain's policy - so a drag of the window's edge does not reallocate at every
+		// step. An empty client is a minimised window, which keeps what it holds for its restore.
 		core::sizei buffer_extent_for(const core::sizei client) const
 		{
-			// A layered surface is presented whole, so it cannot be tiled and keeps a full-client buffer.
 			if (_layered) return client;
 
-			// Capped at the tile so the allocation never tracks the window, floored at what is already
-			// allocated so a resize drag cannot reallocate on the way back down.
-			const auto edge = [](const int want, const int have)
-			{
-				return std::max(have, std::min(software_tile_extent, std::max(want, 1)));
-			};
+			const auto wanted = quantise_buffer_extent(client);
+			if (!_buffer.bits) return wanted;
 
-			return {edge(client.cx, _buffer.extent.cx), edge(client.cy, _buffer.extent.cy)};
+			const auto must_grow = client.cx > _buffer.extent.cx || client.cy > _buffer.extent.cy;
+			const auto worth_shrinking = client.cx > 0 && client.cy > 0 && wanted.cx * 2 <= _buffer.extent.cx &&
+			                             wanted.cy * 2 <= _buffer.extent.cy;
+			return must_grow || worth_shrinking ? wanted : _buffer.extent;
 		}
 
 		void ensure_buffer(const core::sizei sz)
@@ -551,11 +762,19 @@ namespace
 			}
 			else
 			{
-				_buffer = _target->acquire_buffer(sz);
-				_buffer_origin = {};
+				const auto buffer = _target->acquire_buffer(sz);
+				// Kept until a frame is presented: a buffer replaced between frames is repainted by the next.
+				if (buffer.fresh || !buffer.bits) _repaint_client = true;
+				_buffer = buffer;
 			}
 
 			sync_canvas();
+		}
+
+		// The band this thread is replaying for this context, or null while recording.
+		replay_state* replaying() const
+		{
+			return current_replay && current_replay->owner == this ? current_replay : nullptr;
 		}
 
 		// draw_context_device -------------------------------------------------------------------
@@ -579,29 +798,34 @@ namespace
 
 			const core::recti client(0, 0, client_extent.cx, client_extent.cy);
 
-			// The tile carries nothing between frames, so a partial repaint needs no retained pixels:
-			// every pixel of the damaged region is written each frame, by the scene's own opening clear
-			// or by the neutral pre-clear in replay_scene. A layered surface is presented whole.
-			_damage = (damage.is_empty() || _layered) ? client : damage.intersection(client);
+			// The buffer keeps the last frame, so a partial repaint writes only its damage - by the scene's
+			// own opening clear or by the neutral pre-clear in replay_scene - and the rest stands. A buffer
+			// that does not hold it is painted whole, which the scene must be recorded knowing: the host may
+			// cut what it draws to clip_bounds(). A layered surface is presented whole.
+			_damage = (damage.is_empty() || _layered || _repaint_client) ? client : damage.intersection(client);
 
 			_scene_opens_opaque = false;
+			_engine_text = {};
+			_placed.clear();
 			_clip_stack.clear();
 			// Recording-phase clip: the widest region the frame may touch, so clip_bounds() queries and
-			// the clip captured by draw_texture see the window, not whichever tile replay reaches first.
+			// the clip captured by draw_texture see the window, not the band replay happens to be in.
 			_canvas._clip = _damage;
 			_scene.clear();
 		}
 
-		// Replay the recorded command list into the tile. Called for every tile of every present, so that
-		// redraw() (which re-presents without re-running the host paint logic) reflects textures whose
-		// contents changed in place - e.g. a new video frame decoded into the same software_texture.
-		// Correct to run per tile because every primitive derives its colour, coverage and source mapping
-		// from its own bounds and uses the clip only as a write mask, which is also why a command whose
-		// bounds miss the tile can be passed over.
-		void replay_scene(const core::recti tile_clip)
+		// Replay the recorded command list into the buffer, clipped to band. Called for every band of every
+		// present, so that redraw() (which re-presents without re-running the host paint logic) reflects
+		// textures whose contents changed in place - e.g. a new video frame decoded into the same
+		// software_texture. Correct to clip because every primitive derives its colour, coverage and source
+		// mapping from its own bounds and uses the clip only as a write mask, which is also why a command
+		// whose bounds miss the band can be passed over - and why bands may replay on several threads at once.
+		void replay_scene(const core::recti band, replay_state& state) const
 		{
-			_clip_stack.clear();
-			_canvas._clip = tile_clip;
+			state.owner = this;
+			state.canvas = _canvas;
+			state.canvas._clip = band;
+			state.clip_stack.clear();
 
 			// The hardware backend clears the render target before drawing the scene, so anything the
 			// scene does not paint shows as this neutral grey rather than black. Layered windows are
@@ -610,33 +834,146 @@ namespace
 			// would only be overwritten.
 			if (!_layered && !_scene_opens_opaque)
 			{
-				_canvas.clear(
+				state.canvas.clear(
 					core::color(render::scene_clear_shade, render::scene_clear_shade, render::scene_clear_shade, 1.0f));
 			}
 
 			struct replay_scope
 			{
-				bool& flag;
-				~replay_scope() { flag = false; }
-			} scope{_replaying};
-			_replaying = true;
+				replay_state* previous;
+				~replay_scope() { current_replay = previous; }
+			} scope{current_replay};
+			current_replay = &state;
 
-			// Iterate by index: a re-entrant draw during replay runs immediately (see record_or_run)
-			// and never appends, so the size is stable, but this is defensive against reallocation.
-			for (size_t i = 0; i < _scene.size(); ++i)
+			// A re-entrant draw during replay runs immediately (see record_or_run) and never appends, so the scene
+			// is the same from the first command to the last.
+			for (const auto& command : _scene)
 			{
-				const auto& command = _scene[i];
-				if (command.bounds.is_empty() || command.bounds.intersects(tile_clip)) command.run();
+				if (!command.bounds.is_empty() && !command.bounds.intersects(band)) continue;
+
+				++state.commands;
+				if (command.kind == stage::raster)
+				{
+					command.run(state);
+					continue;
+				}
+
+				const auto started = now_ns();
+				command.run(state);
+				const auto spent = now_ns() - started;
+
+				if (command.kind == stage::text)
+				{
+					state.text_ns += spent;
+					++state.text_draws;
+				}
+				else
+				{
+					state.image_ns += spent;
+					++state.image_draws;
+				}
 			}
+		}
+
+		// Rows a band holds: a cache-sized share of the buffer, or - shared between threads - a few bands a thread,
+		// so one slow band does not leave the others waiting.
+		int band_rows(const core::recti region, const int threads) const
+		{
+			const auto forced = forced_band_rows.load(std::memory_order_relaxed);
+			if (forced > 0) return forced;
+
+			// Never a sliver: each band costs a pass over the commands.
+			const auto cached = std::max(min_band_rows, band_bytes / std::max(1, _buffer.stride));
+			if (threads < 2) return cached;
+			return std::clamp((region.height() + threads * 4 - 1) / (threads * 4), min_band_rows, cached);
+		}
+
+		// Whether this frame's bands may replay on several threads: a frame large enough to repay waking them - or
+		// any, for a test - whose text is placed glyphs or drawn by an engine that draws on any thread.
+		int threads_for(const core::recti region) const
+		{
+			if (_text && !_text->any_thread() && _engine_text.intersects(region)) return 1;
+			if (const auto forced = forced_threads.load(std::memory_order_relaxed); forced > 0) return forced;
+			if (region.area() < shared_pixels) return 1;
+			return render_threads();
+		}
+
+		struct frame_cost
+		{
+			int64_t text_ns = 0;
+			int64_t image_ns = 0;
+			uint64_t text_draws = 0;
+			uint64_t image_draws = 0;
+			uint64_t commands = 0;
+			uint64_t bands = 0;
+			int threads = 1;
+
+			void add(const replay_state& state)
+			{
+				text_ns += state.text_ns;
+				image_ns += state.image_ns;
+				text_draws += state.text_draws;
+				image_draws += state.image_draws;
+				commands += state.commands;
+			}
+		};
+
+		// Replays the scene a band of region's rows at a time, anchored to the region rather than to a grid so a
+		// small repaint is one band however it falls. Each band is clipped to itself, and the bands tile the region
+		// without overlap, so the frame is what one replay of the whole region draws - whichever threads draw it.
+		frame_cost replay_bands(const core::recti region)
+		{
+			frame_cost cost;
+			auto threads = threads_for(region);
+			const auto rows = band_rows(region, threads);
+			const auto bands = (region.height() + rows - 1) / rows;
+			cost.bands = static_cast<uint64_t>(bands);
+			const auto band = [&](const int i)
+			{
+				const auto top = region.top + i * rows;
+				return core::recti(region.left, top, region.right, std::min(region.bottom, top + rows));
+			};
+
+			auto* const workers = bands > 1 ? workers_for(threads) : nullptr;
+			auto shared = false;
+
+			if (workers)
+			{
+				_band_states.resize(static_cast<size_t>(bands));
+				for (auto& state : _band_states) state.reset();
+				auto& states = _band_states;
+				const std::function<void(int)> job = [this, &states, &band](const int i)
+				{
+					replay_scene(band(i), states[static_cast<size_t>(i)]);
+				};
+				shared = workers->run(bands, job);
+
+				if (shared)
+				{
+					for (const auto& state : states) cost.add(state);
+					cost.threads = std::min(workers->threads(), bands);
+				}
+			}
+
+			if (!shared)
+			{
+				_serial_state.reset();
+				for (auto i = 0; i < bands; ++i) replay_scene(band(i), _serial_state);
+				cost.add(_serial_state);
+			}
+
+			// As one replay of the region would leave it, for a host that records again without begin_draw.
+			_canvas._clip = region;
+			return cost;
 		}
 
 		// Append a draw command that touches no more than bounds while recording, or run it immediately
 		// when called re-entrantly during replay (so it does not mutate the _scene vector that
-		// replay_scene() is iterating). Empty bounds run on every tile.
-		template <typename F> void record_or_run(const core::recti bounds, F&& f)
+		// replay_scene() is iterating). Empty bounds always run.
+		template <typename F> void record_or_run(const core::recti bounds, F&& f, const stage kind = stage::raster)
 		{
-			if (_replaying) f();
-			else _scene.push_back({bounds.is_empty() ? core::recti{} : bounds, std::forward<F>(f)});
+			if (auto* const state = replaying()) f(*state);
+			else _scene.push_back({bounds.is_empty() ? core::recti{} : bounds, std::forward<F>(f), kind});
 		}
 
 		// What a primitive between two points, and as wide as width, can touch.
@@ -651,51 +988,61 @@ namespace
 			        limit(std::ceil(std::max(a.X, b.X) + reach)), limit(std::ceil(std::max(a.Y, b.Y) + reach))};
 		}
 
-		// Walk the scratch tile across a region, positioning the canvas for each step. Anchored to the
-		// region, not to a global grid: nothing is reused between frames, so a small repaint straddling
-		// a grid line should still cost one tile. Shared with the tiling probe so tests drive this loop.
-		template <typename F> void for_each_tile(const core::recti region, F&& fn)
-		{
-			// The step is the tile, so a degenerate one would not advance: fail the frame, never hang.
-			if (_buffer.extent.cx < 1 || _buffer.extent.cy < 1) return;
-
-			for (auto y = region.top; y < region.bottom; y += _buffer.extent.cy)
-			{
-				for (auto x = region.left; x < region.right; x += _buffer.extent.cx)
-				{
-					const auto tile = core::recti(x, y, x + _buffer.extent.cx, y + _buffer.extent.cy)
-					                      .intersection(region);
-					if (tile.is_empty()) continue;
-
-					set_tile_origin({x, y});
-					fn(tile);
-				}
-			}
-		}
-
 		// A CPU backend has no device to lose, so a frame it cannot present is dropped rather than
 		// reported: the caller's remedy for a failure is to fall back to this backend.
 		render::present_result render() override
 		{
-			if (!_buffer.bits || !_target) return {};
+			if (!_target || _client_extent.is_empty()) return {};
+			const auto started = now_ns();
 
-			const auto region = _damage.intersection(core::recti(0, 0, _client_extent.cx, _client_extent.cy));
-			if (region.is_empty()) return {};
+			// The target may have replaced its buffer since begin_draw or resize - SDL does a window's
+			// surface - and a frame drawn into the old one would be lost.
+			ensure_buffer(buffer_extent_for(_client_extent));
+			if (!_buffer.bits) return {};
 
-			// A layered surface is presented whole, so it cannot be tiled: its buffer is the full client
-			// and begin_draw forces full damage, which makes the loop below a single tile covering
-			// everything.
-			if (!_target->begin_present()) return {};
+			// One present, once every band is drawn, so the frame appears whole. A layered surface's damage is
+			// the client already, and so is that of a buffer that does not hold the last frame.
+			const core::recti client(0, 0, _client_extent.cx, _client_extent.cy);
+			const auto region = _repaint_client ? client : _damage.intersection(client);
+			if (region.is_empty() || !_target->begin_present()) return {};
 
-			for_each_tile(region, [&](const core::recti tile)
-			{
-				replay_scene(tile);
-				_target->present_tile(tile, _buffer_origin);
-			});
-
+			const auto raster_started = now_ns();
+			const auto cost = replay_bands(region);
+			const auto presented = now_ns();
+			_target->present(region);
 			_target->end_present(_layer_alpha);
+			_repaint_client = false;
 
+			publish(region, cost, presented - raster_started, now_ns() - presented, now_ns() - started);
 			return {};
+		}
+
+		void publish(const core::recti region, const frame_cost& cost, const int64_t raster_ns,
+		             const int64_t present_ns, const int64_t render_ns)
+		{
+			auto& perf = render::software_perf;
+			const auto us = [](const int64_t ns)
+			{
+				return static_cast<uint64_t>(std::max<int64_t>(0, ns) / 1000);
+			};
+			const auto render_us = us(render_ns);
+
+			core::bump(perf.frames);
+			core::bump(perf.render_us, render_us);
+			core::record_peak(perf.render_max_us, static_cast<uint32_t>(std::min<uint64_t>(render_us, UINT32_MAX)));
+			core::record_latency(perf.render_latency, render_us);
+			core::bump(perf.raster_us, us(raster_ns));
+			core::bump(perf.present_us, us(present_ns));
+			core::bump(perf.text_us, us(cost.text_ns));
+			core::bump(perf.text_draws, cost.text_draws);
+			core::bump(perf.image_us, us(cost.image_ns));
+			core::bump(perf.image_draws, cost.image_draws);
+			core::bump(perf.layout_us, us(std::exchange(_layout_ns, 0)));
+			core::bump(perf.pixels, static_cast<uint64_t>(region.area()));
+			core::bump(perf.bands, cost.bands);
+			core::bump(perf.commands, _scene.size());
+			core::bump(perf.commands_replayed, cost.commands);
+			core::record_peak(perf.threads_peak, static_cast<uint32_t>(cost.threads));
 		}
 
 		void resize(const core::sizei client_extent) override
@@ -707,6 +1054,7 @@ namespace
 		void destroy() override
 		{
 			_scene.clear();
+			_placed.clear();
 			// The engine's glyph caches go with the context; nothing measures through a destroyed one.
 			_text.reset();
 			free_buffer();
@@ -725,16 +1073,20 @@ namespace
 
 		// clip ----------------------------------------------------------------------------------
 
-		core::recti clip_bounds() const override { return _canvas._clip; }
+		core::recti clip_bounds() const override
+		{
+			const auto* const state = replaying();
+			return state ? state->canvas._clip : _canvas._clip;
+		}
 
 		void clip_bounds(const core::recti r) override
 		{
 			// A re-entrant clip during replay must apply immediately; appending here would grow the
 			// command list that replay_scene() is iterating and re-apply the clip on every later frame.
-			if (_replaying)
+			if (auto* const state = replaying())
 			{
-				_clip_stack.push_back(_canvas._clip);
-				_canvas._clip = _canvas._clip.intersection(r);
+				state->clip_stack.push_back(state->canvas._clip);
+				state->canvas._clip = state->canvas._clip.intersection(r);
 				return;
 			}
 
@@ -744,33 +1096,39 @@ namespace
 			_canvas._clip = _canvas._clip.intersection(r);
 
 			_scene.push_back({{},
-			                  [this, r]
+			                  [r](replay_state& state)
 			{
-				_clip_stack.push_back(_canvas._clip);
-				_canvas._clip = _canvas._clip.intersection(r);
+				state.clip_stack.push_back(state.canvas._clip);
+				state.canvas._clip = state.canvas._clip.intersection(r);
 			}});
 		}
 
 		void restore_clip() override
 		{
+			if (auto* const state = replaying())
+			{
+				if (!state->clip_stack.empty())
+				{
+					state->canvas._clip = state->clip_stack.back();
+					state->clip_stack.pop_back();
+				}
+
+				return;
+			}
+
 			if (!_clip_stack.empty())
 			{
 				_canvas._clip = _clip_stack.back();
 				_clip_stack.pop_back();
 			}
 
-			if (_replaying)
-			{
-				return;
-			}
-
 			_scene.push_back({{},
-			                  [this]
+			                  [](replay_state& state)
 			{
-				if (!_clip_stack.empty())
+				if (!state.clip_stack.empty())
 				{
-					_canvas._clip = _clip_stack.back();
-					_clip_stack.pop_back();
+					state.canvas._clip = state.clip_stack.back();
+					state.clip_stack.pop_back();
 				}
 			}});
 		}
@@ -783,29 +1141,30 @@ namespace
 
 			// Recorded as the first command, opaque, and covering the whole client: the neutral pre-clear in
 			// replay_scene cannot survive it, so replay_scene skips it.
-			if (_scene.empty() && !_replaying && c.a >= 1.0f)
+			if (_scene.empty() && !replaying() && c.a >= 1.0f)
 			{
 				_scene_opens_opaque = true;
 			}
 
-			record_or_run({}, [this, bounds, c]
+			record_or_run({}, [layered = _layered, bounds, c](replay_state& state)
 			{
 				// fill_rect quite rightly ignores zero-alpha paint, but a layered render-target clear must
 				// discard the previous popup before the next shadow is replayed.
-				if (_layered && c.a <= 0.0f) _canvas.clear(c);
-				else _canvas.fill_rect(bounds, c);
+				if (layered && c.a <= 0.0f) state.canvas.clear(c);
+				else state.canvas.fill_rect(bounds, c);
 			});
 		}
 
 		void draw_rect(const core::recti bounds, const core::color c) override
 		{
 			if (bounds.is_empty()) return;
-			record_or_run(bounds, [this, bounds, c] { _canvas.fill_rect(bounds, c); });
+			record_or_run(bounds, [bounds, c](replay_state& state) { state.canvas.fill_rect(bounds, c); });
 		}
 
 		void draw_line(const core::pointd a, const core::pointd b, const core::color c, const double width) override
 		{
-			record_or_run(span_bounds(a, b, width), [this, a, b, c, width] { _canvas.draw_line(a, b, c, width); });
+			record_or_run(span_bounds(a, b, width),
+			              [a, b, c, width](replay_state& state) { state.canvas.draw_line(a, b, c, width); });
 		}
 
 		void draw_polyline(const std::span<const core::pointd> points, const core::color c, const double width) override
@@ -817,20 +1176,22 @@ namespace
 				bounds = bounds.make_union(span_bounds(points[i], points[i + 1 < points.size() ? i + 1 : i], width));
 
 			std::vector<core::pointd> copy(points.begin(), points.end());
-			record_or_run(bounds, [this, points = std::move(copy), c, width]
-			{ _canvas.draw_polyline(std::span<const core::pointd>(points), c, width); });
+			record_or_run(bounds, [points = std::move(copy), c, width](replay_state& state)
+			{ state.canvas.draw_polyline(std::span<const core::pointd>(points), c, width); });
 		}
 
 		void draw_ellipse(const core::recti bounds, const core::color c, const double width) override
 		{
 			if (bounds.is_empty()) return;
-			record_or_run(bounds.inflate(1), [this, bounds, c, width] { _canvas.draw_ellipse(bounds, c, width); });
+			record_or_run(bounds.inflate(1),
+			              [bounds, c, width](replay_state& state) { state.canvas.draw_ellipse(bounds, c, width); });
 		}
 
 		void fill_ellipse(const core::recti bounds, const core::color c) override
 		{
 			if (bounds.is_empty()) return;
-			record_or_run(bounds.inflate(1), [this, bounds, c] { _canvas.fill_ellipse(bounds, c); });
+			record_or_run(bounds.inflate(1),
+			              [bounds, c](replay_state& state) { state.canvas.fill_ellipse(bounds, c); });
 		}
 
 		// The hardware backend inflates by 2, fills the body with c.emphasize() and lets the circle
@@ -843,8 +1204,8 @@ namespace
 			const auto grow = std::max(0, core::round(edge - radius));
 			const auto r = core::round(edge);
 
-			record_or_run(bounds.inflate(grow + 1), [this, bounds, c, grow, r]
-			{ _canvas.fill_rounded_rect(bounds.inflate(grow), c.emphasize(), r); });
+			record_or_run(bounds.inflate(grow + 1), [bounds, c, grow, r](replay_state& state)
+			{ state.canvas.fill_rounded_rect(bounds.inflate(grow), c.emphasize(), r); });
 		}
 
 		void draw_polygon(const std::span<const core::pointd> outline, const render::polygon_style& style) override
@@ -853,14 +1214,14 @@ namespace
 			if (!polygon->prepare(outline, style)) return;
 
 			const auto bounds = polygon->bounds;
-			record_or_run(bounds, [this, polygon = std::move(polygon)] { polygon->draw(_canvas); });
+			record_or_run(bounds, [polygon = std::move(polygon)](replay_state& state) { polygon->draw(state.canvas); });
 		}
 
 		void draw_border(const core::recti inside, const core::recti outside, const core::color c_inside,
 		                 const core::color c_outside) override
 		{
-			record_or_run(outside, [this, inside, outside, c_inside, c_outside]
-			{ _canvas.fill_border_gradient(inside, outside, c_inside, c_outside); });
+			record_or_run(outside, [inside, outside, c_inside, c_outside](replay_state& state)
+			{ state.canvas.fill_border_gradient(inside, outside, c_inside, c_outside); });
 		}
 
 		void draw_vertices(const render::vertices_ptr& v) override
@@ -872,19 +1233,21 @@ namespace
 			// audio visualizer mutates the same vertices object in place each frame and then calls
 			// redraw() (which replays without re-recording), so replay must see the latest bars - the
 			// same way a video texture updated in place is re-sampled on replay. What it covers changes
-			// with it, so it runs on every tile.
-			record_or_run({}, [this, vv = std::move(vv)]
+			// with it, so it always runs.
+			record_or_run({}, [vv = std::move(vv)](replay_state& state)
 			{
+				const auto& canvas = state.canvas;
+
 				for (const auto& polygon : vv->_polygons)
 				{
-					polygon.draw(_canvas);
+					polygon.draw(canvas);
 				}
 
 				if (!vv->_bars)
 				{
 					for (size_t i = 0; i < vv->_rects.size(); ++i)
 					{
-						_canvas.fill_rect(vv->_rects[i], vv->_colors[i]);
+						canvas.fill_rect(vv->_rects[i], vv->_colors[i]);
 					}
 
 					return;
@@ -900,13 +1263,13 @@ namespace
 				{
 					const auto r = vv->_rects[i];
 					if (r.height() < 2) continue;
-					_canvas.fill_shadow(r.inflate(shadow_width), shadow_width, vv->_colors[i].a * shadow_alpha);
+					canvas.fill_shadow(r.inflate(shadow_width), shadow_width, vv->_colors[i].a * shadow_alpha);
 				}
 
 				for (size_t i = 0; i < vv->_rects.size(); ++i)
 				{
 					const auto c = vv->_colors[i];
-					_canvas.fill_rect_gradient(vv->_rects[i], c.emphasize(), c);
+					canvas.fill_rect_gradient(vv->_rects[i], c.emphasize(), c);
 				}
 			});
 		}
@@ -921,15 +1284,16 @@ namespace
 			return std::make_shared<software_texture>();
 		}
 
-		// `visible` is the clip as the host saw it when the call was recorded, not the live clip: replay
-		// runs per tile, and testing the tile would reject every destination below.
-		void draw_texture_impl(const software_texture_ptr& t, const core::recti dst, const core::recti src,
-		                       const float alpha, const render::texture_sampler sampler,
-		                       const core::recti visible) const
+		// `visible` is the clip as the host saw it when the call was recorded, not the live clip: replay is
+		// clipped to the region being repainted, which would reject the whole-destination path below
+		// whenever that is part of the destination.
+		void draw_texture_impl(const render::software_canvas& canvas, const software_texture_ptr& t,
+		                       const core::recti dst, const core::recti src, const float alpha,
+		                       const render::texture_sampler sampler, const core::recti visible) const
 		{
 			if (!t || !core::is_valid(t->_surface)) return;
 
-			const auto has_alpha = t->_surface->format() == core::texture_format::ARGB;
+			const auto has_alpha = t->_surface->format() == core::pixel_format::bgra8;
 			const auto src_dims = t->_surface->dimensions();
 			const bool full_src = src.left <= 0 && src.top <= 0 && src.right >= src_dims.cx &&
 			                      src.bottom >= src_dims.cy;
@@ -942,19 +1306,22 @@ namespace
 			// a very large nominal destination, while direct sampling below only visits the clipped viewport.
 			// Point sampling is excluded because swscale has no point filter here and would blur the
 			// deliberately crisp source pixels of a heavily magnified image.
-			if (!has_alpha && full_src && scaling && fully_visible && alpha >= 0.999f &&
+			if (render::make_surface_scaler && !has_alpha && full_src && scaling && fully_visible && alpha >= 0.999f &&
 			    sampler != render::texture_sampler::point)
 			{
+				// The copy is made, and drawn from, one band at a time: another band could otherwise remake it under
+				// this one's draw.
+				const std::lock_guard lock(_texture_mutex);
 				const auto& scaled = t->display_scaled(dst.extent(), sampler == render::texture_sampler::bicubic);
 
 				if (core::is_valid(scaled) && scaled->dimensions() == dst.extent())
 				{
-					_canvas.blit_copy(*scaled, dst, alpha, false);
+					canvas.blit_copy(*scaled, dst, alpha, false);
 					return;
 				}
 			}
 
-			_canvas.blit_surface(*t->_surface, src, dst, alpha, sampler, has_alpha);
+			canvas.blit_surface(*t->_surface, src, dst, alpha, sampler, has_alpha);
 		}
 
 		void draw_texture(const render::texture_ptr& t, const core::recti dst, const float alpha,
@@ -964,8 +1331,8 @@ namespace
 			auto tt = std::dynamic_pointer_cast<software_texture>(t);
 			const core::recti src(core::pointi(0, 0), t->dimensions());
 			const auto visible = _canvas._clip;
-			record_or_run(dst, [this, tt = std::move(tt), dst, src, alpha, sampler, visible]
-			{ draw_texture_impl(tt, dst, src, alpha, sampler, visible); });
+			record_or_run(dst, [this, tt = std::move(tt), dst, src, alpha, sampler, visible](replay_state& state)
+			{ draw_texture_impl(state.canvas, tt, dst, src, alpha, sampler, visible); }, stage::image);
 		}
 
 		void draw_texture(const render::texture_ptr& t, const core::recti dst, const core::recti src, const float alpha,
@@ -973,8 +1340,8 @@ namespace
 		{
 			auto tt = std::dynamic_pointer_cast<software_texture>(t);
 			const auto visible = _canvas._clip;
-			record_or_run(dst, [this, tt = std::move(tt), dst, src, alpha, sampler, visible]
-			{ draw_texture_impl(tt, dst, src, alpha, sampler, visible); });
+			record_or_run(dst, [this, tt = std::move(tt), dst, src, alpha, sampler, visible](replay_state& state)
+			{ draw_texture_impl(state.canvas, tt, dst, src, alpha, sampler, visible); }, stage::image);
 		}
 
 		static core::recti quad_bounds(const core::quadd& q)
@@ -989,7 +1356,8 @@ namespace
 		{
 			auto tt = std::dynamic_pointer_cast<software_texture>(t);
 			const auto visible = _canvas._clip;
-			record_or_run(quad_bounds(dst), [this, tt = std::move(tt), dst, src, alpha, sampler, visible]
+			record_or_run(quad_bounds(dst),
+			              [this, tt = std::move(tt), dst, src, alpha, sampler, visible](replay_state& state)
 			{
 				if (!tt || !core::is_valid(tt->_surface)) return;
 
@@ -998,13 +1366,13 @@ namespace
 				core::recti rect;
 				if (quad_upright_rect(dst, rect))
 				{
-					draw_texture_impl(tt, rect, src, alpha, sampler, visible);
+					draw_texture_impl(state.canvas, tt, rect, src, alpha, sampler, visible);
 					return;
 				}
 
-				const auto has_alpha = tt->_surface->format() == core::texture_format::ARGB;
-				_canvas.blit_quad(*tt->_surface, src, dst, alpha, sampler, has_alpha);
-			});
+				const auto has_alpha = tt->_surface->format() == core::pixel_format::bgra8;
+				state.canvas.blit_quad(*tt->_surface, src, dst, alpha, sampler, has_alpha);
+			}, stage::image);
 		}
 
 		void draw_texture(const render::texture_ptr& t, const core::quadd& dst, const core::recti src,
@@ -1012,25 +1380,79 @@ namespace
 		                  const render::texture_transform& transform) override
 		{
 			auto tt = std::dynamic_pointer_cast<software_texture>(t);
-			record_or_run(quad_bounds(dst), [this, tt = std::move(tt), dst, src, alpha, sampler, transform]
+			record_or_run(quad_bounds(dst),
+			              [tt = std::move(tt), dst, src, alpha, sampler, transform](replay_state& state)
 			{
 				if (!tt || !core::is_valid(tt->_surface)) return;
 				const auto& source = tt->_wide ? *tt->_wide : *tt->_surface;
-				_canvas.blit_quad(source, src, dst, alpha, sampler, core::has_alpha(source.format()), &transform);
-			});
+				state.canvas.blit_quad(source, src, dst, alpha, sampler, core::has_alpha(source.format()), &transform);
+			}, stage::image);
 		}
 
 		// text ----------------------------------------------------------------------------------
+
+		// The engine draws into the band's canvas, one string at a time whichever thread asks; a box it paints behind
+		// the text comes back through this context, into the same band.
+		template <typename Draw> void draw_text_in(replay_state& state, const core::recti bounds, Draw&& draw)
+		{
+			if (!_text || !state.canvas._clip.intersects(bounds)) return;
+			const std::lock_guard lock(_text_mutex);
+			draw(state.canvas);
+		}
+
+		// Text the engine laid out as it was recorded: its glyphs blended into whichever band they reach, on any thread,
+		// with nothing asked of the engine. False where the engine draws as each band replays instead: one that cannot
+		// place glyphs, and text the damage misses - not laid out for nothing, yet there should a redraw reach it.
+		template <typename Place> bool record_placed_text(const core::recti bounds, Place&& place)
+		{
+			if (!_text || replaying()) return false;
+
+			if (bounds.intersects(_damage) && _placed.size() < UINT32_MAX / 2)
+			{
+				const auto first = static_cast<uint32_t>(_placed.size());
+				const auto started = now_ns();
+				const auto placed = place(_placed);
+				_layout_ns += now_ns() - started;
+
+				if (placed)
+				{
+					const auto last = static_cast<uint32_t>(_placed.size());
+					if (first == last) return true;
+
+					record_or_run(bounds, [this, first, last](replay_state& state)
+					{
+						for (auto i = first; i < last; ++i)
+						{
+							const auto& g = _placed[i];
+							state.canvas.blend_glyph(g.at.x, g.at.y, g.bitmap->coverage.data(), g.bitmap->extent,
+							                         g.color);
+						}
+					}, stage::text);
+					return true;
+				}
+
+				_placed.resize(first);
+			}
+
+			_engine_text = _engine_text.make_union(bounds);
+			return false;
+		}
 
 		void draw_text(const std::string_view text, const core::recti bounds, const render::font_face font,
 		               const render::text_style style, const core::color c, const core::color bg) override
 		{
 			if (bounds.is_empty()) return;
-			record_or_run(bounds, [this, text = std::string(text), bounds, font, style, c, bg]
+
+			static const std::vector<render::text_highlight_t> none;
+			if (record_placed_text(bounds, [&](render::placed_glyphs& glyphs)
+			{ return _text->place_text(*this, text, none, bounds, font, style, c, bg, glyphs); }))
+				return;
+
+			record_or_run(bounds, [this, text = std::string(text), bounds, font, style, c, bg](replay_state& state)
 			{
-				if (!_canvas._clip.intersects(bounds)) return;
-				if (_text) _text->draw_text(*this, _canvas, text, bounds, font, style, c, bg);
-			});
+				draw_text_in(state, bounds, [&](render::software_canvas& canvas)
+				{ _text->draw_text(*this, canvas, text, bounds, font, style, c, bg); });
+			}, stage::text);
 		}
 
 		void draw_text(const std::string_view text, const std::vector<render::text_highlight_t>& highlights,
@@ -1038,11 +1460,19 @@ namespace
 		               const core::color clr, const core::color bg) override
 		{
 			if (bounds.is_empty()) return;
-			record_or_run(bounds, [this, text = std::string(text), highlights, bounds, font, style, clr, bg]
+
+			if (record_placed_text(bounds, [&](render::placed_glyphs& glyphs)
+			{ return _text->place_text(*this, text, highlights, bounds, font, style, clr, bg, glyphs); }))
+				return;
+
+			record_or_run(bounds,
+			              [this, text = std::string(text), highlights, bounds, font, style, clr,
+			               bg](replay_state& state)
 			{
-				if (!_canvas._clip.intersects(bounds)) return;
-				if (_text) _text->draw_text(*this, _canvas, text, highlights, bounds, font, style, clr, bg);
-			});
+				draw_text_in(state, bounds, [&](render::software_canvas& canvas)
+				{ _text->draw_text(*this, canvas, text, highlights, bounds, font, style, clr, bg); });
+			},
+			              stage::text);
 		}
 
 		void draw_text(const render::text_layout_ptr& tl, const core::recti bounds, const core::color clr,
@@ -1051,11 +1481,15 @@ namespace
 			core::assert_true(platform::is_ui_thread());
 			if (!tl || bounds.is_empty()) return;
 
-			record_or_run(bounds, [this, tl, bounds, clr, bg]
+			if (record_placed_text(bounds, [&](render::placed_glyphs& glyphs)
+			{ return _text->place_text(*this, tl, bounds, clr, bg, glyphs); }))
+				return;
+
+			record_or_run(bounds, [this, tl, bounds, clr, bg](replay_state& state)
 			{
-				if (!_canvas._clip.intersects(bounds)) return;
-				if (_text) _text->draw_text(*this, _canvas, tl, bounds, clr, bg);
-			});
+				draw_text_in(state, bounds, [&](render::software_canvas& canvas)
+				{ _text->draw_text(*this, canvas, tl, bounds, clr, bg); });
+			}, stage::text);
 		}
 
 		core::sizei measure_text(const std::string_view text, const render::font_face font,
@@ -1087,32 +1521,151 @@ render::draw_context_device_ptr render::create_software_draw_context(render::sof
 	return std::make_shared<software_draw_context>(std::move(text), std::move(target), base_font_size);
 }
 
-// The scratch buffer stops tracking the window, which only a real draw context can be asked. The
-// seamlessness of tiling is render::probe_software_rasterizer.
-render::software_tiling_probe render::probe_software_tiling()
+void render::test_set_software_band_rows(const int rows)
 {
-	render::software_tiling_probe result;
+	forced_band_rows.store(rows, std::memory_order_relaxed);
+}
 
-	// Both extents exceed the tile, so the buffer is already at its final size and the target will
-	// not reallocate across the grow - the case where the canvas last stopped following the window.
-	// Driven through the memory target, which is the seam with no window behind it.
-	software_draw_context ctx(nullptr, render::create_memory_present_target(), render::default_font_size);
-	constexpr core::sizei started{software_tile_extent + 88, software_tile_extent + 88};
-	constexpr core::sizei grown{software_tile_extent * 2 + 376, software_tile_extent + 388};
+void render::test_set_software_threads(const int threads)
+{
+	forced_threads.store(threads, std::memory_order_relaxed);
+}
 
-	ctx.begin_draw(started, render::default_font_size, {});
-	ctx.begin_draw(grown, render::default_font_size, {});
-
-	const core::recti client(0, 0, grown.cx, grown.cy);
-	result.grown_client_pixels = client.width() * client.height();
-	result.grown_buffer_pixels = ctx._buffer.extent.cx * ctx._buffer.extent.cy;
-
-	ctx.for_each_tile(client, [&](const core::recti tile)
+namespace
+{
+	// A target that keeps its pixels and counts what the context asks of it, which is all
+	// render::probe_software_present needs of a window.
+	class counting_present_target final : public render::software_present_target
 	{
-		ctx._canvas._clip = tile;
-		const auto writable = ctx._canvas.clamp_to_clip(client);
-		result.grown_writable_pixels += writable.width() * writable.height();
-	});
+	public:
+		std::vector<uint8_t> _pixels;
+		core::sizei _extent;
+		int _allocations = 0;
+		int _begun = 0;
+		int _presents = 0;
+		int _ended = 0;
+		core::recti _presented;
+		// The next buffer acquired is reported fresh, as a window surface the system recreated would be.
+		bool _recreated = false;
+
+		bool is_layered() const override { return false; }
+
+		render::software_buffer acquire_buffer(const core::sizei extent) override
+		{
+			auto fresh = std::exchange(_recreated, false);
+
+			if (_extent != extent)
+			{
+				_pixels.assign(static_cast<size_t>(extent.cx) * extent.cy * 4, 0);
+				_extent = extent;
+				++_allocations;
+				fresh = true;
+			}
+
+			return {_pixels.data(), _extent, _extent.cx * 4, fresh};
+		}
+
+		void release_buffer() override
+		{
+			_pixels.clear();
+			_extent = {};
+		}
+
+		bool begin_present() override
+		{
+			++_begun;
+			return true;
+		}
+
+		void present(const core::recti region) override
+		{
+			++_presents;
+			_presented = region;
+		}
+
+		void end_present(int) override { ++_ended; }
+
+		bool pixel_is(const int x, const int y, const core::color c) const
+		{
+			const auto* const p = _pixels.data() + (static_cast<size_t>(y) * _extent.cx + x) * 4;
+			return p[0] == render::to_byte(c.b) && p[1] == render::to_byte(c.g) && p[2] == render::to_byte(c.r) &&
+			       p[3] == 255;
+		}
+	};
+}
+
+// What the context asks of its target, which only a real draw context can be asked. Whether the rasterizer may
+// be clipped at all is render::probe_software_rasterizer.
+render::software_present_probe render::probe_software_present()
+{
+	render::software_present_probe result;
+
+	const auto target = std::make_shared<counting_present_target>();
+	software_draw_context ctx(nullptr, target, render::default_font_size);
+
+	// A dozen bands to a frame, so the one present is the context's doing and not for want of a second band.
+	const auto bands_before = forced_band_rows.exchange(32);
+	const core::scope_exit restore_bands([bands_before] { forced_band_rows = bands_before; });
+
+	const auto red = core::color(1.0f, 0.0f, 0.0f, 1.0f);
+	const auto green = core::color(0.0f, 1.0f, 0.0f, 1.0f);
+	const auto blue = core::color(0.0f, 0.0f, 1.0f, 1.0f);
+
+	// A frame that clears the whole client to c, of which only the damage is drawn.
+	const auto frame = [&](const core::sizei client, const core::recti damage, const core::color c)
+	{
+		ctx.begin_draw(client, render::default_font_size, damage);
+		ctx.clear(c);
+		ctx.render();
+	};
+
+	const auto reallocations = [&](const core::sizei client)
+	{
+		const auto before = target->_allocations;
+		frame(client, {}, red);
+		return target->_allocations - before;
+	};
+
+	constexpr auto q = buffer_quantum;
+
+	// Wide enough that a context presenting a frame a piece at a time would present it more than once.
+	const core::sizei started{600, 400};
+	const core::recti damage(20, 20, 580, 380);
+	frame(started, {}, red);
+	const auto held = ctx._buffer.extent;
+	target->_begun = target->_presents = target->_ended = 0;
+	frame(started, damage, green);
+
+	result.presents_begun = target->_begun;
+	result.presents = target->_presents;
+	result.presents_ended = target->_ended;
+	result.presented_the_damage = target->_presented == damage;
+	result.kept_pixels_outside_damage = target->pixel_is(damage.left, damage.top, green) &&
+	                                    target->pixel_is(damage.right - 1, damage.bottom - 1, green) &&
+	                                    target->pixel_is(damage.right, damage.top, red) &&
+	                                    target->pixel_is(0, 0, red) &&
+	                                    target->pixel_is(started.cx - 1, started.cy - 1, red);
+
+	// A client just under the buffer fits it, and three quarters of it is still over half; one under half of it is
+	// worth a smaller buffer, and one twice its size needs a larger.
+	result.reallocations_growing_within_step = reallocations({held.cx - 1, held.cy - 1});
+	result.reallocations_shrinking_a_little = reallocations({held.cx * 3 / 4, held.cy * 3 / 4});
+	result.reallocations_shrinking_to_half = reallocations({held.cx / 2 - q, held.cy / 2 - q});
+
+	const core::sizei grown{held.cx * 2, held.cy * 2};
+	const core::recti client(0, 0, grown.cx, grown.cy);
+	result.reallocations_growing_past_buffer = reallocations(grown);
+	result.grown_client_pixels = client.area();
+	result.grown_buffer_pixels = ctx._buffer.extent.cx * ctx._buffer.extent.cy;
+	ctx._canvas._clip = client;
+	result.grown_writable_pixels = ctx._canvas.clamp_to_clip(client).area();
+
+	target->_recreated = true;
+	target->_presents = 0;
+	frame(grown, core::recti(8, 8, 16, 16), blue);
+	result.repainted_client_into_fresh_buffer = target->_presents == 1 && target->_presented == client &&
+	                                            target->pixel_is(0, 0, blue) &&
+	                                            target->pixel_is(grown.cx - 1, grown.cy - 1, blue);
 
 	return result;
 }

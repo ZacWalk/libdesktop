@@ -31,7 +31,7 @@ namespace
 			server = std::make_shared<core::mcp::server>(
 				core::mcp::server_info{.name = "Test", .version = "1.2", .instructions = "Use echo."});
 			server->connect([this](const std::string_view message) { sent.emplace_back(message); },
-			                [](std::function<void()> task) { task(); });
+			                [](const std::function<void()>& task) { task(); });
 
 			core::mcp::tool echo;
 			echo.name = "echo";
@@ -298,6 +298,32 @@ static void should_refuse_a_tool_it_cannot_list()
 	assert_equal(false, s.add_tool(t), "but not twice");
 }
 
+// A tool taken away makes room for another of its name, as an application's own tool takes the place of a generic one.
+static void should_replace_a_tool_taken_away()
+{
+	core::mcp::server s({.name = "Test", .version = "1"});
+	core::mcp::tool t;
+	t.name = "status";
+	assert_equal(true, s.add_tool(t), "the first");
+	assert_equal(true, s.remove_tool("status"), "taken away");
+	assert_equal(false, s.remove_tool("status"), "and not there to take again");
+	assert_equal(true, s.tool_names().empty(), "nor listed");
+	assert_equal(true, s.add_tool(t), "so another of its name takes its place");
+}
+
+// A structured result is written as it is built: a number with no JSON spelling as null, and JSON given as it is.
+static void should_write_a_structured_result()
+{
+	core::json::writer json;
+	json.object().text("name", "a \"b\"").number("nothing", std::nan("")).integer("count", 3);
+	json.key("raw").raw(R"([1,2])").key("list").array().boolean(true).null().end_array().end_object();
+	const auto result = core::mcp::structured_result("words", json.str(), true);
+	assert_equal(R"({"name":"a \"b\"","nothing":null,"count":3,"raw":[1,2],"list":[true,null]})", result.structured,
+	             "the JSON");
+	assert_equal("words", result.content.front().text, "the words beside it");
+	assert_equal(true, result.is_error, "and whether it is an error");
+}
+
 void register_mcp_tests(test_registry& tests)
 {
 	tests.add("Should answer a modern MCP request without a handshake"s,
@@ -309,4 +335,6 @@ void register_mcp_tests(test_registry& tests)
 	tests.add("Should send MCP progress and nothing once cancelled"s, should_send_progress_and_nothing_once_cancelled);
 	tests.add("Should send structured and image MCP content"s, should_send_structured_and_image_content);
 	tests.add("Should refuse an MCP tool it cannot list"s, should_refuse_a_tool_it_cannot_list);
+	tests.add("Should replace an MCP tool taken away"s, should_replace_a_tool_taken_away);
+	tests.add("Should write a structured MCP result"s, should_write_a_structured_result);
 }

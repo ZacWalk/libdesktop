@@ -182,10 +182,51 @@ namespace
 		assert_equal(true, empty.drawn_text().find("Nothing here") != std::string::npos,
 		             "an area with nothing to show says so");
 	}
+
+	// An icon marked mirrored is its glyph turned round left to right, at the size and colour the glyph draws at.
+	void should_draw_a_mirrored_icon_turned_round()
+	{
+		const auto glyph = static_cast<icon_index>(U'L');
+		assert_equal(true, ui::is_mirrored(ui::mirrored(glyph)) && !ui::is_mirrored(glyph), "the mark is the icon's");
+		assert_equal(true, ui::icon_to_utf8(ui::mirrored(glyph)) == "L", "its text the glyph's");
+
+		const core::sizei extent{24, 24};
+		const auto draw = [extent](const icon_index icon)
+		{
+			auto surface = std::make_shared<core::surface>();
+			const auto context = render::create_surface_context(surface);
+			if (!context) return core::surface_ptr{};
+			context->begin_draw(extent, render::default_font_size, {});
+			context->clear(core::color(0.0f, 0.0f, 0.0f, 0.0f));
+			ui::draw_icon(*context, icon, core::recti(extent), core::color(1.0f, 1.0f, 1.0f, 1.0f), {},
+			              render::font_face::dialog);
+			return context->render().failed || surface->dimensions() != extent ? core::surface_ptr{} : surface;
+		};
+
+		const auto plain = draw(glyph);
+		const auto turned = draw(ui::mirrored(glyph));
+		assert_equal(true, plain && turned, "both draw");
+		if (!plain || !turned) return;
+
+		auto inked = 0;
+		auto differ = 0;
+		for (auto y = 0; y < extent.cy; ++y)
+			for (auto x = 0; x < extent.cx; ++x)
+			{
+				const auto a = static_cast<int>(plain->get_pixel(x, y) >> 24);
+				const auto b = static_cast<int>(turned->get_pixel(extent.cx - 1 - x, y) >> 24);
+				if (a > 128) ++inked;
+				if (std::abs(a - b) > 16) ++differ;
+			}
+
+		assert_equal(true, inked > 8, "the glyph is drawn");
+		assert_equal(0, differ, "and the mirrored one is it turned round");
+	}
 }
 
 void register_ui_render_primitives_tests(test_registry& tests)
 {
 	tests.add("Should draw a bubble with its arrow and shadow"s, should_draw_a_bubble_with_its_arrow_and_shadow);
 	tests.add("Should draw entry states alike"s, should_draw_entry_states_alike);
+	tests.add("Should draw a mirrored icon turned round"s, should_draw_a_mirrored_icon_turned_round);
 }

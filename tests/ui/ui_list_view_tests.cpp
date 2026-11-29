@@ -14,6 +14,7 @@
 #include "libdesktop/ui/text/text_buffer.h"
 #include "libdesktop/ui/test_support.h"
 #include "test.h"
+#include "controls_internal.h"
 
 #include <algorithm>
 #include <format>
@@ -183,6 +184,74 @@ namespace
 		assert_equal(true, saw_prefix, "prefix is dimmed");
 	}
 
+	// A row's trailing cells sit in columns at its end, each lined up with the same place in the rows around it, and
+	// give way, the first of them first, where the row's text would keep too little room
+	void should_line_up_trailing_cells()
+	{
+		const ui::view_theme theme;
+		list_probe view(theme);
+		const auto green = core::rgba(0, 200, 0);
+		view.add("a file");
+		view.add("another file", false, 1);
+		view._items[0]->trailing = {{"+12", green}, {"-3", core::rgba(200, 0, 0)}, {"M"}};
+		view._items[1]->trailing = {{"+1", green}, {"-100", core::rgba(200, 0, 0)}, {"A"}};
+		size_list(view, {400, 200});
+		ui::test::fake_draw_context draw({0, 0, 400, 200});
+		view.paint(draw, false);
+		const auto drawn = [&](const std::string_view text)
+		{
+			const auto found = std::ranges::find_if(draw.texts, [&](const auto& t) { return t.text == text; });
+			return found == draw.texts.end() ? core::recti{} : found->clip;
+		};
+		assert_equal(drawn("M").right, drawn("A").right, "the last cells line up at the rows' end");
+		const auto row_end = drawn("A").right;
+		assert_equal(drawn("-3").right, drawn("-100").right, "as do the ones before them, right-aligned");
+		assert_equal(drawn("+12").right, drawn("+1").right, "column by column");
+		assert_equal(true, drawn("-100").left > drawn("+12").right, "each column as wide as its widest cell");
+		assert_equal(true, drawn("a file").right < drawn("+12").left, "and the text ends before them");
+		const auto plus = std::ranges::find_if(draw.texts, [](const auto& t) { return t.text == "+12"; });
+		assert_equal(true, plus != draw.texts.end() && plus->color == core::color(green), "a cell has its colour");
+
+		draw.reset();
+		size_list(view, {100, 200});
+		view.paint(draw, false);
+		assert_equal(true, drawn("+12").is_empty() && drawn("-3").is_empty(),
+		             "a narrow row gives up the columns furthest from its end");
+		assert_equal(false, drawn("M").is_empty(), "and keeps the last");
+
+		// A column no row fills takes no room: the cells before it end where the row does
+		view._items[0]->trailing = {{"+12", green}, {"-3", core::rgba(200, 0, 0)}, {}};
+		view._items[1]->trailing = {{"+1", green}, {"-100", core::rgba(200, 0, 0)}, {}};
+		draw.reset();
+		size_list(view, {400, 200});
+		view.paint(draw, false);
+		assert_equal(row_end, drawn("-100").right, "an empty last column leaves the one before it at the row's end");
+	}
+
+	// A value too wide for its column ends in an ellipsis rather than being cut off mid-letter; one that fits is whole.
+	void should_end_a_cell_too_wide_for_its_column_in_an_ellipsis()
+	{
+		const ui::view_theme theme;
+		list_probe view(theme);
+		view.set_columns({{"Name", 50, false}, {"Path", 50, false}});
+		auto item = std::make_shared<ui::list_item>();
+		item->cells = {ui::list_cell{"short"}, ui::list_cell{"C:\\Program Files\\Some Application\\Folder\\a.dll"}};
+		view._items.push_back(item);
+		size_list(view, {300, 200});
+
+		ui::test::fake_draw_context draw({0, 0, 400, 200});
+		view.paint(draw, false);
+		auto whole = false;
+		auto ended = false;
+		for (const auto& text : draw.texts)
+		{
+			whole = whole || text.text == "short";
+			ended = ended || (text.text.starts_with("C:\\Program") && text.text.ends_with("\xE2\x80\xA6"));
+		}
+		assert_equal(true, whole, "a value that fits is drawn whole");
+		assert_equal(true, ended, "one too wide ends in an ellipsis");
+	}
+
 	void should_sort_columns_and_draw_cells()
 	{
 		struct sorting_probe : list_probe
@@ -223,13 +292,13 @@ namespace
 		assert_equal(-1, view.column_at({5, view._header_height + 10}), "row is not header");
 
 		assert_equal(-1, view.sort_column(), "initially unsorted");
-		view.on_mouse_down({rects[1].left + 5, 2}, {});
+		view.on_pointer_down({.loc = {rects[1].left + 5, 2}});
 		assert_equal(1, view.sort_calls, "sort callback");
 		assert_equal(1, view.sorted_column, "sorted column");
 		assert_equal(true, view.sorted_ascending, "default ascending");
-		view.on_mouse_down({rects[1].left + 5, 2}, {});
+		view.on_pointer_down({.loc = {rects[1].left + 5, 2}});
 		assert_equal(false, view.sort_ascending(), "second click reverses");
-		view.on_mouse_down({rects[2].left + 5, 2}, {});
+		view.on_pointer_down({.loc = {rects[2].left + 5, 2}});
 		assert_equal(2, view.sorted_column, "new column selected");
 		assert_equal(true, view.sorted_ascending, "new column restarts default");
 
@@ -255,7 +324,7 @@ namespace
 		numeric.set_columns({{"Sym", 40, false, true}, {"Price", 30, true, false}});
 		size_list(numeric);
 		const auto numeric_rects = numeric.column_rects(300);
-		numeric.on_mouse_down({numeric_rects[1].left + 5, 2}, {});
+		numeric.on_pointer_down({.loc = {numeric_rects[1].left + 5, 2}});
 		assert_equal(false, numeric.sorted_ascending, "numeric default descending");
 	}
 
@@ -361,6 +430,21 @@ namespace
 		assert_equal(true, hex_text.find("41 42 01") != std::string::npos, "hex control value");
 		assert_equal(true, hex_text.find("AB.") != std::string::npos, "hex control rendering");
 		assert_equal(true, hex_text.find('\x01') == std::string::npos, "hex hides control byte");
+
+		// Narrower than its columns, it scrolls them sideways rather than cutting the bytes as text off.
+		show_document(hex, host, std::string("0123456789ABCDEF"), {240, 200});
+		assert_equal(true, hex.horiz_scrollbar().can_scroll(), "a narrow hex view scrolls sideways");
+		const auto first_x = [&hex]
+		{
+			ui::test::fake_draw_context narrow({0, 0, 240, 200});
+			hex.paint(narrow, false);
+			for (const auto& text : narrow.texts)
+				if (text.text.starts_with("00000000")) return text.x;
+			return -1;
+		};
+		const auto before = first_x();
+		(void)hex.on_wheel({.loc = {100, 100}, .delta = -120, .keys = {.shift = true}});
+		assert_equal(true, first_x() < before, "and Shift with the wheel moves its columns along");
 	}
 
 	// A view lays its rows out from its own corner, so placed anywhere in a tree it must be moved there to
@@ -386,7 +470,7 @@ namespace
 		assert_equal(true, view.origin() == core::pointi{100, 50}, "its coordinates start at its corner");
 		assert_equal(true, view.frame_bounds() == core::recti{100, 50, 400, 250}, "it sits at its bounds");
 
-		const auto button = ui::make_button("OK", [] {});
+		const auto button = ui::detail::make_button(icon_index{}, "OK", {}, [] {}, false);
 		button->bounds = {100, 50, 180, 80};
 		button->render(draw, {10, 20});
 		assert_equal(true, button->origin() == core::pointi{10, 20}, "a control draws in its bounds' coordinates");
@@ -410,18 +494,18 @@ namespace
 		view->layout(host.measure_context, {0, 0, 480, 200});
 		const auto before = view->column_rects(480);
 		const core::pointi divider{before[0].right, 4};
-		view->on_mouse_down(divider, {});
+		view->on_pointer_down({.loc = divider});
 		assert_equal(true, host.captured, "list divider captures the pointer");
-		view->on_mouse_move({divider.x + 40, 1000}, true);
+		view->on_pointer_move({.loc = {divider.x + 40, 1000}, .captured = true});
 		assert_equal(before[0].width() + 40, view->column_rects(480)[0].width(),
 		             "list drag resizes outside its header");
 		assert_equal(-1, view->sort_column(), "divider drag never sorts rows");
 		view->on_key(platform::keys::ESCAPE, {});
 		assert_equal(false, host.captured, "Escape releases pointer capture");
 		assert_equal(before[0].width(), view->column_rects(480)[0].width(), "Escape restores list columns");
-		view->on_mouse_up({divider.x + 40, 4}, {});
+		view->on_pointer_up({.loc = {divider.x + 40, 4}});
 		assert_equal(before[0].width(), view->column_rects(480)[0].width(), "cancelled release does not resize");
-		view->on_double_click(divider, {});
+		view->on_double_click({.loc = divider});
 		assert_equal(5 * 8 + theme.padding_x * 2, view->column_rects(480)[0].width(), "list fit measures its cells");
 		view->set_selected(0);
 		assert_equal_strict("alpha\t123\tx", view->selected_rows_text(), "column resizing preserves row copy");
@@ -448,21 +532,21 @@ namespace
 		const auto x = (2 + width + 3) * view.font_extent().cx;
 		const auto y = view.font_extent().cy / 2;
 		assert_equal(true, view.cursor_at({x, y}) == platform::cursor::left_right, "CSV header divider");
-		view.on_mouse_down({x, y}, {});
-		view.on_mouse_move({x + 24, y}, true);
-		view.on_mouse_up({x + 24, y}, {});
+		view.on_pointer_down({.loc = {x, y}});
+		view.on_pointer_move({.loc = {x + 24, y}, .captured = true});
+		view.on_pointer_up({.loc = {x + 24, y}});
 		assert_equal(width + 3, view.table().col_widths[0], "CSV resize follows the pointer");
 		assert_equal(false, buffer->has_selection(), "divider does not select a record");
 		assert_equal_strict(source, buffer->str(), "CSV source survives resizing");
-		view.on_double_click({x + 24, y}, {});
+		view.on_double_click({.loc = {x + 24, y}});
 		assert_equal(width, view.table().col_widths[0], "CSV divider fits content");
-		view.on_mouse_down({x, y}, {});
-		view.on_mouse_move({x - 10000, y}, true);
+		view.on_pointer_down({.loc = {x, y}});
+		view.on_pointer_move({.loc = {x - 10000, y}, .captured = true});
 		assert_equal(1, view.table().col_widths[0], "CSV column keeps one character");
 		view.on_key(platform::keys::ESCAPE, {});
 		assert_equal(width, view.table().col_widths[0], "CSV Escape restores width");
-		view.on_mouse_down({x, y}, {});
-		view.on_mouse_move({x + 16, y}, true);
+		view.on_pointer_down({.loc = {x, y}});
+		view.on_pointer_move({.loc = {x + 16, y}, .captured = true});
 		view.on_focus(false, false);
 		assert_equal(width, view.table().col_widths[0], "focus loss cancels a captured CSV divider");
 	}
@@ -579,7 +663,7 @@ namespace
 		assert_equal(-40, carry.step(0, 0, 800, 1.0, 60300), "the zone at the start carries back");
 
 		carry.reset();
-		uint64_t now = 0;
+		int64_t now = 0;
 		auto travelled = carry.step(753, 0, 800, 1.0, now);
 		for (auto i = 0; i < 7; ++i) travelled += carry.step(753, 0, 800, 1.0, now += 100);
 		assert_equal(5, travelled, "the part of a pixel each slow step falls short by is carried to the next");
@@ -597,7 +681,10 @@ void register_ui_list_view_tests(test_registry& tests)
 	tests.add(std::string("Should lay out and hit-test list rows"), should_layout_and_hit_test_rows);
 	tests.add(std::string("Should select, navigate, and copy list rows"), should_select_navigate_and_copy_rows);
 	tests.add(std::string("Should paint and clip list rows"), should_paint_rows_and_clip_text);
+	tests.add(std::string("Should line up trailing cells"), should_line_up_trailing_cells);
 	tests.add(std::string("Should sort and draw list columns"), should_sort_columns_and_draw_cells);
+	tests.add(std::string("Should end a cell too wide for its column in an ellipsis"),
+	          should_end_a_cell_too_wide_for_its_column_in_an_ellipsis);
 	tests.add(std::string("Should copy list rows with control and context"), should_copy_rows_with_control_and_context);
 	tests.add(std::string("Should draw CSV and hex views"), should_draw_csv_and_hex_views);
 	tests.add(std::string("Should draw a view where the tree places it"), should_draw_a_view_where_the_tree_places_it);

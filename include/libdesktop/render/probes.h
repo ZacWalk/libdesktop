@@ -9,11 +9,13 @@
 
 #pragma once
 
+#include "libdesktop/platform.h"
+
 namespace render
 {
-	// What the system font stack knows about one character in two named font families.
-	// Exposed so tests can assert the glyph-fallback contract (diffractor#219) without
-	// reaching into the platform text API themselves.
+	// What the system font stack knows about one character in two named font families. Exposed so tests can assert the
+	// glyph-fallback contract - a character the primary family does not cover is measured and drawn with the fallback
+	// family's face, never the primary's - without reaching into the platform text API themselves.
 	struct glyph_fallback_probe
 	{
 		// False when the query could not run at all (no text engine, or a family is
@@ -34,11 +36,10 @@ namespace render
 	glyph_fallback_probe probe_glyph_fallback(std::string_view primary_family, std::string_view fallback_family,
 	                                          char32_t code_point);
 
-	// What the font-face cache does with repeated requests. Exposed so tests can assert the
-	// caching contract without reaching into the renderer: a repeat request must be served
-	// from the cache rather than re-running the family lookup and re-logging its failures
-	// (diffractor#232), and a font-size change must produce a distinct face so glyphs cached for
-	// the old size cannot be reused (diffractor#189).
+	// What the font-face cache does with repeated requests. Exposed so tests can assert the caching contract without
+	// reaching into the renderer: a repeat request must be served from the cache rather than re-running the family
+	// lookup and re-logging its failures, and a font-size change must produce a distinct face so glyphs cached for the
+	// old size cannot be reused.
 	struct font_cache_probe
 	{
 		// False when no text engine could be created; the rest is then meaningless.
@@ -58,18 +59,36 @@ namespace render
 
 	font_cache_probe probe_font_cache(int base_font_size);
 
-	// Test-only probe of the software backend's scratch buffer. The scratch tile stops being
-	// reallocated once it reaches its final size, so growing the client no longer reallocates
-	// anything. These record how much of a grown client the canvas will actually accept writes for,
-	// summed over the tiles the real loop walks, against the buffer that stayed behind - which must
-	// not have grown with the window. Whether tiling itself is seamless is a question about the
-	// rasterizer rather than the platform, and is render::probe_software_rasterizer.
-	struct software_tiling_probe
+	// Test-only probe of the software draw context's frame contract, driven through a target that counts
+	// what the context asks of it, so no window is needed. A frame replayed in bands begins presenting,
+	// presents and ends presenting once each, and presents only its damage; its buffer covers the whole
+	// client and is kept while the client stays within a step of it, and a drag that grows then shrinks the
+	// window reallocates it only for a change worth one; pixels outside the damage stay from the frame
+	// before, unless the target says its buffer is fresh, when the whole client is repainted. Whether the
+	// rasterizer may be clipped at all is a question about the rasterizer rather than the platform, and is
+	// render::probe_software_rasterizer.
+	struct software_present_probe
 	{
-		int grown_client_pixels = 0;
-		int grown_writable_pixels = 0;
-		int grown_buffer_pixels = 0;
+		// A frame that repaints part of the client.
+		int presents_begun = 0;                  // times it began presenting
+		int presents = 0;                        // times it presented
+		int presents_ended = 0;                  // and times it ended presenting
+		bool presented_the_damage = false;       // the region of that present was the damage
+		bool kept_pixels_outside_damage = false; // pixels outside the damage were the last frame's, inside were drawn
+
+		// The client grows within the step its buffer was rounded up to, shrinks a little, shrinks to
+		// half, then grows past what the buffer held. Each count is the buffers the target made for that step.
+		int reallocations_growing_within_step = 0;
+		int reallocations_shrinking_a_little = 0;
+		int reallocations_shrinking_to_half = 0;
+		int reallocations_growing_past_buffer = 0;
+		int grown_client_pixels = 0;   // the client after the last of them
+		int grown_buffer_pixels = 0;   // the buffer then, which covers it
+		int grown_writable_pixels = 0; // the pixels of the client the canvas takes writes for
+
+		// A frame that repaints part of the client into a buffer its target reports as fresh.
+		bool repainted_client_into_fresh_buffer = false; // the whole client was presented, and drawn
 	};
 
-	software_tiling_probe probe_software_tiling();
+	software_present_probe probe_software_present();
 }

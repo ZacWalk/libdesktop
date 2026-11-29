@@ -385,6 +385,14 @@ namespace core::mcp
 		return result;
 	}
 
+	tool_result structured_result(std::string text, std::string json, const bool is_error)
+	{
+		auto result = tool_result::text(std::move(text));
+		result.structured = std::move(json);
+		result.is_error = is_error;
+		return result;
+	}
+
 	call::call(std::string tool, const value& arguments, std::function<void(double, double, std::string_view)> progress,
 	           std::function<void(tool_result)> finish) :
 		_tool(std::move(tool)), _progress(std::move(progress)), _finish(std::move(finish))
@@ -496,10 +504,20 @@ namespace core::mcp
 		return _tools.try_emplace(name, std::move(registered)).second;
 	}
 
+	bool server::remove_tool(const std::string_view name)
+	{
+		std::lock_guard lock(_mutex);
+		const auto found = _tools.find(name);
+		if (found == _tools.end()) return false;
+		_tools.erase(found);
+		return true;
+	}
+
 	std::vector<std::string> server::tool_names() const
 	{
 		std::lock_guard lock(_mutex);
 		std::vector<std::string> result;
+		result.reserve(_tools.size());
 		for (const auto& [name, t] : _tools) result.emplace_back(name);
 		return result;
 	}
@@ -828,7 +846,7 @@ namespace core::mcp
 				std::format(R"({{"jsonrpc":"2.0","method":"notifications/progress","params":{{{}}}}})", params_json));
 		};
 
-		auto finish = [weak, id, modern](tool_result result)
+		auto finish = [weak, id, modern](const tool_result& result)
 		{
 			const auto self = weak.lock();
 			if (!self) return;

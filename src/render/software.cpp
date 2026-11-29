@@ -5,14 +5,27 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: The parts of the CPU rasterizer that are not inline - the present target that presents
-// nothing, and the probe that proves tiled rasterisation is seamless and that one platform's
-// rasterizer agrees with another's.
+// Purpose: The parts of the CPU rasterizer that are not inline - the present targets that present
+// nothing, and the probe that proves a clipped rasterisation draws what a whole one does and that one
+// platform's rasterizer agrees with another's.
 
 #include "libdesktop/render.h"
 #include "libdesktop/render/software.h"
 
-bool render::animations_enabled = true;
+namespace
+{
+	bool fades_run = true;
+}
+
+bool render::animations_enabled()
+{
+	return fades_run;
+}
+
+void render::enable_animations(const bool enabled)
+{
+	fades_run = enabled;
+}
 
 std::string render::gpu_desc = "unknown"s;
 std::string render::gpu_id = "unknown"s;
@@ -32,6 +45,8 @@ namespace
 	public:
 		bool is_layered() const override { return false; }
 
+		// One held that covers the request is kept, so a test reads back what it drew by asking for the
+		// client's own extent rather than the rounded-up one the context drew into.
 		render::software_buffer acquire_buffer(const core::sizei extent) override
 		{
 			if (extent.cx < 1 || extent.cy < 1)
@@ -40,13 +55,15 @@ namespace
 				return {};
 			}
 
-			if (_extent != extent)
+			const auto fresh = _extent.cx < extent.cx || _extent.cy < extent.cy;
+
+			if (fresh)
 			{
 				_pixels.assign(static_cast<size_t>(extent.cx) * extent.cy * 4, 0);
 				_extent = extent;
 			}
 
-			return {_pixels.data(), _extent, _extent.cx * 4};
+			return {_pixels.data(), _extent, _extent.cx * 4, fresh};
 		}
 
 		void release_buffer() override
@@ -58,7 +75,7 @@ namespace
 
 		bool begin_present() override { return _extent.cx > 0 && _extent.cy > 0; }
 
-		void present_tile(core::recti, core::pointi) override {}
+		void present(core::recti) override {}
 
 		void end_present(int) override {}
 	};
@@ -81,20 +98,22 @@ namespace
 		{
 			if (!_surface || extent.cx < 1 || extent.cy < 1) return {};
 
-			const auto format = _surface->empty() ? core::texture_format::ARGB : _surface->format();
-			const auto packed = format == core::texture_format::RGB || format == core::texture_format::ARGB;
+			const auto format = _surface->empty() ? core::pixel_format::bgra8 : _surface->format();
+			const auto packed = format == core::pixel_format::bgrx8 || format == core::pixel_format::bgra8;
+			auto fresh = false;
 			// A surface that already fits is drawn on in place, so what the caller put there survives
 			// - a label drawn onto a canvas keeps the canvas. Only a fresh allocation starts blank.
 			if (_surface->empty() || _surface->dimensions() != extent || !packed ||
 			    _surface->orientation() != core::orientation::top_left)
 			{
-				if (!_surface->alloc(extent, packed ? format : core::texture_format::ARGB, core::orientation::top_left))
+				if (!_surface->alloc(extent, packed ? format : core::pixel_format::bgra8, core::orientation::top_left))
 					return {};
 				_surface->make_blank();
+				fresh = true;
 			}
 			_extent = extent;
 
-			return {_surface->pixels(), _extent, static_cast<int>(_surface->stride())};
+			return {_surface->pixels(), _extent, static_cast<int>(_surface->stride()), fresh};
 		}
 
 		void release_buffer() override
@@ -104,7 +123,7 @@ namespace
 
 		bool begin_present() override { return _surface && !_surface->empty(); }
 
-		void present_tile(core::recti, core::pointi) override {}
+		void present(core::recti) override {}
 
 		void end_present(int) override {}
 	};
@@ -162,7 +181,7 @@ render::rasterizer_probe render::probe_software_rasterizer()
 	constexpr uint8_t fill = 0x40;
 
 	const auto source = std::make_shared<core::surface>();
-	auto* const source_pixels = source->alloc(19, 13, core::texture_format::ARGB, core::orientation::top_left);
+	auto* const source_pixels = source->alloc(19, 13, core::pixel_format::bgra8, core::orientation::top_left);
 	if (!source_pixels) return result;
 
 	for (auto y = 0; y < 13; ++y)

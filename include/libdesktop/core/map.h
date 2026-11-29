@@ -10,6 +10,13 @@
 
 #pragma once
 
+#include "libdesktop/core/dialect.h"
+
+#include <functional>
+#include <iterator>
+#include <string>
+#include <string_view>
+
 #include <algorithm>
 #include <span>
 #include <unordered_map>

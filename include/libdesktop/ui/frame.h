@@ -9,6 +9,11 @@
 
 #pragma once
 
+#include "libdesktop/render.h"
+#include "libdesktop/ui/command.h"
+#include "libdesktop/ui/fwd.h"
+#include "libdesktop/ui/style.h"
+
 namespace ui
 {
 	enum class close_result
@@ -27,51 +32,22 @@ namespace ui
 
 		virtual void on_window_destroy() {}
 
-		virtual void on_mouse_move(const core::pointi /*loc*/, bool /*is_tracking*/) {}
-
-		virtual void on_mouse_left_button_down(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
-
-		virtual void on_mouse_left_button_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
-
-		virtual void on_mouse_middle_button_down(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
-
-		virtual void on_mouse_middle_button_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
-
-		// The right button's press and release, for a host that uses the button itself (an emulated
-		// mouse). A host's context menu still comes from menu(), which the platform raises separately.
-		virtual void on_mouse_right_button_down(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
-
-		virtual void on_mouse_right_button_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) {}
-
-		virtual void on_mouse_leave(const core::pointi /*loc*/) {}
-
-		virtual void on_mouse_wheel(const core::pointi /*loc*/, const int /*delta*/, const platform::key_state /*keys*/,
-		                            bool& /*was_handled*/)
-		{
-		}
-
-		virtual void on_mouse_hwheel(const core::pointi /*loc*/, const int /*delta*/,
-		                             const platform::key_state /*keys*/, bool& /*was_handled*/)
-		{
-		}
+		// The pointer over the frame, in its client pixels: moving - captured while a press the frame took holds it - a
+		// button pressed, let go or pressed twice, and leaving. Every button reaches each, so a host that answers one
+		// checks which; its context menu comes from menu(), which the platform raises apart from the right button.
+		virtual void on_pointer_move(const platform::pointer_event& /*e*/) {}
+		virtual void on_pointer_down(const platform::pointer_event& /*e*/) {}
+		virtual void on_pointer_up(const platform::pointer_event& /*e*/) {}
+		virtual void on_double_click(const platform::pointer_event& /*e*/) {}
+		virtual void on_pointer_leave(const platform::pointer_event& /*e*/) {}
+		// True where the host took the turn; otherwise it goes on to the frame holding this one.
+		virtual bool on_wheel(const platform::wheel_event& /*e*/) { return false; }
 
 		// A pinch is unambiguous, so it arrives as itself rather than as a wheel wearing a modifier:
 		// the modifier then had to be disambiguated by what the pointer was over, and over a grid it
 		// meant something else entirely. `begins` opens a gesture, so the accumulator carrying its
-		// sub-detent remainder belongs to that gesture rather than to the window.
-		virtual void on_pinch(const core::pointi /*loc*/, const int /*delta*/, const bool /*begins*/,
-		                      bool& /*was_handled*/)
-		{
-		}
-
-		virtual void on_mouse_left_button_double_click(const core::pointi /*loc*/, const platform::key_state /*keys*/)
-		{
-		}
-
-		virtual void on_mouse_other_button_up(const platform::other_mouse_button& /*button*/,
-		                                      const core::pointi /*loc*/, const platform::key_state /*keys*/)
-		{
-		}
+		// sub-detent remainder belongs to that gesture rather than to the window. True where the host took it.
+		virtual bool on_pinch(const core::pointi /*loc*/, const int /*delta*/, const bool /*begins*/) { return false; }
 
 		virtual void pan_start(const core::pointi /*start_loc*/) {}
 
@@ -145,6 +121,9 @@ namespace ui
 		// A popup drawn with per-pixel alpha that the pointer passes through, faded in and out where
 		// animations run: a bubble.
 		bool layered = false;
+		// A window of its own, owned by the application's window, at the bounds it is placed at - a monitor's - drawn
+		// in that monitor's scale, that never takes the keyboard: what the application shows on another screen.
+		bool presentation = false;
 		// Holds frames and draws nothing of its own, so no surface is made for it: where its frames leave
 		// it uncovered it shows its background colour, as a window's border.
 		bool container = false;
@@ -158,10 +137,10 @@ namespace ui
 		bool offscreen = false;
 		bool resizable = true;
 
-		// How often a pane ticks; 0 never. A window ticks default_ticks_per_second times a second
-		// whatever this says, because that is the idle count its host reads: an application that wants
-		// faster frames sets platform::set_frame_delay and does its work in frame_tick.
-		int timer_milliseconds = 0;
+		// How often a pane ticks; zero never. A window or a dialog ticks default_ticks_per_second times a
+		// second whatever this says: an application that wants faster frames sets platform::set_frame_delay
+		// and does its work in frame_tick, or asks for each with platform::request_frame.
+		std::chrono::milliseconds timer{};
 
 		render::color_style colors = {style::colors.dialog_background, style::colors.dialog_text,
 		                              style::colors.dialog_selected_background};
@@ -173,6 +152,21 @@ namespace ui
 	// The radio buttons a frame shows check one per group. An application with more than one set in a
 	// frame gives each its own id.
 	constexpr int radio_group_default = 0;
+
+	// A window a frame shows beside its own: a popup - a menu's level, a list a box drops - a bubble, or what the
+	// application shows on another screen.
+	struct shown_window
+	{
+		enum class kind
+		{
+			popup,
+			bubble,
+			presentation
+		};
+
+		frame_ptr frame;
+		kind type = kind::popup;
+	};
 
 	// A window, or a region of one, that draws what its host draws: the host's elements, the drawn controls
 	// among them, and the frames the frame elements among them place. The application's window, a dialog,
@@ -187,8 +181,6 @@ namespace ui
 		virtual std::any handle() const = 0;
 		virtual void destroy() = 0;
 		virtual void enable(bool enable) = 0;
-		virtual std::string window_text() const = 0;
-		virtual void window_text(std::string_view val) = 0;
 		virtual void focus() = 0;
 		virtual bool is_visible() const = 0;
 		virtual bool has_focus() const = 0;
@@ -196,6 +188,12 @@ namespace ui
 		virtual void window_bounds(core::recti bounds, bool visible) = 0;
 		// Native child-window bounds are parent-relative; client points need the full desktop transform.
 		virtual core::pointi client_to_screen(core::pointi loc) const = 0;
+		// A point on the screen in the frame's own client pixels: client_to_screen's inverse.
+		virtual core::pointi screen_to_client(core::pointi loc) const = 0;
+		// The frame's client area in its own pixels: its window's, or a pane's region of its parent.
+		virtual core::sizei client_extent() const = 0;
+		// Pointer input comes to this frame wherever the pointer goes, until it lets go: a drag's, as a press gives it.
+		virtual void capture_pointer(bool capture) = 0;
 		virtual void show(bool show) = 0;
 		virtual void options_changed() = 0;
 
@@ -208,17 +206,13 @@ namespace ui
 		virtual void redraw_now() = 0;
 		virtual void scroll(int dx, int dy, core::recti bounds) = 0;
 		virtual void track_menu(core::recti button_bounds, const std::vector<command_ptr>& buttons) = 0;
-		virtual void close(bool is_cancel = false) = 0;
 
 		virtual bool is_enabled() const = 0;
-		virtual bool is_maximized() const = 0;
 		virtual bool is_occluded() const = 0;
 		virtual void set_cursor(platform::cursor cursor) = 0;
 		virtual void reset_graphics() = 0;
 		virtual core::pointi cursor_location() = 0;
 		virtual double scale_factor() const = 0;
-		virtual void sys_command(platform::sys_command_type command) = 0;
-		virtual void full_screen(bool full) = 0;
 
 		// Gives the keyboard to the first edit or button among the host's controls.
 		virtual void focus_first() = 0;
@@ -226,19 +220,52 @@ namespace ui
 		virtual control_ptr focused_control() const = 0;
 
 		// Frames of its own: a dialog, a window of its own over this one; a frame of any style; and a bubble.
-		virtual frame_ptr create_dlg(frame_host_weak_ptr host) = 0;
+		virtual dialog_frame_ptr create_dlg(frame_host_weak_ptr host) = 0;
 		virtual frame_ptr create_frame(frame_host_weak_ptr host, const frame_style& ft) = 0;
 		virtual bubble_window_ptr create_bubble() = 0;
 
-		// A dialog's window: its modal wait, its answer and its place.
-		virtual close_result wait_for_close(uint32_t timeout_ms) = 0;
-		virtual bool is_canceled() const = 0;
-		virtual void position(core::recti bounds) = 0;
-		virtual void save_window_position(platform::setting_file_ptr& store) = 0;
+		// The windows of its own it shows now - and those they show, a submenu after the menu it opens from - but not
+		// a dialog's, which are the dialog's to show.
+		virtual std::vector<shown_window> shown_windows() const { return {}; }
+		// Its client area as it shows now, a bubble with the alpha of its shadow and corners; null where it has no
+		// window of its own, or the window cannot be captured.
+		virtual core::surface_ptr capture() const { return {}; }
 	};
 
-	frame_ptr create_app_frame(const std::shared_ptr<app>& app, const platform::setting_file_ptr& store,
-	                           const frame_host_weak_ptr& host, const frame_style& style);
+	// A frame with a window of its own on the desktop - the application's, or a dialog's: its title, its place, its
+	// caption, the system's commands and closing it.
+	class window_frame : public frame
+	{
+	public:
+		virtual std::string title() const = 0;
+		virtual void title(std::string_view text) = 0;
+		// Where the window returns when it is restored, and whether it is maximized; none where the window is not there.
+		virtual std::optional<platform::window_placement> placement() const = 0;
+		// Writes the placement for the next run to open the window there.
+		virtual void save_placement(platform::setting_file_ptr& store) = 0;
+		// Draws the platform's title bar dark or light, to match what the window shows. A window that draws its own
+		// caption, and a system that cannot be asked, keep theirs.
+		virtual void dark_caption(bool dark) = 0;
+		virtual bool is_maximized() const = 0;
+		virtual bool is_minimized() const = 0;
+		virtual void sys_command(platform::sys_command_type command) = 0;
+		virtual void full_screen(bool full) = 0;
+		// A dialog closes with its answer, cancelled or not.
+		virtual void close(bool is_cancel = false) = 0;
+	};
+
+	// A dialog's window: its modal wait, its answer and its place over its owner.
+	class dialog_frame : public window_frame
+	{
+	public:
+		// Runs the dialog's modal loop until it closes, or the timeout passes, which answers cancel.
+		virtual close_result wait_for_close(std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) = 0;
+		virtual bool is_canceled() const = 0;
+		virtual void position(core::recti bounds) = 0;
+	};
+
+	window_frame_ptr create_app_frame(const std::shared_ptr<app>& app, const platform::setting_file_ptr& store,
+	                                  const frame_host_weak_ptr& host, const frame_style& style);
 
 	class bubble_frame
 	{
@@ -258,7 +285,7 @@ namespace ui
 	// controls its host lays out belong to no window, so they hold what they are given and show nothing,
 	// and a dialog on it reports itself cancelled, which is what a dialog that never appeared means. A test
 	// overrides what it records.
-	class null_frame : public frame
+	class null_frame : public dialog_frame
 	{
 		class null_bubble final : public bubble_frame
 		{
@@ -272,14 +299,20 @@ namespace ui
 		std::any handle() const override { return {}; }
 		void destroy() override {}
 		void enable(bool) override {}
-		std::string window_text() const override { return {}; }
-		void window_text(std::string_view) override {}
+		std::string title() const override { return {}; }
+		void title(std::string_view) override {}
 		void focus() override {}
 		bool is_visible() const override { return false; }
 		bool has_focus() const override { return false; }
 		core::recti window_bounds() const override { return {}; }
 		void window_bounds(core::recti, bool) override {}
 		core::pointi client_to_screen(const core::pointi loc) const override { return loc; }
+		core::pointi screen_to_client(const core::pointi loc) const override { return loc; }
+		core::sizei client_extent() const override { return {}; }
+		std::optional<platform::window_placement> placement() const override { return std::nullopt; }
+		void save_placement(platform::setting_file_ptr&) override {}
+		void capture_pointer(bool) override {}
+		void dark_caption(bool) override {}
 		void show(bool) override {}
 		void options_changed() override {}
 
@@ -293,6 +326,7 @@ namespace ui
 
 		bool is_enabled() const override { return false; }
 		bool is_maximized() const override { return false; }
+		bool is_minimized() const override { return false; }
 		// Callers use this to skip drawing, and nothing drawn into an absent window can be seen.
 		bool is_occluded() const override { return true; }
 		void set_cursor(platform::cursor) override {}
@@ -306,25 +340,24 @@ namespace ui
 		void focus_first() override {}
 		control_ptr focused_control() const override { return nullptr; }
 
-		frame_ptr create_dlg(frame_host_weak_ptr) override;
+		dialog_frame_ptr create_dlg(frame_host_weak_ptr) override;
 		frame_ptr create_frame(frame_host_weak_ptr, const frame_style&) override;
 		bubble_window_ptr create_bubble() override { return std::make_shared<null_bubble>(); }
 
 		// A dialog that could not be shown is one the user did not agree to.
-		close_result wait_for_close(uint32_t) override { return close_result::cancel; }
+		close_result wait_for_close(std::chrono::milliseconds) override { return close_result::cancel; }
 		bool is_canceled() const override { return true; }
 		void position(core::recti) override {}
-		void save_window_position(platform::setting_file_ptr&) override {}
 	};
 
 	// Stateless, so one instance serves every host that has no window.
-	inline const frame_ptr& no_frame()
+	inline const dialog_frame_ptr& no_frame()
 	{
-		static const frame_ptr instance = std::make_shared<null_frame>();
+		static const dialog_frame_ptr instance = std::make_shared<null_frame>();
 		return instance;
 	}
 
-	inline frame_ptr null_frame::create_dlg(frame_host_weak_ptr)
+	inline dialog_frame_ptr null_frame::create_dlg(frame_host_weak_ptr)
 	{
 		return no_frame();
 	}
@@ -351,19 +384,10 @@ namespace ui
 	// the keyboard as activating it would, an offscreen one included. While a menu is open its loop has the input
 	// first, as it has the platform's: a press outside the menu closes it, keys go to it, and typed text goes nowhere.
 	// It is the user's activity as real input is, holding off what waits for the user to go idle
-	// (platform::ticks_since_last_user_action). loc is in the frame's own client pixels. Each answers false where the
+	// (platform::seconds_since_user_action). loc is in the frame's own client pixels. Each answers false where the
 	// frame has no window to take it, or its window takes no input while a dialog holds it.
-	enum class pointer_input
-	{
-		move,
-		down,
-		up,
-		double_click,
-		leave
-	};
-
-	bool send_pointer(const frame_ptr& frame, pointer_input input, platform::pointer_button button, core::pointi loc,
-	                  platform::key_state keys = {});
+	bool send_pointer(const frame_ptr& frame, platform::pointer_action action, platform::pointer_button button,
+	                  core::pointi loc, platform::key_state keys = {});
 	// delta is in the platform's wheel units, 120 to a detent; a positive one turns the wheel away from the user.
 	bool send_wheel(const frame_ptr& frame, core::pointi loc, int delta, platform::key_state keys = {});
 	// The context menu the platform raises at loc once the right button is let go there.
@@ -372,4 +396,22 @@ namespace ui
 	// or, where none does, to frame. send_text answers false while a menu is open.
 	bool send_key(const frame_ptr& frame, char32_t key, platform::key_state keys = {});
 	bool send_text(const frame_ptr& frame, std::string_view utf8);
+	// A key pressed and held until send_key_up lets it go - a game's held key - without repeating. The press takes
+	// send_key's path; the release reaches the window holding the keyboard, or an open menu's loop, which passes it on,
+	// even while a dialog holds the window, so no key is left held.
+	bool send_key_down(const frame_ptr& frame, char32_t key, platform::key_state keys = {});
+	bool send_key_up(const frame_ptr& frame, char32_t key, platform::key_state keys = {});
+
+	// Input queued on the frame's window as the system queues a person's (platform::window::post_key), for a test or
+	// a capture that must take the native path: it arrives through the event loop, between steps, as real input does.
+	// loc is in the frame's own client pixels. Each answers false where the frame has no window to queue it on.
+	bool post_key(const frame_ptr& frame, char32_t key, bool down, bool repeat = false);
+	bool post_pointer(const frame_ptr& frame, platform::pointer_action action, platform::pointer_button button,
+	                  core::pointi loc);
+	bool post_focus(const frame_ptr& frame, bool focused);
+	// Whether the system keeps the frame's window from the desktop while it paints, as an offscreen window asks.
+	bool is_hidden_from_desktop(const frame_ptr& frame);
+	// The platform window the frame draws in - its own, or a pane's parent's - for what a platform call shows over it:
+	// platform::show_choice's owner, say, which it is modal to and placed over. Null where the frame has none.
+	platform::window* native_window(const frame_ptr& frame);
 }

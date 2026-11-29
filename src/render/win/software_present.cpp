@@ -32,8 +32,7 @@ class gdi_present_target final : public render::software_present_target
 	uint8_t* _bits = nullptr;
 	core::sizei _extent;
 
-	// The device context held for the duration of one present, so a tiled frame takes one
-	// GetDC rather than one per tile.
+	// The device context held from begin_present to end_present: one GetDC for the frame.
 	HDC _present_dc = nullptr;
 
 	// UpdateLayeredWindow needs premultiplied alpha in its own DIB. It is kept across presents so a
@@ -55,7 +54,7 @@ public:
 	{
 		if (_dib && _extent == extent && _bits)
 		{
-			return {_bits, _extent, _extent.cx * 4};
+			return {_bits, _extent, _extent.cx * 4, false};
 		}
 
 		release_buffer();
@@ -92,7 +91,8 @@ public:
 			}
 		}
 
-		return {_bits, _extent, _extent.cx * 4};
+		// A new DIB section starts blank, so what it replaced is gone and the context repaints the client.
+		return {_bits, _extent, _extent.cx * 4, _bits != nullptr};
 	}
 
 	void release_buffer() override
@@ -122,19 +122,20 @@ public:
 		if (!_bits || !_hwnd) return false;
 
 		// A layered window is presented whole by UpdateLayeredWindow against the screen, so it
-		// needs no device context of its own for the tile loop.
+		// needs no device context of its own.
 		if (_layered) return true;
 
 		_present_dc = GetDC(_hwnd);
 		return _present_dc != nullptr;
 	}
 
-	void present_tile(const core::recti tile, const core::pointi buffer_origin) override
+	// The DIB section is the client from its own origin, so a region is the same rectangle in both.
+	void present(const core::recti region) override
 	{
 		if (!_present_dc) return;
 
-		BitBlt(_present_dc, tile.left, tile.top, tile.width(), tile.height(), _mem_dc, tile.left - buffer_origin.x,
-		       tile.top - buffer_origin.y, SRCCOPY);
+		BitBlt(_present_dc, region.left, region.top, region.width(), region.height(), _mem_dc, region.left, region.top,
+		       SRCCOPY);
 	}
 
 	void end_present(const int layer_alpha) override
@@ -264,8 +265,11 @@ class software_text_renderer final : public core::no_copy, public IDWriteTextRen
 	int _line_height = 0;
 	int _base_line_height = 0;
 
-	core::hash_map<uint64_t, render_char_result> _glyph_cache;
+	core::hash_map<uint64_t, render::glyph_bitmap_ptr> _glyph_cache;
 	glyph_face_keys _glyph_keys;
+	uint64_t _glyph_hits = 0;
+	// Where a draw being placed puts its glyphs, in place of the canvas.
+	render::placed_glyphs* _placed = nullptr;
 
 	core::color _clr;
 	std::vector<render::text_highlight_t> _highlights;
@@ -287,6 +291,20 @@ public:
 	{
 		_dc = &dc;
 		_canvas = &canvas;
+		_placed = nullptr;
+	}
+
+	// The draws that follow lay their glyphs out into placed rather than blending them.
+	void bind(render::draw_context& dc, render::placed_glyphs& placed)
+	{
+		_dc = &dc;
+		_canvas = nullptr;
+		_placed = &placed;
+	}
+
+	void publish_glyph_hits()
+	{
+		if (_glyph_hits) core::bump(render::software_perf.glyph_hits, std::exchange(_glyph_hits, 0));
 	}
 
 	void draw_text(const std::string_view text, const core::recti bounds, const render::text_style style,
@@ -316,7 +334,7 @@ public:
 		font_renderer::draw(_dc, this, text->_layout.Get(), bounds, clr, bg);
 	}
 
-	const render_char_result& glyph(const uint16_t index, const DWRITE_GLYPH_RUN* glyph_run)
+	render::glyph_bitmap_ptr glyph(const uint16_t index, const DWRITE_GLYPH_RUN* glyph_run)
 	{
 		// Key by the face the index belongs to and by the run's em size, so a fallback glyph
 		// (e.g. Hangul from Malgun Gothic) cannot collide in the cache with a same-indexed glyph
@@ -324,8 +342,19 @@ public:
 		const auto key = _glyph_keys.key(glyph_run ? glyph_run->fontFace : nullptr,
 		                                 glyph_run ? glyph_run->fontEmSize : 0.0f, index);
 		const auto found = _glyph_cache.find(key);
-		if (found != _glyph_cache.end()) return found->second;
-		return _glyph_cache[key] = _font->render_glyph(index, _spacing, glyph_run);
+		if (found != _glyph_cache.end())
+		{
+			++_glyph_hits;
+			return found->second;
+		}
+
+		core::bump(render::software_perf.glyph_misses);
+		auto raster = _font->render_glyph(index, _spacing, glyph_run);
+		auto bitmap = std::make_shared<render::glyph_bitmap>();
+		bitmap->coverage = std::move(raster.pixels);
+		bitmap->extent = {raster.cx, raster.cy};
+		_glyph_cache[key] = bitmap;
+		return bitmap;
 	}
 
 	// IUnknown ------------------------------------------------------------------------------
@@ -422,8 +451,10 @@ public:
 					clr = render::text_cluster_color(_clr, cluster_spans[i], _highlights);
 				}
 
-				const auto& g = glyph(c, glyphRun);
-				_canvas->blend_glyph(core::round(sx), core::round(sy), g.pixels.data(), {g.cx, g.cy}, clr);
+				auto g = glyph(c, glyphRun);
+				const core::pointi at(core::round(sx), core::round(sy));
+				if (_placed) _placed->push_back({std::move(g), at, clr});
+				else if (_canvas) _canvas->blend_glyph(at.x, at.y, g->coverage.data(), g->extent, clr);
 			}
 
 			tx += ax;
@@ -477,6 +508,22 @@ class dwrite_text_engine final : public render::software_text_engine
 		}
 
 		found->second->bind(dc, canvas);
+		return found->second.get();
+	}
+
+	software_text_renderer* placing_renderer(render::draw_context& dc, render::placed_glyphs& placed,
+	                                         const render::font_face face)
+	{
+		auto found = _renderers.find(face);
+
+		if (found == _renderers.end())
+		{
+			const auto fr = font(face);
+			if (!fr) return nullptr;
+			found = _renderers.emplace(face, std::make_shared<software_text_renderer>(fr)).first;
+		}
+
+		found->second->bind(dc, placed);
 		return found->second.get();
 	}
 
@@ -540,6 +587,35 @@ public:
 		auto* const tr = renderer_for(dc, canvas, t->_font);
 		if (tr) tr->draw_layout(t, bounds, c, bg);
 	}
+
+	// Laid out where the draw is recorded, on the thread whose fonts these are, so the glyphs blend on any.
+	bool place_text(render::draw_context& dc, const std::string_view text,
+	                const std::vector<render::text_highlight_t>& highlights, const core::recti bounds,
+	                const render::font_face face, const render::text_style style, const core::color c,
+	                const core::color bg, render::placed_glyphs& glyphs) override
+	{
+		auto* const tr = placing_renderer(dc, glyphs, face);
+		if (!tr) return false;
+		if (highlights.empty()) tr->draw_text(text, bounds, style, c, bg);
+		else tr->draw_text(text, highlights, bounds, style, c, bg);
+		tr->publish_glyph_hits();
+		return true;
+	}
+
+	bool place_text(render::draw_context& dc, const render::text_layout_ptr& layout, const core::recti bounds,
+	                const core::color c, const core::color bg, render::placed_glyphs& glyphs) override
+	{
+		const auto t = std::dynamic_pointer_cast<text_layout_impl>(layout);
+		if (!t) return false;
+		auto* const tr = placing_renderer(dc, glyphs, t->_font);
+		if (!tr) return false;
+		tr->draw_layout(t, bounds, c, bg);
+		tr->publish_glyph_hits();
+		return true;
+	}
+
+	// The application's fonts are the UI thread's; a standalone engine's are its own.
+	bool any_thread() const override { return _f && _f->standalone; }
 };
 
 render::draw_context_device_ptr create_software_draw_context(const factories_ptr& f, const HWND hwnd,

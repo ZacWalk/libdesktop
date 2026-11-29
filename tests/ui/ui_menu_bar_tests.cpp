@@ -92,7 +92,7 @@ namespace
 		}
 		std::shared_ptr<ui::frame_host> listener() const override { return events; }
 		void text_input(bool, core::recti) override {}
-		void caret_timer(bool, uint32_t) override {}
+		void caret_timer(bool, std::chrono::milliseconds) override {}
 		bool is_dialog() const override { return false; }
 		void close(bool) override {}
 
@@ -110,7 +110,7 @@ namespace
 	{
 		auto result = std::make_shared<ui::command>();
 		result->text = "Open";
-		result->kba.push_back({key, modifiers});
+		result->accelerators.push_back({key, modifiers});
 		result->invoke = [&invoked]
 		{
 			invoked = true;
@@ -142,15 +142,18 @@ namespace
 		assert_equal(true, host.input->system_key(platform::keys::ALT, {}, false), "Alt up");
 	}
 
+	// A menu's keys reach its rows as the menu stands - nested, and the keypad's digits for the top row's - but not a row
+	// that is dimmed or hidden.
 	void should_dispatch_nested_accelerators_and_numpad()
 	{
 		bool invoked = false;
 		const auto leaf = make_leaf(U'O', platform::keyboard_accelerator_t::control, invoked);
-		auto file = make_menu("&File", {leaf});
+		ui::command_set file;
+		file.add_menus({make_menu("&File", {leaf})});
 
 		platform::key_state control;
 		control.control = true;
-		assert_equal(true, ui::dispatch_accelerator({file}, U'O', control), "nested accelerator runs");
+		assert_equal(true, file.key(U'O', control), "nested accelerator runs");
 		assert_equal(true, invoked, "nested command invoked");
 
 		bool disabled_invoked = false;
@@ -161,15 +164,266 @@ namespace
 		const auto digit = make_leaf(U'1', 0, digit_invoked);
 		disabled->enable = false;
 		invisible->visible = false;
-		const auto state = make_menu("&State", {disabled, invisible, digit});
+		ui::command_set state;
+		state.add_menus({make_menu("&State", {disabled, invisible, digit})});
 
-		assert_equal(false, ui::dispatch_accelerator({state}, U'D', {}), "disabled command is skipped");
-		assert_equal(false, ui::dispatch_accelerator({state}, U'I', {}), "invisible command is skipped");
-		assert_equal(true, ui::dispatch_accelerator({state}, platform::keys::numpad0 + 1, {}),
-		             "numpad digit is normalized");
+		assert_equal(false, state.key(U'D', {}), "disabled command is skipped");
+		assert_equal(false, state.key(U'I', {}), "invisible command is skipped");
+		assert_equal(true, state.key(platform::keys::numpad0 + 1, {}), "numpad digit is normalized");
 		assert_equal(true, digit_invoked, "numpad command invoked");
 		assert_equal(false, disabled_invoked, "disabled command stayed idle");
 		assert_equal(false, invisible_invoked, "invisible command stayed idle");
+
+		// A menu's row of buttons - cut, copy and paste - answers the keys of each button.
+		bool copied = false;
+		bool cut_invoked = false;
+		const auto cut = make_leaf(U'X', platform::keyboard_accelerator_t::control, cut_invoked);
+		cut->enable = false;
+		const auto row = std::make_shared<ui::command>();
+		row->buttons = {cut, make_leaf(U'C', platform::keyboard_accelerator_t::control, copied)};
+		ui::command_set edit;
+		edit.add_menus({make_menu("&Edit", {row})});
+		assert_equal(true, edit.key(U'C', control), "a button of a row answers its keys");
+		assert_equal(true, copied, "and is invoked");
+		assert_equal(false, edit.key(U'X', control), "unless it is dimmed");
+		assert_equal(false, cut_invoked, "which stays idle");
+	}
+
+	// A command added to a set is found by its id and runs by its own keys while it is enabled, whether or not a menu
+	// shows it, brought up to date first; added under an id taken, it replaces the one before. A key reaches only the
+	// commands the caller lets it, and an added command answers before a menu's row bound to the same key.
+	void should_run_added_commands_by_their_keys()
+	{
+		constexpr auto ctrl = platform::keyboard_accelerator_t::control;
+		platform::key_state control;
+		control.control = true;
+
+		auto saved = 0;
+		auto allowed = true;
+		const auto save = std::make_shared<ui::command>(ui::command{
+			.id = "file_save",
+			.text = "&Save",
+			.accelerators = {{U'S', ctrl}},
+			.visible = false,
+			.invoke = [&saved] { ++saved; },
+			.update = [&allowed](ui::command& c) { c.enable = allowed; },
+		});
+		auto menu_saved = false;
+		const auto menu_save = make_leaf(U'S', ctrl, menu_saved);
+
+		ui::command_set set;
+		set.add(save);
+		set.add_menus({make_menu("&File", {menu_save})});
+		assert_equal(true, set.find("file_save") == save, "an added command is found by its id");
+		assert_equal(true, set.find("missing") == nullptr, "and an id no command has finds nothing");
+
+		assert_equal(true, set.key(U'S', control), "its key runs it, though no menu shows it");
+		assert_equal(true, saved == 1 && !menu_saved, "before a menu's row bound to the same key");
+
+		allowed = false;
+		assert_equal(true, set.key(U'S', control), "brought up to date and dimmed, the key falls to the menu's row");
+		assert_equal(true, saved == 1 && menu_saved, "which runs in its place");
+
+		allowed = true;
+		menu_saved = false;
+		assert_equal(false, set.key(U'S', control, [](const ui::command&) { return false; }),
+		             "a key reaches no command the caller does not let it");
+		assert_equal(true, saved == 1 && !menu_saved, "so nothing runs");
+
+		auto replaced = 0;
+		set.add(std::make_shared<ui::command>(ui::command{.id = "file_save", .invoke = [&replaced] { ++replaced; }}));
+		assert_equal(true, set.find("file_save") != save && set.added().size() == 1u,
+		             "added again under its id, a command replaces the one before");
+	}
+
+	// Every way a command runs - a key, a menu, a toolbar, a link, an agent - goes through run_command: brought up to
+	// date, run only while enabled, with ui::is_command_active() true, its exception logged rather than thrown on, and the
+	// listeners told before and after.
+	void should_run_commands_one_way()
+	{
+		auto ran = 0;
+		auto active = false;
+		std::vector<std::string> told;
+		ui::on_command_start([&told, &ran](const ui::command& c) { told.push_back(std::format("{} {}", c.id, ran)); });
+		ui::on_command_run([&told](const ui::command& c) { told.push_back(c.id); });
+
+		const auto c = std::make_shared<ui::command>(ui::command{.id = "go",
+		                                                         .invoke = [&]
+		{
+			++ran;
+			active = ui::is_command_active();
+		}});
+		assert_equal(true, ui::run_command(c).outcome == ui::command_outcome::ran, "an enabled command runs");
+		assert_equal(1, ran, "once");
+		assert_equal(true, active, "with a command active");
+		assert_equal(true, told == std::vector<std::string>{"go 0", "go"},
+		             "and the listeners are told before it is invoked and after");
+		told.clear();
+
+		c->update = [](ui::command& self)
+		{
+			self.enable = false;
+		};
+		assert_equal(true, ui::run_command(c).outcome == ui::command_outcome::not_run,
+		             "a command its update dims does not run");
+		assert_equal(1, ran, "so nothing more ran");
+
+		const auto throws = std::make_shared<ui::command>(
+			ui::command{.id = "throws", .invoke = [] { throw std::runtime_error("broken"); }});
+		const auto failed = ui::run_command(throws);
+		assert_equal(true, failed.outcome == ui::command_outcome::failed && failed.diagnostic == "broken",
+		             "a command that throws reports the failure");
+		assert_equal(false, ui::is_command_active(), "and no longer active after");
+		assert_equal(true, told.size() == 2, "and the listeners are told");
+
+		ui::on_command_start({});
+		ui::on_command_run({});
+		assert_equal(true, ui::run_command(nullptr).outcome == ui::command_outcome::not_run,
+		             "no command runs nothing");
+	}
+
+	// The keys a command shows: what it names itself, or else its chord with the key that completes it, or its
+	// accelerators.
+	void should_show_a_commands_keys()
+	{
+		constexpr auto ctrl = platform::keyboard_accelerator_t::control;
+		ui::command c;
+		assert_equal_strict("", ui::accelerator_text(c), "a command with no keys shows none");
+
+		c.accelerators = {{U'O', ctrl}};
+		assert_equal_strict(platform::format_keyboard_accelerator({{U'O', ctrl}}), ui::accelerator_text(c),
+		                    "its accelerator, as the platform names it");
+
+		c.chord = {U'K', ctrl};
+		assert_equal_strict(ui::format_chord({U'K', ctrl}, {U'O', ctrl}), ui::accelerator_text(c),
+		                    "a chord and the key that completes it");
+
+		c.accelerator_text = "Ctrl+Wheel";
+		assert_equal_strict("Ctrl+Wheel", ui::accelerator_text(c), "or what the command names itself");
+
+		c.accelerator_text.clear();
+		c.chord = {};
+		c.accelerators = {{U'O', ctrl}, {platform::keys::F3, 0}};
+		assert_equal_strict(platform::format_keyboard_accelerator(c.accelerators), ui::accelerator_text(c),
+		                    "every binding, as a keyboard reference lists them");
+		assert_equal_strict(platform::format_keyboard_accelerator({{U'O', ctrl}}), ui::primary_accelerator_text(c),
+		                    "and the first alone, as a menu row or a bubble shows it");
+
+		for (const auto key : {platform::keys::ADD, platform::keys::NUMPAD0, platform::keys::DECIMAL,
+		                       platform::keys::OEM_2, platform::keys::OEM_COMMA, platform::keys::CAPITAL})
+			assert_equal(true, platform::keys::format(key) != "?",
+			             std::format("the number pad's keys and punctuation are named ({:#x})",
+			                         static_cast<uint32_t>(key)));
+	}
+
+	// Two keys pressed one after the other, as VS Code's Ctrl+K Ctrl+O, reach the command whose chord they are, through
+	// its menu: the first is taken and waits, and the application is told so. A modifier pressed alone, or the first
+	// key held down, is neither key; another key ends the chord as no command, saying so; Escape ends it quietly, and
+	// so does the keyboard going elsewhere. The second key alone is another command's, and held down after the chord it
+	// repeats nothing.
+	void should_dispatch_two_key_chords()
+	{
+		constexpr auto ctrl = platform::keyboard_accelerator_t::control;
+		auto folder_opened = false;
+		auto file_opened = false;
+		const auto folder = make_leaf(U'O', ctrl, folder_opened);
+		folder->chord = {U'K', ctrl};
+		const auto file = make_leaf(U'O', ctrl, file_opened);
+		ui::command_set set;
+		set.add_menus({make_menu("&File", {folder, file})});
+
+		auto& chords = set.chords();
+		std::vector<std::string> waits;
+		std::string unknown;
+		chords.waiting = [&waits](const std::string_view first)
+		{
+			waits.emplace_back(first);
+		};
+		chords.unknown = [&unknown](const std::string_view first, const std::string_view second)
+		{
+			unknown = std::format("{} {}", first, second);
+		};
+		// As a shell offers a key: to its commands' chords, then to their accelerators.
+		const auto press = [&](const char32_t key, const platform::key_state keys)
+		{
+			return set.key(key, keys);
+		};
+
+		platform::key_state control;
+		control.control = true;
+		auto held = control;
+		held.repeat = true;
+		const auto ctrl_k = platform::format_keyboard_accelerator({{U'K', ctrl}});
+
+		assert_equal(true, press(U'O', control), "Ctrl+O alone runs a command");
+		assert_equal(true, file_opened && !folder_opened, "the one bound to it alone");
+		file_opened = false;
+
+		assert_equal(true, press(U'K', control), "Ctrl+K begins the chord");
+		assert_equal(true, waits.size() == 1 && waits.back() == ctrl_k, "and the application hears it waits");
+		assert_equal(true, chords.pending().has_value(), "for the second key");
+		assert_equal(true, press(platform::keys::CONTROL, control), "Ctrl pressed alone is taken");
+		assert_equal(true, press(U'K', held), "as is Ctrl+K held down");
+		assert_equal(true, chords.pending().has_value(), "neither of which is the second key");
+		assert_equal(true, press(U'O', control), "Ctrl+O completes the chord");
+		assert_equal(true, folder_opened && !file_opened, "running its command, not Ctrl+O's own");
+		assert_equal(true, waits.size() == 2 && waits.back().empty(), "and the wait is over");
+		assert_equal(true, press(U'O', held), "Ctrl+O held down after it is taken");
+		assert_equal(false, file_opened, "and repeats nothing");
+
+		folder_opened = false;
+		press(U'K', control);
+		assert_equal(true, press(U'X', {}), "any other second key is taken");
+		assert_equal(std::format("{} {}", ctrl_k, platform::format_keyboard_accelerator({{U'X', 0}})), unknown,
+		             "and is no command, which the application hears");
+		assert_equal(false, folder_opened || file_opened, "so nothing runs");
+
+		unknown.clear();
+		press(U'K', control);
+		assert_equal(true, press(platform::keys::ESCAPE, {}), "Escape ends a chord");
+		assert_equal(true, unknown.empty() && !chords.pending(), "quietly");
+
+		press(U'K', control);
+		set.cancel();
+		assert_equal(true, !chords.pending() && waits.back().empty(), "as the keyboard going elsewhere does");
+		assert_equal(true, press(U'O', control) && file_opened && !folder_opened, "after which Ctrl+O is its own");
+
+		folder->enable = false;
+		file_opened = false;
+		press(U'K', control);
+		assert_equal(true, press(U'O', control), "a dimmed command's chord is still taken");
+		assert_equal(false, folder_opened || file_opened, "and runs nothing");
+		assert_equal(false, set.key(U'J', control), "a key that begins no chord is left alone");
+	}
+
+	void should_resolve_keys_in_the_current_enabled_menu()
+	{
+		constexpr auto ctrl = platform::keyboard_accelerator_t::control;
+		const platform::key_state control{.control = true};
+		bool first_ran = false;
+		bool second_ran = false;
+		bool shortcut_ran = false;
+		const auto first = make_leaf(U'O', ctrl, first_ran);
+		const auto second = make_leaf(U'O', ctrl, second_ran);
+		first->chord = second->chord = {U'K', ctrl};
+		second->id = "current";
+		const auto shortcut = make_leaf(U'S', ctrl, shortcut_ran);
+		auto current = first;
+		auto enabled = false;
+		auto branch = std::make_shared<ui::command>();
+		branch->update = [&](ui::command& c) { c.enable = enabled; };
+		branch->menu = [&] { return std::vector{current, shortcut}; };
+		ui::command_set set;
+		set.add_menus({make_menu("&File", {branch})});
+
+		assert_equal(false, set.key(U'S', control), "an accelerator cannot reach into a dimmed branch");
+		assert_equal(false, set.key(U'K', control), "neither can a chord prefix");
+		enabled = true;
+		assert_equal(true, set.key(U'S', control) && shortcut_ran, "the current enabled branch answers");
+		assert_equal(true, set.key(U'K', control), "a chord starts there");
+		current = second;
+		assert_equal(true, set.find("current") == second, "ID lookup sees the same rebuilt menu");
+		assert_equal(true, set.key(U'O', control) && second_ran && !first_ran, "the second key uses the rebuilt menu");
 	}
 
 	void should_not_open_speed_for_alt_f4()
@@ -199,7 +453,7 @@ namespace
 		test_host host;
 		host.add(ui::make_menu_bar({make_menu("&File", {std::make_shared<ui::command>()})}), {0, 0, 320, 32});
 		host.input->system_key(platform::keys::ALT, {}, true);
-		host.input->mouse_down({300, 300}, {});
+		host.input->pointer_down({.loc = {300, 300}});
 		host.input->system_key(platform::keys::ALT, {}, false);
 		assert_equal(false, host.input->in_system_mode(), "Alt+click did not enter menu mode");
 	}
@@ -254,7 +508,7 @@ namespace
 		const auto editor = host.add(std::make_shared<key_probe>(true), {0, 40, 320, 80});
 		host.add(ui::make_menu_bar({make_menu("&File", {std::make_shared<ui::command>()})}), {0, 0, 320, 32});
 		assert_equal(true, host.input->focus(editor), "editor focused before title click");
-		host.input->mouse_down({4, 4}, {});
+		host.input->pointer_down({.loc = {4, 4}});
 		assert_equal(true, host.input->focused() == editor, "menu title did not steal editor focus");
 	}
 
@@ -329,6 +583,11 @@ void register_ui_menu_bar_tests(test_registry& tests)
 {
 	tests.add("Should dispatch nested accelerators and normalize numpad"s,
 	          should_dispatch_nested_accelerators_and_numpad);
+	tests.add("Should dispatch two-key chords"s, should_dispatch_two_key_chords);
+	tests.add("Should resolve keys in the current enabled menu"s, should_resolve_keys_in_the_current_enabled_menu);
+	tests.add("Should run added commands by their keys"s, should_run_added_commands_by_their_keys);
+	tests.add("Should run commands one way"s, should_run_commands_one_way);
+	tests.add("Should show a command's keys"s, should_show_a_commands_keys);
 	tests.add("Should reject Alt+F4 as a mnemonic"s, should_not_open_speed_for_alt_f4);
 	tests.add("Should reject Alt+Enter as a menu tap"s, should_not_enter_menu_mode_after_alt_enter);
 	tests.add("Should reject Alt+click as a menu tap"s, should_not_enter_menu_mode_after_alt_click);

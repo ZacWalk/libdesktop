@@ -9,7 +9,15 @@ set(libdesktop_platform_headers
     include/libdesktop/platform/input.h
     include/libdesktop/platform/window.h
     include/libdesktop/platform/media.h
-    include/libdesktop/platform/services.h
+    include/libdesktop/platform/messages.h
+    include/libdesktop/platform/system.h
+    include/libdesktop/platform/locale.h
+    include/libdesktop/platform/threads.h
+    include/libdesktop/platform/settings.h
+    include/libdesktop/platform/drives.h
+    include/libdesktop/platform/clipboard.h
+    include/libdesktop/platform/storage.h
+    include/libdesktop/platform/crash.h
     include/libdesktop/platform/tasks.h
     include/libdesktop/platform/process.h
     include/libdesktop/platform/image.h
@@ -23,10 +31,24 @@ add_library(libdesktop-platform STATIC
     ${libdesktop_platform_headers}
     src/platform/agent.h
     src/platform/agent.cpp
+    src/platform/child_process.cpp
+    src/platform/crash_internal.h
+    src/platform/fetch.cpp
+    src/platform/files.cpp
+    src/platform/files_internal.h
     src/platform/platform_common.cpp
+    src/platform/process_internal.h
     src/platform/keys.cpp
     src/platform/resources.cpp
+    src/platform/crash_guards.cpp
+    src/platform/settings.cpp
+    src/platform/settings_internal.h
     src/platform/tasks.cpp
+    src/platform/tasks_internal.h
+    src/platform/threads_internal.h
+    src/platform/workers.cpp
+    src/platform/text.cpp
+    src/platform/text_internal.h
     src/platform/audio_mixer.cpp)
 add_library(libdesktop::platform ALIAS libdesktop-platform)
 
@@ -38,11 +60,11 @@ target_precompile_headers(libdesktop-platform PRIVATE "${CMAKE_CURRENT_SOURCE_DI
 if(MSVC)
     target_compile_options(libdesktop-platform PUBLIC /utf-8 PRIVATE /bigobj /W4 /sdl)
     libdesktop_enable_msvc_exceptions(libdesktop-platform)
-elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(libdesktop-platform PRIVATE -Wall -Wno-unknown-pragmas -Wno-multichar)
 endif()
 
-if(WIN32)
+if(LIBDESKTOP_BACKEND STREQUAL "win")
     target_sources(libdesktop-platform PRIVATE
         include/libdesktop/platform/win32.h
         src/platform/win/os.h
@@ -114,22 +136,80 @@ if(WIN32)
     target_link_libraries(libdesktop-platform PUBLIC
         user32 gdi32 shell32 comdlg32 ole32 oleaut32 wininet winhttp ws2_32 avrt
         mfplat mfreadwrite mfuuid winmm dwmapi imm32 uxtheme comctl32 wtsapi32 shlwapi shcore version)
-else()
-    target_include_directories(libdesktop-platform PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/linux")
-    target_sources(libdesktop-platform PRIVATE
-        src/platform/linux/platform.cpp
-        src/platform/linux/files.cpp
-        src/platform/linux/settings.cpp
-        src/platform/linux/desktop.cpp
-        src/platform/linux/window.cpp
-        src/platform/linux/app.cpp
-        src/platform/linux/child_process.cpp
-        src/platform/linux/image.cpp
-        src/platform/linux/services.cpp
-        src/platform/linux/shell.cpp
+elseif(LIBDESKTOP_BACKEND STREQUAL "linux")
+    # What any SDL desktop shares: the event loop, windows and input, audio, the clipboard, message boxes and images.
+    set(libdesktop_platform_sdl_sources
+        src/platform/sdl/app.cpp
+        src/platform/sdl/audio.cpp
+        src/platform/sdl/audio_internal.h
+        src/platform/sdl/clipboard.cpp
+        src/platform/sdl/clipboard_internal.h
+        src/platform/sdl/desktop.cpp
+        src/platform/sdl/image.cpp
+        src/platform/sdl/message_boxes.cpp
+        src/platform/sdl/window.cpp
+        src/platform/sdl/window_internal.h
     )
+    # What any POSIX system shares: files and settings, processes, instances, launching, the web and crash reports, and
+    # the seams through which these and the SDL backend ask the system for what each Unix does its own way.
+    set(libdesktop_platform_posix_sources
+        src/platform/posix/async_web.cpp
+        src/platform/posix/child_process.cpp
+        src/platform/posix/crash.cpp
+        src/platform/posix/curl_internal.h
+        src/platform/posix/desktop.cpp
+        src/platform/posix/desktop_internal.h
+        src/platform/posix/file_pickers.cpp
+        src/platform/posix/files.cpp
+        src/platform/posix/instance.cpp
+        src/platform/posix/launch.cpp
+        src/platform/posix/move_internal.h
+        src/platform/posix/platform.cpp
+        src/platform/posix/services.cpp
+        src/platform/posix/settings.cpp
+        src/platform/posix/shell.cpp
+        src/platform/posix/system.h
+        src/platform/posix/web.cpp
+        src/platform/posix/web_internal.h
+    )
+    # What Linux alone has - the mount table and drives, the Trash, MTP devices, the X11 session - and its answers to
+    # the seams.
+    set(libdesktop_platform_linux_sources
+        src/platform/linux/clipboard_formats.cpp
+        src/platform/linux/clipboard_formats.h
+        src/platform/linux/crash.cpp
+        src/platform/linux/folder_watcher.cpp
+        src/platform/linux/mount_table.cpp
+        src/platform/linux/mount_table.h
+        src/platform/linux/mounts.cpp
+        src/platform/linux/mtp.cpp
+        src/platform/linux/mtp_internal.h
+        src/platform/linux/mtp_libmtp.cpp
+        src/platform/linux/session.cpp
+        src/platform/linux/storage.cpp
+        src/platform/linux/system.cpp
+        src/platform/linux/trash.cpp
+        src/platform/linux/trash.h
+        src/platform/linux/x11_guard.cpp
+    )
+    target_sources(libdesktop-platform PRIVATE include/libdesktop/platform/linux.h ${libdesktop_platform_sdl_sources}
+        ${libdesktop_platform_posix_sources} ${libdesktop_platform_linux_sources})
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl3.cmake")
-    target_link_libraries(libdesktop-platform PRIVATE SDL3::SDL3-static)
+    target_link_libraries(libdesktop-platform PRIVATE SDL3::SDL3-static ${CMAKE_DL_LIBS})
+    # The web client is the system's libcurl: TLS trusts what the system trusts, and the Flatpak runtime ships it.
+    # 7.85 is where the protocol options take names.
+    find_package(CURL 7.85 REQUIRED)
+    target_link_libraries(libdesktop-platform PRIVATE CURL::libcurl)
+    # JPEG is decoded by the system's libjpeg-turbo, which the Flatpak runtime ships; PNG and BMP by SDL. Its header
+    # is compiled against but the library is loaded at run time (sdl/image.cpp), so an application that links a libjpeg
+    # of its own keeps it.
+    find_package(JPEG REQUIRED)
+    target_include_directories(libdesktop-platform PRIVATE ${JPEG_INCLUDE_DIRS})
+    # Phones and cameras over MTP are the system's libmtp, linked shared: it is LGPL-2.1, and a shared library keeps its
+    # terms simple for the applications that link libdesktop statically.
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LIBMTP REQUIRED IMPORTED_TARGET GLOBAL libmtp)
+    target_link_libraries(libdesktop-platform PRIVATE PkgConfig::LIBMTP)
     find_package(Threads REQUIRED)
     target_link_libraries(libdesktop-platform PUBLIC Threads::Threads)
 endif()

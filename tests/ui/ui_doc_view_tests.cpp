@@ -202,6 +202,36 @@ namespace
 		             "caret positions remain ordered after scrolling");
 	}
 
+	void should_reveal_a_place_out_of_sight_in_the_middle()
+	{
+		ui::test::recording_view_host host;
+		const ui::view_theme theme;
+		doc_probe view(host, theme);
+		auto buffer = std::make_shared<ui::text_buffer>(host);
+		std::string text;
+		for (auto i = 0; i < 200; ++i) text += std::format("line {}\n", i);
+		buffer->set_text(text);
+		view.set_buffer(buffer, {});
+		ui::test::fake_measure_context measure;
+		layout(view, measure, {400, 320});
+		view.layout();
+		view.recalc_vert_scrollbar();
+
+		const auto line_middle = [&](const int line)
+		{
+			const auto at = view.text_to_client({0, line});
+			return at.y;
+		};
+		view.reveal({0, 100});
+		const auto middle = line_middle(100);
+		assert_equal(true, middle > 320 / 3 && middle < 320 * 2 / 3, "a line out of sight comes to the middle");
+		const auto scrolled = view.scroll_offset().y;
+		view.reveal({0, 103});
+		assert_equal(scrolled, view.scroll_offset().y, "and one in sight stays where it is");
+		view.reveal({0, 0});
+		assert_equal(0, view.scroll_offset().y, "the top goes no further than the top");
+	}
+
 	void should_offer_document_context_commands()
 	{
 		ui::test::recording_view_host host;
@@ -296,5 +326,6 @@ void register_ui_doc_view_tests(test_registry& tests)
 	tests.add("Should preserve text when cut is refused"s, should_not_cut_when_the_clipboard_refuses);
 	tests.add("Should paint document text"s, should_paint_document_text);
 	tests.add("Should keep scrolled text inside its margin"s, should_keep_scrolled_text_inside_its_margin);
+	tests.add("Should reveal a place out of sight in the middle"s, should_reveal_a_place_out_of_sight_in_the_middle);
 	tests.add("Should offer document context commands"s, should_offer_document_context_commands);
 }

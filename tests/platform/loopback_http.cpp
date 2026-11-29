@@ -1,25 +1,131 @@
-// loopback_http.cpp - the Winsock side of loopback_http.h: one thread accepts, and each connection is
-// served on its own thread, so a response held back to test a timeout does not hold up the next test.
+// This file is part of libdesktop, a C++20 platform layer for desktop applications
+// Copyright 2026  Zac Walker
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Purpose: The socket side of loopback_http.h, over Winsock or POSIX sockets: one thread accepts, and each
+// connection is served on its own thread, so a response held back to test a timeout does not hold up the next
+// test.
 
 #include "loopback_http.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
 #pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <format>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace
 {
+#ifdef _WIN32
+	using socket_t = SOCKET;
+	constexpr socket_t no_socket = INVALID_SOCKET;
+
+	void close_socket(const socket_t s)
+	{
+		closesocket(s);
+	}
+
+	void end_sending(const socket_t s)
+	{
+		shutdown(s, SD_SEND);
+	}
+
+	void end_both(const socket_t s)
+	{
+		shutdown(s, SD_BOTH);
+	}
+
+	void set_receive_timeout(const socket_t s, const int ms)
+	{
+		DWORD timeout = static_cast<DWORD>(ms);
+		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+	}
+
+	ptrdiff_t receive(const socket_t s, char* buffer, const size_t size)
+	{
+		// NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection): serve's delay lock ends before it receives
+		return recv(s, buffer, static_cast<int>(size), 0);
+	}
+
+	ptrdiff_t transmit(const socket_t s, const char* data, const size_t size)
+	{
+		return send(s, data, static_cast<int>(size), 0);
+	}
+
+	bool accept_can_retry()
+	{
+		const auto error = WSAGetLastError();
+		return error == WSAECONNRESET || error == WSAEINTR;
+	}
+#else
+	using socket_t = int;
+	constexpr socket_t no_socket = -1;
+
+	void close_socket(const socket_t s)
+	{
+		::close(s);
+	}
+
+	void end_sending(const socket_t s)
+	{
+		::shutdown(s, SHUT_WR);
+	}
+
+	void end_both(const socket_t s)
+	{
+		::shutdown(s, SHUT_RDWR);
+	}
+
+	void set_receive_timeout(const socket_t s, const int ms)
+	{
+		timeval timeout{};
+		timeout.tv_sec = ms / 1000;
+		timeout.tv_usec = (ms % 1000) * 1000;
+		::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	}
+
+	ptrdiff_t receive(const socket_t s, char* buffer, const size_t size)
+	{
+		return ::recv(s, buffer, size, 0);
+	}
+
+	// A client that has gone away must not end the test process with SIGPIPE.
+	ptrdiff_t transmit(const socket_t s, const char* data, const size_t size)
+	{
+		return ::send(s, data, size, MSG_NOSIGNAL);
+	}
+
+	bool accept_can_retry()
+	{
+		return errno == EINTR || errno == ECONNABORTED;
+	}
+#endif
+
 	bool iequal(const std::string_view a, const std::string_view b)
 	{
 		if (a.size() != b.size()) return false;
@@ -59,10 +165,10 @@ namespace
 }
 
 std::string loopback::http_response(const int status, const std::string_view reason, const std::string_view body,
-                                    const std::string_view extra_headers)
+                                    const std::string_view extra_headers, const bool keep_alive)
 {
-	return std::format("HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}", status, reason,
-	                   body.size(), extra_headers, body);
+	return std::format("HTTP/1.1 {} {}\r\nContent-Length: {}\r\n{}{}\r\n{}", status, reason, body.size(),
+	                   keep_alive ? "" : "Connection: close\r\n", extra_headers, body);
 }
 
 std::string loopback::header_value(const recorded_request& request, const std::string_view name)
@@ -72,9 +178,11 @@ std::string loopback::header_value(const recorded_request& request, const std::s
 
 struct loopback::server::impl
 {
-	SOCKET listener = INVALID_SOCKET;
+	socket_t listener = no_socket;
 	int port = 0;
+#ifdef _WIN32
 	bool started = false;
+#endif
 	std::atomic<bool> stopping = false;
 	std::thread acceptor;
 
@@ -83,102 +191,146 @@ struct loopback::server::impl
 	std::map<std::string, response> responses;
 	std::vector<recorded_request> recorded;
 	std::vector<std::thread> connections;
+	// The sockets being served, so a server that is torn down ends what is waiting on them.
+	std::set<socket_t> clients;
+	int accepted = 0;
 
-	void serve(const SOCKET client)
+	// One request from the front of data and then the socket, leaving what follows it in data.
+	static bool read_request(const socket_t client, std::string& data, recorded_request& request)
 	{
-		DWORD timeout = 10000;
-		setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-
-		std::string data;
 		char buffer[8192];
-		size_t header_end = std::string::npos;
+		auto header_end = data.find("\r\n\r\n");
 
 		while (header_end == std::string::npos)
 		{
-			const auto n = recv(client, buffer, sizeof(buffer), 0);
-			if (n <= 0) break;
+			const auto n = receive(client, buffer, sizeof(buffer));
+			if (n <= 0) return false;
 			data.append(buffer, static_cast<size_t>(n));
 			header_end = data.find("\r\n\r\n");
 		}
 
-		if (header_end == std::string::npos)
-		{
-			closesocket(client);
-			return;
-		}
-
-		recorded_request request;
 		const auto line_end = data.find("\r\n");
 		request.request_line = data.substr(0, line_end);
 		request.headers = line_end < header_end ? data.substr(line_end + 2, header_end - line_end - 2) : std::string();
-		request.body = data.substr(header_end + 4);
 
+		size_t length = 0;
 		const auto length_text = header_in(request.headers, "Content-Length");
-		const size_t length = length_text.empty() ? 0 : std::stoull(length_text);
+		if (!length_text.empty()) std::from_chars(length_text.data(), length_text.data() + length_text.size(), length);
 
-		while (request.body.size() < length)
+		const auto body_start = header_end + 4;
+
+		while (data.size() < body_start + length)
 		{
-			const auto n = recv(client, buffer, sizeof(buffer), 0);
+			const auto n = receive(client, buffer, sizeof(buffer));
 			if (n <= 0) break;
-			request.body.append(buffer, static_cast<size_t>(n));
+			data.append(buffer, static_cast<size_t>(n));
 		}
 
-		auto path = request.request_line;
-		if (const auto space = path.find(' '); space != std::string::npos) path = path.substr(space + 1);
-		if (const auto space = path.find(' '); space != std::string::npos) path.resize(space);
-		if (const auto query = path.find('?'); query != std::string::npos) path.resize(query);
+		request.body = data.substr(body_start, length);
+		data.erase(0, std::min(data.size(), body_start + length));
+		return true;
+	}
 
-		response reply;
+	void serve(const socket_t client, const int connection)
+	{
+		set_receive_timeout(client, 10000);
+
+		std::string data;
+
+		for (;;)
+		{
+			recorded_request request;
+			request.connection = connection;
+			if (!read_request(client, data, request)) break;
+
+			auto path = request.request_line;
+			if (const auto space = path.find(' '); space != std::string::npos) path = path.substr(space + 1);
+			if (const auto space = path.find(' '); space != std::string::npos) path.resize(space);
+			if (const auto query = path.find('?'); query != std::string::npos) path.resize(query);
+
+			response reply;
+			{
+				std::lock_guard lock(mutex);
+				recorded.push_back(request);
+				if (const auto found = responses.find(path); found != responses.end()) reply = found->second;
+				else reply.raw = http_response(404, "Not Found", "missing");
+			}
+
+			if (reply.delay_ms)
+			{
+				std::unique_lock lock(mutex);
+				stopped.wait_for(lock, std::chrono::milliseconds(reply.delay_ms), [this] { return stopping.load(); });
+			}
+
+			size_t sent = 0;
+			while (sent < reply.raw.size())
+			{
+				const auto n = transmit(client, reply.raw.data() + sent, reply.raw.size() - sent);
+				if (n <= 0) break;
+				sent += static_cast<size_t>(n);
+			}
+
+			if (sent == reply.raw.size() && !reply.rest.empty())
+			{
+				bool is_stopping = false;
+				{
+					std::unique_lock lock(mutex);
+					is_stopping = stopped.wait_for(lock, std::chrono::milliseconds(reply.rest_delay_ms),
+					                               [this] { return stopping.load(); });
+				}
+
+				size_t rest_sent = 0;
+				while (!is_stopping && rest_sent < reply.rest.size())
+				{
+					const auto n = transmit(client, reply.rest.data() + rest_sent, reply.rest.size() - rest_sent);
+					if (n <= 0) break;
+					rest_sent += static_cast<size_t>(n);
+				}
+
+				if (rest_sent < reply.rest.size()) break;
+			}
+
+			if (sent < reply.raw.size() || !reply.keep_alive) break;
+		}
+
+		char buffer[8192];
+		end_sending(client);
+		while (receive(client, buffer, sizeof(buffer)) > 0)
+		{
+		}
+
+		// Out of the set before it is closed, or a teardown could shut down a number another socket has taken.
 		{
 			std::lock_guard lock(mutex);
-			recorded.push_back(request);
-			if (const auto found = responses.find(path); found != responses.end()) reply = found->second;
-			else reply.raw = http_response(404, "Not Found", "missing");
+			clients.erase(client);
 		}
-
-		if (reply.delay_ms)
-		{
-			std::unique_lock lock(mutex);
-			stopped.wait_for(lock, std::chrono::milliseconds(reply.delay_ms), [this] { return stopping.load(); });
-		}
-
-		size_t sent = 0;
-		while (sent < reply.raw.size())
-		{
-			const auto n = send(client, reply.raw.data() + sent, static_cast<int>(reply.raw.size() - sent), 0);
-			if (n <= 0) break;
-			sent += static_cast<size_t>(n);
-		}
-
-		shutdown(client, SD_SEND);
-		while (recv(client, buffer, sizeof(buffer), 0) > 0)
-		{
-		}
-		closesocket(client);
+		close_socket(client);
 	}
 };
 
 loopback::server::server() : _impl(std::make_unique<impl>())
 {
+#ifdef _WIN32
 	WSADATA wsa;
 	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
 	_impl->started = true;
+#endif
 
 	_impl->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	if (_impl->listener == INVALID_SOCKET) return;
+	if (_impl->listener == no_socket) return;
 
 	sockaddr_in address{};
 	address.sin_family = AF_INET;
 	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	address.sin_port = 0;
 
-	int size = sizeof(address);
+	socklen_t size = sizeof(address);
 	if (bind(_impl->listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
 	    listen(_impl->listener, SOMAXCONN) != 0 ||
 	    getsockname(_impl->listener, reinterpret_cast<sockaddr*>(&address), &size) != 0)
 	{
-		closesocket(_impl->listener);
-		_impl->listener = INVALID_SOCKET;
+		close_socket(_impl->listener);
+		_impl->listener = no_socket;
 		return;
 	}
 
@@ -188,9 +340,24 @@ loopback::server::server() : _impl(std::make_unique<impl>())
 		for (;;)
 		{
 			const auto client = accept(impl->listener, nullptr, nullptr);
-			if (client == INVALID_SOCKET) break;
+
+			if (client == no_socket)
+			{
+				if (!impl->stopping && accept_can_retry()) continue;
+				break;
+			}
+
 			std::lock_guard lock(impl->mutex);
-			impl->connections.emplace_back([impl, client] { impl->serve(client); });
+
+			if (impl->stopping)
+			{
+				close_socket(client);
+				break;
+			}
+
+			const auto connection = ++impl->accepted;
+			impl->clients.insert(client);
+			impl->connections.emplace_back([impl, client, connection] { impl->serve(client, connection); });
 		}
 	});
 }
@@ -200,11 +367,24 @@ loopback::server::~server()
 	{
 		std::lock_guard lock(_impl->mutex);
 		_impl->stopping = true;
+		for (const auto client : _impl->clients) end_both(client);
 	}
 	_impl->stopped.notify_all();
 
-	if (_impl->listener != INVALID_SOCKET) closesocket(_impl->listener);
+	// Closing the listener wakes a thread waiting in accept on Windows; elsewhere shutting it down does, and
+	// it is closed once that thread is gone.
+	if (_impl->listener != no_socket)
+	{
+#ifdef _WIN32
+		closesocket(_impl->listener);
+#else
+		::shutdown(_impl->listener, SHUT_RDWR);
+#endif
+	}
 	if (_impl->acceptor.joinable()) _impl->acceptor.join();
+#ifndef _WIN32
+	if (_impl->listener != no_socket) close_socket(_impl->listener);
+#endif
 
 	std::vector<std::thread> connections;
 	{
@@ -213,7 +393,9 @@ loopback::server::~server()
 	}
 	for (auto& c : connections) c.join();
 
+#ifdef _WIN32
 	if (_impl->started) WSACleanup();
+#endif
 }
 
 bool loopback::server::listening() const

@@ -14,6 +14,7 @@
 #include "libdesktop/ui/views/view_theme.h"
 
 #include <algorithm>
+#include <vector>
 
 namespace ui
 {
@@ -27,6 +28,13 @@ namespace ui
 		core::sizei _content_extent = {};
 		core::pointi _scroll_offset = {};
 		const view_theme& _theme;
+		// The vertical scrollbar as a column this wide at the view's right edge, 0 for the thin bar of its own: see
+		// scroll_column
+		int _scroll_column = 0;
+		// Where a drag on the column's thumb took hold of it, from the thumb's start
+		int _column_grab = 0;
+		// The marks' centres, reused from paint to paint
+		mutable std::vector<int> _mark_centres;
 
 		explicit view_base(const view_theme& theme) noexcept : _theme(theme)
 		{
@@ -58,9 +66,15 @@ namespace ui
 		void draw_scrollbars(render::draw_context& dc) const
 		{
 			const auto client = client_rect();
-			_vscroll.draw(dc, client, _theme);
+			if (_scroll_column > 0) draw_scroll_column(dc);
+			else _vscroll.draw(dc, client, _theme);
 			_hscroll.draw(dc, client, _theme);
 		}
+
+		// The column, background and all: its track, with the thumb and the marks
+		void draw_scroll_column(render::draw_context& dc) const;
+		// A blue line across the lane for each run of what scroll_marks names, however far it is from view
+		void draw_scroll_marks(render::draw_context& dc, core::recti lane, int thumb_length) const;
 
 		// Derived views put document pixels here.  Keeping the hook in the base lets
 		// a view remain a normal control while its scroll chrome stays consistent.
@@ -75,6 +89,36 @@ namespace ui
 		void scroll_offset(const core::pointi offset) { scroll_to(offset); }
 		[[nodiscard]] core::sizei view_extent() const noexcept { return _view_extent; }
 		[[nodiscard]] core::sizei content_extent() const noexcept { return _content_extent; }
+
+		// The vertical scrollbar as a column this wide at the view's right edge, as Diffractor's divider beside a
+		// list: the split_element holding the view lays the handle that resizes it over the column's upper half, the
+		// lower half is the track - its thumb and the marks of scroll_marks - and while nothing scrolls the handle
+		// takes the whole column. 0 for the view's own thin scrollbar.
+		[[nodiscard]] int scroll_column() const noexcept { return _scroll_column; }
+		virtual void scroll_column(int width);
+		[[nodiscard]] core::recti scroll_column_bounds() const noexcept
+		{
+			return _scroll_column > 0 ? core::recti{_view_extent.cx - _scroll_column, 0, _view_extent.cx,
+			                                        _view_extent.cy}
+			                          : core::recti{};
+		}
+		// The track in the column's lower half, empty while nothing scrolls
+		[[nodiscard]] core::recti scroll_column_track() const noexcept;
+
+		// What the handle over the column passes on of the presses on the track, in the view's own coordinates: a
+		// press on the thumb drags it from where it was held, one on the bare track jumps there first
+		bool scroll_column_press(core::pointi point);
+		void scroll_column_drag(core::pointi point);
+		void scroll_column_release(core::pointi point);
+		// The pointer is over the track, or has left it
+		void scroll_column_hover(bool over);
+
+		// Scrolls to a position along the vertical scrollbar, as a drag of its thumb does.
+		virtual void scroll_vertically_to(const int position) { scroll_to({_scroll_offset.x, position}); }
+
+		// What a scrollbar marks - the selection, the caret - as centres in the content along the vertical scroll,
+		// in order, so what is scrolled out of sight can still be found. Appended to centres, which the caller reuses.
+		virtual void scroll_marks(std::vector<int>& centres) const { (void)centres; }
 
 		core::sizei measure_content(render::measure_context& mc, int width_limit) const override
 		{
@@ -100,24 +144,26 @@ namespace ui
 			clamp_scroll_offset();
 		}
 
-		void on_mouse_down(const core::pointi loc, const platform::key_state keys) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			(void)keys;
 			const auto client = client_rect();
-			if (_vscroll.handle_mouse_down(loc, client) || _hscroll.handle_mouse_down(loc, client))
+			const auto vertical = _scroll_column > 0 ? scroll_column_press(e.loc)
+			                                         : _vscroll.handle_mouse_down(e.loc, client);
+			if (vertical || _hscroll.handle_mouse_down(e.loc, client))
 			{
 				if (auto* const h = host()) h->capture_pointer(true);
 				invalidate();
 			}
 		}
 
-		void on_mouse_move(const core::pointi loc, const bool captured) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
 			const auto client = client_rect();
 			int position = 0;
-			if (_vscroll._tracking)
+			if (_vscroll.tracking)
 			{
-				if (_vscroll.handle_mouse_move(loc, client, position))
+				if (_scroll_column > 0) scroll_column_drag(e.loc);
+				else if (_vscroll.handle_mouse_move(e.loc, client, position))
 				{
 					_scroll_offset.y = position;
 					_vscroll.update(_content_extent.cy, _view_extent.cy, position);
@@ -125,9 +171,9 @@ namespace ui
 				}
 				return;
 			}
-			if (_hscroll._tracking)
+			if (_hscroll.tracking)
 			{
-				if (_hscroll.handle_mouse_move(loc, client, position))
+				if (_hscroll.handle_mouse_move(e.loc, client, position))
 				{
 					_scroll_offset.x = position;
 					_hscroll.update(_content_extent.cx, _view_extent.cx, position);
@@ -136,26 +182,31 @@ namespace ui
 				return;
 			}
 
-			const auto changed = _vscroll.set_hover(_vscroll.hit_test(loc, client)) |
-			                     _hscroll.set_hover(_hscroll.hit_test(loc, client));
-			if (changed || captured) invalidate();
+			const auto over = _scroll_column > 0 ? scroll_column_track().contains(e.loc)
+			                                     : _vscroll.hit_test(e.loc, client);
+			const auto changed = _vscroll.set_hover(over) | _hscroll.set_hover(_hscroll.hit_test(e.loc, client));
+			if (changed || e.captured) invalidate();
 		}
 
-		void on_mouse_up(const core::pointi loc, const platform::key_state keys) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
-			(void)keys;
 			const auto client = client_rect();
 			int position = 0;
 			bool handled = false;
-			if (_vscroll._tracking)
+			if (_vscroll.tracking && _scroll_column > 0)
 			{
-				handled = _vscroll.handle_mouse_up(loc, client, position);
+				scroll_column_release(e.loc);
+				handled = true;
+			}
+			else if (_vscroll.tracking)
+			{
+				handled = _vscroll.handle_mouse_up(e.loc, client, position);
 				_scroll_offset.y = position;
 				_vscroll.update(_content_extent.cy, _view_extent.cy, position);
 			}
-			else if (_hscroll._tracking)
+			else if (_hscroll.tracking)
 			{
-				handled = _hscroll.handle_mouse_up(loc, client, position);
+				handled = _hscroll.handle_mouse_up(e.loc, client, position);
 				_scroll_offset.x = position;
 				_hscroll.update(_content_extent.cx, _view_extent.cx, position);
 			}
@@ -166,31 +217,30 @@ namespace ui
 			}
 		}
 
-		void on_mouse_leave() override
+		void on_pointer_leave(const platform::pointer_event& /*e*/) override
 		{
-			_vscroll._hover_tracking = false;
-			_hscroll._hover_tracking = false;
+			_vscroll.hover_tracking = false;
+			_hscroll.hover_tracking = false;
 			if (_vscroll.set_hover(false) | _hscroll.set_hover(false)) invalidate();
 		}
 
 		// A scrollbar dragged when the pointer was taken stays where it was dragged to.
 		void on_capture_lost() override
 		{
-			if (!_vscroll._tracking && !_hscroll._tracking) return;
+			if (!_vscroll.tracking && !_hscroll.tracking) return;
 			_vscroll.end_tracking();
 			_hscroll.end_tracking();
-			_vscroll._hover_tracking = false;
-			_hscroll._hover_tracking = false;
+			_vscroll.hover_tracking = false;
+			_hscroll.hover_tracking = false;
 			invalidate();
 		}
 
-		bool on_wheel(const core::pointi loc, const int delta, const platform::key_state keys) override
+		bool on_wheel(const platform::wheel_event& e) override
 		{
-			(void)loc;
-			if (delta == 0) return false;
+			if (e.delta == 0) return false;
 			const auto before = _scroll_offset;
-			if (keys.shift) _scroll_offset.x += delta;
-			else _scroll_offset.y -= delta;
+			if (e.keys.shift) _scroll_offset.x += e.delta;
+			else _scroll_offset.y -= e.delta;
 			clamp_scroll_offset();
 			if (_scroll_offset == before) return false;
 			invalidate();
@@ -200,7 +250,8 @@ namespace ui
 		platform::cursor cursor_at(const core::pointi loc) const override
 		{
 			const auto client = client_rect();
-			if (_vscroll.hit_test(loc, client)) return platform::cursor::up_down;
+			if (_scroll_column > 0 ? scroll_column_track().contains(loc) : _vscroll.hit_test(loc, client))
+				return platform::cursor::up_down;
 			if (_hscroll.hit_test(loc, client)) return platform::cursor::left_right;
 			return platform::cursor::normal;
 		}

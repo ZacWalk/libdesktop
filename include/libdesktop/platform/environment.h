@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include "libdesktop/core.h"
+
 namespace platform
 {
 	// Every enum below follows the same two rules, and they matter more than the widths: 0 is always

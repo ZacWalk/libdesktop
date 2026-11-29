@@ -13,6 +13,10 @@
 #include "libdesktop/platform/win32.h"
 #include "libdesktop/render/win32.h"
 
+#include "../font_families.h"
+
+#include <array>
+
 template <typename InterfaceType> InterfaceType* SafeAcquire(InterfaceType* newObject)
 {
 	if (newObject != nullptr) newObject->AddRef();
@@ -527,6 +531,77 @@ void factories::unregister_fonts() const
 	}
 }
 
+// The system collection the family queries read, made once and kept for the life of the process, as the loaders
+// above are, so no query depends on the order of static teardown.
+static IDWriteFontCollection* system_font_collection()
+{
+	static IDWriteFontCollection* const collection = []() -> IDWriteFontCollection*
+	{
+		ComPtr<IDWriteFactory> factory;
+		IDWriteFontCollection* result = nullptr;
+		if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+		                                  reinterpret_cast<IUnknown**>(factory.GetAddressOf()))) &&
+		    factory)
+		{
+			factory->GetSystemFontCollection(&result);
+		}
+		return result;
+	}();
+	return collection;
+}
+
+std::string render::detail::installed_font_family(const std::string_view family)
+{
+	auto* const fonts = system_font_collection();
+	if (!fonts || family.empty()) return {};
+
+	// DirectWrite compares names without regard to case, and a text format finds the family by the same name.
+	const auto name = core::utf8_to_utf16(family);
+	UINT32 index = 0;
+	BOOL exists = FALSE;
+	if (FAILED(fonts->FindFamilyName(name.c_str(), &index, &exists)) || !exists) return {};
+	return std::string(family);
+}
+
+std::string render::detail::generic_font_family(const std::string_view generic)
+{
+	// The faces Windows installs for each kind, as browsers on Windows choose them, each with a stand-in.
+	static constexpr std::pair<std::string_view, std::array<std::string_view, 3>> faces[] = {
+		{"serif", {"Times New Roman", "Georgia", "Cambria"}},
+		{"sans-serif", {"Arial", "Segoe UI", "Tahoma"}},
+		{"monospace", {"Consolas", "Courier New", "Lucida Console"}},
+		{"cursive", {"Comic Sans MS", "Segoe Script", "Segoe Print"}},
+		{"fantasy", {"Impact", "Gabriola", "Arial Black"}},
+		{"system-ui", {"Segoe UI", "Tahoma", "Arial"}},
+		{"emoji", {"Segoe UI Emoji", "Segoe UI Symbol", "Arial"}},
+		{"math", {"Cambria Math", "Segoe UI Symbol", "Times New Roman"}},
+	};
+
+	// The system's own interface face comes first: on a Japanese system it is Yu Gothic UI, not Segoe UI.
+	if (generic == "system-ui")
+	{
+		NONCLIENTMETRICSW ncm{};
+		ncm.cbSize = sizeof(ncm);
+		if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, ncm.cbSize, &ncm, 0))
+		{
+			auto name = installed_font_family(core::utf16_to_utf8(ncm.lfMessageFont.lfFaceName));
+			if (!name.empty()) return name;
+		}
+	}
+
+	for (const auto& [kind, candidates] : faces)
+	{
+		if (kind != generic) continue;
+		for (const auto candidate : candidates)
+		{
+			auto name = installed_font_family(candidate);
+			if (!name.empty()) return name;
+		}
+	}
+
+	return {};
+}
+
 render::glyph_fallback_probe render::probe_glyph_fallback(const std::string_view primary_family,
                                                           const std::string_view fallback_family,
                                                           const char32_t code_point)
@@ -924,6 +999,16 @@ void text_layout_impl::update(const std::string_view text, const render::text_st
 	}
 }
 
+// The width a layout measures: its text with the whitespace that ends it, as Pango measures text, but no wider than
+// the box a wrapping layout is given, past which the whitespace at each break hangs.
+static int measured_width(IDWriteTextLayout* layout, const DWRITE_TEXT_METRICS& m)
+{
+	auto width = m.widthIncludingTrailingWhitespace;
+	if (layout->GetWordWrapping() != DWRITE_WORD_WRAPPING_NO_WRAP)
+		width = std::min(width, std::max(m.width, m.layoutWidth));
+	return core::round_up(width);
+}
+
 core::sizei text_layout_impl::measure_text(const int cx, const int cy)
 {
 	for (const auto& m : _measured)
@@ -941,7 +1026,7 @@ core::sizei text_layout_impl::measure_text(const int cx, const int cy)
 
 		if (SUCCEEDED(hr))
 		{
-			const core::sizei extent{core::round_up(metrics.width), core::round_up(metrics.height)};
+			const core::sizei extent{measured_width(_layout.Get(), metrics), core::round_up(metrics.height)};
 			_measured[_measured_next] = {{cx, cy}, extent, true};
 			_measured_next = (_measured_next + 1) % std::size(_measured);
 			return extent;
@@ -1124,7 +1209,7 @@ core::sizei font_renderer::measure(const std::string_view text, const render::te
 
 	if (FAILED(layout->GetMetrics(&metrics))) return {};
 
-	return {core::round_up(metrics.width), core::round_up(metrics.height)};
+	return {measured_width(layout, metrics), core::round_up(metrics.height)};
 }
 
 void font_renderer::draw(render::draw_context* dc, IDWriteTextRenderer* tr, const std::string_view text,

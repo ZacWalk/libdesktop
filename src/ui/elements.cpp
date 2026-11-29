@@ -9,8 +9,11 @@
 // element's state paints and fades to, links, and the scroller's track and anchors.
 
 #include "libdesktop/ui.h"
+#include "libdesktop/ui/scroll_map.h"
 #include "libdesktop/ui/controls.h"
 #include "libdesktop/ui/text/table_layout.h"
+
+#include "animation_internal.h"
 
 namespace ui
 {
@@ -56,10 +59,10 @@ namespace ui
 				const auto e = item.lock();
 				if (!v || !e) return false;
 
-				const auto delta = target - e->_bg_color;
+				const auto delta = target - e->background_color;
 				if (delta.abs_sum() > core::color::color_epsilon)
 				{
-					e->_bg_color += render::animations_enabled ? delta * ui::animation_step_factor : delta;
+					e->background_color += render::animations_enabled() ? delta * ui::animation_step() : delta;
 					v->invalidate_element(e);
 					return true;
 				}
@@ -70,9 +73,9 @@ namespace ui
 		// The fade running for an element. One left at its address by an element that has gone is not its own.
 		background_transition* running_fade(element* const e)
 		{
-			const auto found = ui::animations.find(e);
-			if (found == ui::animations.end()) return nullptr;
-			auto* const fade = found->second.target<background_transition>();
+			auto* const running = ui::detail::running_animation(e);
+			if (!running) return nullptr;
+			auto* const fade = running->target<background_transition>();
 			return fade && fade->item.lock().get() == e ? fade : nullptr;
 		}
 	}
@@ -123,14 +126,14 @@ namespace ui
 
 	void element::update_background_color()
 	{
-		_bg_color = calc_clr(style);
-		if (auto* const fade = running_fade(this)) fade->target = _bg_color;
+		background_color = calc_clr(style);
+		if (auto* const fade = running_fade(this)) fade->target = background_color;
 	}
 
 	void element::cancel_background_animation()
 	{
-		const auto found = ui::animations.find(this);
-		if (found != ui::animations.end() && found->second.target<background_transition>()) ui::animations.erase(found);
+		const auto* const running = ui::detail::running_animation(this);
+		if (running && running->target<background_transition>()) ui::stop_animation(this);
 	}
 
 	void element::set_style_bit(const element_style mask, const bool state)
@@ -175,15 +178,15 @@ namespace ui
 			if (view)
 			{
 				const auto* const transition = running_fade(this);
-				const auto previous_target = transition ? transition->target : _bg_color;
+				const auto previous_target = transition ? transition->target : background_color;
 				if (previous_target != bg && e)
 				{
 					auto target = bg;
-					if (core::is_alpha_zero(_bg_color.a))
+					if (core::is_alpha_zero(background_color.a))
 					{
-						_bg_color.r = bg.r;
-						_bg_color.g = bg.g;
-						_bg_color.b = bg.b;
+						background_color.r = bg.r;
+						background_color.g = bg.g;
+						background_color.b = bg.b;
 					}
 					else if (core::is_alpha_zero(bg.a))
 					{
@@ -191,7 +194,7 @@ namespace ui
 						target.a = 0.0f;
 					}
 
-					ui::animations[this] = background_transition{view, e, target};
+					ui::animate(this, background_transition{view, e, target});
 
 					view->invalidate(ui::host_invalid::animations);
 				}
@@ -205,7 +208,8 @@ namespace ui
 
 	void link_element::update_check(const element_event& event)
 	{
-		const bool is_checked = _cmd != commands{} && event.host->is_command_checked(_cmd);
+		if (_command) update_command(*_command);
+		const bool is_checked = _command && _command->checked;
 
 		if (is_checked != is_style_bit_set(element_style::checked))
 		{
@@ -222,9 +226,9 @@ namespace ui
 		}
 		else if (event.type == element_event_type::invoke)
 		{
-			if (_cmd != commands{})
+			if (_command)
 			{
-				event.host->invoke(_cmd);
+				run_command(_command);
 				update_check(event);
 			}
 			else if (_invoke)
@@ -244,9 +248,9 @@ namespace ui
 		{
 			_tooltip(hover);
 		}
-		else if (_cmd != commands{})
+		else if (_command)
 		{
-			hover.id = _cmd;
+			hover.command = _command;
 		}
 
 		hover.active_bounds = hover.window_bounds = bounds.offset(element_offset);
@@ -258,82 +262,192 @@ namespace ui
 		return default_controller_from_location(*this, host, loc, element_offset, ctx);
 	}
 
-	void scroller::draw_scroll(render::draw_context& dc) const
+	void scroller::draw_scroll(render::draw_context& dc, const scroll_map* map) const
 	{
-		if (can_scroll())
+		if (!can_scroll()) return;
+
+		if (map && minimap)
 		{
-			const auto text_line_height = dc.text_line_height(render::font_face::dialog);
-			const auto sb = track_bounds();
-			const auto clr = handle_color(false, _active, _tracking, dc.frame_has_focus, false,
-			                              core::color(dc.colors.background));
-			const auto bg_clr = core::color(0x000000, dc.colors.alpha * dc.colors.bg_alpha);
-			const auto handle_margin = track_inset();
-			const auto left = sb.left + handle_margin;
-			const auto right = sb.right - handle_margin;
-			// The bands are a fixed map of the list, so they read the same whether or not the pointer
-			// is over the column. Only the thumb answers the pointer.
-			const auto label_color = core::color(dc.colors.foreground, dc.colors.alpha);
+			draw_minimap(dc, *map);
+			return;
+		}
 
-			// The thumb is the backdrop of the column, not an overlay on it. It grows with the share of
-			// the list on screen, so a short list puts it over most of the sections; drawn last it wiped
-			// them out, worst of all under the pointer where it is at its brightest.
-			dc.draw_rounded_rect(thumb_bounds(), clr, dc.padding1);
+		const auto text_line_height = dc.text_line_height(render::font_face::dialog);
+		const auto sb = track_bounds();
+		const auto clr = handle_color(false, _active, _tracking, dc.frame_has_focus, false,
+		                              core::color(dc.colors.background));
+		const auto bg_clr = core::color(0x000000, dc.colors.alpha * dc.colors.bg_alpha);
+		const auto handle_margin = track_inset();
+		const auto left = sb.left + handle_margin;
+		const auto right = sb.right - handle_margin;
+		// The bands are a fixed map of the list, so they read the same whether or not the pointer
+		// is over the column. Only the thumb answers the pointer.
+		const auto label_color = core::color(dc.colors.foreground, dc.colors.alpha);
 
-			for_each_band([&](const int band_top, const int band_bottom, const scroller_section* so)
+		// The thumb is the backdrop of the column, not an overlay on it. It grows with the share of
+		// the list on screen, so a short list puts it over most of the sections; drawn last it wiped
+		// them out, worst of all under the pointer where it is at its brightest.
+		dc.draw_rounded_rect(thumb_bounds(), clr, dc.padding1);
+
+		if (map)
+		{
+			for_each_band([&](const int top, const int bottom, const scroller_section*)
 			{
-				const core::recti rr(left, sb.top + band_top, right, sb.top + band_bottom);
-
-				dc.draw_rounded_rect(rr, bg_clr, dc.padding1);
-
-				if (!so) return;
-
-				// An icon needs less room than a text line, so gate each on what it actually costs.
-				if (so->icon != icon_index{})
-				{
-					if (band_bottom - band_top > dc.icon_cxy) draw_icon(dc, so->icon, rr, label_color, {});
-				}
-				else if (!so->text.empty() && band_bottom - band_top > text_line_height)
-				{
-					// A name of several words wraps where the band has the height for every line, so the bar need be no
-					// wider than its widest word; one that cannot ends in an ellipsis, as a cell too narrow for its text
-					// does, rather than being cut with nothing to say so.
-					const auto lines = table_layout::wrap_words(dc, so->text, rr.width(), render::font_face::dialog);
-					const auto lines_height = static_cast<int>(lines.size()) * text_line_height;
-
-					if (lines.size() > 1 && lines_height < band_bottom - band_top)
-					{
-						auto top = rr.top + (rr.height() - lines_height) / 2;
-						for (const auto& line : lines)
-						{
-							dc.draw_text(line, core::recti(rr.left, top, rr.right, top + text_line_height),
-							             render::font_face::dialog, render::text_style::single_line_center, label_color,
-							             {});
-							top += text_line_height;
-						}
-					}
-					else
-					{
-						dc.draw_text(table_layout::fit_text(dc, so->text, rr.width(), render::font_face::dialog), rr,
-						             render::font_face::dialog, render::text_style::single_line_center, label_color,
-						             {});
-					}
-				}
+				dc.draw_rounded_rect({left, sb.top + top, right, sb.top + bottom}, bg_clr, dc.padding1);
 			});
+			map->draw(dc, sb.top_left(), 0.35f);
+		}
 
-			// The marks over the thumb and the bands, so one under the thumb still shows.
-			if (!_mark_centres.empty())
+		for_each_band([&](const int band_top, const int band_bottom, const scroller_section* so)
+		{
+			const core::recti rr(left, sb.top + band_top, right, sb.top + band_bottom);
+
+			if (!map) dc.draw_rounded_rect(rr, bg_clr, dc.padding1);
+
+			if (!so) return;
+
+			// An icon needs less room than a text line, so gate each on what it actually costs.
+			if (so->icon != icon_index{})
 			{
-				const auto thumb_length = core::mul_div(sb.height(), _client_bounds.height(), _scroll_extent.cy);
-				const auto thickness = std::max(2, core::round(2 * dc.scale_factor));
-				const auto color = core::color(_mark_color, dc.colors.alpha);
+				if (band_bottom - band_top > dc.icon_cxy) draw_icon(dc, so->icon, rr, label_color, {});
+			}
+			else if (!so->text.empty() && band_bottom - band_top > text_line_height)
+			{
+				// A name of several words wraps where the band has the height for every line, so the bar need be no
+				// wider than its widest word; one that cannot ends in an ellipsis, as a cell too narrow for its text
+				// does, rather than being cut with nothing to say so.
+				const auto lines = table_layout::wrap_words(dc, so->text, rr.width(), render::font_face::dialog);
+				const auto lines_height = static_cast<int>(lines.size()) * text_line_height;
 
-				for (const auto& mark :
-				     scroll_mark_bounds({left, sb.top, right, sb.bottom}, thumb_length, _client_bounds.height(),
-				                        _scroll_extent.cy, _mark_centres, thickness, false))
+				if (lines.size() > 1 && lines_height < band_bottom - band_top)
 				{
-					dc.draw_rect(mark, color);
+					auto top = rr.top + (rr.height() - lines_height) / 2;
+					for (const auto& line : lines)
+					{
+						dc.draw_text(line, core::recti(rr.left, top, rr.right, top + text_line_height),
+						             render::font_face::dialog, render::text_style::single_line_center, label_color, {});
+						top += text_line_height;
+					}
+				}
+				else
+				{
+					dc.draw_text(table_layout::fit_text(dc, so->text, rr.width(), render::font_face::dialog), rr,
+					             render::font_face::dialog, render::text_style::single_line_center, label_color, {});
 				}
 			}
+		});
+
+		draw_marks(dc, left, right);
+	}
+
+	int scroller::minimap_width(const int list_width, const int entry_width, const int least, const double scale_factor)
+	{
+		const auto most = core::round(48 * scale_factor);
+		auto width = std::clamp(list_width / 20, std::min(least, most), most);
+		if (entry_width > 0) width = std::max(width, std::min(2 * (list_width / entry_width), 2 * most));
+		return width;
+	}
+
+	// A minimap is a guide to the list beside it, never as loud as the list: the list drawn small at one scale, on one
+	// backdrop, a line across where each run of the list starts - fainter where no band starts with it - each band's
+	// name centred on a faint dark band across the map where it starts, and a framed window over the part of the list
+	// on screen, as an editor's minimap has, for the thumb.
+	void scroller::draw_minimap(render::draw_context& dc, const scroll_map& map) const
+	{
+		const auto sb = track_bounds();
+		const auto bg_clr = core::color(0x000000, dc.colors.alpha * dc.colors.bg_alpha);
+		dc.draw_rounded_rect(sb, bg_clr, dc.padding1);
+		map.draw(dc, sb.top_left(), 1.0f);
+
+		// Where each band after the first starts: the end of the one before, ahead of the gap between them.
+		std::vector<int> band_starts;
+		for_each_band([&band_starts](const int top, int, const scroller_section* so)
+		{
+			if (so && top > 0) band_starts.push_back(top - band_gap);
+		});
+
+		const auto thickness = std::max(1, core::round(dc.scale_factor));
+		const auto divider = [&](const int y, const float strength)
+		{
+			dc.draw_rect({sb.left, sb.top + y, sb.right, std::min(sb.top + y + thickness, sb.bottom)},
+			             core::color(dc.colors.foreground, dc.colors.alpha * strength));
+		};
+
+		// Runs that start closer than this to a divider already drawn are left without one, as lines that close would
+		// read as a texture rather than as where anything starts.
+		const auto spacing = 4 * thickness;
+		auto next_band = band_starts.begin();
+		auto last = -spacing;
+		for (const auto start : _run_starts)
+		{
+			const auto y = logical_to_scrollbar_pos(start);
+			while (next_band != band_starts.end() && *next_band <= y) last = std::max(last, *next_band++);
+			if (y <= 0 || y >= sb.height() || y - last < spacing) continue;
+			if (next_band != band_starts.end() && *next_band - y < spacing) continue;
+			divider(y, 0.25f);
+			last = y;
+		}
+		for (const auto y : band_starts) divider(y, 0.5f);
+
+		// A band's name, or its icon, is centred on a faint dark band right across the map just below the line its band
+		// starts at, heading it without hiding the entries under it.
+		const auto text_line_height = dc.text_line_height(render::font_face::dialog);
+		const auto label_color = core::color(dc.colors.foreground, dc.colors.alpha * 0.85f);
+		const auto heading_color = core::color(0x000000, dc.colors.alpha * 0.25f);
+		const auto room = sb.width() - dc.padding1 * 2;
+		for_each_band([&](const int band_top, const int band_bottom, const scroller_section* so)
+		{
+			if (!so || room <= 0) return;
+			const auto icon = so->icon != icon_index{};
+			const auto height = icon ? dc.icon_cxy : text_line_height;
+			const auto top = band_top > 0 ? band_top - band_gap + thickness : 0;
+			if ((!icon && so->text.empty()) || band_bottom - top <= height) return;
+
+			const core::recti heading(sb.left, sb.top + top, sb.right, sb.top + top + height);
+			dc.draw_rect(heading, heading_color);
+			if (icon) draw_icon(dc, so->icon, heading, label_color, {});
+			else
+				dc.draw_text(table_layout::fit_text(dc, so->text, room, render::font_face::dialog),
+				             heading.inflate(-dc.padding1, 0), render::font_face::dialog,
+				             render::text_style::single_line_center, label_color, {});
+		});
+
+		draw_window(dc);
+		draw_marks(dc, sb.left, sb.right);
+	}
+
+	// The part of the list on screen, as a window across the bar: it lifts as the pointer comes to the bar and more as
+	// it drags, and a faint frame round it keeps it plain to see at rest, over whatever the bar draws under it.
+	void scroller::draw_window(render::draw_context& dc) const
+	{
+		const auto thumb = thumb_bounds();
+		if (thumb.is_empty()) return;
+
+		const auto sb = track_bounds();
+		const auto thickness = std::max(1, core::round(dc.scale_factor));
+		const core::recti shown{sb.left, thumb.top, sb.right, thumb.bottom};
+		const auto fill = _tracking ? 0.28f : _active ? 0.2f : 0.14f;
+		const auto edge = core::color(dc.colors.foreground, dc.colors.alpha * (_tracking || _active ? 0.6f : 0.42f));
+		dc.draw_rect(shown, core::color(dc.colors.foreground, dc.colors.alpha * fill));
+		dc.draw_rect({shown.left, shown.top, shown.right, shown.top + thickness}, edge);
+		dc.draw_rect({shown.left, shown.bottom - thickness, shown.right, shown.bottom}, edge);
+		dc.draw_rect({shown.left, shown.top + thickness, shown.left + thickness, shown.bottom - thickness}, edge);
+		dc.draw_rect({shown.right - thickness, shown.top + thickness, shown.right, shown.bottom - thickness}, edge);
+	}
+
+	// The marks over the thumb and the bands, so one under the thumb still shows.
+	void scroller::draw_marks(render::draw_context& dc, const int left, const int right) const
+	{
+		if (_mark_centres.empty()) return;
+		const auto sb = track_bounds();
+		const auto thumb_length = core::mul_div(sb.height(), _client_bounds.height(), _scroll_extent.cy);
+		const auto thickness = std::max(2, core::round(2 * dc.scale_factor));
+		const auto color = core::color(_mark_color, dc.colors.alpha);
+
+		for (const auto& mark : scroll_mark_bounds({left, sb.top, right, sb.bottom}, thumb_length, _client_bounds.height(),
+		                                           _scroll_extent.cy, _mark_centres, thickness, false))
+		{
+			dc.draw_rect(mark, color);
 		}
 	}
 

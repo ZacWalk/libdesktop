@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include "libdesktop/render/context.h"
+
 namespace render
 {
 	// Chooses the renderer for the process, once, before the first device: Direct3D 11 where gpu is
@@ -44,7 +46,7 @@ namespace render
 		// client pixels; empty is the whole window, and pixels outside it must not depend on it.
 		virtual void paint(core::recti damage, const std::function<void(draw_context_device&)>& draw) = 0;
 		// Presents the last scene again without drawing it: its vertices or textures changed. Only changed, in
-		// client pixels, need be painted again - the software renderer replays just the tiles over it - and
+		// client pixels, need be painted again - the software renderer replays just that region - and
 		// empty is the whole window.
 		virtual void redraw(core::recti changed = {}) = 0;
 		virtual void resize(core::sizei client, bool minimized) = 0;

@@ -11,10 +11,13 @@
 
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/elements.h"
+#include "libdesktop/ui/scroll_map.h"
 #include "libdesktop/ui/table_element.h"
 #include "libdesktop/ui/test_support.h"
 #include "test.h"
+#include "controls_internal.h"
 
+#include <array>
 #include <format>
 
 using namespace std::literals;
@@ -80,9 +83,8 @@ namespace
 		{
 		}
 		void on_window_paint(render::draw_context& /*dc*/) override {}
-		void invoke(const commands /*cmd*/) override {}
-		bool is_command_checked(const commands /*cmd*/) override { return false; }
 		void track_menu(const core::recti /*bounds*/, const std::vector<ui::command_ptr>& /*commands*/) override {}
+		void resize(const core::sizei extent) { _extent = extent; }
 	};
 
 	class scroller_test_host final :
@@ -137,14 +139,16 @@ namespace
 		{
 		}
 
-		void on_mouse_left_button_down(const core::pointi loc, const platform::key_state keys) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
-			controller::on_mouse_left_button_down(loc, keys);
+			if (e.button != platform::pointer_button::left) return;
+			controller::on_pointer_down({.loc = e.loc, .keys = e.keys});
 			tracking = true;
 		}
 
-		void on_mouse_left_button_up(const core::pointi /*loc*/, const platform::key_state /*keys*/) override
+		void on_pointer_up(const platform::pointer_event& e) override
 		{
+			if (e.button != platform::pointer_button::left) return;
 			if (!cancelled) ++performed;
 			tracking = false;
 		}
@@ -449,7 +453,7 @@ static void should_preserve_view_scroller_anchor_across_layout()
 	element->bounds = {0, 350, 100, 450};
 
 	scroller.layout({100, 1000}, client_bounds, scroll_bounds);
-	scroller._offset.y = 300;
+	scroller.scroll_offset({0, 300});
 	const auto anchor = scroller.capture_anchor(element);
 	assert_equal(50, anchor.device_top, "scroll anchor captures device position");
 
@@ -458,7 +462,7 @@ static void should_preserve_view_scroller_anchor_across_layout()
 	assert_equal(450, scroller.anchor_offset(anchor, true), "current element preserves device position");
 	assert_equal(375, scroller.anchor_offset(anchor, false), "replaced element preserves scroll ratio");
 
-	scroller._offset.y = 0;
+	scroller.scroll_offset({0, 0});
 	const auto top_anchor = scroller.capture_anchor(element);
 	element->bounds = {0, 700, 100, 800};
 	assert_equal(0, scroller.anchor_offset(top_anchor, true), "top remains top after layout");
@@ -484,7 +488,7 @@ static void should_drag_view_scroller_thumb_from_grab_point()
 {
 	ui::scroller scroller;
 	scroller.layout({100, 1000}, core::recti(0, 0, 100, 200), core::recti(90, 0, 100, 200));
-	scroller._offset.y = 400;
+	scroller.scroll_offset({0, 400});
 
 	const auto track = scroller.track_bounds();
 	const auto thumb = scroller.thumb_bounds();
@@ -499,15 +503,15 @@ static void should_drag_view_scroller_thumb_from_grab_point()
 	const auto host = std::make_shared<scroller_test_host>();
 	const auto grab = scroller.thumb_origin() + 3;
 	ui::scroll_controller held(host, scroller, scroller.scroll_bounds());
-	held.on_mouse_left_button_down({95, grab}, {});
-	held.on_mouse_left_button_up({95, grab}, {});
+	held.on_pointer_down({.loc = {95, grab}});
+	held.on_pointer_up({.loc = {95, grab}});
 	assert_equal(400, scroller.scroll_offset().y, "grabbing the thumb does not move it");
 
 	const auto expected = scroller.scrollbar_pos_to_logical(scroller.thumb_origin() + 10);
 	ui::scroll_controller dragged(host, scroller, scroller.scroll_bounds());
-	dragged.on_mouse_left_button_down({95, grab}, {});
-	dragged.on_mouse_move({95, grab + 10});
-	dragged.on_mouse_left_button_up({95, grab + 10}, {});
+	dragged.on_pointer_down({.loc = {95, grab}});
+	dragged.on_pointer_move({.loc = {95, grab + 10}});
+	dragged.on_pointer_up({.loc = {95, grab + 10}});
 	assert_equal(expected, scroller.scroll_offset().y, "grab offset is preserved while dragging");
 }
 
@@ -543,7 +547,7 @@ static void should_name_scroll_bar_bands_after_a_lists_runs()
 	const auto names = [&scroller]
 	{
 		std::string result;
-		for (const auto& s : scroller._sections) result += std::format("{}@{} ", s.text, s.y);
+		for (const auto& s : scroller.sections()) result += std::format("{}@{} ", s.text, s.y);
 		return result;
 	};
 
@@ -554,7 +558,7 @@ static void should_name_scroll_bar_bands_after_a_lists_runs()
 	                    "a year over two runs is one band, and a short year folds into the band named by the longest");
 
 	scroller.sections_from_runs({}, 1000);
-	assert_equal(true, scroller._sections.empty(), "a list with no runs has no named bands");
+	assert_equal(true, scroller.sections().empty(), "a list with no runs has no named bands");
 
 	const auto name = "Suggested faces"sv;
 	const auto ellipsis = "\xE2\x80\xA6"sv;
@@ -596,20 +600,281 @@ static void should_wrap_scroll_bar_band_names_where_there_is_room()
 	             "a band a line tall ends its name in an ellipsis");
 }
 
+static void should_draw_the_scroll_map_behind_the_section_labels()
+{
+	class ordered_draw final : public ui::test::recording_draw_context
+	{
+	public:
+		std::vector<std::string> layers;
+
+		void draw_texture(const render::texture_ptr& texture, const core::recti bounds, const float alpha,
+		                  const render::texture_sampler sampler) override
+		{
+			layers.emplace_back("map");
+			recording_draw_context::draw_texture(texture, bounds, alpha, sampler);
+		}
+
+		void draw_text(const std::string_view text, core::recti, render::font_face, render::text_style,
+		               core::color, core::color) override
+		{
+			layers.emplace_back(text);
+		}
+	};
+	ui::scroller scroller;
+	scroller.layout({100, 1000}, {0, 0, 100, 200}, {52, 0, 100, 200});
+	scroller.sections({{"2026", {}, 1000}});
+	const auto track = scroller.track_bounds();
+	ui::scroll_map map;
+	map.reset(track.extent());
+	map.plot({25, 490}, {100, 1000}, core::rgba(100, 100, 100));
+	ordered_draw draw;
+	scroller.draw_scroll(draw, &map);
+
+	assert_equal(true, draw.layers == std::vector<std::string>{"map", "2026"},
+	             "section text is painted above the thumbnail map");
+	assert_equal(true, draw.textures.size() == 1 && draw.textures.front().bounds == track,
+	             "the map draws at physical track size without being stretched");
+}
+
+// A minimap paints each entry of a list as a block of one grey where it lies, leaving the pixel left of it and the one
+// below it empty, so a row of thumbnails, and the rows, read as so many rather than as one block.
+static void should_paint_a_lists_entries_into_a_scroll_map_as_blocks()
+{
+	constexpr core::color32 ink = 0xff505050u;
+	ui::scroll_map map;
+	map.reset({40, 30});
+	// A list a hundred across and four hundred down: two entries side by side across its top, each half of it across
+	// and a quarter down, and one below the first.
+	map.block(core::recti(0, 0, 50, 100), {100, 400}, ink);
+	map.block(core::recti(50, 0, 100, 100), {100, 400}, ink);
+	map.block(core::recti(0, 100, 50, 200), {100, 400}, ink);
+	assert_equal(ink, map.row(4)[10], "an entry is painted where it lies in the list");
+	assert_equal(0u, map.row(4)[0], "but for the pixel left of it");
+	assert_equal(0u, map.row(4)[20], "which keeps it apart from the entry beside it");
+	assert_equal(ink, map.row(4)[21], "painted from there");
+	assert_equal(0u, map.row(6)[10], "and for the row below it");
+	assert_equal(ink, map.row(7)[10], "which keeps it apart from the row below");
+	map.block(core::recti(0, 200, 1, 201), {100, 400}, ink);
+	assert_equal(ink, map.row(15)[0], "an entry smaller than a pixel still takes one");
+	map.block(core::recti(0, 300, 4, 340), {100, 400}, ink);
+	assert_equal(ink, map.row(23)[0], "and one too narrow to spare a pixel keeps the one it has");
+
+	// A guide to the list, never as bright as it: a grey from the list's background part of the way to its text, on a
+	// dark list and a light one alike.
+	const auto dark = core::get_g(ui::scroll_map::entry_ink(core::rgba(30, 30, 30), core::rgba(220, 220, 220)));
+	const auto light = core::get_g(ui::scroll_map::entry_ink(core::rgba(240, 240, 240), core::rgba(20, 20, 20)));
+	assert_equal(true, dark > 30 && dark < 125,
+	             "on a dark list the entries are lighter than it, but well short of its text");
+	assert_equal(true, light < 240 && light > 130, "and on a light one darker, but well short of its text");
+}
+
+// A minimap is a guide to the list rather than a picture of it: on one backdrop, the entries' blocks are crossed by a
+// line where each run of the list starts - fainter where no band starts with it, and none so close to another that
+// they would read as a texture - each band's name is centred on a faint dark band across the map just below the line
+// its band starts at, and a faint window, framed, over the part of the list on screen takes the thumb's place, with
+// nothing dimmed.
+static void should_draw_a_minimap_as_a_guide_to_the_list()
+{
+	class ordered_draw final : public ui::test::recording_draw_context
+	{
+	public:
+		core::recti track;
+		core::recti window;
+		std::vector<std::string> layers;
+		std::vector<std::pair<int, float>> dividers;
+		std::vector<rect_fill> headings;
+		int frame_edges = 0;
+
+		void draw_texture(const render::texture_ptr& texture, const core::recti bounds, const float alpha,
+		                  const render::texture_sampler sampler) override
+		{
+			layers.emplace_back("map");
+			recording_draw_context::draw_texture(texture, bounds, alpha, sampler);
+		}
+
+		void draw_rounded_rect(const core::recti bounds, const core::color color, const int radius) override
+		{
+			if (bounds == track) layers.emplace_back("backdrop");
+			recording_draw_context::draw_rounded_rect(bounds, color, radius);
+		}
+
+		void draw_rect(const core::recti bounds, const core::color color) override
+		{
+			const auto on_window = bounds.left >= window.left && bounds.right <= window.right &&
+			                       bounds.top >= window.top && bounds.bottom <= window.bottom;
+			if (bounds == window) layers.emplace_back("window");
+			else if (on_window && !layers.empty() && (layers.back() == "window" || layers.back() == "frame"))
+			{
+				if (layers.back() == "window") layers.emplace_back("frame");
+				++frame_edges;
+			}
+			else if (bounds.left == track.left && bounds.right == track.right && bounds.height() == 1)
+			{
+				layers.emplace_back("divider");
+				dividers.emplace_back(bounds.top, color.a);
+			}
+			else if (bounds.left == track.left && bounds.right == track.right && bounds != track)
+			{
+				layers.emplace_back("heading");
+				headings.push_back({bounds, color});
+			}
+			recording_draw_context::draw_rect(bounds, color);
+		}
+
+		void draw_text(const std::string_view text, const core::recti bounds, const render::font_face font,
+		               const render::text_style style, const core::color color, const core::color background) override
+		{
+			layers.emplace_back(text);
+			recording_draw_context::draw_text(text, bounds, font, style, color, background);
+		}
+	};
+	ui::scroller scroller;
+	scroller.minimap = true;
+	scroller.layout({100, 1000}, {0, 0, 100, 200}, {12, 0, 100, 200});
+	// A year of months, the last with a run of its own just after it starts, then another year.
+	const std::array<ui::scroller_run, 4> runs{
+		{{"2025", {}, 0}, {"2025", {}, 300}, {"2026", {}, 500}, {"2026", {}, 505}}};
+	scroller.sections_from_runs(runs, 1000);
+	ui::scroll_map map;
+	ordered_draw draw;
+	draw.track = scroller.track_bounds();
+	map.reset(draw.track.extent());
+	const auto thumb = scroller.thumb_bounds();
+	draw.window = {draw.track.left, thumb.top, draw.track.right, thumb.bottom};
+	scroller.draw_scroll(draw, &map);
+
+	assert_equal(true,
+	             draw.layers == std::vector<std::string>{"backdrop", "map", "divider", "divider", "heading", "2025",
+	                                                     "heading", "2026", "window", "frame"},
+	             "the map is drawn whole on its backdrop, the lines and names over it and the window over all");
+	assert_equal(4, draw.frame_edges, "a frame round the window keeps it plain to see");
+	const auto month = draw.track.top + scroller.logical_to_scrollbar_pos(300);
+	const auto year = draw.track.top + scroller.logical_to_scrollbar_pos(500);
+	assert_equal(true,
+	             draw.dividers.size() == 2 && draw.dividers[0].first == month && draw.dividers[1].first == year &&
+	                 draw.dividers[0].second < draw.dividers[1].second,
+	             "a line crosses the map where each run starts, fainter where no band starts with it, and none just "
+	             "after another");
+	const auto label = [&draw](const std::string_view text)
+	{
+		const auto found = std::ranges::find(draw.texts, std::string(text),
+		                                     &ui::test::fake_draw_context::text_draw::text);
+		return found == draw.texts.end() ? core::recti{} : found->clip;
+	};
+	const auto line_height = draw.text_line_height(render::font_face::dialog);
+	const auto centred = [&draw](const core::recti bounds)
+	{
+		return bounds.left - draw.track.left == draw.track.right - bounds.right && bounds.left > draw.track.left;
+	};
+	assert_equal(true,
+	             draw.headings.size() == 2 && draw.headings[0].rect.top == draw.track.top &&
+	                 draw.headings[1].rect.top == year + 1 &&
+	                 std::ranges::all_of(draw.headings, [line_height](const ui::test::fake_draw_context::rect_fill& h)
+	{ return h.rect.height() == line_height && h.color.r == 0.0f && h.color.a > 0.0f && h.color.a < 0.4f; }),
+	             "each band starts with a faint dark band right across the map, a line tall, just below its line");
+	assert_equal(true,
+	             label("2025").top == draw.headings[0].rect.top && centred(label("2025")) &&
+	                 label("2026").top == draw.headings[1].rect.top && centred(label("2026")),
+	             "with the band's name centred on it");
+	const auto window = std::ranges::find(draw.fills, draw.window, &ui::test::fake_draw_context::rect_fill::rect);
+	assert_equal(true, window != draw.fills.end() && window->color.a < 0.2f,
+	             "the part of the list on screen is a faint window over the map");
+	assert_equal(true,
+	             std::ranges::none_of(draw.fills,
+	                                  [&draw](const ui::test::fake_draw_context::rect_fill& fill)
+	{
+		return fill.rect.left == draw.track.left && fill.rect.right == draw.track.right && fill.rect.height() > 1 &&
+		       fill.rect != draw.track && fill.rect != draw.window &&
+		       std::ranges::find(draw.headings, fill.rect, &ui::test::fake_draw_context::rect_fill::rect) ==
+		           draw.headings.end();
+	}),
+	             "and nothing else covers the map: the rest of the list is not dimmed");
+}
+
+// A minimap draws the list at one scale: its track is no longer than the list drawn to the bar's width, so an entry is
+// no taller for its width on the map than it is in the list, and a short list's map ends short of the bar's foot, its
+// window and its marks with it; a list too long for that fills the bar, its map flatter than the list, never taller.
+static void should_keep_a_lists_proportions_on_a_minimap()
+{
+	ui::scroller scroller;
+	scroller.minimap = true;
+	// A list 200 across and 1000 down, 400 of it on screen, beside a bar 20 across: the list at a tenth of its size.
+	scroller.layout({200, 1000}, {0, 0, 200, 400}, {200, 0, 220, 404});
+	const auto track = scroller.track_bounds();
+	assert_equal(true, track == core::recti(200, 2, 220, 102),
+	             "a short list's map is the list at the bar's scale, ending short of the bar's foot");
+
+	ui::scroll_map map;
+	map.reset(track.extent());
+	constexpr core::color32 ink = 0xff505050u;
+	map.block({0, 0, 100, 100}, scroller.scroll_extent(), ink);
+	auto left = map.extent().cx;
+	auto top = map.extent().cy;
+	auto right = 0;
+	auto bottom = 0;
+	for (auto y = 0; y < map.extent().cy; ++y)
+	{
+		for (auto x = 0; x < map.extent().cx; ++x)
+		{
+			if (map.row(y)[x] != ink) continue;
+			left = std::min(left, x);
+			top = std::min(top, y);
+			right = std::max(right, x + 1);
+			bottom = std::max(bottom, y + 1);
+		}
+	}
+	assert_equal(true, right - left == 9 && bottom - top == 9,
+	             "a square entry is a square on the map, a pixel clear of the next each way");
+
+	const auto thumb = scroller.thumb_bounds();
+	assert_equal(true, thumb.top >= track.top && thumb.bottom <= track.bottom && thumb.height() <= 42,
+	             "the window over the part on screen is on the map, at its scale");
+	assert_equal(1000, scroller.scrollbar_pos_to_logical(track.bottom), "and the map's foot is the list's end");
+	constexpr auto mark_color = core::rgba(0, 120, 215);
+	scroller.marks({900}, mark_color);
+	ui::test::recording_draw_context draw;
+	scroller.draw_scroll(draw, &map);
+	const auto mark = std::ranges::find(draw.fills, core::color(mark_color, 1.0f),
+	                                    &ui::test::fake_draw_context::rect_fill::color);
+	assert_equal(true, mark != draw.fills.end() && mark->rect.top > track.top + 80 && mark->rect.bottom <= track.bottom,
+	             "a mark lies on the map where what it marks lies in the list");
+
+	scroller.layout({200, 10000}, {0, 0, 200, 400}, {200, 0, 220, 404});
+	assert_equal(true, scroller.track_bounds() == core::recti(200, 2, 220, 402),
+	             "a list too long for the bar at its scale fills the bar, its map flatter than the list");
+	scroller.minimap = false;
+	scroller.layout({200, 1000}, {0, 0, 200, 400}, {200, 0, 220, 404});
+	assert_equal(true, scroller.track_bounds() == core::recti(200, 2, 220, 402),
+	             "and a plain scroll bar's track is the bar's length, whatever the list");
+}
+
+// A minimap bar grows and shrinks with its list, a twentieth of it, from room for a band's name to 48 points; and wider,
+// to twice that, where thumbnails sit so many abreast that the map would give each fewer than its two pixels.
+static void should_size_a_minimap_bar_to_its_list()
+{
+	assert_equal(40, ui::scroller::minimap_width(800, 100, 30, 1.0), "a minimap bar is a twentieth of its list");
+	assert_equal(30, ui::scroller::minimap_width(400, 100, 30, 1.0), "never too narrow for a band's name");
+	assert_equal(48, ui::scroller::minimap_width(1600, 100, 30, 1.0), "nor wider than 48 points");
+	assert_equal(72, ui::scroller::minimap_width(2400, 150, 30, 1.5), "at the screen's scale");
+	assert_equal(64, ui::scroller::minimap_width(1600, 50, 30, 1.0),
+	             "but wide enough for two pixels for each thumbnail abreast");
+	assert_equal(96, ui::scroller::minimap_width(4000, 20, 30, 1.0), "to twice as wide at most");
+}
+
 static void should_survive_a_host_with_no_window()
 {
 	const auto host = std::make_shared<detached_test_host>();
-	host->_extent = {200, 400};
+	host->resize({200, 400});
 
 	// Every entry point element_host offers, in the order a real pointer session reaches them. Each
 	// one dereferences frame() unconditionally, so a null there is an access violation.
-	host->on_mouse_move({10, 10}, false);
-	host->on_mouse_left_button_down({10, 10}, {});
-	host->on_mouse_left_button_up({10, 10}, {});
-	host->on_mouse_middle_button_down({10, 10}, {});
-	host->on_mouse_middle_button_up({10, 10}, {});
-	host->on_mouse_left_button_double_click({10, 10}, {});
-	host->on_mouse_leave({10, 10});
+	host->on_pointer_move({.loc = {10, 10}, .captured = false});
+	host->on_pointer_down({.loc = {10, 10}});
+	host->on_pointer_up({.loc = {10, 10}});
+	host->on_pointer_down({.loc = {10, 10}, .button = platform::pointer_button::middle});
+	host->on_pointer_up({.loc = {10, 10}, .button = platform::pointer_button::middle});
+	host->on_double_click({.loc = {10, 10}});
+	host->on_pointer_leave({.loc = {10, 10}});
 	host->update_cursor();
 	host->show_cursor(false);
 	host->invalidate_element(nullptr);
@@ -632,26 +897,26 @@ static void should_survive_a_host_with_no_window()
 static void should_not_perform_a_cancelled_gesture_on_release()
 {
 	const auto host = std::make_shared<cancelling_test_host>();
-	host->_extent = {200, 400};
+	host->resize({200, 400});
 
-	host->on_mouse_move({10, 10}, false);
-	host->on_mouse_left_button_down({10, 10}, {});
+	host->on_pointer_move({.loc = {10, 10}, .captured = false});
+	host->on_pointer_down({.loc = {10, 10}});
 	assert_equal(1u, static_cast<unsigned>(host->built.size()), "the press latched one controller");
 
 	assert_equal(true, host->escape_controller(), "escape cancelled the gesture");
 	assert_equal(1u, static_cast<unsigned>(host->built.size()), "the cancelled controller was not replaced");
 	assert_equal(true, host->built.front()->cancelled, "the cancel reached the controller holding the button");
 
-	host->on_mouse_left_button_up({12, 12}, {});
+	host->on_pointer_up({.loc = {12, 12}});
 	assert_equal(0, host->built.front()->performed, "the release did not perform the cancelled gesture");
 }
 
 static void should_offer_escape_to_an_idle_controller()
 {
 	const auto host = std::make_shared<idle_escape_test_host>();
-	host->_extent = {200, 400};
-	host->on_mouse_move({10, 10}, false);
-	host->on_mouse_move({10, 10}, false);
+	host->resize({200, 400});
+	host->on_pointer_move({.loc = {10, 10}, .captured = false});
+	host->on_pointer_move({.loc = {10, 10}, .captured = false});
 	assert_equal(true, host->escape_controller(), "escape reaches the active controller");
 	assert_equal(true, host->built->escaped, "controller consumed escape");
 }
@@ -662,18 +927,19 @@ static void should_offer_escape_to_an_idle_controller()
 static void should_bound_a_reused_controller_by_what_it_passed_over()
 {
 	const auto host = std::make_shared<stability_test_host>();
-	host->_extent = {200, 400};
+	host->resize({200, 400});
 	host->occluder = core::recti(120, 0, 160, 400);
 
-	host->on_mouse_move({40, 40}, false);
+	host->on_pointer_move({.loc = {40, 40}, .captured = false});
 	assert_equal(1, host->builds, "the first move ran one hit test");
-	assert_equal(true, host->_controller_bounds.contains(core::pointi(40, 40)), "the cached region covers the pointer");
-	assert_equal(120, host->_controller_bounds.right, "the cached region stops at what was passed over");
+	assert_equal(true, host->controller_bounds().contains(core::pointi(40, 40)),
+	             "the cached region covers the pointer");
+	assert_equal(120, host->controller_bounds().right, "the cached region stops at what was passed over");
 
-	host->on_mouse_move({60, 60}, false);
+	host->on_pointer_move({.loc = {60, 60}, .captured = false});
 	assert_equal(1, host->builds, "moving inside the cached region reused the controller");
 
-	host->on_mouse_move({130, 60}, false);
+	host->on_pointer_move({.loc = {130, 60}, .captured = false});
 	assert_equal(2, host->builds, "moving onto the passed-over region forced a fresh test");
 }
 
@@ -682,14 +948,14 @@ static void should_bound_a_reused_controller_by_what_it_passed_over()
 static void should_not_clip_a_controller_to_what_covers_it()
 {
 	const auto host = std::make_shared<stability_test_host>();
-	host->_extent = {200, 400};
+	host->resize({200, 400});
 	host->answer_bounds = core::recti(0, 0, 200, 400);
 	host->occluder = core::recti(120, 0, 160, 400);
 
-	host->on_mouse_move({40, 40}, false);
+	host->on_pointer_move({.loc = {40, 40}, .captured = false});
 
-	assert_equal(200, host->_active_controller->bounds().right, "the controller kept its own region");
-	assert_equal(120, host->_controller_bounds.right, "only the cached region was narrowed");
+	assert_equal(200, host->active_controller()->bounds().right, "the controller kept its own region");
+	assert_equal(120, host->controller_bounds().right, "only the cached region was narrowed");
 }
 
 // The regression the hit-test split fixes: the covering rect used to be subtracted from the
@@ -698,7 +964,7 @@ static void should_not_clip_a_controller_to_what_covers_it()
 static void should_keep_a_partly_covered_control_clickable()
 {
 	const auto host = std::make_shared<detached_test_host>();
-	host->_extent = {200, 400};
+	host->resize({200, 400});
 
 	const auto element = std::make_shared<invoke_counting_element>();
 
@@ -710,8 +976,8 @@ static void should_keep_a_partly_covered_control_clickable()
 	assert_equal(100, controller->bounds().right, "the controller kept the whole control");
 	assert_equal(60, ctx.stability().right, "the cover narrowed only what the answer is reused for");
 
-	controller->on_mouse_left_button_down({70, 50}, {});
-	controller->on_mouse_left_button_up({70, 50}, {});
+	controller->on_pointer_down({.loc = {70, 50}});
+	controller->on_pointer_up({.loc = {70, 50}});
 	assert_equal(1, element->invokes, "a click on the covered half still invoked");
 }
 
@@ -721,22 +987,22 @@ static void should_keep_a_partly_covered_control_clickable()
 static void should_not_invoke_an_escaped_click()
 {
 	const auto host = std::make_shared<detached_test_host>();
-	host->_extent = {200, 400};
+	host->resize({200, 400});
 
 	const auto element = std::make_shared<invoke_counting_element>();
 	ui::hit_test_context ctx{{20, 20}, core::recti(0, 0, 200, 400)};
 	const auto controller = element->controller_from_location(host, {20, 20}, {}, ctx);
 	assert_equal(true, controller != nullptr, "the control answered");
 
-	controller->on_mouse_left_button_down({20, 20}, {});
+	controller->on_pointer_down({.loc = {20, 20}});
 	assert_equal(true, controller->escape(), "escape claimed the held press");
 
-	controller->on_mouse_left_button_up({20, 20}, {});
+	controller->on_pointer_up({.loc = {20, 20}});
 	assert_equal(0, element->invokes, "the release did not invoke the escaped click");
 
 	// The control is not left dead: the next press works as it always did.
-	controller->on_mouse_left_button_down({20, 20}, {});
-	controller->on_mouse_left_button_up({20, 20}, {});
+	controller->on_pointer_down({.loc = {20, 20}});
+	controller->on_pointer_up({.loc = {20, 20}});
 	assert_equal(1, element->invokes, "a fresh press still invokes");
 
 	assert_equal(false, controller->escape(), "escape claims nothing when no button is held");
@@ -767,7 +1033,7 @@ static void should_separate_occlusion_from_exclusion()
 static void should_hand_the_pointer_to_what_an_element_holds()
 {
 	const auto host = std::make_shared<detached_test_host>();
-	host->_extent = {200, 400};
+	host->resize({200, 400});
 
 	const auto held = std::make_shared<invoke_counting_element>();
 	const auto holder = std::make_shared<holding_element>();
@@ -778,8 +1044,8 @@ static void should_hand_the_pointer_to_what_an_element_holds()
 	ui::hit_test_context ctx{{50, 50}, core::recti(0, 0, 200, 400)};
 	const auto controller = holder->controller_from_location(host, {50, 50}, {}, ctx);
 	assert_equal(true, controller != nullptr, "what it holds answers");
-	controller->on_mouse_left_button_down({50, 50}, {});
-	controller->on_mouse_left_button_up({50, 50}, {});
+	controller->on_pointer_down({.loc = {50, 50}});
+	controller->on_pointer_up({.loc = {50, 50}});
 	assert_equal(1, held->invokes, "and is invoked");
 
 	assert_equal(true, holder->is_control_area({50, 50}, {}), "a press there is a control's");
@@ -820,8 +1086,8 @@ static void should_resize_shared_element_tables()
 	assert_equal(true, controller != nullptr && controller->cursor() == platform::cursor::left_right,
 	             "element table exposes a resize controller");
 	assert_equal(true, controller->bounds() == grip.offset(offset), "divider bounds include the element offset once");
-	controller->on_mouse_left_button_down(point, {});
-	controller->on_mouse_move({point.x + 40, point.y + 500});
+	controller->on_pointer_down({.loc = point});
+	controller->on_pointer_move({.loc = {point.x + 40, point.y + 500}});
 	table->layout(mc, {20, 30, 420, 120});
 	assert_equal(widths[0], table->column_widths()[0], "earlier columns stay where they were");
 	assert_equal(widths[1] + 40, table->column_widths()[1],
@@ -852,7 +1118,7 @@ static void should_resize_shared_element_tables()
 	replacement->layout(mc, {20, 30, 420, 120});
 	assert_equal(widths[1], replacement->column_widths()[1], "an explicit reset returns to content sizing");
 	assert_equal(true, controller->escape(), "element table cancels a drag");
-	controller->on_mouse_left_button_up({point.x + 40, point.y}, {});
+	controller->on_pointer_up({.loc = {point.x + 40, point.y}});
 	table->layout(mc, {20, 30, 420, 120});
 	assert_equal(widths[1], table->column_widths()[1], "cancelled release cannot change the size");
 	assert_equal(true, host->invalidations > 0, "table asks its host to lay out and repaint");
@@ -876,7 +1142,7 @@ static void should_keep_table_cells_in_the_element_tree()
 	};
 	ui::test::fake_measure_context mc;
 	const auto table = std::make_shared<ui::table_element>();
-	auto edit = ui::make_edit({}, "editable", [](const std::string&) {});
+	auto edit = ui::detail::make_edit({}, "editable", [](const std::string&) {});
 	table->headings({{"Label"}, {"Edit"}, {"Drawn"}});
 	table->add("Name", edit, std::make_shared<painted_cell>());
 	table->layout(mc, {10, 20, 410, 100});
@@ -890,7 +1156,7 @@ static void should_keep_table_cells_in_the_element_tree()
 	assert_equal(true, edit->bounds.right < grip.center().x, "resize grip does not overlap the editable cell");
 	edit->select(0, -1);
 	edit->on_text("changed");
-	assert_equal_strict("changed", edit->window_text(), "table layout does not take editing away from its cell");
+	assert_equal_strict("changed", edit->text(), "table layout does not take editing away from its cell");
 	ui::test::fake_draw_context dc({0, 0, 500, 200});
 	table->render(dc, {});
 	assert_equal(true, dc.drawn_text().find("child") != std::string::npos,
@@ -962,8 +1228,8 @@ static void should_sort_a_table_from_its_headings()
 		ui::hit_test_context ctx(at, area);
 		const auto controller = table->controller_from_location(host, at, {}, ctx);
 		if (!controller) return false;
-		controller->on_mouse_left_button_down(at, {});
-		controller->on_mouse_left_button_up(release.x < 0 ? at : release, {});
+		controller->on_pointer_down({.loc = at});
+		controller->on_pointer_up({.loc = release.x < 0 ? at : release});
 		return controller->cursor() == platform::cursor::link;
 	};
 
@@ -1034,9 +1300,9 @@ static void should_widen_a_column_beside_a_filled_fixed_one()
 	ui::hit_test_context ctx(grip.center(), area);
 	const auto controller = table->controller_from_location(host, grip.center(), {}, ctx);
 	assert_equal(true, controller != nullptr, "the name column's divider is reachable");
-	controller->on_mouse_left_button_down(grip.center(), {});
-	controller->on_mouse_move({grip.center().x + 60, grip.center().y});
-	controller->on_mouse_left_button_up({grip.center().x + 60, grip.center().y}, {});
+	controller->on_pointer_down({.loc = grip.center()});
+	controller->on_pointer_move({.loc = {grip.center().x + 60, grip.center().y}});
+	controller->on_pointer_up({.loc = {grip.center().x + 60, grip.center().y}});
 	table->layout(mc, area);
 	assert_equal(widths[1] + 60, table->column_widths()[1], "a column widens into the room the last one was given");
 	assert_equal(widths[2] - 60, table->column_widths()[2], "which the last column gives back");
@@ -1082,18 +1348,18 @@ static void should_keep_a_scrolled_table_alive_during_capture()
 	auto controller = table->controller_from_location(host, point, offset, ctx);
 	const auto scroll = std::dynamic_pointer_cast<ui::scroll_controller>(controller);
 	assert_equal(true, scroll != nullptr, "a table exposes its shared scrollbar controller");
-	assert_equal(true, scroll->_origin == offset, "scroll capture uses the same origin as rendering");
-	assert_equal(false, scroll->_parent._moves_pixels, "an offset element never scrolls unrelated frame pixels");
-	assert_equal(true, scroll->_parent._scroll_child_controls, "scrolling relocates editable cells in the input tree");
-	controller->on_mouse_left_button_down(point, {});
-	controller->on_mouse_move({point.x, point.y + 20});
-	assert_equal(true, scroll->_parent.scroll_offset().y > 0, "thumb capture scrolls the table");
+	assert_equal(true, scroll->origin() == offset, "scroll capture uses the same origin as rendering");
+	assert_equal(false, scroll->target().moves_pixels, "an offset element never scrolls unrelated frame pixels");
+	assert_equal(true, scroll->target().scroll_child_controls, "scrolling relocates editable cells in the input tree");
+	controller->on_pointer_down({.loc = point});
+	controller->on_pointer_move({.loc = {point.x, point.y + 20}});
+	assert_equal(true, scroll->target().scroll_offset().y > 0, "thumb capture scrolls the table");
 	assert_equal(true, controller->escape(), "scroll capture can be cancelled");
-	assert_equal(0, scroll->_parent.scroll_offset().y, "cancel restores the table scroll");
+	assert_equal(0, scroll->target().scroll_offset().y, "cancel restores the table scroll");
 	std::weak_ptr<ui::table_element> lifetime = table;
 	table.reset();
 	assert_equal(false, lifetime.expired(), "a captured scrollbar keeps its table alive");
-	controller->on_mouse_left_button_up(point, {});
+	controller->on_pointer_up({.loc = point});
 }
 
 static void should_measure_flex_children_only_as_needed()
@@ -1156,82 +1422,105 @@ static void should_keep_elements_and_layout_records_compact()
 
 static void should_keep_background_targets_with_active_animations()
 {
-	auto saved = std::move(ui::animations);
-	const auto factor = ui::animation_step_factor;
-	const auto enabled = render::animations_enabled;
-	const core::scope_exit restore([&]
+	ui::stop_animations();
+	const auto enabled = render::animations_enabled();
+	const core::scope_exit restore([enabled]
 	{
-		ui::animations = std::move(saved);
-		ui::animation_step_factor = factor;
-		render::animations_enabled = enabled;
+		ui::stop_animations();
+		render::enable_animations(enabled);
 	});
-	ui::animation_step_factor = 0.5f;
-	render::animations_enabled = true;
+	// A frame of this length closes half the distance to a fade's target.
+	const auto half_way = std::log(2.0) / ui::alpha_fade_rate;
+	render::enable_animations(true);
 	auto item = std::make_shared<ui::element>();
 	const auto host = std::make_shared<detached_test_host>();
-	item->_bg_color = core::color(0.2f, 0.3f, 0.4f, 0.5f);
-	auto expected = item->_bg_color;
+	item->background_color = core::color(0.2f, 0.3f, 0.4f, 0.5f);
+	auto expected = item->background_color;
 	auto target = core::color(ui::style::colors.important_background, 1.0f);
 	item->set_style_bit(ui::element_style::important, true, host, item);
-	assert_equal(true, ui::animations.contains(item.get()), "a changing background owns an active transition");
-	ui::animations.at(item.get())();
+	assert_equal(true, ui::is_animating(item.get()), "a changing background owns an active transition");
+	ui::step_animations(half_way);
 	expected += (target - expected) * 0.5f;
-	assert_equal(true, (item->_bg_color - expected).abs_sum() < core::color::color_epsilon,
+	assert_equal(true, (item->background_color - expected).abs_sum() < core::color::color_epsilon,
 	             "the current colour follows its target");
 	item->set_style_bit(ui::element_style::important, false, host, item);
 	target.a = 0;
-	ui::animations.at(item.get())();
+	ui::step_animations(half_way);
 	expected += (target - expected) * 0.5f;
-	assert_equal(true, (item->_bg_color - expected).abs_sum() < core::color::color_epsilon,
+	assert_equal(true, (item->background_color - expected).abs_sum() < core::color::color_epsilon,
 	             "fading out retains the prior target's RGB");
 	item->set_style_bit(ui::element_style::has_tooltip, true, host, item);
-	ui::animations.at(item.get())();
+	ui::step_animations(half_way);
 	expected += (target - expected) * 0.5f;
-	assert_equal(true, (item->_bg_color - expected).abs_sum() < core::color::color_epsilon,
+	assert_equal(true, (item->background_color - expected).abs_sum() < core::color::color_epsilon,
 	             "an unrelated flag does not change a fade's colour");
 	item->update_background_color();
-	ui::animations.at(item.get())();
-	assert_equal(true, item->_bg_color.a == 0, "an immediate style update also updates an active target");
-	render::animations_enabled = false;
+	ui::step_animations(half_way);
+	assert_equal(true, item->background_color.a == 0, "an immediate style update also updates an active target");
+	render::enable_animations(false);
 	item->set_style_bit(ui::element_style::info, true, host, item);
-	ui::animations.at(item.get())();
+	ui::step_animations(half_way);
 	assert_equal(true,
-	             (item->_bg_color - core::color(ui::style::colors.info_background, 1.0f)).abs_sum() <
+	             (item->background_color - core::color(ui::style::colors.info_background, 1.0f)).abs_sum() <
 	                 core::color::color_epsilon,
 	             "software rendering still takes the target immediately");
 	item->cancel_background_animation();
-	assert_equal(false, ui::animations.contains(item.get()),
-	             "custom animation can cancel the automatic background fade");
-	ui::animations[item.get()] = []
-	{
-		return false;
-	};
+	assert_equal(false, ui::is_animating(item.get()), "custom animation can cancel the automatic background fade");
+	ui::animate(item.get(), [] { return false; });
 	item->cancel_background_animation();
-	assert_equal(true, ui::animations.contains(item.get()),
+	assert_equal(true, ui::is_animating(item.get()),
 	             "cancelling a background does not erase another kind of animation");
+}
+
+// Each animation runs once a frame until it answers false, and one may start, replace or stop another - its own
+// owner's among them - as it runs.
+static void should_step_each_animation_until_it_finishes()
+{
+	ui::stop_animations();
+	const core::scope_exit restore([] { ui::stop_animations(); });
+	int first = 0;
+	int second = 0;
+	int replacement = 0;
+	ui::animate(&first, [&first] { return ++first < 3; });
+	ui::animate(&second, [&second, &replacement]
+	{
+		++second;
+		ui::animate(&second, [&replacement] { return ++replacement < 2; });
+		return true;
+	});
+	assert_equal(2, static_cast<int>(ui::animation_count()), "two run");
+	assert_equal(true, ui::step_animations(1.0 / 60.0), "and go on after a frame");
+	assert_equal(1, second, "a step that starts another for its own owner runs once");
+	assert_equal(true, ui::step_animations(1.0 / 60.0) && replacement == 1, "and its replacement runs from then on");
+	assert_equal(false, ui::step_animations(1.0 / 60.0), "each finishing when it answers false");
+	assert_equal(3, first, "after as many frames as it asked for");
+	// A fade an application steps on its own clock closes as much in a frame of the same length.
+	assert_equal(ui::animation_step(1.0 / 60.0), ui::animation_step(), "the frame's step is a frame of its length's");
+	assert_near(0.333, ui::animation_step(1.0 / 60.0), 1e-3, "a third of the way at 60Hz");
 }
 
 // A fade holds its element and view weakly: a dialog closed while one of its backgrounds fades goes at once, and the
 // fade ends, rather than keeping it until the fade has run - or, where nothing steps the animations, until exit.
 static void should_let_an_element_and_its_view_go_while_its_background_fades()
 {
-	auto saved = std::move(ui::animations);
-	const core::scope_exit restore([&] { ui::animations = std::move(saved); });
+	ui::stop_animations();
+	const core::scope_exit restore([] { ui::stop_animations(); });
 
 	auto item = std::make_shared<ui::element>();
 	auto host = std::make_shared<detached_test_host>();
 	const std::weak_ptr<ui::element> item_left = item;
 	const std::weak_ptr<detached_test_host> host_left = host;
-	auto* const key = static_cast<void*>(item.get());
+	const auto* const key = static_cast<const void*>(item.get());
 
 	item->set_style_bit(ui::element_style::important, true, host, item);
-	assert_equal(true, ui::animations.contains(key), "a changing background fades");
+	assert_equal(true, ui::is_animating(key), "a changing background fades");
 
 	item.reset();
 	host.reset();
 	assert_equal(true, item_left.expired(), "the fade does not keep its element");
 	assert_equal(true, host_left.expired(), "or its view");
-	assert_equal(false, ui::animations.at(key)(), "and ends once they have gone");
+	ui::step_animations(1.0 / 60.0);
+	assert_equal(false, ui::is_animating(key), "and ends once they have gone");
 }
 
 void register_render_elements_tests(test_registry& tests)
@@ -1240,6 +1529,7 @@ void register_render_elements_tests(test_registry& tests)
 	          should_keep_background_targets_with_active_animations);
 	tests.add("Should let an element and its view go while its background fades"s,
 	          should_let_an_element_and_its_view_go_while_its_background_fades);
+	tests.add("Should step each animation until it finishes"s, should_step_each_animation_until_it_finishes);
 	tests.add("Should measure flex children only as needed"s, should_measure_flex_children_only_as_needed);
 	tests.add("Should keep elements and layout records compact"s, should_keep_elements_and_layout_records_compact);
 	tests.add("Should resize shared element tables"s, should_resize_shared_element_tables);
@@ -1257,6 +1547,13 @@ void register_render_elements_tests(test_registry& tests)
 	tests.add("Should name scroll bar bands after a list's runs"s, should_name_scroll_bar_bands_after_a_lists_runs);
 	tests.add("Should wrap scroll bar band names where there is room"s,
 	          should_wrap_scroll_bar_band_names_where_there_is_room);
+	tests.add("Should draw the scroll map behind the section labels"s,
+	          should_draw_the_scroll_map_behind_the_section_labels);
+	tests.add("Should paint a list's entries into a scroll map as blocks"s,
+	          should_paint_a_lists_entries_into_a_scroll_map_as_blocks);
+	tests.add("Should draw a minimap as a guide to the list"s, should_draw_a_minimap_as_a_guide_to_the_list);
+	tests.add("Should keep a list's proportions on a minimap"s, should_keep_a_lists_proportions_on_a_minimap);
+	tests.add("Should size a minimap bar to its list"s, should_size_a_minimap_bar_to_its_list);
 	tests.add("Should survive a host with no window"s, should_survive_a_host_with_no_window);
 	tests.add("Should not perform a cancelled gesture on release"s, should_not_perform_a_cancelled_gesture_on_release);
 	tests.add("Should offer escape to an idle controller"s, should_offer_escape_to_an_idle_controller);

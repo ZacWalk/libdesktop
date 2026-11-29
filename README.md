@@ -2,24 +2,24 @@
 
 [![Build](https://github.com/ZacWalk/libdesktop/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/libdesktop/actions/workflows/build.yml)
 
-A C++20 platform layer for desktop applications on Windows and Linux, in four
-static libraries, each built on the one before: an application links the
-highest one it uses and gets the ones beneath it.
+A C++20 platform layer for desktop applications on Windows and Linux: four
+static libraries, each built on the one before, so an application links the
+highest it uses and gets those beneath it.
 [Diffractor](https://github.com/ZacWalk/diffractor) is its primary consumer.
 
 | CMake target | Namespace, header | What it holds | Platforms |
 |---|---|---|---|
-| `libdesktop::core` | `core::`, `libdesktop/core.h` | Strings and UTF-8, paths, dates, geometry, colours and pixel surfaces, containers and small utilities | Standard C++, everywhere |
+| `libdesktop::core` | `core::`, `libdesktop/core.h` | Strings and UTF-8, fuzzy matching, paths, dates, geometry, colours and pixel surfaces, containers and small utilities | Standard C++, everywhere |
 | `libdesktop::platform` | `platform::`, `libdesktop/platform.h` | The application's lifecycle and event loop, native windows and input, files and settings, the clipboard, dialogs, the shell, child processes, tasks, the web client, audio, images and embedded resources | Windows (Win32), Linux (SDL3) |
 | `libdesktop::render` | `render::`, `libdesktop/render.h` | Draw and measure contexts on a window's surface - polygons with borders and gradients, text, textures - re-presenting only the region that changed; the software renderer and fonts | Windows (Direct3D 11 and software, DirectWrite), Linux (software, Pango) |
-| `libdesktop::ui` | `ui::`, `libdesktop/ui.h` | The element tree and flex layout, the frame every window, dialog, pane, menu and bubble is, drawn controls, the menu bar, commands, the text model, syntax highlighters and text views | Wherever the layers below build |
+| `libdesktop::ui` | `ui::`, `libdesktop/ui.h` | The element tree and flex layout, the frame every window, dialog, pane, menu and bubble is, drawn controls, the menu bar, the title and status bars, boxes with completions and breadcrumbs, commands, the text model, syntax highlighters and text views | Wherever the layers below build |
 
 ## Using it
 
 Fetch libdesktop at a pinned commit, or build against a sibling checkout, and
-declare the application with `libdesktop_add_app()`, which generates its
-manifest, icon and version resources, registers its `EMBED` files and links
-`libdesktop::platform`; the application links `render` or `ui` itself.
+declare the application with `libdesktop_add_app()`: it generates the manifest,
+icon and version resources, registers the `EMBED` files and links
+`libdesktop::platform`. The application links `render` or `ui` itself:
 
 ```cmake
 # A sibling checkout wins, so a local libdesktop edit reaches the app with no commit.
@@ -36,45 +36,57 @@ libdesktop_add_app(myapp SOURCES src/main.cpp ICON src/res/myapp.ico DESCRIPTION
 target_link_libraries(myapp PRIVATE libdesktop::ui)
 ```
 
-The CRT is the application's choice: set `CMAKE_MSVC_RUNTIME_LIBRARY` before
-`FetchContent_MakeAvailable`, so libdesktop is built against the same one; only
-the libdesktop targets it links are built. Include a library's umbrella header
-first, or make it the precompiled header: most headers beneath it rely on its
-includes and their order. The application owns `main`, and
-[platform::run](docs/platform.md#the-application) the lifecycle around it. The
-simplest application is a [shell](docs/ui.md#the-shell): one window, a menu bar
-over its content, and - for a game or an emulator - a fixed-step loop:
+The simplest application is a [shell](docs/ui.md#the-shell): one window, a menu
+bar over content [composed](docs/ui.md#composing-an-interface) of columns, rows
+and controls, with no drawing code ([examples/hello](examples/hello/main.cpp) is
+a whole one):
 
 ```cpp
 #include "libdesktop/ui.h"
+#include "libdesktop/ui/compose.h"
 #include "libdesktop/ui/shell.h"
 
-struct app final : ui::shell
+struct hello final : ui::shell
 {
-	app() : shell({.title = "My App", .client_size = {960, 640}}) {}
+	bool _hidden = false;
+
+	hello() : shell({.title = "Hello", .client_size = {480, 320}}) {}
 
 	ui::element_ptr make_content() override
 	{
-		return std::make_shared<ui::canvas_element>([](render::draw_context& dc, const core::recti bounds)
-		{
-			const core::pointd corners[] = {{bounds.left + 40.0, bounds.bottom - 40.0},
-			                                {bounds.left + bounds.width() / 2.0, bounds.top + 40.0},
-			                                {bounds.right - 40.0, bounds.bottom - 40.0}};
-			dc.draw_polygon(corners, {.fill = core::color(core::rgba(80, 140, 220)), .border = core::color(core::rgba(20, 40, 80)),
-			                          .border_width = 3.0});
-		});
+		return ui::column({.gap = 8, .padding = 16},
+		                  ui::heading("Settings"),
+		                  ui::checkbox("Show hidden files", _hidden, [this](const bool on) { _hidden = on; }),
+		                  ui::row({.gap = 8}, ui::label("Name"), ui::grow(ui::text_input("World"))),
+		                  ui::grow(ui::tabs({{"General", ui::text("A page.")}, {"Advanced", ui::progress(0.4)}})),
+		                  ui::row({.justify = ui::flex_justify::end, .gap = 8},
+		                          ui::push_button("Cancel", [this] { quit(1); }),
+		                          ui::push_button("OK", [this] { quit(0); }, ui::button_role::primary)));
 	}
 };
 
 int main(int argc, char** argv)
 {
-	core::set_app_name("My App"); // first: the log, the settings and the app-data folder are named from it
-	return platform::run(std::make_shared<app>(), argc, argv);
+	return ui::run<hello>("Hello", argc, argv); // names the app - its log, settings and folders - then runs it
 }
 ```
 
-An application that needs more - several windows, a drawn caption - implements
-`ui::app` and a `ui::frame_host` itself ([docs/ui.md](docs/ui.md#the-application)).
+- The application owns `main`, and [platform::run](docs/platform.md#the-application)
+  the lifecycle around it. A game or an emulator gives the shell a fixed-step
+  loop; an application that needs more - several windows, a drawn caption -
+  implements `ui::app` and a `ui::frame_host` itself
+  ([docs/ui.md](docs/ui.md#the-application)).
+- Every application has an [agent mode](docs/agent.md): `-mcp` serves its window
+  to an agent over the Model Context Protocol, and `-tool:` calls one tool from
+  the command line. A shell turns it on with `return serve_agent(command_line);`
+  in `parse_command_line`.
+- Include a library's umbrella header, or make it the precompiled header; every
+  public header also compiles alone, including what it uses.
+  `libdesktop/version.h` gives the version built, as numbers the preprocessor
+  compares (`LIBDESKTOP_VERSION_MAJOR`, `_MINOR`, `_PATCH`) and as text.
+- The CRT is the application's choice: set `CMAKE_MSVC_RUNTIME_LIBRARY` before
+  `FetchContent_MakeAvailable`, so libdesktop is built against the same one.
+  Only the libdesktop targets the application links are built.
 
 ## Building and testing
 
@@ -84,20 +96,23 @@ On Windows the vendored [dd](https://github.com/ZacWalk/dd) finds Visual Studio
 ```powershell
 .\dd.ps1 build                                   # Debug and Release
 .\dd.ps1 test                                    # every suite, in both configurations
-.\dd.ps1 test --label headless                   # the same suites, no visible UI, full console output
+.\dd.ps1 test --label headless                   # the same suites with no visible UI, offscreen frame checks included
 .\dd.ps1 test --label libdesktop-ui              # one suite: libdesktop-core, -platform, -render or -ui
 .\build\debug\libdesktop_ui_tests.exe "*menu*"   # the tests whose names match
+ctest --preset debug -L headless -V --no-tests=error   # rerun without rebuilding; release for Release
 ```
 
-The `headless` label includes the real offscreen frame checks, not a GUI smoke
-launch. Test presets print each suite's own case/check counts even on success;
-CTest's entry count is not the number of assertions. After building, rerun with
-`ctest --preset debug -L headless -V --no-tests=error` (or `release`).
+`libdesktop-headers`, labelled `headless`, compiles each public header alone in
+a translation unit of its own. `libdesktop_render_bench` times the software
+renderer's scenes with no window ([render](docs/render.md#tests)). Each suite
+prints its own case and check counts, even on success; CTest counts entries,
+not assertions.
 
-All four libraries and suites build on Linux too, less the tests that need
-Windows, with GCC 13 or later, Ninja, Pango, and the X11 and Wayland development
-packages SDL3 builds against, which the [CI workflow](.github/workflows/build.yml)
-lists:
+Linux builds all four libraries and suites, less the tests that need Windows:
+the SDL and POSIX backends over its own services. CMake stops on a system with
+no backend. It needs GCC 13 or later, Ninja, Pango, libcurl, libjpeg-turbo,
+libmtp, and the X11, Wayland and audio development packages SDL3 builds
+against, which the [CI workflow](.github/workflows/build.yml) lists:
 
 ```bash
 cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -107,12 +122,15 @@ ctest --test-dir build/linux --output-on-failure
 
 ## Documentation
 
-Each library's headers, contracts, backends, tests and known gaps are in
-[core](docs/core.md), [platform](docs/platform.md), [render](docs/render.md)
-and [ui](docs/ui.md); the rules for contributors and coding agents in
-[AGENTS.md](AGENTS.md).
+- [core](docs/core.md), [platform](docs/platform.md), [render](docs/render.md)
+  and [ui](docs/ui.md): each library's headers, contracts, backends, tests and
+  known gaps.
+- [agent](docs/agent.md): the agent mode every application shares - a session's
+  switches, tiers and tools, the hooks an application answers, and the Python
+  client that drives any application and saves its screenshots.
+- [AGENTS.md](AGENTS.md): rules for contributors and coding agents.
 
-## License
+## Licence
 
 MPL-2.0; see [LICENSE](LICENSE). A program that links libdesktop statically, as
 every consumer does, may be under any licence. Changes to libdesktop's own files

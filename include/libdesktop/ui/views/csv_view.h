@@ -33,10 +33,10 @@ namespace ui
 		void recalc_vert_scrollbar() override;
 		void layout() override;
 		[[nodiscard]] text_location client_to_text(const core::pointi& point) const override;
-		void on_mouse_down(core::pointi point, platform::key_state keys) override;
-		void on_mouse_move(core::pointi point, bool captured) override;
-		void on_mouse_up(core::pointi point, platform::key_state keys) override;
-		void on_double_click(core::pointi point, platform::key_state keys) override;
+		void on_pointer_down(const platform::pointer_event& /*e*/) override;
+		void on_pointer_move(const platform::pointer_event& /*e*/) override;
+		void on_pointer_up(const platform::pointer_event& /*e*/) override;
+		void on_double_click(const platform::pointer_event& /*e*/) override;
 		bool on_key(char32_t key, platform::key_state keys) override;
 		void on_focus(bool focused, bool select_all) override;
 		void on_capture_lost() override;

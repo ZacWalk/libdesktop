@@ -18,6 +18,7 @@
 
 #include "libdesktop/ui/syntax.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -100,57 +101,74 @@ namespace ui::syntax
 		ps1
 	};
 
-	static bool is_keyword(const syntax_lang lang, const std::string_view text)
+	enum class word_kind
 	{
-		if (text.size() > 30) return false;
+		none,
+		keyword,
+		// What decides where the code goes next - if, for, return - which VS Code's palette sets apart
+		control,
+	};
+
+	static word_kind keyword_kind(const syntax_lang lang, const std::string_view text)
+	{
+		if (text.size() > 30) return word_kind::none;
 		if (lang == syntax_lang::rust)
 		{
+			static const std::unordered_set<std::string_view> control = {
+				"break", "continue", "else", "for", "if", "in", "loop", "match", "return", "while", "yield", "await"};
 			static const std::unordered_set<std::string_view> keywords =
-				{"as",    "break",  "const",    "continue", "crate",  "else", "enum",  "extern", "false",
-			     "fn",    "for",    "if",       "impl",     "in",     "let",  "loop",  "match",  "mod",
-			     "move",  "mut",    "pub",      "ref",      "return", "self", "Self",  "static", "struct",
-			     "super", "trait",  "true",     "type",     "unsafe", "use",  "where", "while",  "async",
-			     "await", "dyn",    "abstract", "become",   "box",    "do",   "final", "macro",  "override",
-			     "priv",  "typeof", "unsized",  "virtual",  "yield",  "try"};
-			return keywords.contains(text);
+				{"as",     "const",  "crate",   "enum",     "extern", "false", "fn",   "impl",     "let",
+			     "mod",    "move",   "mut",     "pub",      "ref",    "self",  "Self", "static",   "struct",
+			     "super",  "trait",  "true",    "type",     "unsafe", "use",   "where", "async",   "dyn",
+			     "abstract", "become", "box",   "do",       "final",  "macro", "override", "priv", "typeof",
+			     "unsized", "virtual", "try"};
+			if (control.contains(text)) return word_kind::control;
+			return keywords.contains(text) ? word_kind::keyword : word_kind::none;
 		}
 		if (lang == syntax_lang::python)
 		{
-			static const std::unordered_set<std::string_view> keywords =
-				{"False", "None",     "True",  "and",    "as",   "assert", "async",  "await",    "break",
-			     "class", "continue", "def",   "del",    "elif", "else",   "except", "finally",  "for",
-			     "from",  "global",   "if",    "import", "in",   "is",     "lambda", "nonlocal", "not",
-			     "or",    "pass",     "raise", "return", "try",  "while",  "with",   "yield"};
-			return keywords.contains(text);
+			static const std::unordered_set<std::string_view> control = {
+				"break", "continue", "elif",  "else", "except", "finally", "for",  "if",   "pass",  "raise",
+				"return", "try",     "while", "with", "yield",  "import",  "from", "as",   "await"};
+			static const std::unordered_set<std::string_view> keywords = {
+				"False",  "None", "True", "and",    "assert", "async", "class", "def",
+				"del",    "global", "in", "is",     "lambda", "nonlocal", "not", "or"};
+			if (control.contains(text)) return word_kind::control;
+			return keywords.contains(text) ? word_kind::keyword : word_kind::none;
 		}
 		if (lang == syntax_lang::ps1)
 		{
+			static const std::unordered_set<std::string_view, ascii_ihash, ascii_ieq> control = {
+				"break", "catch",  "continue", "do",    "else", "elseif", "exit",  "finally", "for",
+				"foreach", "if",   "return",   "switch", "throw", "trap",  "try",  "until",   "while"};
 			static const std::unordered_set<std::string_view, ascii_ihash, ascii_ieq> keywords =
-				{"begin",        "break",   "catch",   "class",    "continue", "data",    "define", "do",
-			     "dynamicparam", "else",    "elseif",  "end",      "enum",     "exit",    "filter", "finally",
-			     "for",          "foreach", "from",    "function", "hidden",   "if",      "in",     "inlinescript",
-			     "parallel",     "param",   "process", "return",   "sequence", "switch",  "throw",  "trap",
-			     "try",          "until",   "using",   "var",      "while",    "workflow"};
-			return keywords.contains(text);
+				{"begin",    "class",  "data",    "define",       "dynamicparam", "end",      "enum",
+			     "filter",   "from",   "function", "hidden",      "in",           "inlinescript", "parallel",
+			     "param",    "process", "sequence", "using",      "var",          "workflow"};
+			if (control.contains(text)) return word_kind::control;
+			return keywords.contains(text) ? word_kind::keyword : word_kind::none;
 		}
+
+		static const std::unordered_set<std::string_view> control = {
+			"break",  "case",     "catch",     "co_await", "co_return", "co_yield", "continue", "default",
+			"do",     "else",     "for",       "goto",     "if",        "return",   "switch",   "throw",
+			"try",    "while",    "__except",  "__finally", "__leave",  "__try"};
 		static const std::unordered_set<std::string_view> keywords = {
 			"__asm",
 			"__based",
 			"__cdecl",
 			"__declspec",
-			"__except",
 			"__fastcall",
-			"__finally",
+			"__forceinline",
 			"__inline",
 			"__int16",
 			"__int32",
 			"__int64",
 			"__int8",
-			"__leave",
 			"__multiple_inheritance",
+			"__restrict",
 			"__single_inheritance",
 			"__stdcall",
-			"__try",
 			"__uuidof",
 			"__virtual_inheritance",
 			"alignas",
@@ -162,37 +180,32 @@ namespace ui::syntax
 			"bitand",
 			"bitor",
 			"bool",
-			"break",
-			"case",
-			"catch",
 			"char",
 			"char16_t",
 			"char32_t",
+			"char8_t",
 			"class",
 			"compl",
+			"concept",
 			"const",
 			"const_cast",
+			"consteval",
 			"constexpr",
-			"continue",
+			"constinit",
 			"decltype",
-			"default",
 			"delete",
 			"dllexport",
 			"dllimport",
-			"do",
 			"double",
 			"dynamic_cast",
-			"else",
 			"enum",
 			"explicit",
 			"export",
 			"extern",
 			"false",
+			"final",
 			"float",
-			"for",
 			"friend",
-			"goto",
-			"if",
 			"inline",
 			"int",
 			"interface",
@@ -208,12 +221,13 @@ namespace ui::syntax
 			"operator",
 			"or",
 			"or_eq",
+			"override",
 			"private",
 			"protected",
 			"public",
 			"register",
 			"reinterpret_cast",
-			"return",
+			"requires",
 			"short",
 			"signed",
 			"sizeof",
@@ -221,30 +235,45 @@ namespace ui::syntax
 			"static_assert",
 			"static_cast",
 			"struct",
-			"switch",
 			"template",
 			"this",
 			"thread_local",
-			"throw",
 			"true",
-			"try",
 			"typedef",
 			"typeid",
 			"typename",
 			"union",
-			"uint32_t",
+			"unsigned",
 			"using",
 			"uuid",
 			"virtual",
 			"void",
 			"volatile",
 			"wchar_t",
-			"while",
 			"xor",
 			"xor_eq",
 		};
 
-		return keywords.contains(text);
+		if (control.contains(text)) return word_kind::control;
+		return keywords.contains(text) ? word_kind::keyword : word_kind::none;
+	}
+
+	// The standard library's own types, named after std::, where nothing else on the line says they are types:
+	// std::string(...) and the like
+	static bool is_std_type(const std::string_view text)
+	{
+		static const std::unordered_set<std::string_view> types = {
+			"allocator",     "any",           "array",         "atomic",        "basic_string",  "bitset",
+			"byte",          "deque",         "duration",      "error_code",    "exception",     "fstream",
+			"function",      "ifstream",      "initializer_list", "invalid_argument", "istream", "istringstream",
+			"list",          "logic_error",   "map",           "multimap",      "multiset",      "mutex",
+			"ofstream",      "optional",      "ostream",       "ostringstream", "out_of_range",  "pair",
+			"path",          "priority_queue", "queue",        "recursive_mutex", "reference_wrapper", "regex",
+			"runtime_error", "set",           "shared_mutex",  "shared_ptr",    "span",          "stack",
+			"string",        "string_view",   "stringstream",  "thread",        "time_point",    "tuple",
+			"u16string",     "u32string",     "u8string",      "unique_ptr",    "unordered_map", "unordered_set",
+			"variant",       "vector",        "weak_ptr",      "wstring",       "wstring_view"};
+		return types.contains(text);
 	}
 
 	static bool is_number(const std::string_view text)
@@ -299,10 +328,10 @@ namespace ui::syntax
 		// over off-screen lines wants.
 		if (nActualItems >= static_cast<int>(buf.size())) return;
 
-		if (nActualItems == 0 || buf[nActualItems - 1]._char_pos <= pos)
+		if (nActualItems == 0 || buf[nActualItems - 1].pos <= pos)
 		{
-			buf[nActualItems]._char_pos = pos;
-			buf[nActualItems]._color = colorindex;
+			buf[nActualItems].pos = pos;
+			buf[nActualItems].style = colorindex;
 			nActualItems++;
 		}
 	}
@@ -342,6 +371,155 @@ namespace ui::syntax
 		return true;
 	}
 
+	static bool is_word_start(const char c)
+	{
+		const auto u = static_cast<unsigned char>(c);
+		return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || u == '_' || u >= 0x80;
+	}
+
+	// The end of the number starting at i: digits, a radix prefix, a fraction, an exponent and its sign, a suffix,
+	// and C++'s digit separators
+	static int number_end(const std::string_view line, const int i, const bool separators)
+	{
+		const auto len = static_cast<int>(line.size());
+		const auto hex = line[i] == '0' && i + 1 < len && (line[i + 1] == 'x' || line[i + 1] == 'X');
+		auto j = i;
+		while (j < len)
+		{
+			const auto c = line[j];
+			if (is_alnum32(c) || c == '.' || c == '_')
+			{
+				++j;
+				continue;
+			}
+			const auto before = line[j - 1];
+			if ((c == '+' || c == '-') && j > i && !hex &&
+			    (before == 'e' || before == 'E' || before == 'p' || before == 'P'))
+			{
+				++j;
+				continue;
+			}
+			if (separators && c == '\'' && j > i && j + 1 < len && is_alnum32(line[j + 1]))
+			{
+				++j;
+				continue;
+			}
+			break;
+		}
+		return j;
+	}
+
+	static bool is_constant_name(const std::string_view word)
+	{
+		auto letters = 0;
+		for (const auto c : word)
+		{
+			if (c >= 'a' && c <= 'z') return false;
+			if (c >= 'A' && c <= 'Z') ++letters;
+		}
+		return letters > 0 && word.size() > 1;
+	}
+
+	static bool is_camel_case(const std::string_view word)
+	{
+		return word.size() > 1 && word[0] >= 'A' && word[0] <= 'Z' &&
+		       std::ranges::any_of(word, [](const char c) { return c >= 'a' && c <= 'z'; });
+	}
+
+	// What the scanner keeps of the tokens before a word on its line, to say what the word is
+	struct word_context
+	{
+		std::string_view previous_word; // the word just before, when nothing came between them but space
+		std::string_view qualifier;     // the word before the "::" just before
+		bool after_scope = false;       // "::" just before
+		bool after_member = false;      // "." or "->" just before
+		bool after_bracket = false;     // "[" just before
+	};
+
+	static bool introduces_type(const syntax_lang lang, const std::string_view word)
+	{
+		switch (lang)
+		{
+		case syntax_lang::cpp:
+			return word == "class" || word == "struct" || word == "union" || word == "enum" || word == "namespace" ||
+			       word == "typename" || word == "concept" || word == "new" || word == "using";
+		case syntax_lang::rust:
+			return word == "struct" || word == "enum" || word == "trait" || word == "impl" || word == "type" ||
+			       word == "mod" || word == "union";
+		case syntax_lang::python: return word == "class";
+		case syntax_lang::ps1: return false;
+		}
+		return false;
+	}
+
+	// What a word that is no keyword is, from the words and punctuation round it on its line: a call is a function, a
+	// name before "::" or after class a type, one in a declaration's place a type, an ALL_CAPS name a constant, and
+	// any other a name
+	static style classify_word(const syntax_rules& rules, const std::string_view line, const int start, const int end,
+	                           const word_context& context)
+	{
+		const auto word = line.substr(start, end - start);
+		const auto lang = rules.lang;
+		const auto len = static_cast<int>(line.size());
+		auto next = end;
+		while (next < len && (line[next] == ' ' || line[next] == '\t')) ++next;
+		const auto next_char = next < len ? line[next] : '\0';
+
+		if (lang == syntax_lang::ps1)
+		{
+			if (word.front() == '$') return style::code_identifier;
+			if (context.after_bracket) return style::code_type;
+			// Verb-Noun is a command, whatever it is spelled with
+			if (word.find('-') != std::string_view::npos) return style::code_function;
+			return next_char == '(' && next == end ? style::code_function : style::normal_text;
+		}
+
+		if (introduces_type(lang, context.previous_word)) return style::code_type;
+		if ((lang == syntax_lang::python && context.previous_word == "def") ||
+		    (lang == syntax_lang::rust && context.previous_word == "fn"))
+			return style::code_function;
+		if (is_constant_name(word)) return style::code_constant;
+		// std::string(...) is still the type, constructed
+		if (lang == syntax_lang::cpp && context.after_scope && context.qualifier == "std" && is_std_type(word))
+			return style::code_type;
+		if (next_char == '(') return style::code_function;
+		// A Rust macro is called with a bang
+		if (lang == syntax_lang::rust && next_char == '!' && next == end && next + 1 < len &&
+		    (line[next + 1] == '(' || line[next + 1] == '[' || line[next + 1] == '{'))
+			return style::code_function;
+		if (lang == syntax_lang::python && start > 0 && line[start - 1] == '@') return style::code_function;
+		if (next_char == ':' && next + 1 < len && line[next + 1] == ':') return style::code_type;
+
+		if (lang == syntax_lang::cpp || lang == syntax_lang::rust)
+		{
+			if (next_char == '<' && next == end) return style::code_type;
+			if (lang == syntax_lang::cpp)
+			{
+				if (word.size() > 2 && word.ends_with("_t")) return style::code_type;
+				if (context.after_scope && next_char == '{' && next == end) return style::code_type;
+				if (!context.after_member)
+				{
+					// A type's place in a declaration: before a name, or before the * or & of one - "T* p", "T& r"
+					auto at = next;
+					if (at == end)
+						while (at < len && (line[at] == '*' || line[at] == '&')) ++at;
+					while (at < len && (line[at] == ' ' || line[at] == '\t')) ++at;
+					if ((at > next || next > end) && at < len && is_word_start(line[at]))
+					{
+						auto word_end = at;
+						while (word_end < len && (is_word_start(line[word_end]) || is_digit32(line[word_end])))
+							++word_end;
+						if (keyword_kind(lang, line.substr(at, word_end - at)) == word_kind::none)
+							return style::code_type;
+					}
+				}
+			}
+		}
+
+		if (is_camel_case(word)) return style::code_type;
+		return style::code_identifier;
+	}
+
 	static uint32_t highlight_code(const syntax_rules& rules, uint32_t dwCookie, const std::string_view line_view,
 	                               const std::span<text_block> buf, int& nActualItems)
 	{
@@ -350,79 +528,49 @@ namespace ui::syntax
 		if (line_view.empty()) return dwCookie & COOKIE_EXT_COMMENT;
 
 		const auto len = static_cast<int>(line_view.size());
+		const auto collect = !buf.empty();
 
 		// Only a carried block comment can precede the '#' of a directive
 		auto first_char = (dwCookie & ~COOKIE_EXT_COMMENT) == 0;
-		auto redefine_block = true;
-		auto dec_index = false;
-		auto block_start = -1;
+		// The directive this line holds - "#include" - and whether its name, the next word, is still to come
+		std::string_view directive;
+		auto directive_name_due = false;
+		// A pragma, an error or a warning says nothing that is code, so its words keep the directive's colour
+		auto raw_directive = false;
+		word_context context;
+
+		const auto add = [&](const int pos, const style s) { add_block(buf, nActualItems, pos, s); };
+
+		// A line that starts inside a construct starts in its colour
+		if (dwCookie & (COOKIE_COMMENT | COOKIE_EXT_COMMENT)) add(0, style::code_comment);
+		else if (dwCookie & (COOKIE_CHAR | COOKIE_STRING)) add(0, style::code_string);
+		else add(0, style::normal_text);
+
 		auto i = 0;
-
-		const auto is_identifier_char = [&rules](const char c)
+		while (i < len)
 		{
-			return is_alnum32(c) || c == '_' || c == '.' || (rules.dash_in_identifiers && c == '-');
-		};
-
-		const auto flush_identifier = [&](const int end)
-		{
-			const auto word = line_view.substr(block_start, end - block_start);
-
-			if (is_keyword(rules.lang, word)) add_block(buf, nActualItems, block_start, style::code_keyword);
-			else if (is_number(word)) add_block(buf, nActualItems, block_start, style::code_number);
-		};
-
-		// An odd run of escape characters before a quote means the quote is escaped
-		const auto quote_is_escaped = [&](const int pos)
-		{
-			auto count = 0;
-			for (auto j = pos - 1; j >= 0 && line_view[j] == rules.escape; j--) count++;
-			return count % 2 != 0;
-		};
-
-		for (i = 0;; i++)
-		{
-			if (redefine_block)
-			{
-				const auto pos = dec_index ? i - 1 : i;
-
-				if (dwCookie & (COOKIE_COMMENT | COOKIE_EXT_COMMENT))
-					add_block(buf, nActualItems, pos, style::code_comment);
-				else if (dwCookie & (COOKIE_CHAR | COOKIE_STRING))
-					add_block(buf, nActualItems, pos, style::code_string);
-				else if (dwCookie & COOKIE_PREPROCESSOR) add_block(buf, nActualItems, pos, style::code_preprocessor);
-				else add_block(buf, nActualItems, pos, style::normal_text);
-
-				redefine_block = false;
-				dec_index = false;
-			}
-
-			if (i == len) break;
-
-			if (dwCookie & COOKIE_COMMENT)
-			{
-				add_block(buf, nActualItems, i, style::code_comment);
-				break;
-			}
-
 			const auto c = line_view[i];
 
-			if (dwCookie & COOKIE_STRING)
-			{
-				if (c == '"' && !quote_is_escaped(i))
-				{
-					dwCookie &= ~COOKIE_STRING;
-					redefine_block = true;
-				}
-				continue;
-			}
+			if (dwCookie & COOKIE_COMMENT) break;
 
-			if (dwCookie & COOKIE_CHAR)
+			if (dwCookie & (COOKIE_STRING | COOKIE_CHAR))
 			{
-				if (c == '\'' && !quote_is_escaped(i))
+				const auto quote = (dwCookie & COOKIE_STRING) ? '"' : '\'';
+				if (c == rules.escape && i + 1 < len)
 				{
-					dwCookie &= ~COOKIE_CHAR;
-					redefine_block = true;
+					add(i, style::code_escape);
+					// Past the escaped character, all of it where it is more than a byte
+					i += 2;
+					while (i < len && (static_cast<unsigned char>(line_view[i]) & 0xC0) == 0x80) ++i;
+					if (i < len) add(i, style::code_string);
+					continue;
 				}
+				if (c == quote)
+				{
+					dwCookie &= ~(COOKIE_STRING | COOKIE_CHAR);
+					add(i + 1, style::normal_text);
+				}
+				++i;
 				continue;
 			}
 
@@ -433,71 +581,150 @@ namespace ui::syntax
 				if (token_at(line_view, i, rules.block_close, token_start))
 				{
 					dwCookie &= ~COOKIE_EXT_COMMENT;
-					redefine_block = true;
+					add(i + 1, style::normal_text);
 				}
+				++i;
 				continue;
 			}
 
 			// Block comment before line comment, or PowerShell's '<#' reads as a '#' comment
 			if (token_at(line_view, i, rules.block_open, token_start))
 			{
-				add_block(buf, nActualItems, token_start, style::code_comment);
+				add(token_start, style::code_comment);
 				dwCookie |= COOKIE_EXT_COMMENT;
+				++i;
 				continue;
 			}
 
 			if (token_at(line_view, i, rules.line_comment, token_start))
 			{
-				add_block(buf, nActualItems, token_start, style::code_comment);
+				add(token_start, style::code_comment);
 				dwCookie |= COOKIE_COMMENT;
 				break;
-			}
-
-			// The remainder of a directive keeps the directive colour
-			if (dwCookie & COOKIE_PREPROCESSOR) continue;
-
-			if (c == '"')
-			{
-				add_block(buf, nActualItems, i, style::code_string);
-				dwCookie |= COOKIE_STRING;
-				continue;
-			}
-
-			if (c == '\'')
-			{
-				add_block(buf, nActualItems, i, style::code_string);
-				dwCookie |= COOKIE_CHAR;
-				continue;
 			}
 
 			if (rules.hash_preprocessor && first_char)
 			{
 				if (c == '#')
 				{
-					add_block(buf, nActualItems, i, style::code_preprocessor);
+					// The directive's own word, "#include", is the directive's colour; what follows is code
+					auto j = i + 1;
+					while (j < len && (line_view[j] == ' ' || line_view[j] == '\t')) ++j;
+					auto word_end = j;
+					while (word_end < len && is_alnum32(line_view[word_end])) ++word_end;
+					directive = line_view.substr(j, word_end - j);
+					directive_name_due = directive == "define" || directive == "undef" || directive == "ifdef" ||
+					                     directive == "ifndef";
+					add(i, style::code_preprocessor);
 					dwCookie |= COOKIE_PREPROCESSOR;
+					first_char = false;
+					raw_directive = directive == "pragma" || directive == "error" || directive == "warning" ||
+					                directive == "line" || directive == "region" || directive == "endregion";
+					if (!raw_directive) add(word_end, style::normal_text);
+					i = word_end;
 					continue;
 				}
 				if (!is_space32(c)) first_char = false;
 			}
 
-			// Keywords and numbers only matter when blocks are being collected
-			if (buf.empty()) continue;
+			if (c == '"' || (c == '\'' && !(rules.lang == syntax_lang::rust && i + 2 < len &&
+			                                is_word_start(line_view[i + 1]) && line_view[i + 2] != '\'')))
+			{
+				add(i, style::code_string);
+				dwCookie |= c == '"' ? COOKIE_STRING : COOKIE_CHAR;
+				context = {};
+				++i;
+				continue;
+			}
 
-			if (is_identifier_char(c))
+			if (raw_directive)
 			{
-				if (block_start == -1) block_start = i;
+				++i;
+				continue;
 			}
-			else if (block_start >= 0)
+
+			// The path of an #include in angle brackets reads as the string it is
+			if (c == '<' && (directive == "include" || directive == "include_next" || directive == "import"))
 			{
-				flush_identifier(i);
-				redefine_block = true;
-				dec_index = true;
-				block_start = -1;
+				auto close = i + 1;
+				while (close < len && line_view[close] != '>') ++close;
+				add(i, style::code_string);
+				i = std::min(close + 1, len);
+				add(i, style::normal_text);
+				continue;
 			}
+
+			// A number, or a word
+			const auto starts_number = is_digit32(c) || (c == '.' && i + 1 < len && is_digit32(line_view[i + 1]));
+			const auto starts_word = is_word_start(c) || (rules.lang == syntax_lang::ps1 && c == '$') ||
+			                         (rules.lang == syntax_lang::rust && c == '\'');
+			if (starts_number)
+			{
+				const auto end = number_end(line_view, i, rules.lang == syntax_lang::cpp);
+				if (collect)
+				{
+					add(i, style::code_number);
+					add(end, style::normal_text);
+				}
+				context = {};
+				i = end;
+				continue;
+			}
+
+			if (starts_word)
+			{
+				auto end = i + 1;
+				while (end < len && (is_word_start(line_view[end]) || is_digit32(line_view[end]) ||
+				                     (rules.dash_in_identifiers && line_view[end] == '-' && end + 1 < len &&
+				                      is_word_start(line_view[end + 1]))))
+					++end;
+				const auto word = line_view.substr(i, end - i);
+
+				if (collect)
+				{
+					auto s = style::normal_text;
+					if (c == '\'') s = style::code_keyword; // a Rust lifetime
+					else if (const auto kind = keyword_kind(rules.lang, word); kind != word_kind::none)
+						s = kind == word_kind::control ? style::code_control : style::code_keyword;
+					else if (directive_name_due) s = style::code_constant;
+					else if (!directive.empty() && word == "defined") s = style::code_keyword;
+					else s = classify_word(rules, line_view, i, end, context);
+					add(i, s);
+					add(end, style::normal_text);
+				}
+
+				directive_name_due = false;
+				context = {.previous_word = word};
+				i = end;
+				continue;
+			}
+
+			// Space keeps what came before it: "class  name", ":: name"
+			if (is_space32(c))
+			{
+				++i;
+				continue;
+			}
+
+			// Punctuation, which says what the next word is
+			const auto qualifier = context.previous_word;
+			context = {};
+			if (c == ':' && i + 1 < len && line_view[i + 1] == ':')
+			{
+				context.after_scope = true;
+				context.qualifier = qualifier;
+				i += 2;
+				continue;
+			}
+			if (c == '.' || (c == '-' && i + 1 < len && line_view[i + 1] == '>'))
+			{
+				context.after_member = true;
+				i += c == '.' ? 1 : 2;
+				continue;
+			}
+			context.after_bracket = c == '[';
+			++i;
 		}
-
-		if (block_start >= 0) flush_identifier(i);
 
 		if (!rules.line_continuation || line_view[len - 1] != '\\') dwCookie &= COOKIE_EXT_COMMENT;
 
@@ -644,12 +871,12 @@ namespace ui::syntax
 		if (line_view.empty()) return 0;
 
 		const auto len = static_cast<int>(line_view.size());
-		int pos = 0;
 
 		// Heading: # ## ###
 		if (line_view[0] == u8'#')
 		{
 			int level = 0;
+			int pos = 0;
 			while (pos < len && line_view[pos] == u8'#' && level < 3)
 			{
 				level++;
@@ -662,7 +889,6 @@ namespace ui::syntax
 				add_block(buf, nActualItems, pos + 1, heading_style);
 				return 0;
 			}
-			pos = 0;
 		}
 
 		// Unordered list: - or *

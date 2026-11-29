@@ -43,7 +43,7 @@ class temp_files
 
 			for (auto attempt = 0; attempt < 100; ++attempt)
 			{
-				const auto candidate = base.combine(std::format("libdesktop-{}-{}", core::tick_count(), attempt));
+				const auto candidate = base.combine(std::format("libdesktop-{}-{}", core::now_us(), attempt));
 				if (platform::exists(candidate)) continue;
 
 				const auto result = platform::create_folder(candidate);

@@ -18,6 +18,47 @@
 #define DF_X86_SIMD 1
 #endif
 
+bool core::surface::assign(const surface_view& v)
+{
+	const auto planar = v.format == pixel_format::nv12 || v.format == pixel_format::p010;
+	const auto known = planar || is_packed(v.format) || is_wide(v.format);
+	if (!known || !v.pixels || v.width < 1 || v.height < 1) return false;
+	// A view of the surface's own pixels would be written over as it is read.
+	if (_pixels && v.pixels >= _pixels.get() && v.pixels < _pixels.get() + _size) return false;
+	// 4:2:0 chroma covers two by two luma samples, so a planar picture is an even size, as libfiles writes it.
+	if (planar && (v.width % 2 != 0 || v.height % 2 != 0)) return false;
+
+	const auto row_bytes = static_cast<size_t>(v.width) * static_cast<size_t>(bytes_per_pixel(v.format));
+	if (v.stride < static_cast<std::ptrdiff_t>(row_bytes)) return false;
+
+	const auto* const chroma = !planar || v.chroma ? v.chroma : v.pixels + v.stride * v.height;
+	const auto chroma_stride = v.chroma ? v.chroma_stride : v.stride;
+	if (planar && chroma_stride < static_cast<std::ptrdiff_t>(row_bytes)) return false;
+
+	alloc(v.width, v.height, v.format, v.orientation);
+
+	for (auto y = 0; y < v.height; ++y)
+	{
+		std::memcpy(pixels_line(y), v.pixels + v.stride * y, row_bytes);
+	}
+
+	if (planar)
+	{
+		// Interleaved Cb and Cr for every two rows of luma, as wide in bytes as a row of it.
+		auto* const out = _pixels.get() + _stride * static_cast<size_t>(v.height);
+
+		for (auto y = 0; y < v.height / 2; ++y)
+		{
+			std::memcpy(out + _stride * static_cast<size_t>(y), chroma + chroma_stride * y, row_bytes);
+		}
+
+		_cs = v.yuv_space.value_or(v.limited_range ? color_space::rec601_limited : color_space::rec601_full);
+		_chroma = v.siting;
+	}
+
+	return true;
+}
+
 void core::surface::clear(const core::color32 clr) const
 {
 	if (!has_addressable_pixels(_format)) return;
@@ -514,7 +555,7 @@ namespace
 
 		// P010 is 16 bit, which the Q8 accumulators this is built on cannot hold, so it stays with
 		// swscale.
-		if (!packed && format != core::texture_format::NV12) return false;
+		if (!packed && format != core::pixel_format::nv12) return false;
 
 		const auto src_extent = src->dimensions();
 

@@ -14,14 +14,34 @@ set(libdesktop_render_headers
 add_library(libdesktop-render STATIC
     ${libdesktop_render_headers}
     src/render/color.cpp
+    src/render/counters.cpp
     src/render/font.cpp
+    src/render/font_families.h
+    src/render/raster.cpp
+    src/render/raster.h
     src/render/software.cpp
+    src/render/software_canvas.cpp
     src/render/software_context.cpp
     src/render/device.cpp
     src/render/polygon.cpp
     src/render/polygon.h
 )
 add_library(libdesktop::render ALIAS libdesktop-render)
+
+# The pixel kernels' AVX2 half, compiled for AVX2 alone and reached only once the processor says it has it
+# (core.cmake decides libdesktop_core_x86). The kernels need no precompiled header, which GCC would refuse to share
+# with a file built with -mavx2.
+set_source_files_properties(src/render/raster.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+if(libdesktop_core_x86)
+    target_sources(libdesktop-render PRIVATE src/render/raster_avx2.cpp)
+    if(MSVC)
+        set_source_files_properties(src/render/raster_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2
+            SKIP_PRECOMPILE_HEADERS ON)
+    else()
+        set_source_files_properties(src/render/raster_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2
+            SKIP_PRECOMPILE_HEADERS ON)
+    endif()
+endif()
 
 target_compile_features(libdesktop-render PUBLIC cxx_std_20)
 target_link_libraries(libdesktop-render PUBLIC libdesktop::platform)
@@ -31,11 +51,11 @@ target_precompile_headers(libdesktop-render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}
 if(MSVC)
     target_compile_options(libdesktop-render PRIVATE /bigobj /W4 /sdl)
     libdesktop_enable_msvc_exceptions(libdesktop-render)
-elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(libdesktop-render PRIVATE -Wall -Wno-unknown-pragmas -Wno-multichar)
 endif()
 
-if(WIN32)
+if(LIBDESKTOP_BACKEND STREQUAL "win")
     # Consumers still compile their own executable resource scripts; enable RC once for the tree.
     enable_language(RC)
     target_compile_definitions(libdesktop-render PRIVATE UNICODE _UNICODE)
@@ -112,9 +132,10 @@ if(WIN32)
     add_dependencies(libdesktop-render libdesktop_render_shaders)
 
     target_link_libraries(libdesktop-render PUBLIC d3d11 dxgi dwrite dxguid windowscodecs)
-else()
+elseif(LIBDESKTOP_BACKEND STREQUAL "linux")
+    # SDL's window surface presents what the software renderer draws, and Pango, fontconfig and FreeType set the text.
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl3.cmake")
-    target_sources(libdesktop-render PRIVATE src/render/linux/text.cpp src/render/linux/window_device.cpp)
+    target_sources(libdesktop-render PRIVATE src/render/sdl/window_device.cpp src/render/pango/text.cpp)
 
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LIBDESKTOP_TEXT_STACK REQUIRED IMPORTED_TARGET GLOBAL pangoft2 fontconfig freetype2)

@@ -5,38 +5,33 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Windows atomic file replacement and filesystem path operations.
+// Purpose: Windows' answers to what the shared file code asks (files_internal.h) - canonical paths, the error a file
+// call left and an atomic writer's stage - and the file system's own path queries.
 
 #include "libdesktop/platform.h"
 #include "libdesktop/platform/win32.h"
+#include "../files_internal.h"
 #include "os.h"
 
 #include <windows.h>
 
-#include <atomic>
 #include <format>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
 {
-	std::atomic<platform::atomic_file_test_failure> atomic_failure{platform::atomic_file_test_failure::none};
-
 	platform::file_op_result failure(const DWORD error, std::string message = {})
 	{
 		if (message.empty()) message = platform::last_os_error();
-		platform::file_op_result result{platform::file_op_result_code::FAILED};
+		platform::file_op_result result{platform::file_op_result_code::failed};
 		result.code = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS
-		                  ? platform::file_op_result_code::ALREADY_EXISTS
-		                  : platform::file_op_result_code::FAILED;
+		                  ? platform::file_op_result_code::already_exists
+		                  : platform::file_op_result_code::failed;
 		result.error_message = std::move(message);
 		result.error = {static_cast<int>(error), std::system_category()};
-		return result;
-	}
-
-	platform::file_op_result operation_failure(const platform::file_op_result& result)
-	{
 		return result;
 	}
 
@@ -97,125 +92,186 @@ namespace
 		return result;
 	}
 
-	std::string canonical_text(const std::string_view input)
+	class handle_owner
 	{
-		if (input.empty()) return {};
-		const auto full_wide = full_path_of(core::utf8_to_utf16(input));
-		auto full = core::utf16_to_utf8(full_wide);
-		std::vector<std::string> tail;
-		std::string current_text = full;
-
-		for (int depth = 0; depth != 64; ++depth)
-		{
-			std::wstring resolved;
-			if (final_path_of(core::utf8_to_utf16(current_text), resolved))
-				return append_tail(core::utf16_to_utf8(resolved), tail);
-
-			const core::file_path current(current_text);
-			const auto name = std::string(current.name().sv());
-			const auto parent = current.folder();
-			const auto parent_text = std::string(parent.text().sv());
-			if (name.empty() || parent.is_empty() || parent_text == current_text) break;
-			tail.push_back(name);
-			current_text = parent_text;
-		}
-		return full;
-	}
-
-	bool path_within_text(const std::string_view root_text, const std::string_view path_text)
-	{
-		if (root_text.empty() || path_text.empty()) return false;
-		const auto root_canonical = canonical_text(root_text);
-		const auto path_canonical = canonical_text(path_text);
-		std::string_view root = root_canonical;
-		const std::string_view path = path_canonical;
-		while (root.size() > 1 && (root.back() == '\\' || root.back() == '/')) root.remove_suffix(1);
-		if (root.empty() || path.size() < root.size()) return false;
-		if (core::icmp(path.substr(0, root.size()), root) != 0) return false;
-		if (path.size() == root.size()) return true;
-		return path[root.size()] == '\\' || path[root.size()] == '/';
-	}
-
-	class win_atomic_writer final : public platform::atomic_file_writer
-	{
-		platform::file_ptr _stage;
-		core::file_path _stage_path;
-		core::file_path _destination;
-		bool _committed = false;
-		platform::file_op_result _failure;
-
-		platform::file_op_result remember(platform::file_op_result result)
-		{
-			if (_failure.success()) _failure = std::move(result);
-			return _failure;
-		}
-
-		void discard_stage()
-		{
-			if (_stage_path.is_empty()) return;
-			_stage.reset();
-			const auto removed = platform::delete_file(_stage_path);
-			if (removed.failed()) core::log(__FUNCTION__, removed.error_message);
-		}
+		HANDLE _handle;
 
 	public:
-		win_atomic_writer(platform::file_ptr stage, core::file_path stage_path, core::file_path destination) :
-			_stage(std::move(stage)), _stage_path(stage_path), _destination(destination),
-			_failure{platform::file_op_result_code::OK}
+		explicit handle_owner(const HANDLE handle = INVALID_HANDLE_VALUE) : _handle(handle) {}
+		~handle_owner() { reset(); }
+		handle_owner(const handle_owner&) = delete;
+		handle_owner& operator=(const handle_owner&) = delete;
+
+		void reset(const HANDLE handle = INVALID_HANDLE_VALUE)
 		{
+			if (_handle != INVALID_HANDLE_VALUE) CloseHandle(_handle);
+			_handle = handle;
 		}
 
-		~win_atomic_writer() override
-		{
-			if (!_committed) discard_stage();
-		}
-
-		platform::file_op_result write(const std::span<const uint8_t> bytes) override
-		{
-			if (!_failure.success()) return _failure;
-			if (atomic_failure.load(std::memory_order_relaxed) == platform::atomic_file_test_failure::write)
-				return remember({platform::file_op_result_code::FAILED, "The atomic writer write was forced to fail."});
-			if (!_stage) return remember({platform::file_op_result_code::FAILED, "The atomic writer has no stage."});
-			const auto written = _stage->write(bytes.data(), bytes.size());
-			if (written == bytes.size()) return {platform::file_op_result_code::OK};
-			return remember(failure(GetLastError(), "The atomic writer wrote fewer bytes than requested."));
-		}
-
-		platform::file_op_result flush() override
-		{
-			if (!_failure.success()) return _failure;
-			if (atomic_failure.load(std::memory_order_relaxed) == platform::atomic_file_test_failure::flush)
-				return remember({platform::file_op_result_code::FAILED, "The atomic writer flush was forced to fail."});
-			if (!_stage || !_stage->flush()) return remember(failure(GetLastError()));
-			return {platform::file_op_result_code::OK};
-		}
-
-		platform::file_op_result commit() override
-		{
-			if (!_failure.success()) return _failure;
-			if (_committed)
-				return remember({platform::file_op_result_code::FAILED, "The atomic writer was already committed."});
-			if (atomic_failure.load(std::memory_order_relaxed) == platform::atomic_file_test_failure::commit)
-				return remember(
-					{platform::file_op_result_code::FAILED, "The atomic writer commit was forced to fail."});
-
-			auto flushed = flush();
-			if (!flushed.success()) return flushed;
-			_stage.reset();
-			const auto moved = platform::move_file(_stage_path, _destination, false);
-			if (moved.failed())
-			{
-				const auto result = remember(operation_failure(moved));
-				const auto removed = platform::delete_file(_stage_path);
-				if (removed.failed()) core::log(__FUNCTION__, removed.error_message);
-				return result;
-			}
-			_committed = true;
-			return {platform::file_op_result_code::OK};
-		}
-
-		core::file_path staged_path() const override { return _stage_path; }
+		HANDLE get() const { return _handle; }
+		HANDLE release() { return std::exchange(_handle, INVALID_HANDLE_VALUE); }
+		explicit operator bool() const { return _handle != INVALID_HANDLE_VALUE; }
 	};
+
+	bool same_file(const BY_HANDLE_FILE_INFORMATION& made, const BY_HANDLE_FILE_INFORMATION& observed)
+	{
+		return (made.nFileIndexHigh || made.nFileIndexLow) &&
+		       made.dwVolumeSerialNumber == observed.dwVolumeSerialNumber &&
+		       made.nFileIndexHigh == observed.nFileIndexHigh && made.nFileIndexLow == observed.nFileIndexLow;
+	}
+
+	// Notes which file CopyFileEx made, as it first reports progress.
+	DWORD CALLBACK note_copy(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE,
+	                         const HANDLE destination, const LPVOID context)
+	{
+		auto& made = *static_cast<BY_HANDLE_FILE_INFORMATION*>(context);
+		if (made.nFileIndexHigh || made.nFileIndexLow) return PROGRESS_QUIET;
+		return GetFileInformationByHandle(destination, &made) ? PROGRESS_QUIET : PROGRESS_CANCEL;
+	}
+
+	// The copy CopyFileEx made, opened for access; none where another file has taken its name since.
+	HANDLE claim(const std::wstring& stage, const BY_HANDLE_FILE_INFORMATION& made, const DWORD access,
+	             const DWORD share)
+	{
+		const auto handle = CreateFileW(stage.c_str(), access, share, nullptr, OPEN_EXISTING,
+		                                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (handle == INVALID_HANDLE_VALUE) return handle;
+		BY_HANDLE_FILE_INFORMATION observed{};
+		if (GetFileInformationByHandle(handle, &observed) && same_file(made, observed)) return handle;
+		CloseHandle(handle);
+		SetLastError(ERROR_FILE_INVALID);
+		return INVALID_HANDLE_VALUE;
+	}
+
+	bool set_read_only(const HANDLE handle, const bool read_only)
+	{
+		FILE_BASIC_INFO basic{};
+		if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) return false;
+		basic.CreationTime.QuadPart = 0;
+		basic.LastAccessTime.QuadPart = 0;
+		basic.LastWriteTime.QuadPart = 0;
+		basic.ChangeTime.QuadPart = 0;
+		basic.FileAttributes = read_only ? basic.FileAttributes | FILE_ATTRIBUTE_READONLY
+		                                 : basic.FileAttributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+		if (basic.FileAttributes == 0) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+		return SetFileInformationByHandle(handle, FileBasicInfo, &basic, sizeof(basic)) != 0;
+	}
+
+	// A copy that could not be claimed is removed, read-only or not, while its name still holds it.
+	void discard_copy(const std::wstring& stage, const BY_HANDLE_FILE_INFORMATION& made)
+	{
+		const handle_owner unclaimed(claim(stage, made, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+		                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE));
+		if (!unclaimed) return;
+		set_read_only(unclaimed.get(), false);
+		FILE_DISPOSITION_INFO disposition{TRUE};
+		SetFileInformationByHandle(unclaimed.get(), FileDispositionInfo, &disposition, sizeof(disposition));
+	}
+
+	// CopyFileEx makes the copy, with the streams, attributes and times it carries, while the source is held against
+	// writers, renames and deletes, so the one file checked is copied whole.
+	platform::file_ptr copy_stage(const std::wstring& stage, const core::file_path& copy_of,
+	                              platform::file_op_result& result)
+	{
+		const auto source_path = platform::to_file_system_path(copy_of);
+		const handle_owner source(CreateFileW(source_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+		                                      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+		if (!source)
+		{
+			result = failure(GetLastError());
+			return {};
+		}
+		const auto held = os::query_open_file(reinterpret_cast<uintptr_t>(source.get()));
+		if (!held.exists() || held.directory || held.link)
+		{
+			result = {platform::file_op_result_code::failed, std::format("{} is not a file to copy", copy_of.str())};
+			return {};
+		}
+
+		BY_HANDLE_FILE_INFORMATION made{};
+		if (!CopyFileExW(source_path.c_str(), stage.c_str(), note_copy, &made, nullptr, COPY_FILE_FAIL_IF_EXISTS))
+		{
+			result = failure(GetLastError());
+			return {};
+		}
+
+		handle_owner copy(claim(stage, made, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ));
+		auto read_only = false;
+		if (!copy && GetLastError() == ERROR_ACCESS_DENIED)
+		{
+			// A copy of a read-only file is read-only: it is made writable to be opened, and marked again through the
+			// handle, which goes on writing.
+			const handle_owner probe(claim(stage, made, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+			                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE));
+			read_only = probe && set_read_only(probe.get(), false);
+			if (read_only) copy.reset(claim(stage, made, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ));
+		}
+		if (!copy)
+		{
+			result = failure(GetLastError());
+			result.error_message = std::format("Cannot claim the copy of {}: {}", copy_of.str(), result.error_message);
+			discard_copy(stage, made);
+			return {};
+		}
+
+		constexpr LARGE_INTEGER start{};
+		if (!SetFilePointerEx(copy.get(), start, nullptr, FILE_END) || (read_only && !set_read_only(copy.get(), true)))
+		{
+			result = failure(GetLastError());
+			platform::delete_file(platform::make_file_from_handle(copy.release()));
+			return {};
+		}
+		result = {platform::file_op_result_code::ok};
+		return platform::make_file_from_handle(copy.release());
+	}
+}
+
+std::string platform::detail::canonical_text(const std::string_view input)
+{
+	if (input.empty()) return {};
+	const auto full_wide = full_path_of(core::utf8_to_utf16(input));
+	auto full = core::utf16_to_utf8(full_wide);
+	std::vector<std::string> tail;
+	std::string current_text = full;
+
+	for (int depth = 0; depth != 64; ++depth)
+	{
+		std::wstring resolved;
+		if (final_path_of(core::utf8_to_utf16(current_text), resolved))
+			return append_tail(core::utf16_to_utf8(resolved), tail);
+
+		const core::file_path current(current_text);
+		const auto name = std::string(current.name().sv());
+		const auto parent = current.folder();
+		const auto parent_text = std::string(parent.text().sv());
+		if (name.empty() || parent.is_empty() || parent_text == current_text) break;
+		tail.push_back(name);
+		current_text = parent_text;
+	}
+	return full;
+}
+
+platform::file_op_result platform::detail::last_file_error(std::string message)
+{
+	return failure(GetLastError(), std::move(message));
+}
+
+platform::file_ptr platform::detail::create_stage(const core::file_path& path, const core::file_path& copy_of,
+                                                  file_op_result& result)
+{
+	const auto stage = to_file_system_path(path);
+	if (!copy_of.is_empty()) return copy_stage(stage, copy_of, result);
+
+	// Held with DELETE, so the stage is renamed and removed through this handle and never by its name.
+	const auto handle = CreateFileW(stage.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr,
+	                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (handle == INVALID_HANDLE_VALUE)
+	{
+		result = failure(GetLastError());
+		return {};
+	}
+	result = {file_op_result_code::ok};
+	return make_file_from_handle(handle);
 }
 
 bool platform::is_directory(const core::file_path& path)
@@ -246,71 +302,4 @@ core::folder_path platform::current_directory()
 		}
 		result.resize(static_cast<size_t>(length) + 1);
 	}
-}
-
-core::file_path platform::canonical_path(const core::file_path& path)
-{
-	return path.is_empty() ? core::file_path{} : core::file_path(canonical_text(path.str()));
-}
-
-core::folder_path platform::canonical_path(const core::folder_path& path)
-{
-	return path.is_empty() ? core::folder_path{} : core::folder_path(canonical_text(path.text().sv()));
-}
-
-bool platform::is_path_within(const core::file_path& root, const core::file_path& path)
-{
-	return path_within_text(root.str(), path.str());
-}
-
-bool platform::is_path_within(const core::folder_path& root, const core::file_path& path)
-{
-	return path_within_text(root.text().sv(), path.str());
-}
-
-bool platform::is_path_within(const core::folder_path& root, const core::folder_path& path)
-{
-	return path_within_text(root.text().sv(), path.text().sv());
-}
-
-platform::atomic_file_writer_open_result platform::create_atomic_file_writer_result(const core::file_path& destination)
-{
-	if (destination.is_empty())
-		return {nullptr, {file_op_result_code::FAILED, "The atomic writer destination is empty."}};
-	if (atomic_failure.load(std::memory_order_relaxed) == atomic_file_test_failure::open)
-		return {nullptr, {file_op_result_code::FAILED, "The atomic writer open was forced to fail."}};
-
-	static std::atomic_uint32_t sequence = 0;
-	bool force_collision = atomic_failure.load(std::memory_order_relaxed) == atomic_file_test_failure::stage_collision;
-	for (unsigned attempt = 0; attempt != 64; ++attempt)
-	{
-		if (force_collision)
-		{
-			force_collision = false;
-			continue;
-		}
-
-		const auto name = std::format(".libdesktop-stage-{:08x}-{:08x}.tmp",
-		                              static_cast<uint32_t>(GetCurrentProcessId()),
-		                              sequence.fetch_add(1, std::memory_order_relaxed));
-		const auto stage_path = destination.folder().combine_file(name);
-		const auto stage = platform::open_file(stage_path, file_open_mode::create_new);
-		if (stage)
-			return {std::make_shared<win_atomic_writer>(stage, stage_path, destination),
-			        {platform::file_op_result_code::OK}};
-
-		const auto error = GetLastError();
-		if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) return {nullptr, failure(error)};
-	}
-	return {nullptr, {file_op_result_code::ALREADY_EXISTS, "Unable to claim a unique atomic stage path."}};
-}
-
-platform::atomic_file_writer_ptr platform::create_atomic_file_writer(const core::file_path& destination)
-{
-	return create_atomic_file_writer_result(destination).writer;
-}
-
-void platform::test_set_atomic_file_failure(const atomic_file_test_failure failure_kind)
-{
-	atomic_failure.store(failure_kind, std::memory_order_relaxed);
 }

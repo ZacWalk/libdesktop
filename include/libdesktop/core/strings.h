@@ -10,6 +10,19 @@
 
 #pragma once
 
+#include "libdesktop/core/util.h"
+
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <format>
+#include <functional>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
 namespace core
 {
 	class sizei;

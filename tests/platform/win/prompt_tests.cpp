@@ -148,7 +148,33 @@ static void should_read_and_answer_a_system_prompt()
 	if (IsWindow(hwnd)) DestroyWindow(hwnd);
 }
 
+// The task dialog answers a cancel with IDCANCEL, 2, which a choice's own button may be: a cancelled choice is no
+// button, as dialogs.h promises, and a button pressed answers its own id.
+static void should_answer_no_button_for_a_cancelled_choice()
+{
+	platform::choice_definition definition;
+	definition.title = "Delete";
+	definition.heading = "Delete the photo?";
+	definition.buttons = {{1, "Keep"}, {2, "Delete"}};
+	definition.default_id = 1;
+	const core::scope_exit restore([] { platform::test_choice_dialog = {}; });
+
+	std::vector<int> offered;
+	platform::test_choice_dialog = [&offered](const std::vector<int>& ids)
+	{
+		offered = ids;
+		return IDCANCEL;
+	};
+	assert_equal(0, platform::show_choice(nullptr, definition), "a cancel answers no button, though one is 2");
+	assert_equal(true, offered.size() == 2 && offered[0] != IDCANCEL && offered[1] != IDCANCEL,
+	             "the dialog's buttons are numbered clear of the ids it answers itself");
+
+	platform::test_choice_dialog = [](const std::vector<int>& ids) { return ids.size() == 2 ? ids[1] : 0; };
+	assert_equal(2, platform::show_choice(nullptr, definition), "a button pressed answers its own id");
+}
+
 void register_platform_prompt_win_tests(test_registry& tests)
 {
 	tests.add("Should read and answer a system prompt"s, should_read_and_answer_a_system_prompt);
+	tests.add("Should answer no button for a cancelled choice"s, should_answer_no_button_for_a_cancelled_choice);
 }

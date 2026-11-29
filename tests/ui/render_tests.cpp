@@ -10,9 +10,9 @@ static void should_animate_alpha_between_values()
 {
 	// The gate is off when the CPU software backend is active, so force the animated
 	// behaviour under test and restore whatever the running renderer selected.
-	const auto restore_animations = render::animations_enabled;
-	const core::scope_exit restore_scope([restore_animations] { render::animations_enabled = restore_animations; });
-	render::animations_enabled = true;
+	const auto restore_animations = render::animations_enabled();
+	const core::scope_exit restore_scope([restore_animations] { render::enable_animations(restore_animations); });
+	render::enable_animations(true);
 
 	ui::animate_alpha alpha;
 	alpha.reset(0.0f, 1.0f);
@@ -40,19 +40,13 @@ static void should_animate_alpha_between_values()
 // in the same place whatever the refresh rate that produced it.
 static void should_fade_at_the_same_rate_on_any_refresh_rate()
 {
-	const auto restore_animations = render::animations_enabled;
-	const auto restore_factor = ui::animation_step_factor;
-	const core::scope_exit restore_scope([restore_animations, restore_factor]
-	{
-		render::animations_enabled = restore_animations;
-		ui::animation_step_factor = restore_factor;
-	});
-	render::animations_enabled = true;
+	const auto restore_animations = render::animations_enabled();
+	const core::scope_exit restore_scope([restore_animations] { render::enable_animations(restore_animations); });
+	render::enable_animations(true);
 
 	const auto fade_for = [](const int frames_per_second, const double seconds)
 	{
-		const auto dt = 1.0 / frames_per_second;
-		ui::animation_step_factor = static_cast<float>(1.0 - std::exp(-ui::alpha_fade_rate * dt));
+		ui::step_animations(1.0 / frames_per_second);
 
 		ui::animate_alpha alpha;
 		alpha.reset(0.0f, 1.0f);
@@ -73,17 +67,17 @@ static void should_fade_at_the_same_rate_on_any_refresh_rate()
 
 	// The replaced constant: a 60Hz frame must still close a third of the remaining distance, so
 	// nothing about the feel of a fade changes on the refresh rate almost every display reports.
-	ui::animation_step_factor = static_cast<float>(1.0 - std::exp(-ui::alpha_fade_rate / 60.0));
-	assert_equal(true, std::abs(ui::animation_step_factor - 0.333f) < 0.001f, "60Hz reproduces the old step");
+	ui::step_animations(1.0 / 60.0);
+	assert_equal(true, std::abs(ui::animation_step() - 0.333f) < 0.001f, "60Hz reproduces the old step");
 }
 
 static void should_skip_alpha_animation_when_disabled()
 {
 	// CPU software rendering cannot afford per-frame fades: every alpha reaches its target
 	// immediately so draws stay on the opaque fast paths and no extra frames are requested.
-	const auto restore_animations = render::animations_enabled;
-	const core::scope_exit restore_scope([restore_animations] { render::animations_enabled = restore_animations; });
-	render::animations_enabled = false;
+	const auto restore_animations = render::animations_enabled();
+	const core::scope_exit restore_scope([restore_animations] { render::enable_animations(restore_animations); });
+	render::enable_animations(false);
 
 	ui::animate_alpha alpha;
 	alpha.reset(0.0f, 1.0f);

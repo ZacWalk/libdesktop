@@ -9,17 +9,49 @@
 
 #pragma once
 
+#include "libdesktop/render.h"
+#include "libdesktop/ui/fwd.h"
+#include "libdesktop/ui/style.h"
+
 namespace ui
 {
-	// Raised while a command runs, and while a drawn menu is open for input.
-	extern std::atomic_int command_active;
+	// Whether a command runs, or a drawn menu is open for input, which counts as one: what must not start meanwhile -
+	// a command's tooltip, a key repeating a command - asks first.
+	bool is_command_active();
 
-	// Raised only while a drawn menu is open for input, so it is counted in command_active too. A menu shows
-	// commands rather than running one: an application that makes its commands unavailable while one runs
-	// counts the open menus out, or the menu's own items would dim under it.
-	extern std::atomic_int menu_active;
+	// Whether a command runs, the drawn menus open for input counted out: a menu shows commands rather than running one,
+	// so an application that makes its commands unavailable while one runs asks this, or a menu's own items would dim
+	// under it. A menu opened from a running command's dialog leaves that command running.
+	bool is_command_running();
 
-	extern core::date_t start_time;
+	// Whether a drawn menu is open for input.
+	bool is_menu_active();
+
+	// A command running, for as long as the scope lives; they nest.
+	class command_scope
+	{
+	public:
+		command_scope();
+		~command_scope();
+		command_scope(const command_scope&) = delete;
+		command_scope& operator=(const command_scope&) = delete;
+	};
+
+	// A drawn menu open for input - and so a command active - for as long as the scope lives: an application tracking
+	// a menu of its own marks it with one.
+	class menu_scope
+	{
+		command_scope _command;
+
+	public:
+		menu_scope();
+		~menu_scope();
+		menu_scope(const menu_scope&) = delete;
+		menu_scope& operator=(const menu_scope&) = delete;
+	};
+
+	// When the application's ui::app was made: the session's start, in UTC.
+	core::date_t session_start();
 }
 
 namespace ui
@@ -40,7 +72,7 @@ namespace ui
 		// session start timestamp here so windowed and console modes observe the same initialization.
 		app()
 		{
-			start_time = core::utc_now();
+			mark_session_start();
 			style::install({
 				platform::system_color_value(platform::system_color::window),
 				platform::system_color_value(platform::system_color::window_text),
@@ -56,8 +88,11 @@ namespace ui
 		// to know. True when it took the key.
 		virtual bool key_up(char32_t /*c*/, platform::key_state /*keys*/) { return false; }
 		virtual bool text_input(std::string_view text) = 0;
-		virtual focus_mode focus_mode() const = 0;
+		virtual ui::focus_mode focus_mode() const = 0;
 		virtual void track_menu(const frame_ptr& parent, core::recti button_bounds,
 		                        const std::vector<command_ptr>& buttons) = 0;
+
+	private:
+		static void mark_session_start();
 	};
 }

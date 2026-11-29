@@ -136,7 +136,7 @@ namespace ui
 		void on_keyboard(bool has_keyboard) override;
 		bool on_key(char32_t key, platform::key_state keys) override;
 		bool on_text(std::string_view text) override;
-		bool on_wheel(core::pointi loc, int delta, platform::key_state keys) override;
+		bool on_wheel(const platform::wheel_event& /*e*/) override;
 		std::vector<command_ptr> context_commands(core::pointi loc) override;
 		platform::cursor cursor_at(core::pointi loc) const override;
 		core::recti caret_bounds() const override { return {}; }

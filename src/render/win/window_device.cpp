@@ -28,13 +28,14 @@ namespace render::detail
 	void register_window_device(void* key, std::function<void()> prepare_loss, std::function<void()> rebuild_loss,
 	                            std::function<void()> update_font, std::function<void()> invalidate);
 	void unregister_window_device(void* key);
+	void perf_tick();
 	void device_lost();
 }
 
 namespace
 {
 	constexpr uint32_t hidden_standby_timer_id = 0xD1FF;
-	constexpr uint32_t hidden_standby_poll_ms = 250;
+	constexpr std::chrono::milliseconds hidden_standby_poll{250};
 
 	core::sizei quantise_back_buffer_extent(const core::sizei extent)
 	{
@@ -172,7 +173,7 @@ namespace render
 
 			if (!_hidden_standby)
 			{
-				_window.start_timer(hidden_standby_timer_id, hidden_standby_poll_ms);
+				_window.start_timer(hidden_standby_timer_id, hidden_standby_poll);
 				_hidden_standby = true;
 			}
 
@@ -283,6 +284,8 @@ namespace render
 
 		void paint(const core::recti damage, const std::function<void(draw_context_device&)>& draw) override
 		{
+			detail::perf_tick();
+
 			if (!_context)
 			{
 				_window.invalidate();
@@ -323,6 +326,7 @@ namespace render
 
 		void redraw(const core::recti changed) override
 		{
+			detail::perf_tick();
 			core::bump(render::ui_perf.redraws);
 			if (!_context || !_context->is_valid())
 			{

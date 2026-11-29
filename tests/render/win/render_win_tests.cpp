@@ -111,14 +111,14 @@ static void should_recycle_a_texture_only_when_nothing_draws_it()
 	if (!device) return;
 
 	constexpr core::sizei thumb = {64, 48};
-	constexpr auto argb = core::texture_format::ARGB;
+	constexpr auto argb = core::pixel_format::bgra8;
 	const auto thumb_bytes = d3d11_texture_pool::texture_bytes(thumb, argb);
 	d3d11_texture_pool pool(thumb_bytes * 8);
 
 	const auto released = create_plain_texture(device.Get(), thumb);
 	pool.give({thumb, argb, released, {}});
 	assert_equal(true, pool.take({64, 50}, argb).texture == nullptr, "a different size is not handed out");
-	assert_equal(true, pool.take(thumb, core::texture_format::RGB).texture == nullptr, "nor a different format");
+	assert_equal(true, pool.take(thumb, core::pixel_format::bgrx8).texture == nullptr, "nor a different format");
 	assert_equal(true, pool.take(thumb, argb).texture == released, "the same size and format is");
 	assert_equal(0_z, pool.size(), "and leaves the pool");
 
@@ -397,10 +397,10 @@ static void should_draw_vertex_polygons_on_direct3d()
 }
 
 // A grey picture: level(x, y) is 0 to 255, or 0 to 65535 for a wide format, red, green and blue alike.
-static core::surface_ptr make_grey_picture(const core::sizei extent, const core::texture_format format,
+static core::surface_ptr make_grey_picture(const core::sizei extent, const core::pixel_format format,
                                            const std::function<int(int, int)>& level)
 {
-	const auto picture = std::make_shared<core::surface>();
+	auto picture = std::make_shared<core::surface>();
 	if (!picture->alloc(extent, format)) return {};
 
 	for (auto y = 0; y < extent.cy; ++y)
@@ -429,8 +429,8 @@ static core::surface_ptr make_grey_picture(const core::sizei extent, const core:
 static core::surface_ptr make_nv12_picture(const core::sizei extent, const std::function<int(int, int)>& luma,
                                            const std::function<std::pair<int, int>(int, int)>& chroma)
 {
-	const auto planes = std::make_shared<core::surface>();
-	if (!planes->alloc(extent, core::texture_format::NV12)) return {};
+	auto planes = std::make_shared<core::surface>();
+	if (!planes->alloc(extent, core::pixel_format::nv12)) return {};
 	planes->color_space(core::color_space::rec601_full);
 
 	const auto stride = planes->stride();
@@ -523,7 +523,7 @@ static void should_average_a_picture_drawn_small()
 	};
 
 	for (const auto& [name, picture] :
-	     {std::pair{"RGB", make_grey_picture(source, core::texture_format::RGB, stripe)},
+	     {std::pair{"RGB", make_grey_picture(source, core::pixel_format::bgrx8, stripe)},
 	      std::pair{"NV12", make_nv12_picture(source, stripe, [](int, int) { return std::pair{128, 128}; })}})
 	{
 		const auto gpu = draw_picture_on_direct3d(picture, extent, render::texture_sampler::bilinear);
@@ -549,7 +549,7 @@ static void should_average_a_picture_drawn_small()
 static void should_dither_only_what_the_target_cannot_hold()
 {
 	constexpr core::sizei extent{16, 16};
-	const auto exact = make_grey_picture(extent, core::texture_format::RGB,
+	const auto exact = make_grey_picture(extent, core::pixel_format::bgrx8,
 	                                     [](const int x, const int y) { return 100 + (x + y) % 7; });
 	const auto exact_drawn = draw_picture_on_direct3d(exact, extent, render::texture_sampler::point);
 	assert_equal(true, exact_drawn != nullptr, "a WARP device draws the scene");
@@ -564,7 +564,7 @@ static void should_dither_only_what_the_target_cannot_hold()
 	assert_equal(0, changed, "an 8-bit picture at one to one is drawn exactly");
 
 	// Level 100.5 of 255, held in sixteen bits.
-	const auto between = make_grey_picture(extent, core::texture_format::RGBX16, [](int, int) { return 25829; });
+	const auto between = make_grey_picture(extent, core::pixel_format::rgbx16, [](int, int) { return 25829; });
 	const auto between_drawn = draw_picture_on_direct3d(between, extent, render::texture_sampler::point);
 	assert_equal(true, between_drawn != nullptr, "a WARP device draws the scene");
 	if (!between_drawn) return;

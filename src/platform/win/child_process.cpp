@@ -5,19 +5,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Windows child processes and their independently drained standard streams.
+// Purpose: Windows child processes and their independent standard streams, which the shared child_process.cpp reads a
+// line at a time.
 
 #include "libdesktop/platform.h"
+#include "../process_internal.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 
 #include <algorithm>
-#include <array>
 #include <map>
 #include <mutex>
-#include <thread>
 
 namespace
 {
@@ -187,6 +187,16 @@ namespace platform
 		return {};
 	}
 
+	std::string executable_file_name(const std::string_view name)
+	{
+		if (name.empty()) return {};
+		const auto dot = name.find_last_of('.');
+		const auto slash = name.find_last_of("\\/");
+		if (dot == std::string_view::npos || (slash != std::string_view::npos && dot < slash))
+			return std::string(name) + ".exe";
+		return core::icmp(name.substr(dot), ".exe") == 0 ? std::string(name) : std::string{};
+	}
+
 	process_ptr process_spawn(const process_options& options)
 	{
 		if (options.exe.empty() || options.exe.find('\0') != std::string::npos ||
@@ -292,36 +302,54 @@ namespace platform
 		return result;
 	}
 
-	size_t process_read(const process_ptr& owner, char* const buffer, const size_t bytes)
+	static size_t read_pipe(const process& owner, pipe_state& pipe, char* const buffer, const size_t bytes,
+	                        const bool stop_at_exit)
 	{
-		if (!owner || !buffer || !bytes) return 0;
-		std::lock_guard lock(owner->output.mutex);
-		if (owner->output.eof || !owner->output.handle || owner->cancelled) return 0;
-		DWORD read = 0;
-		if (!ReadFile(owner->output.handle, buffer, static_cast<DWORD>(std::min<size_t>(bytes, UINT32_MAX)), &read,
-		              nullptr) ||
-		    !read)
+		std::lock_guard lock(pipe.mutex);
+		if (!buffer || !bytes || pipe.eof || !pipe.handle || owner.cancelled) return 0;
+		auto wanted = static_cast<DWORD>(std::min<size_t>(bytes, UINT32_MAX));
+		if (stop_at_exit)
 		{
-			owner->output.eof = true;
+			bool exited = false;
+			for (;;)
+			{
+				DWORD available = 0;
+				if (owner.cancelled ||
+				    !PeekNamedPipe(pipe.handle, nullptr, 0, nullptr, &available, nullptr))
+				{
+					pipe.eof = true;
+					return 0;
+				}
+				if (available)
+				{
+					wanted = std::min(wanted, available);
+					break;
+				}
+				if (exited)
+				{
+					pipe.eof = true;
+					return 0;
+				}
+				exited = WaitForSingleObject(owner.child, 20) != WAIT_TIMEOUT;
+			}
+		}
+		DWORD read = 0;
+		if (!ReadFile(pipe.handle, buffer, wanted, &read, nullptr) || !read)
+		{
+			pipe.eof = true;
 			return 0;
 		}
 		return read;
 	}
 
+	size_t process_read(const process_ptr& owner, char* const buffer, const size_t bytes)
+	{
+		return owner ? read_pipe(*owner, owner->output, buffer, bytes, false) : 0;
+	}
+
 	size_t process_read_err(const process_ptr& owner, char* const buffer, const size_t bytes)
 	{
-		if (!owner || !buffer || !bytes) return 0;
-		std::lock_guard lock(owner->error.mutex);
-		if (owner->error.eof || !owner->error.handle || owner->cancelled) return 0;
-		DWORD read = 0;
-		if (!ReadFile(owner->error.handle, buffer, static_cast<DWORD>(std::min<size_t>(bytes, UINT32_MAX)), &read,
-		              nullptr) ||
-		    !read)
-		{
-			owner->error.eof = true;
-			return 0;
-		}
-		return read;
+		return owner ? read_pipe(*owner, owner->error, buffer, bytes, false) : 0;
 	}
 
 	bool process_write(const process_ptr& owner, const std::string_view text)
@@ -363,97 +391,17 @@ namespace platform
 		else if (process_alive(owner)) TerminateProcess(owner->child, 1);
 		WaitForSingleObject(owner->child, INFINITE);
 	}
+}
 
-	class win_child_process final : public child_process
-	{
-		process_ptr _process;
-		child_process_callbacks _callbacks;
-		std::shared_ptr<std::atomic_bool> _cancelled = std::make_shared<std::atomic_bool>(false);
-		std::thread _stdout;
-		std::thread _stderr;
+size_t platform::detail::read_child_output(const process_ptr& owner, const bool error_stream, char* const buffer,
+                                           const size_t bytes)
+{
+	return owner ? read_pipe(*owner, error_stream ? owner->error : owner->output, buffer, bytes, true) : 0;
+}
 
-		void read_lines(const bool error_stream)
-		{
-			line_splitter splitter;
-			std::array<char, 4096> buffer{};
-			const auto emit = [this, error_stream](const std::string_view line)
-			{
-				const auto state = _cancelled;
-				const auto callback = error_stream ? _callbacks.on_stderr_line : _callbacks.on_stdout_line;
-				if (!callback) return;
-				run_ui([state, callback, line = std::string(line)]
-				{
-					if (!state->load()) callback(line);
-				});
-			};
-			for (;;)
-			{
-				const auto read = error_stream ? process_read_err(_process, buffer.data(), buffer.size())
-				                               : process_read(_process, buffer.data(), buffer.size());
-				if (!read) break;
-				splitter.feed(std::string_view(buffer.data(), read), emit);
-			}
-			splitter.flush(emit);
-			if (!error_stream)
-			{
-				while (process_alive(_process) && !_cancelled->load())
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-				const auto state = _cancelled;
-				const auto callback = _callbacks.on_exit;
-				if (callback)
-				{
-					const auto exit_code = _process->child ? [](HANDLE child)
-					{
-						DWORD code = 1;
-						GetExitCodeProcess(child, &code);
-						return static_cast<int>(code);
-					}(_process->child) : 1;
-					run_ui([state, callback, exit_code]
-					{
-						if (!state->load()) callback(exit_code);
-					});
-				}
-			}
-		}
-
-	public:
-		win_child_process(process_ptr process, child_process_callbacks callbacks) :
-			_process(std::move(process)), _callbacks(std::move(callbacks))
-		{
-			_stdout = std::thread([this] { read_lines(false); });
-			_stderr = std::thread([this] { read_lines(true); });
-		}
-
-		~win_child_process() override
-		{
-			_cancelled->store(true);
-			process_terminate(_process);
-			process_close_input(_process);
-			if (_stdout.joinable()) _stdout.join();
-			if (_stderr.joinable()) _stderr.join();
-		}
-
-		bool write_line(const std::string_view text) override
-		{
-			if (text.find_first_of("\r\n") != std::string_view::npos) return false;
-			std::string line(text);
-			line.push_back('\n');
-			return process_write(_process, line);
-		}
-		void close_input() override { process_close_input(_process); }
-		void terminate() override { process_terminate(_process); }
-		bool is_running() const override { return process_alive(_process); }
-	};
-
-	child_process_ptr spawn_child_process(const core::file_path& exe, const std::span<const std::string> args,
-	                                      const core::file_path& working_dir, child_process_callbacks callbacks)
-	{
-		if (exe.is_empty()) return nullptr;
-		process_options options;
-		options.exe = exe.str();
-		options.cwd = working_dir.str();
-		options.args.assign(args.begin(), args.end());
-		auto process = process_spawn(options);
-		return process ? std::make_unique<win_child_process>(std::move(process), std::move(callbacks)) : nullptr;
-	}
+int platform::detail::process_exit_code(const process_ptr& owner)
+{
+	DWORD code = 1;
+	if (owner && owner->child) GetExitCodeProcess(owner->child, &code);
+	return static_cast<int>(code);
 }

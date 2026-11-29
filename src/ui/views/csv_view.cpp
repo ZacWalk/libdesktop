@@ -15,42 +15,6 @@
 
 namespace
 {
-	template <typename AdvanceFn>
-	void calc_word_breaks_into(std::vector<int>& breaks, const std::string_view text, const int max_columns,
-	                           AdvanceFn&& char_advance)
-	{
-		breaks.clear();
-		const auto len = static_cast<int>(text.size());
-		int column = 0;
-		int last_break = -1;
-		int columns_at_break = 0;
-		for (int i = 0; i < len; ++i)
-		{
-			const auto advance = char_advance(i, column);
-			if (text[i] == ' ' || text[i] == '\t')
-			{
-				last_break = i + 1;
-				columns_at_break = column + advance;
-			}
-			if (column > 0 && column + advance > max_columns)
-			{
-				if (last_break > (breaks.empty() ? 0 : breaks.back()))
-				{
-					breaks.push_back(last_break);
-					column = column - columns_at_break + advance;
-				}
-				else
-				{
-					breaks.push_back(i);
-					column = advance;
-				}
-				last_break = -1;
-				columns_at_break = 0;
-			}
-			else column += advance;
-		}
-	}
-
 	int safe_columns(const int width, const int char_width) noexcept
 	{
 		return char_width > 0 ? std::max(1, width / char_width) : 1;
@@ -246,50 +210,50 @@ namespace ui
 		return true;
 	}
 
-	void csv_view::on_mouse_down(const core::pointi point, const platform::key_state keys)
+	void csv_view::on_pointer_down(const platform::pointer_event& e)
 	{
-		if (_column_drag.begin(_table.sizing, divider_at(point), point.x / std::max(1, _font_extent.cx)))
+		if (_column_drag.begin(_table.sizing, divider_at(e.loc), e.loc.x / std::max(1, _font_extent.cx)))
 		{
 			take_focus(false);
 			if (host()) host()->capture_pointer(true);
 			return;
 		}
-		read_only_doc_view::on_mouse_down(point, keys);
+		read_only_doc_view::on_pointer_down({.loc = e.loc, .keys = e.keys});
 	}
 
-	void csv_view::on_mouse_move(const core::pointi point, const bool captured)
+	void csv_view::on_pointer_move(const platform::pointer_event& e)
 	{
 		if (_column_drag.active())
 		{
-			if (!captured) cancel_column_drag();
-			else if (_column_drag.update(_table.sizing, point.x / std::max(1, _font_extent.cx))) columns_changed();
+			if (!e.captured) cancel_column_drag();
+			else if (_column_drag.update(_table.sizing, e.loc.x / std::max(1, _font_extent.cx))) columns_changed();
 			return;
 		}
-		read_only_doc_view::on_mouse_move(point, captured);
+		read_only_doc_view::on_pointer_move({.loc = e.loc, .captured = e.captured});
 	}
 
-	void csv_view::on_mouse_up(const core::pointi point, const platform::key_state keys)
+	void csv_view::on_pointer_up(const platform::pointer_event& e)
 	{
 		if (_column_drag.active())
 		{
-			if (_column_drag.update(_table.sizing, point.x / std::max(1, _font_extent.cx))) columns_changed();
+			if (_column_drag.update(_table.sizing, e.loc.x / std::max(1, _font_extent.cx))) columns_changed();
 			_column_drag.finish();
 			if (host()) host()->capture_pointer(false);
 			return;
 		}
-		read_only_doc_view::on_mouse_up(point, keys);
+		read_only_doc_view::on_pointer_up({.loc = e.loc, .keys = e.keys});
 	}
 
-	void csv_view::on_double_click(const core::pointi point, const platform::key_state keys)
+	void csv_view::on_double_click(const platform::pointer_event& e)
 	{
-		if (const auto column = divider_at(point); column >= 0)
+		if (const auto column = divider_at(e.loc); column >= 0)
 		{
 			_column_drag.finish();
 			if (host()) host()->capture_pointer(false);
 			if (_table.sizing.fit(column)) columns_changed();
 			return;
 		}
-		read_only_doc_view::on_double_click(point, keys);
+		read_only_doc_view::on_double_click({.loc = e.loc, .keys = e.keys});
 	}
 
 	bool csv_view::on_key(const char32_t key, const platform::key_state keys)

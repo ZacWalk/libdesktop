@@ -13,8 +13,10 @@
 
 #include "libdesktop/platform/win32.h"
 #include "os.h"
+#include "../threads_internal.h"
 #include "primitives.h"
 #include "../agent.h"
+#include "../files_internal.h"
 
 #include <psapi.h>
 #include <Shlwapi.h>
@@ -30,6 +32,7 @@
 #include <Shellapi.h>
 #include <mapi.h>
 #include <WinInet.h>
+#include <wtsapi32.h>
 #include <ShlObj.h>
 #include <wincodec.h> // WIC: HBITMAP -> surface conversion for shell thumbnails
 #include <cstdio>
@@ -741,8 +744,10 @@ class file_impl final : public platform::file
 	platform::file_op_result rename_to(const core::file_path& destination, const bool fail_if_exists)
 	{
 		const auto handle = native_handle();
-		if (!handle) return {platform::file_op_result_code::FAILED, "The file has no native handle.", {}};
-		const auto target = platform::to_file_system_path(destination);
+		if (!handle) return {platform::file_op_result_code::failed, "The file has no native handle.", {}};
+		auto target = platform::to_file_system_path(destination);
+		// FILE_RENAME_INFO refuses a UNC name that is not in its \\?\UNC\ form, however short.
+		if (target.starts_with(L"\\\\") && !target.starts_with(L"\\\\?\\")) target.replace(0, 2, L"\\\\?\\UNC\\");
 		const auto bytes = target.size() * sizeof(wchar_t);
 		std::vector<uint8_t> buffer(sizeof(FILE_RENAME_INFO) + bytes);
 		auto* const info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
@@ -752,12 +757,12 @@ class file_impl final : public platform::file
 		std::memcpy(info->FileName, target.data(), bytes);
 
 		if (SetFileInformationByHandle(handle, FileRenameInfo, info, static_cast<DWORD>(buffer.size())) != 0)
-			return {platform::file_op_result_code::OK};
+			return {platform::file_op_result_code::ok};
 
 		const auto error = GetLastError();
 		const auto code = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS
-		                      ? platform::file_op_result_code::ALREADY_EXISTS
-		                      : platform::file_op_result_code::FAILED;
+		                      ? platform::file_op_result_code::already_exists
+		                      : platform::file_op_result_code::failed;
 		auto message = platform::last_os_error();
 		if (message.empty()) message = std::format("Windows error {}", error);
 		platform::file_op_result result{code, std::move(message)};
@@ -768,14 +773,14 @@ class file_impl final : public platform::file
 	platform::file_op_result remove()
 	{
 		const auto handle = native_handle();
-		if (!handle) return {platform::file_op_result_code::FAILED, "The file has no native handle.", {}};
+		if (!handle) return {platform::file_op_result_code::failed, "The file has no native handle.", {}};
 		FILE_DISPOSITION_INFO info = {TRUE};
 		if (SetFileInformationByHandle(handle, FileDispositionInfo, &info, sizeof(info)) != 0)
-			return {platform::file_op_result_code::OK};
+			return {platform::file_op_result_code::ok};
 		const auto error = GetLastError();
 		auto message = platform::last_os_error();
 		if (message.empty()) message = "Unable to remove the identity-pinned file.";
-		platform::file_op_result result{platform::file_op_result_code::FAILED, std::move(message)};
+		platform::file_op_result result{platform::file_op_result_code::failed, std::move(message)};
 		result.error = {static_cast<int>(error), std::system_category()};
 		return result;
 	}
@@ -945,6 +950,7 @@ public:
 
 	friend platform::file_op_result platform::move_file(const platform::file_ptr&, core::file_path, bool);
 	friend platform::file_op_result platform::delete_file(const platform::file_ptr&);
+	friend platform::detail::held_file platform::detail::describe_held(const platform::file_ptr&);
 };
 
 platform::file_ptr platform::open_file(const core::file_path path, const file_open_mode mode)
@@ -1034,15 +1040,38 @@ platform::file_op_result platform::move_file(const platform::file_ptr& existing,
                                              const bool fail_if_exists)
 {
 	const auto locked = std::dynamic_pointer_cast<file_impl>(existing);
-	if (!locked) return {file_op_result_code::FAILED, "The file handle is not an identity-pinned Windows token.", {}};
+	if (!locked) return {file_op_result_code::failed, "The file handle is not an identity-pinned Windows token.", {}};
 	return locked->rename_to(destination, fail_if_exists);
 }
 
 platform::file_op_result platform::delete_file(const platform::file_ptr& existing)
 {
 	const auto locked = std::dynamic_pointer_cast<file_impl>(existing);
-	if (!locked) return {file_op_result_code::FAILED, "The file handle is not an identity-pinned Windows token.", {}};
+	if (!locked) return {file_op_result_code::failed, "The file handle is not an identity-pinned Windows token.", {}};
 	return locked->remove();
+}
+
+platform::detail::held_file platform::detail::describe_held(const file_ptr& token)
+{
+	held_file result;
+	const auto* const file = dynamic_cast<const file_impl*>(token.get());
+	const auto handle = file ? file->native_handle() : nullptr;
+	if (!handle || handle == INVALID_HANDLE_VALUE) return result;
+
+	const auto held = os::query_open_file(reinterpret_cast<uintptr_t>(handle));
+	auto& attributes = result.attributes;
+	attributes.presence = static_cast<file_presence>(held.presence);
+	attributes.is_readonly = held.readonly;
+	attributes.is_hidden = held.hidden;
+	attributes.is_offline = held.offline;
+	attributes.is_reparse = held.reparse;
+	attributes.modified = held.modified;
+	attributes.created = held.created;
+	attributes.size = held.size;
+	attributes.identity = {held.identity.volume, held.identity.index, held.identity.valid};
+	result.regular = held.exists() && !held.directory && !held.link;
+	result.named = held.exists();
+	return result;
 }
 
 platform::file_ptr platform::make_file_from_handle(const HANDLE h)
@@ -1411,6 +1440,11 @@ static bool request_device_eject(const wchar_t drive_letter)
 	return false;
 }
 
+bool platform::can_eject()
+{
+	return true;
+}
+
 // Ejects the volume at path. Runs on a worker: it locks, dismounts and waits on the device.
 bool platform::eject(const core::folder_path path)
 {
@@ -1767,6 +1801,7 @@ core::folder_path platform::known_path(const known_folder f)
 	case known_folder::onedrive_video: return onedrive("video");
 	case known_folder::onedrive_music: return onedrive("music");
 	case known_folder::onedrive_camera_roll: return onedrive("pictures", "Camera Roll");
+	case known_folder::home: return path_of(os::known_folder::profile);
 	default:;
 	}
 
@@ -1890,15 +1925,20 @@ std::string platform::user_language()
 	return core::utf16_to_utf8(result);
 }
 
-platform::mapi_send_result platform::classify_mapi_send_result(const uint32_t result_code)
+platform::mail_result platform::classify_mapi_result(const uint32_t result_code)
 {
-	if (result_code == SUCCESS_SUCCESS) return mapi_send_result::sent;
-	if (result_code == MAPI_USER_ABORT) return mapi_send_result::canceled;
-	return mapi_send_result::failed;
+	if (result_code == SUCCESS_SUCCESS) return mail_result::sent;
+	if (result_code == MAPI_USER_ABORT) return mail_result::canceled;
+	return mail_result::failed;
 }
 
-platform::mapi_send_result platform::mapi_send(const std::string_view to, const std::string_view subject,
-                                               const std::string_view text, const attachments_t& attachments)
+bool platform::can_send_mail()
+{
+	return true;
+}
+
+platform::mail_result platform::send_mail(const std::string_view to, const std::string_view subject,
+                                          const std::string_view text, const attachments_t& attachments)
 {
 	core::assert_true(platform::is_ui_thread());
 
@@ -1911,14 +1951,14 @@ platform::mapi_send_result platform::mapi_send(const std::string_view to, const 
 	SetFocus(nullptr);
 
 	HINSTANCE handle = LoadLibraryExA("MAPI32.DLL", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-	auto result = mapi_send_result::failed;
+	auto result = mail_result::failed;
 
 	if (handle)
 	{
-		auto send_mail = std::bit_cast<LPMAPISENDMAIL>(GetProcAddress(handle, "MAPISendMail"));
-		auto send_mail_w = std::bit_cast<LPMAPISENDMAILW>(GetProcAddress(handle, "MAPISendMailW"));
+		auto mapi_send_mail = std::bit_cast<LPMAPISENDMAIL>(GetProcAddress(handle, "MAPISendMail"));
+		auto mapi_send_mail_w = std::bit_cast<LPMAPISENDMAILW>(GetProcAddress(handle, "MAPISendMailW"));
 
-		if (send_mail_w)
+		if (mapi_send_mail_w)
 		{
 			auto to_w = core::utf8_to_utf16(to);
 			auto subject_w = core::utf8_to_utf16(subject);
@@ -1965,11 +2005,11 @@ platform::mapi_send_result platform::mapi_send(const std::string_view to, const 
 			message_w.lpszSubject = const_cast<LPWSTR>(subject_w.c_str());
 			message_w.lpszNoteText = const_cast<LPWSTR>(text_w.c_str());
 
-			const auto result_code = send_mail_w(0, std::bit_cast<ULONG_PTR>(hwndParent), &message_w,
+			const auto result_code = mapi_send_mail_w(0, std::bit_cast<ULONG_PTR>(hwndParent), &message_w,
 			                                     MAPI_LOGON_UI | MAPI_DIALOG, 0);
-			result = classify_mapi_send_result(result_code);
+			result = classify_mapi_result(result_code);
 		}
-		else if (send_mail)
+		else if (mapi_send_mail)
 		{
 			auto to_s = std::string(to);
 			auto subject_s = std::string(subject);
@@ -2016,9 +2056,9 @@ platform::mapi_send_result platform::mapi_send(const std::string_view to, const 
 			message_a.lpszSubject = const_cast<LPSTR>(std::bit_cast<const char*>(subject_s.c_str()));
 			message_a.lpszNoteText = const_cast<LPSTR>(std::bit_cast<const char*>(text_s.c_str()));
 
-			const auto result_code = send_mail(0, std::bit_cast<ULONG_PTR>(hwndParent), &message_a,
+			const auto result_code = mapi_send_mail(0, std::bit_cast<ULONG_PTR>(hwndParent), &message_a,
 			                                   MAPI_LOGON_UI | MAPI_DIALOG, 0);
-			result = classify_mapi_send_result(result_code);
+			result = classify_mapi_result(result_code);
 		}
 
 		FreeLibrary(handle);
@@ -2036,10 +2076,10 @@ platform::mapi_send_result platform::mapi_send(const std::string_view to, const 
 	return result;
 }
 
-uint32_t platform::caret_blink_time()
+std::chrono::milliseconds platform::caret_blink_time()
 {
 	const auto milliseconds = GetCaretBlinkTime();
-	return milliseconds == INFINITE ? 0 : milliseconds;
+	return std::chrono::milliseconds{milliseconds == INFINITE ? 0 : milliseconds};
 }
 
 uint32_t platform::process_id()
@@ -2081,15 +2121,92 @@ void platform::release_startup_scope()
 	}
 }
 
-platform::thread_init::thread_init()
+platform::thread_init::thread_init() : thread_init(thread_purpose::shell)
+{
+}
+
+platform::thread_init::thread_init(const thread_purpose purpose) : _purpose(purpose)
 {
 	// https://support.microsoft.com/en-us/help/287087/info-calling-shell-functions-and-interfaces-from-a-multithreaded-apart
-	_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	switch (purpose)
+	{
+	case thread_purpose::shell: _hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); break;
+	case thread_purpose::worker: _hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED); break;
+	case thread_purpose::windows: _hr = OleInitialize(nullptr); break;
+	}
 }
 
 platform::thread_init::~thread_init()
 {
-	if (SUCCEEDED(_hr)) CoUninitialize();
+	if (FAILED(_hr)) return;
+	if (_purpose == thread_purpose::windows) OleUninitialize();
+	else CoUninitialize();
+}
+
+bool platform::thread_init::ready() const
+{
+	return SUCCEEDED(_hr);
+}
+
+std::optional<std::string> platform::environment_variable(const std::string_view name)
+{
+	if (name.empty() || name.find_first_of(std::string_view("=\0", 2)) != std::string_view::npos) return std::nullopt;
+	const auto wide = core::utf8_to_utf16(name);
+	std::wstring value(64, L'\0');
+	// Again where the value grew between asking its size and reading it.
+	for (auto attempt = 0; attempt < 3; ++attempt)
+	{
+		SetLastError(ERROR_SUCCESS);
+		const auto length = GetEnvironmentVariableW(wide.c_str(), value.data(), static_cast<DWORD>(value.size()));
+		if (length == 0) return GetLastError() == ERROR_ENVVAR_NOT_FOUND ? std::nullopt : std::optional<std::string>("");
+		if (length < value.size())
+		{
+			value.resize(length);
+			return core::utf16_to_utf8(value);
+		}
+		value.resize(length);
+	}
+	return std::nullopt;
+}
+
+std::vector<std::string> platform::command_line_arguments()
+{
+	std::vector<std::string> result;
+	int count = 0;
+	auto* const arguments = CommandLineToArgvW(GetCommandLineW(), &count);
+	if (!arguments) return result;
+	result.reserve(static_cast<size_t>(count));
+	for (auto i = 0; i < count; ++i) result.push_back(core::utf16_to_utf8(arguments[i]));
+	LocalFree(arguments);
+	return result;
+}
+
+// The session's state says a lock; the input desktop says a lock the state has not caught up with yet, or a secure
+// prompt over the desktop: one this session cannot open, or one other than its own.
+bool platform::is_screen_locked()
+{
+	LPWSTR buffer = nullptr;
+	DWORD bytes = 0;
+	if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &buffer,
+	                                &bytes) &&
+	    buffer)
+	{
+		const auto* const info = reinterpret_cast<const WTSINFOEXW*>(buffer);
+		// Windows 7 numbers the two states the other way round.
+		const auto lock_state = windows_release() == os_release::windows_7 ? WTS_SESSIONSTATE_UNLOCK
+		                                                                    : WTS_SESSIONSTATE_LOCK;
+		const auto locked = info->Level == 1 && info->Data.WTSInfoExLevel1.SessionFlags == lock_state;
+		WTSFreeMemory(buffer);
+		if (locked) return true;
+	}
+
+	const auto desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+	if (!desktop) return true;
+	wchar_t name[32]{};
+	DWORD needed = 0;
+	const auto named = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed) != FALSE;
+	CloseDesktop(desktop);
+	return named && _wcsicmp(name, L"Default") != 0;
 }
 
 platform::media_thread_priority::media_thread_priority()
@@ -2494,17 +2611,17 @@ bool platform::is_ui_thread()
 	return t_is_ui_thread;
 }
 
-uint32_t platform::wait_for_timeout = WAIT_TIMEOUT - WAIT_OBJECT_0;
+const uint32_t platform::detail::wait_timed_out = WAIT_TIMEOUT - WAIT_OBJECT_0;
 
-uint32_t platform::wait_for(const std::vector<std::reference_wrapper<core::thread_event>>& events,
-                            const uint32_t timeout_ms, const bool wait_all)
+uint32_t platform::detail::wait_events(const std::vector<std::reference_wrapper<const core::thread_event>>& events,
+                                       const uint32_t timeout_ms)
 {
 	constexpr auto max_events = 64;
 	core::assert_true(events.size() <= max_events);
 
 	if (s_ui_thread_wait)
 	{
-		if (const auto result = s_ui_thread_wait(events, wait_all, timeout_ms)) return *result;
+		if (const auto result = s_ui_thread_wait(events, false, timeout_ms)) return *result;
 	}
 
 	// WaitForMultipleObjects cannot exceed MAXIMUM_WAIT_OBJECTS; clamp in release builds too so
@@ -2512,7 +2629,7 @@ uint32_t platform::wait_for(const std::vector<std::reference_wrapper<core::threa
 	const auto count = static_cast<uint32_t>(std::min<size_t>(events.size(), max_events));
 	HANDLE handles[max_events];
 	for (auto i = 0u; i < count; ++i) handles[i] = events[i].get()._h;
-	const auto wait_result = WaitForMultipleObjects(count, handles, wait_all, timeout_ms ? timeout_ms : INFINITE);
+	const auto wait_result = WaitForMultipleObjects(count, handles, FALSE, timeout_ms ? timeout_ms : INFINITE);
 	return wait_result - WAIT_OBJECT_0;
 }
 

@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Draw the portable menu bar control and dispatch command accelerators through its menu tree.
+// Purpose: Draw the portable menu bar control, name keys as accelerators do, and wait for a chord's second key.
 
 #include "libdesktop/ui/menu_bar.h"
 #include "controls_internal.h"
@@ -14,39 +14,11 @@ namespace
 {
 	constexpr int menu_title_padding = 8;
 
-	bool accelerator_matches(const platform::keyboard_accelerator_t& accelerator, const char32_t key,
-	                         const platform::key_state keys)
+	bool is_modifier(const char32_t key)
 	{
-		const auto normalized = platform::keys::normalize_numpad(key);
-		const auto bound = platform::keys::normalize_numpad(accelerator.key);
-		if (bound != normalized) return false;
-
-		const auto state = accelerator.key_state;
-		return ((state & platform::keyboard_accelerator_t::control) != 0) == keys.control &&
-		       ((state & platform::keyboard_accelerator_t::shift) != 0) == keys.shift &&
-		       ((state & platform::keyboard_accelerator_t::alt) != 0) == keys.alt;
-	}
-
-	bool dispatch_commands(const std::vector<ui::command_ptr>& commands, const char32_t key,
-	                       const platform::key_state keys)
-	{
-		for (const auto& command : commands)
-		{
-			if (!command || !command->visible || !command->enable) continue;
-
-			for (const auto& accelerator : command->kba)
-			{
-				if (!accelerator_matches(accelerator, key, keys)) continue;
-				if (!command->invoke) break;
-				core::scope_locked_inc active(ui::command_active);
-				command->invoke();
-				return true;
-			}
-
-			if (command->menu && dispatch_commands(command->menu(), key, keys)) return true;
-		}
-
-		return false;
+		using namespace platform::keys;
+		return key == SHIFT || key == CONTROL || key == ALT || key == LWIN || key == RWIN ||
+		       (key >= LSHIFT && key <= RALT);
 	}
 
 	class menu_bar_control final : public ui::control_with_features<menu_bar_control>
@@ -367,24 +339,41 @@ namespace
 
 		bool on_key(const char32_t key, const platform::key_state) override { return menu_key(key); }
 
-		void on_mouse_down(const core::pointi loc, const platform::key_state) override
+		void on_pointer_down(const platform::pointer_event& e) override
 		{
 			if (_alt_pressed) _alt_used = true;
-			const auto title = title_at(loc);
+			const auto title = title_at(e.loc);
 			if (!title_visible(title) || !_menus[static_cast<size_t>(title)]->enable) return;
 			enter_menu_mode();
 			_selected = title;
 			open_title(title);
 		}
 
-		void on_mouse_move(const core::pointi loc, const bool) override
+		void on_pointer_move(const platform::pointer_event& e) override
 		{
 			if (!_menu_mode && !_menu_open) return;
-			const auto title = title_at(loc);
+			const auto title = title_at(e.loc);
 			if (title < 0) return;
 			if (_menu_open && title != _selected)
 				if (auto* const h = host()) h->menu_title_hovered();
 			select_title(title);
+		}
+
+		std::vector<ui::menu_bar_title> titles() const
+		{
+			auto* const mc = metrics();
+			const auto scale = mc ? mc->scale_factor : 1.0;
+			std::vector<ui::menu_bar_title> result;
+
+			for (int i = 0; i < static_cast<int>(_menus.size()); ++i)
+			{
+				if (!title_visible(i)) continue;
+				const auto& command = _menus[static_cast<size_t>(i)];
+				result.push_back(
+					{command, ui::parse_mnemonic(command->text).text, title_bounds(i, mc, scale).offset(origin())});
+			}
+
+			return result;
 		}
 	};
 }
@@ -394,8 +383,77 @@ ui::control_ptr ui::make_menu_bar(std::vector<ui::command_ptr> menus)
 	return std::make_shared<menu_bar_control>(std::move(menus));
 }
 
-bool ui::dispatch_accelerator(const std::vector<ui::command_ptr>& commands, const char32_t key,
-                              const platform::key_state keys)
+std::vector<ui::menu_bar_title> ui::menu_bar_titles(const control& bar)
 {
-	return dispatch_commands(commands, key, keys);
+	const auto* const menus = dynamic_cast<const menu_bar_control*>(&bar);
+	return menus ? menus->titles() : std::vector<menu_bar_title>{};
+}
+
+platform::keyboard_accelerator_t ui::pressed_key(const char32_t key, const platform::key_state keys)
+{
+	uint32_t state = 0;
+	if (keys.control) state |= platform::keyboard_accelerator_t::control;
+	if (keys.shift) state |= platform::keyboard_accelerator_t::shift;
+	if (keys.alt) state |= platform::keyboard_accelerator_t::alt;
+	return {key, state};
+}
+
+bool ui::accelerator_matches(const platform::keyboard_accelerator_t& accelerator, const char32_t key,
+                             const platform::key_state keys)
+{
+	const auto normalized = platform::keys::normalize_numpad(key);
+	const auto bound = platform::keys::normalize_numpad(accelerator.key);
+	if (bound == 0 || bound != normalized) return false;
+
+	const auto state = accelerator.key_state;
+	return ((state & platform::keyboard_accelerator_t::control) != 0) == keys.control &&
+	       ((state & platform::keyboard_accelerator_t::shift) != 0) == keys.shift &&
+	       ((state & platform::keyboard_accelerator_t::alt) != 0) == keys.alt;
+}
+
+std::string ui::format_chord(const platform::keyboard_accelerator_t& first,
+                             const platform::keyboard_accelerator_t& second)
+{
+	return platform::format_keyboard_accelerator({first}) + " " + platform::format_keyboard_accelerator({second});
+}
+
+bool ui::key_chords::key(const char32_t key, const platform::key_state keys, const bindings& bound)
+{
+	if (_held)
+	{
+		if (keys.repeat && accelerator_matches(*_held, key, keys)) return true;
+		_held.reset();
+	}
+
+	if (_pending)
+	{
+		if (is_modifier(key) || (keys.repeat && accelerator_matches(*_pending, key, keys))) return true;
+
+		const auto first = *_pending;
+		_pending.reset();
+		if (waiting) waiting({});
+		if (key == platform::keys::ESCAPE && !keys.control && !keys.shift && !keys.alt) return true;
+
+		const auto second = pressed_key(key, keys);
+		if (bound.complete && bound.complete(first, second)) _held = second;
+		else if (unknown)
+			unknown(platform::format_keyboard_accelerator({first}), platform::format_keyboard_accelerator({second}));
+		return true;
+	}
+
+	if (is_modifier(key) || keys.repeat) return false;
+	const auto first = pressed_key(key, keys);
+	if (!bound.begins || !bound.begins(first)) return false;
+
+	_pending = first;
+	if (waiting) waiting(platform::format_keyboard_accelerator({first}));
+	return true;
+}
+
+void ui::key_chords::cancel()
+{
+	_held.reset();
+	if (!_pending) return;
+	_pending.reset();
+	if (waiting) waiting({});
 }

@@ -12,6 +12,7 @@
 #include "libdesktop/platform.h"
 #include "libdesktop/platform/win32.h"
 #include "../agent.h"
+#include "../crash_internal.h"
 
 #include <io.h>
 #include <fcntl.h>
@@ -424,4 +425,55 @@ void show_fatal_error(const std::string_view message)
 void platform::show_startup_failure(const std::string_view message)
 {
 	show_fatal_error(message);
+}
+
+// A fatal signal's report is Linux's. This process reports in process, through the exception filter above and
+// process_events::crash, and so has no report to find, no text or work to keep for one and no stack to set aside.
+platform::crash_reporter::crash_reporter()
+{
+}
+
+platform::crash_reporter::~crash_reporter()
+{
+}
+
+bool platform::crash_reporting()
+{
+	return false;
+}
+
+std::vector<core::file_path> platform::pending_crash_reports()
+{
+	return {};
+}
+
+std::optional<platform::crash_report> platform::read_crash_report(core::file_path)
+{
+	return {};
+}
+
+bool platform::remove_crash_report(core::file_path)
+{
+	return false;
+}
+
+void platform::set_crash_report_text(std::string_view)
+{
+}
+
+platform::crash_work_id platform::add_crash_work(std::string_view)
+{
+	return 0;
+}
+
+void platform::remove_crash_work(crash_work_id)
+{
+}
+
+void platform::detail::use_crash_stack()
+{
+}
+
+void platform::detail::keep_log_tail(std::string_view)
+{
 }

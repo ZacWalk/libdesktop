@@ -117,6 +117,9 @@ namespace os
 		bool offline = false;
 		bool hidden = false;
 		bool reparse = false;
+		// A reparse point that names another file - a symbolic link or a junction - as against one a file system keeps
+		// for a file of its own, such as a cloud file's placeholder. Only query_open_file reads it.
+		bool link = false;
 		uint64_t modified = 0;
 		uint64_t created = 0;
 		uint64_t size = 0;
@@ -195,6 +198,9 @@ namespace os
 	// Backend-only interop for libdesktop-platform's specialized handle operations. No application
 	// includes os.h or receives this token.
 	uintptr_t native_file_handle(const file_ptr& file);
+	// What query_file answers for a path, read through an open handle instead: the file it holds, whatever has become
+	// of its name.
+	file_attributes query_open_file(uintptr_t handle);
 
 	enum class file_operation_code
 	{
@@ -278,8 +284,8 @@ namespace os
 
 	enum class web_request_verb
 	{
-		POST,
-		GET
+		post,
+		get
 	};
 
 	struct web_request
@@ -296,7 +302,7 @@ namespace os
 		std::string upload_file_path;
 		std::string download_file_path;
 
-		web_request_verb verb = web_request_verb::GET;
+		web_request_verb verb = web_request_verb::get;
 
 		bool follow_redirects = true;
 		bool use_cookies = true;
@@ -320,6 +326,8 @@ namespace os
 		std::string headers;
 		std::string body;
 		std::string content_type;
+		// Where the server's redirects led, or the URL asked for.
+		std::string url;
 		int status_code = 0;
 		// HTTP error status codes are still valid responses. On acquisition failure body is empty.
 		web_response_error error = web_response_error::none;
@@ -395,7 +403,7 @@ namespace os
 		// Fills the ring's free space with silence, so an underrun plays silence instead of replaying
 		// what the ring last held - the tail of a clip, end of stream.
 		virtual void write_silence() = 0;
-		virtual void volume(double gain) = 0;
+		virtual void set_volume(float gain) = 0;
 	};
 
 	using audio_output_ptr = std::shared_ptr<audio_output>;

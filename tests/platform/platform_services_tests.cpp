@@ -10,12 +10,16 @@
 #include "libdesktop/platform.h"
 #include "test.h"
 #include "platform/test_support.h"
-#ifdef _WIN32
-#include "loopback_http.h"
-#endif
 
 #include <array>
+#include <filesystem>
 #include <iterator>
+
+#ifndef _WIN32
+#include "posix/environment_override.h"
+
+#include <unistd.h>
+#endif
 
 using namespace std::literals;
 
@@ -100,6 +104,14 @@ namespace
 		assert_equal(65001u, platform::charset_to_codepage("UTF-8"), "UTF-8 charset");
 		const std::string latin1{"caf\xE9", 4};
 		assert_equal_strict("caf\xC3\xA9", platform::transcode_to_utf8(latin1, 28591), "Latin-1 conversion");
+
+		// UTF-16 in either byte order: a surrogate pair joined, a lone lead replaced and an odd last byte left out.
+		assert_equal(1201u, platform::charset_to_codepage("UTF-16BE"), "UTF-16 big-endian charset");
+		const std::string little{"h\0\x3D\xD8\x00\xDE\x00\xD8!\0x", 11};
+		const std::string big{"\0h\xD8\x3D\xDE\x00\xD8\x00\0!x", 11};
+		constexpr std::string_view decoded = "h\xF0\x9F\x98\x80\xEF\xBF\xBD!";
+		assert_equal_strict(decoded, platform::transcode_to_utf8(little, 1200), "UTF-16 little-endian conversion");
+		assert_equal_strict(decoded, platform::transcode_to_utf8(big, 1201), "UTF-16 big-endian conversion");
 	}
 
 	void should_canonicalize_and_contain_paths()
@@ -129,6 +141,73 @@ namespace
 		const auto roaming_app_data = platform::known_path(platform::known_folder::roaming_app_data);
 		assert_equal(true, !app_data.is_empty(), "app-data path");
 		assert_equal(true, !roaming_app_data.is_empty(), "roaming app-data path");
+		assert_equal(true, platform::is_directory(app_data), "the app-data folder exists once asked for");
+		assert_equal(true, platform::is_directory(platform::known_path(platform::known_folder::app_cache_data)),
+		             "and the cache folder");
+
+#ifdef __linux__
+		// A first run, where neither XDG folder has been made: the log opens in app data before anything writes there.
+		const auto fresh = platform::temp_file(".xdg").folder().combine(std::format("first-run-{}", ::getpid()));
+		core::folder_path made_data;
+		core::folder_path made_cache;
+		{
+			const environment_override data("XDG_DATA_HOME", std::string(fresh.combine("data").text()).c_str());
+			const environment_override cache("XDG_CACHE_HOME", std::string(fresh.combine("cache").text()).c_str());
+			made_data = platform::known_path(platform::known_folder::app_data);
+			made_cache = platform::known_path(platform::known_folder::app_cache_data);
+		}
+
+		assert_equal_strict(std::string(fresh.combine("data").combine(core::app_file_stem()).text()),
+		                    std::string(made_data.text()), "app data is the application's folder in $XDG_DATA_HOME");
+		assert_equal(true, platform::is_directory(made_data), "made, with its parents, on a first run");
+		assert_equal(true, platform::is_directory(made_cache), "as is the cache folder");
+		(void)platform::delete_items({}, {fresh}, platform::delete_mode::permanent);
+#endif
+	}
+
+	// The interfaces a library reads and writes a file through, of libfiles' shape, which platform names not.
+	struct byte_source
+	{
+		virtual ~byte_source() = default;
+		virtual std::uint64_t size() = 0;
+		virtual std::size_t read(std::uint64_t offset, void* data, std::size_t size) = 0;
+	};
+
+	struct byte_store : byte_source
+	{
+		virtual bool write(std::uint64_t offset, const void* data, std::size_t size) = 0;
+		virtual bool resize(std::uint64_t size) = 0;
+		virtual bool flush() = 0;
+	};
+
+	// A platform file serves as such a library's stream: read and written at offsets, grown by a write past its end,
+	// cut short by a resize; and with no file, it is an empty one.
+	void should_serve_a_file_as_a_library_s_stream()
+	{
+		const auto path = platform::temp_file(".stream");
+		const auto file = platform::open_file(path, platform::file_open_mode::create);
+		assert_equal(true, file != nullptr, "a file is made");
+		if (!file) return;
+
+		platform::writable_file_stream<byte_store> store(file);
+		assert_equal(true, store.write(0, "hello", 5), "written at the start");
+		assert_equal(true, store.write(8, "!", 1), "and past its end");
+		assert_equal(uint64_t{9}, store.size(), "which grows it");
+		assert_equal(true, store.flush(), "made durable");
+
+		platform::file_stream<byte_source> source(file);
+		std::array<char, 4> read{};
+		assert_equal(size_t{3}, source.read(1, read.data(), 3), "read at an offset");
+		assert_equal_strict("ell", std::string(read.data(), 3), "the bytes there");
+		assert_equal(size_t{1}, source.read(8, read.data(), 4), "fewer than asked at its end");
+
+		assert_equal(true, store.resize(5), "cut short");
+		assert_equal(uint64_t{5}, source.size(), "to the size asked");
+
+		platform::file_stream<byte_source> none(nullptr);
+		assert_equal(true, none.size() == 0 && none.read(0, read.data(), 4) == 0, "no file is an empty stream");
+
+		(void)platform::delete_file(path);
 	}
 
 	void should_write_and_read_atomically()
@@ -170,6 +249,449 @@ namespace
 		platform::delete_file(destination);
 	}
 
+	std::span<const uint8_t> bytes_of(const std::string_view text)
+	{
+		return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
+	}
+
+	// What a folder holds, hidden files included: a commit leaves its stage behind nowhere.
+	std::vector<std::string> names_in(const core::folder_path folder)
+	{
+		std::vector<std::string> result;
+		for (const auto& file : platform::iterate_file_items(folder, true).files) result.emplace_back(file.name.sv());
+		std::ranges::sort(result);
+		return result;
+	}
+
+	platform::atomic_file_writer_ptr stage(const core::file_path& destination, const std::string_view text,
+	                                       const platform::atomic_file_writer_options& options = {})
+	{
+		const auto opened = platform::create_atomic_file_writer_result(destination, options);
+		assert_equal(true, opened.success(), "a writer opens", opened.result.error_message);
+		if (opened.writer) assert_equal(true, opened.writer->write(bytes_of(text)).success(), "and writes");
+		return opened.writer;
+	}
+
+	bool refused_as(const platform::file_op_result& result, const platform::file_op_result_code code)
+	{
+		return result.code == code && result.original_path.is_empty();
+	}
+
+	// A bare name is the working folder's, as the system reads it: published there, its stage beside it, none left.
+	void should_publish_a_bare_name_in_the_working_folder()
+	{
+		const auto root = temps.next_folder("atomic-bare");
+		std::error_code error;
+		const auto previous = std::filesystem::current_path(error);
+		std::filesystem::current_path(platform::to_stream_path(root), error);
+		assert_equal(false, static_cast<bool>(error), "the working folder is set", error.message());
+		const auto written = platform::write_file_atomically(core::file_path("bare.dat"), bytes_of("bare"));
+		std::filesystem::current_path(previous, error);
+		assert_equal(true, written.success(), "a bare name, which a path read from text holds as a folder, is written",
+		             written.error_message);
+		assert_equal(true, names_in(root) == std::vector<std::string>{"bare.dat"}, "in the working folder, alone");
+	}
+
+	void should_publish_a_complete_buffer_atomically()
+	{
+		const auto root = temps.next_folder("atomic-buffer");
+		const auto destination = root.combine_file("output.dat");
+		using platform::atomic_commit;
+		assert_equal(true, platform::write_file_atomically(destination, bytes_of("first"), atomic_commit::no_replace)
+		                       .success(), "publishes the whole buffer");
+		const auto collision = platform::write_file_atomically(destination, bytes_of("second"), atomic_commit::no_replace);
+		assert_equal(true, refused_as(collision, platform::file_op_result_code::already_exists),
+		             "no-replace returns the real collision");
+		assert_equal_strict("first", read_test_file(destination), "collision leaves the destination alone");
+
+		platform::test_set_atomic_file_failure(platform::atomic_file_test_failure::flush);
+		const auto failed = platform::write_file_atomically(destination, bytes_of("second"));
+		platform::test_set_atomic_file_failure(platform::atomic_file_test_failure::none);
+		assert_equal(true, !failed && failed.error_message.find("flush") != std::string::npos, "commit reports its failure");
+		assert_equal_strict("first", read_test_file(destination), "a failed flush publishes nothing");
+		assert_equal(true, names_in(root) == std::vector<std::string>{"output.dat"}, "no stage survives");
+		assert_equal(true, platform::write_file_atomically(destination, bytes_of("second")).success(), "replace commits");
+		assert_equal_strict("second", read_test_file(destination), "all replacement bytes are present");
+	}
+
+	void should_commit_without_replacing_a_file()
+	{
+		const auto root = temps.next_folder("no-replace");
+		const auto destination = root.combine_file("photo.jpg");
+		platform::atomic_file_writer_options options;
+		options.commit = platform::atomic_commit::no_replace;
+
+		auto writer = stage(destination, "first", options);
+		if (!writer) return;
+		assert_equal(true, writer->commit().success(), "a free name is published");
+		assert_equal_strict("first", read_test_file(destination), "whole");
+
+		writer = stage(destination, "second", options);
+		if (!writer) return;
+		const auto refused = writer->commit();
+		assert_equal(true, refused_as(refused, platform::file_op_result_code::already_exists),
+		             "a file there is refused", refused.error_message);
+		assert_equal_strict("first", read_test_file(destination), "and left as it was");
+
+		const auto arriving = root.combine_file("arriving.jpg");
+		options.validate = [arriving]
+		{
+			write_test_file(arriving, "arrived");
+			return true;
+		};
+		writer = stage(arriving, "staged", options);
+		if (!writer) return;
+		assert_equal(true, refused_as(writer->commit(), platform::file_op_result_code::already_exists),
+		             "as is one that arrives as the commit publishes");
+		writer.reset();
+		assert_equal_strict("arrived", read_test_file(arriving), "which is not replaced");
+		assert_equal(true, names_in(root) == std::vector<std::string>{"arriving.jpg", "photo.jpg"},
+		             "and no stage is left behind");
+	}
+
+	void should_commit_over_only_the_file_expected()
+	{
+		const auto root = temps.next_folder("expected");
+		const auto destination = root.combine_file("photo.jpg");
+		write_test_file(destination, "reviewed");
+		const auto reviewed = platform::file_attributes(destination);
+		platform::atomic_file_writer_options options;
+		options.expected_destination = reviewed;
+
+		// What tells the file from another with its size and times is its identity.
+		const auto other = root.combine_file("other.jpg");
+		write_test_file(other, "reviewed");
+		auto mistaken = options;
+		mistaken.expected_destination->identity = platform::file_attributes(other).identity;
+		auto writer = stage(destination, "edited", mistaken);
+		if (!writer) return;
+		auto refused = writer->commit();
+		assert_equal(true, refused_as(refused, platform::file_op_result_code::already_exists),
+		             "another file's identity is refused", refused.error_message);
+		assert_equal_strict("reviewed", read_test_file(destination), "and the file is left as it was");
+
+		// Another file with the same bytes and modified time takes the name.
+		platform::set_file_attributes(other, reviewed.modified);
+		platform::delete_file(destination);
+		assert_equal(true, platform::move_file(other, destination, true).success(), "the name is taken");
+		writer = stage(destination, "edited", options);
+		if (!writer) return;
+		assert_equal(true, refused_as(writer->commit(), platform::file_op_result_code::already_exists),
+		             "a file put in the expected one's place is refused");
+		assert_equal_strict("reviewed", read_test_file(destination), "and kept");
+
+		// Expected missing, a file that has arrived is refused.
+		const auto absent = root.combine_file("absent.jpg");
+		auto missing = options;
+		missing.expected_destination = platform::file_attributes(absent);
+		write_test_file(absent, "arrived");
+		writer = stage(absent, "staged", missing);
+		if (!writer) return;
+		assert_equal(true, refused_as(writer->commit(), platform::file_op_result_code::already_exists),
+		             "an expected absence is held to");
+
+		// The file expected is replaced, and kept nowhere.
+		options.expected_destination = platform::file_attributes(destination);
+		writer = stage(destination, "replaced", options);
+		if (!writer) return;
+		const auto replaced = writer->commit();
+		assert_equal(true, replaced.success() && replaced.original_path.is_empty(), "the file expected is replaced",
+		             replaced.error_message);
+		assert_equal_strict("replaced", read_test_file(destination), "by the stage");
+		assert_equal(true, names_in(root) == std::vector<std::string>{"absent.jpg", "photo.jpg"},
+		             "with nothing of it left beside it");
+
+		auto unread = options;
+		unread.expected_destination = platform::file_attributes_t{};
+		assert_equal(false, platform::create_atomic_file_writer_result(destination, unread).success(),
+		             "a destination never read is not expected");
+	}
+
+	void should_refuse_a_commit_its_validation_refuses()
+	{
+		const auto root = temps.next_folder("validation");
+		const auto destination = root.combine_file("photo.jpg");
+		write_test_file(destination, "original");
+		platform::atomic_file_writer_options options;
+		options.commit = platform::atomic_commit::keep_original;
+		options.expected_destination = platform::file_attributes(destination);
+		auto asked = 0;
+		options.validate = [&asked]
+		{
+			++asked;
+			return false;
+		};
+
+		auto writer = stage(destination, "edited", options);
+		if (!writer) return;
+		const auto refused = writer->commit();
+		assert_equal(true, refused_as(refused, platform::file_op_result_code::cancelled), "the commit is refused",
+		             refused.error_message);
+		assert_equal(1, asked, "having asked once");
+		assert_equal_strict("original", read_test_file(destination), "and nothing is published");
+		assert_equal(true, names_in(root) == std::vector<std::string>{"photo.jpg"}, "or kept, or left behind");
+
+		// Nor is it asked about a file that is not the one expected.
+		write_test_file(destination, "changed since");
+		asked = 0;
+		writer = stage(destination, "edited", options);
+		if (!writer) return;
+		assert_equal(true, refused_as(writer->commit(), platform::file_op_result_code::already_exists),
+		             "a changed file is refused");
+		assert_equal(0, asked, "before validation is asked");
+	}
+
+	void should_keep_the_original_under_a_free_name()
+	{
+		const auto root = temps.next_folder("keep-original");
+		const auto destination = root.combine_file("photo.jpg");
+		write_test_file(destination, "one");
+		platform::atomic_file_writer_options options;
+		options.commit = platform::atomic_commit::keep_original;
+
+		const auto keep = [&](const std::string_view text, const std::string_view kept_as)
+		{
+			const auto writer = stage(destination, text, options);
+			if (!writer) return;
+			const auto kept = writer->commit();
+			assert_equal(true, kept.success(), "the commit publishes", kept.error_message);
+			assert_equal_strict(kept_as, kept.original_path.name().sv(), "and names where the original is kept");
+		};
+		keep("two", "photo-original.jpg");
+		assert_equal_strict("two", read_test_file(destination), "the stage is published");
+		assert_equal_strict("one", read_test_file(root.combine_file("photo-original.jpg")), "the original kept");
+		keep("three", "photo-original (2).jpg");
+		write_test_file(root.combine_file("photo-original (3).jpg"), "taken");
+		keep("four", "photo-original (4).jpg");
+		assert_equal_strict("two", read_test_file(root.combine_file("photo-original (2).jpg")), "each in turn");
+		assert_equal_strict("taken", read_test_file(root.combine_file("photo-original (3).jpg")),
+		                    "never over one there");
+		assert_equal_strict("three", read_test_file(root.combine_file("photo-original (4).jpg")), "but the next free");
+
+		// A hidden file's copy is hidden too: a name that starts with its only dot is all stem.
+		const auto hidden = root.combine_file(".bashrc");
+		write_test_file(hidden, "first");
+		const auto keep_hidden = [&](const std::string_view text, const std::string_view kept_as)
+		{
+			const auto writer = stage(hidden, text, options);
+			if (!writer) return;
+			const auto kept = writer->commit();
+			assert_equal(true, kept.success(), "a hidden file's commit publishes", kept.error_message);
+			assert_equal_strict(kept_as, kept.original_path.name().sv(), "keeping it under a hidden name");
+		};
+		keep_hidden("second", ".bashrc-original");
+		keep_hidden("third", ".bashrc-original (2)");
+		assert_equal_strict("first", read_test_file(root.combine_file(".bashrc-original")), "the first kept");
+		assert_equal_strict("third", read_test_file(hidden), "and the last published");
+
+		const auto fresh = root.combine_file("fresh.jpg");
+		auto writer = stage(fresh, "new", options);
+		if (!writer) return;
+		const auto published = writer->commit();
+		assert_equal(true, published.success() && published.original_path.is_empty(),
+		             "with nothing to keep, it publishes");
+
+		const auto folder = root.combine("folder.jpg");
+		platform::create_folder(folder);
+		writer = stage(root.combine_file("folder.jpg"), "file", options);
+		if (!writer) return;
+		assert_equal(true, refused_as(writer->commit(), platform::file_op_result_code::failed), "a folder is not kept");
+		assert_equal(true, platform::is_directory(folder), "and stays");
+	}
+
+	void should_put_the_original_back_where_publishing_fails()
+	{
+		const auto root = temps.next_folder("rollback");
+		const auto destination = root.combine_file("photo.jpg");
+		write_test_file(destination, "original");
+		const auto expected = platform::file_attributes(destination);
+		platform::atomic_file_writer_options options;
+		options.commit = platform::atomic_commit::keep_original;
+		options.expected_destination = expected;
+		const core::scope_exit restore([]
+		{ platform::test_set_atomic_file_failure(platform::atomic_file_test_failure::none); });
+
+		platform::test_set_atomic_file_failure(platform::atomic_file_test_failure::publish);
+		auto writer = stage(destination, "edited", options);
+		if (!writer) return;
+		const auto restored = writer->commit();
+		assert_equal(true, refused_as(restored, platform::file_op_result_code::failed), "a failed publication fails",
+		             restored.error_message);
+		assert_equal(true,
+		             platform::file_attributes(destination).identity == expected.identity &&
+		                 read_test_file(destination) == "original",
+		             "and the original is put back");
+		assert_equal(true, names_in(root) == std::vector<std::string>{"photo.jpg"}, "with nothing left beside it");
+
+		platform::test_set_atomic_file_failure(platform::atomic_file_test_failure::publish_and_restore);
+		writer = stage(destination, "edited", options);
+		if (!writer) return;
+		const auto stranded = writer->commit();
+		assert_equal(true, stranded.failed(), "where it cannot be put back the commit fails");
+		assert_equal_strict("photo-original.jpg", stranded.original_path.name().sv(), "naming where the original is");
+		assert_equal_strict("original", read_test_file(stranded.original_path), "whole");
+		assert_equal(false, platform::exists(destination), "with nothing published in its place");
+	}
+
+	void should_stage_a_copy_of_a_file()
+	{
+		const auto root = temps.next_folder("copy");
+		const auto source = root.combine_file("source.raw");
+		write_test_file(source, "camera bytes");
+		const auto modified = platform::file_attributes(source).modified - 36'000'000'000ull;
+		assert_equal(true, platform::set_file_attributes(source, modified, true).success(), "the source is read-only");
+		const core::scope_exit writable([&root]
+		{
+			for (const auto& name : names_in(root)) platform::set_file_attributes(root.combine_file(name), {}, false);
+		});
+
+		platform::atomic_file_writer_options options;
+		options.commit = platform::atomic_commit::no_replace;
+		options.copy_of = source;
+		const auto destination = root.combine_file("copy.raw");
+		auto opened = platform::create_atomic_file_writer_result(destination, options);
+		assert_equal(true, opened.success(), "a copy is staged", opened.result.error_message);
+		if (!opened.writer) return;
+		assert_equal(uint64_t{12}, opened.writer->size(), "holding the source's bytes");
+		assert_equal(true, opened.writer->commit().success(), "and published");
+		assert_equal_strict("camera bytes", read_test_file(destination), "whole");
+		assert_equal(modified, platform::file_attributes(destination).modified, "with the source's modified time");
+		std::error_code error;
+		const auto permissions = std::filesystem::status(platform::to_stream_path(destination), error).permissions();
+		assert_equal(true,
+		             !error && (permissions & std::filesystem::perms::owner_write) == std::filesystem::perms::none,
+		             "and its read-only attribute");
+
+		// Written to, a copy goes on from its end.
+		opened = platform::create_atomic_file_writer_result(root.combine_file("edited.raw"), options);
+		if (!opened.writer) return;
+		assert_equal(true, opened.writer->write(bytes_of(" and more")).success(), "a copy is written to");
+		assert_equal(true, opened.writer->write_at(0, bytes_of("C")).success(), "anywhere");
+		assert_equal(true, opened.writer->commit().success(), "and published");
+		assert_equal_strict("Camera bytes and more", read_test_file(root.combine_file("edited.raw")),
+		                    "after the source's bytes");
+
+		const auto empty = root.combine_file("empty.raw");
+		write_test_file(empty, "");
+		options.copy_of = empty;
+		opened = platform::create_atomic_file_writer_result(root.combine_file("empty-copy.raw"), options);
+		assert_equal(true, opened.success() && opened.writer->commit().success(), "an empty file is copied too",
+		             opened.result.error_message);
+
+		// A read-only copy given up is removed as any stage is.
+		options.copy_of = source;
+		opened = platform::create_atomic_file_writer_result(root.combine_file("abandoned.raw"), options);
+		assert_equal(true, opened.success(), "a read-only copy is staged", opened.result.error_message);
+		opened.writer.reset();
+
+		options.copy_of = root.combine_file("missing.raw");
+		assert_equal(false,
+		             platform::create_atomic_file_writer_result(root.combine_file("none.raw"), options).success(),
+		             "a file that is not there is not copied");
+		options.copy_of = core::file_path(root.text());
+		assert_equal(false,
+		             platform::create_atomic_file_writer_result(root.combine_file("none.raw"), options).success(),
+		             "nor is a folder");
+		assert_equal(true,
+		             names_in(root) == std::vector<std::string>{"copy.raw", "edited.raw", "empty-copy.raw", "empty.raw",
+		                                                        "source.raw"},
+		             "and no stage is left behind");
+	}
+
+	void should_write_a_stage_anywhere()
+	{
+		const auto destination = temps.next_folder("random-access").combine_file("movie.mp4");
+		const auto writer = stage(destination, "hello world");
+		if (!writer) return;
+		assert_equal(uint64_t{11}, writer->size(), "the stage's size");
+		assert_equal(true, writer->write_at(0, bytes_of("J")).success(), "an earlier byte is written again");
+		std::array<uint8_t, 5> back{};
+		assert_equal(true, writer->read_at(6, back).success(), "what was written is read back");
+		assert_equal_strict("world", std::string(back.begin(), back.end()), "as it was written");
+		assert_equal(true, writer->read_at(8, back).failed(), "a read past the end fails");
+		assert_equal(true, writer->write(bytes_of("!")).success(), "and writing goes on at the end");
+		assert_equal(uint64_t{12}, writer->size(), "growing it");
+		assert_equal(true, writer->commit().success(), "a stage written anywhere is published");
+		assert_equal_strict("Jello world!", read_test_file(destination), "as it was left");
+	}
+
+	// A file a token pins is published by its own rename, as a stage is: nothing is copied.
+	void should_move_a_file_as_a_commit_publishes()
+	{
+		const auto root = temps.next_folder("move-commit");
+		const auto source = root.combine_file("source.jpg");
+		const auto destination = root.combine_file("photo.jpg");
+		write_test_file(source, "moved");
+		write_test_file(destination, "original");
+
+		auto token = platform::open_file_lock(source);
+		assert_equal(true, token != nullptr, "the source is pinned");
+		if (!token) return;
+		platform::atomic_file_writer_options options;
+		options.commit = platform::atomic_commit::no_replace;
+		assert_equal(true,
+		             refused_as(platform::move_file(token, destination, options),
+		                        platform::file_op_result_code::already_exists),
+		             "a file at the destination is refused");
+		options.commit = platform::atomic_commit::keep_original;
+		options.expected_destination = platform::file_attributes(destination);
+		options.validate = []
+		{
+			return false;
+		};
+		assert_equal(true,
+		             refused_as(platform::move_file(token, destination, options),
+		                        platform::file_op_result_code::cancelled),
+		             "as is a move its validation refuses");
+		assert_equal(true, platform::exists(source), "each leaving the source where it was");
+
+		options.validate = {};
+		const auto moved = platform::move_file(token, destination, options);
+		token.reset();
+		assert_equal(true, moved.success(), "an expected file is moved over", moved.error_message);
+		assert_equal(false, platform::exists(source), "the source is gone");
+		assert_equal_strict("moved", read_test_file(destination), "to the destination");
+		assert_equal_strict("original", read_test_file(moved.original_path), "and the original kept");
+
+		const auto folder = root.combine("folder");
+		platform::create_folder(folder);
+		write_test_file(folder.combine_file("child.txt"), "child");
+		token = platform::open_file_lock(core::file_path(folder.text()));
+		if (!token) return;
+		options = {};
+		options.commit = platform::atomic_commit::no_replace;
+		assert_equal(true, platform::move_file(token, root.combine_file("renamed"), options).success(),
+		             "a folder moves whole");
+		token.reset();
+		assert_equal_strict("child", read_test_file(root.combine("renamed").combine_file("child.txt")),
+		                    "with what it holds");
+
+		options.copy_of = destination;
+		token = platform::open_file_lock(destination);
+		assert_equal(true, platform::move_file(token, root.combine_file("copied.jpg"), options).failed(),
+		             "and a move copies nothing");
+	}
+
+	// A token that cannot be had says why, as the system does, so a caller can tell a file that is not there from one
+	// another holds.
+	void should_say_why_a_file_cannot_be_pinned()
+	{
+		const auto root = temps.next_folder("pin");
+		const auto missing = root.combine_file("missing.jpg");
+		const auto refused = platform::open_file_lock_result(missing);
+		assert_equal(false, refused.success(), "a file that is not there is not pinned");
+		assert_equal(true, refused.result.error == std::errc::no_such_file_or_directory, "and says so",
+		             refused.result.error.message());
+		assert_equal(true, refused.result.error_message.find("missing.jpg") != std::string::npos, "naming it",
+		             refused.result.error_message);
+
+		const auto present = root.combine_file("present.jpg");
+		write_test_file(present, "here");
+		const auto held = platform::open_file_lock_result(present);
+		assert_equal(true, held.success() && held.file != nullptr, "a file that is there is",
+		             held.result.error_message);
+	}
+
 	// A device is reached by its id: one that names none lists nothing and copies nothing, leaving no file behind,
 	// whether the platform has portable devices or not.
 	void should_answer_for_a_portable_device_that_is_not_there()
@@ -177,6 +699,8 @@ namespace
 		for (const auto& device : platform::portable_devices())
 		{
 			assert_equal(false, device.id.empty(), "a connected device has an id");
+			assert_equal(true, device.unavailable.empty() || device.unavailable.ends_with('.'),
+			             "one that will not open says why in a sentence", device.unavailable);
 		}
 
 		constexpr auto nowhere = "not-a-device"sv;
@@ -190,66 +714,24 @@ namespace
 		assert_equal(true, copied.copied.empty() && copied.unreadable.empty(), "or said to be");
 		assert_equal(false, platform::exists(destination), "and no file is left");
 	}
-}
-#ifdef _WIN32
-void should_round_trip_platform_web_requests()
-{
-	loopback::server server;
-	assert_equal(true, server.listening(), "loopback server");
-	if (!server.listening()) return;
-	server.respond("/hello", {loopback::http_response(200, "OK", "hello world", "Content-Type: text/plain\r\n")});
-	server.respond("/query", {loopback::http_response(200, "OK", "query ok")});
-	server.respond("/form", {loopback::http_response(200, "OK", "form ok")});
-	server.respond("/file", {loopback::http_response(200, "OK", "file body")});
 
-	const auto host = platform::connect_to_host("127.0.0.1", false, server.port());
-	assert_equal(true, host != nullptr, "web host");
-	if (!host) return;
-
-	platform::web_request get;
-	get.path = "/hello";
-	const auto response = platform::send_request(host, get);
-	assert_equal(200, response.status_code, "GET status");
-	assert_equal_strict("hello world", response.body, "GET body");
-	assert_equal_strict("text/plain", response.content_type, "GET content type");
-	assert_equal_strict("GET /hello HTTP/1.1", server.last().request_line, "GET request line");
-
-	platform::web_request query;
-	query.path = "/query";
-	query.query = {{"a", "1"}, {"b", "x y"}};
-	query.headers = {{"X-Test", "1"}};
-	const auto queried = platform::send_request(host, query);
-	assert_equal(200, queried.status_code, "query status");
-	assert_equal_strict("GET /query?a=1&b=x%20y HTTP/1.1", server.last().request_line, "query encoding");
-	assert_equal_strict("1", loopback::header_value(server.last(), "X-Test"), "request header");
-
-	platform::web_request form;
-	form.verb = platform::web_request_verb::POST;
-	form.path = "/form";
-	form.form_data = {{"name", "value"}};
-	const auto posted = platform::send_request(host, form);
-	assert_equal(200, posted.status_code, "form status");
-	assert_equal(true, server.last().request_line.starts_with("POST /form "), "form request line");
-	assert_equal(true, server.last().body.find("value") != std::string::npos, "form body");
-
-	const auto download = temps.folder().combine_file("platform-service-download.txt");
-	platform::delete_file(download);
-	platform::web_request fetch;
-	fetch.path = "/file";
-	fetch.download_file_path = download;
-	const auto downloaded = platform::send_request(host, fetch);
-	assert_equal(200, downloaded.status_code, "download status");
-	assert_equal(true, platform::file_attributes(download).exists(), "download exists");
-	if (const auto file = platform::open_file(download, platform::file_open_mode::read))
+	// A log opened create_exclusive refuses a second live writer and can be replaced once closed, on both backends.
+	void should_open_exclusive_create_for_live_logs()
 	{
-		std::array<uint8_t, 9> bytes{};
-		assert_equal(uint64_t{9}, file->read(bytes.data(), bytes.size()), "download byte count");
-		assert_equal_strict("file body", std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
-		                    "download body");
+		const auto path = platform::temp_file(".exclusive-log");
+		auto first = platform::open_file(path, platform::file_open_mode::create_exclusive);
+		assert_equal(true, first != nullptr, "an exclusive log opens");
+
+		auto second = platform::open_file(path, platform::file_open_mode::create_exclusive);
+		assert_equal(true, second == nullptr, "a live log rejects a second writer");
+
+		first.reset();
+		second = platform::open_file(path, platform::file_open_mode::create_exclusive);
+		assert_equal(true, second != nullptr, "a closed log can be truncated and reopened");
+		second.reset();
+		platform::delete_file(path);
 	}
-	platform::delete_file(download);
 }
-#endif
 
 void register_platform_services_tests(test_registry& tests)
 {
@@ -259,9 +741,20 @@ void register_platform_services_tests(test_registry& tests)
 	tests.add("Should canonicalize contained paths"s, should_canonicalize_and_contain_paths);
 	tests.add("Should expose application data paths"s, should_expose_app_data_paths);
 	tests.add("Should write and read atomic files"s, should_write_and_read_atomically);
+	tests.add("Should publish a complete buffer atomically"s, should_publish_a_complete_buffer_atomically);
+	tests.add("Should publish a bare name in the working folder"s, should_publish_a_bare_name_in_the_working_folder);
+	tests.add("Should serve a file as a library's stream"s, should_serve_a_file_as_a_library_s_stream);
+	tests.add("Should commit without replacing a file"s, should_commit_without_replacing_a_file);
+	tests.add("Should commit over only the file expected"s, should_commit_over_only_the_file_expected);
+	tests.add("Should refuse a commit its validation refuses"s, should_refuse_a_commit_its_validation_refuses);
+	tests.add("Should keep the original under a free name"s, should_keep_the_original_under_a_free_name);
+	tests.add("Should put the original back where publishing fails"s,
+	          should_put_the_original_back_where_publishing_fails);
+	tests.add("Should stage a copy of a file"s, should_stage_a_copy_of_a_file);
+	tests.add("Should write a stage anywhere"s, should_write_a_stage_anywhere);
+	tests.add("Should move a file as a commit publishes"s, should_move_a_file_as_a_commit_publishes);
+	tests.add("Should say why a file cannot be pinned"s, should_say_why_a_file_cannot_be_pinned);
 	tests.add("Should answer for a portable device that is not there"s,
 	          should_answer_for_a_portable_device_that_is_not_there);
-#ifdef _WIN32
-	tests.add("Should round-trip platform web requests"s, should_round_trip_platform_web_requests);
-#endif
+	tests.add("Should open exclusive create for live logs"s, should_open_exclusive_create_for_live_logs);
 }

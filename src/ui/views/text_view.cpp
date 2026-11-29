@@ -8,6 +8,7 @@
 // Purpose: Text-view scrolling, command routing, caret timing, and render metrics.
 
 #include "libdesktop/ui/views/text_view.h"
+#include "../text/clipboard_internal.h"
 
 #include <algorithm>
 #include <any>
@@ -38,7 +39,7 @@ ui::view_host& ui::text_view::default_view_host()
 
 ui::text_view::text_view(view_host& host, const view_theme& theme, view_context* const context,
                          text_clipboard* const clipboard) :
-	view_base(theme), _host(host), _context(context), _clipboard(clipboard ? clipboard : &system_clipboard())
+	view_base(theme), _host(host), _context(context), _clipboard(clipboard ? clipboard : &detail::system_clipboard())
 {
 }
 
@@ -181,16 +182,16 @@ bool ui::text_view::on_text(const std::string_view text)
 	return false;
 }
 
-bool ui::text_view::on_wheel(const core::pointi loc, const int delta, const platform::key_state keys)
+bool ui::text_view::on_wheel(const platform::wheel_event& e)
 {
-	if (keys.control)
+	if (e.keys.control)
 	{
-		zoom(delta > 0 ? 2 : -2);
+		zoom(e.delta > 0 ? 2 : -2);
 		return true;
 	}
-	if (view_base::on_wheel(loc, delta, keys)) return true;
-	if (delta == 0) return false;
-	set_scroll_pixel(_scroll_offset.y - delta * std::max(1, _font_extent.cy));
+	if (view_base::on_wheel({.loc = e.loc, .delta = e.delta, .keys = e.keys})) return true;
+	if (e.delta == 0) return false;
+	set_scroll_pixel(_scroll_offset.y - e.delta * std::max(1, _font_extent.cy));
 	return true;
 }
 
@@ -203,11 +204,10 @@ std::vector<ui::command_ptr> ui::text_view::default_popup_menu()
 {
 	std::vector<command_ptr> items;
 
-	const auto make = [](const std::string_view text, const std::function<void()>& action, const bool is_enabled)
+	const auto make = [](const std::string_view text, std::function<void()> action, const bool is_enabled)
 	{
-		auto command = std::make_shared<ui::command>(text, std::any{}, action, false);
-		command->enable = is_enabled;
-		return command;
+		return std::make_shared<ui::command>(
+			ui::command{.text = std::string(text), .enable = is_enabled, .invoke = std::move(action)});
 	};
 
 	items.emplace_back(make("Cu&t", [this] { (void)cut_text_to_clipboard(); }, can_cut_text()));

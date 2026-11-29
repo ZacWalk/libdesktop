@@ -5,12 +5,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Runs a shell application over an offscreen window - its menu bar and content, its fixed-step loop,
-// the keys its steps read and its menus' accelerators - by sending its window real key messages. No window
-// is visible on the desktop.
+// Purpose: Runs a shell application over an offscreen window - its menu bar and content, its scripted steps and its
+// fixed-step loop, the keys its steps read and its menus' accelerators - by queueing real key input on its window, as
+// the system queues a person's, and by holding a key from outside, as an agent does. No window is visible on the
+// desktop.
 
 #include "libdesktop/platform.h"
-#include "libdesktop/platform/win32.h"
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/shell.h"
 
@@ -41,7 +41,7 @@ namespace
 		{
 			auto reload = std::make_shared<ui::command>();
 			reload->text = "&Reload";
-			reload->kba.push_back({platform::keys::F5, 0});
+			reload->accelerators.push_back({platform::keys::F5, 0});
 			reload->invoke = [this]
 			{
 				++_accelerated;
@@ -76,24 +76,64 @@ namespace
 			check(content.left == 0 && content.width() > 0 && content.height() > 0, "and fills the window across");
 			check(!client.is_empty(), "the window is made");
 			check(_content_saw_window, "before the content, which can read its scale");
+			const auto extent = frame()->client_extent();
+			check(!extent.is_empty(), "its client area has a size");
+			const core::pointi inside{extent.cx / 2, extent.cy / 3};
+			check(frame()->screen_to_client(frame()->client_to_screen(inside)) == inside,
+			      "a point taken to the screen and back is where it was");
+			const auto placement = window()->placement();
+			check(placement && !placement->bounds.is_empty() && !placement->maximized,
+			      "the window says where it returns to, restored");
+			check(ui::is_hidden_from_desktop(frame()), "and is kept from the desktop while it paints");
+			check(ui::native_window(frame()) != nullptr, "the frame names the window that owns what it shows");
 			// An application's sounds play wherever there is an endpoint to play them through.
 			const auto has_endpoint = !platform::list_audio_playback_devices().empty();
 			check(platform::sound_init() == has_endpoint, "sound starts when there is an endpoint");
 			platform::sound_shutdown();
-			_window = std::any_cast<HWND>(frame()->handle());
-			SendMessageW(_window, WM_SETFOCUS, 0, 0);
-			_started = platform::monotonic_seconds();
+			check(ui::post_focus(frame(), true), "focus is queued on the window");
+			_started = core::now();
 			return true;
 		}
 
 		bool key(const char32_t key, platform::key_state) override
 		{
 			if (key == 'A') ++_keyed;
+			if (key == 'D') ++_held_keyed;
 			return key == 'A';
+		}
+
+		// Steps run by number first, as a capture's are, with the script before each holding the keys they read; then
+		// the loop that keeps their rate.
+		int main_loop() override
+		{
+			_scripting = true;
+			std::vector<int> asked;
+			const auto run = run_steps(6, [this, &asked](const int step)
+			{
+				asked.push_back(step);
+				if (step == 2) keys().down('S');
+				if (step == 4) keys().up('S');
+				return true;
+			});
+			check(run == 6 && asked == std::vector<int>{0, 1, 2, 3, 4, 5},
+			      "a scripted run takes each step it asks for, in order");
+			check(_script_pressed_at == 2 && _script_released_at == 4, "and each step reads the keys its script holds");
+			check(run_steps(6, [](const int step) { return step < 2; }) == 2, "the script ends a run where it says");
+			_scripting = false;
+			_started = core::now();
+			return shell::main_loop();
 		}
 
 		void step(const double seconds) override
 		{
+			if (_scripting)
+			{
+				if (keys().pressed('S')) _script_pressed_at = _scripted;
+				if (keys().released('S')) _script_released_at = _scripted;
+				++_scripted;
+				return;
+			}
+
 			if (_quit_at != 0)
 			{
 				++_late_steps;
@@ -103,17 +143,14 @@ namespace
 			++_steps;
 			check_once(seconds > 0.0049 && seconds < 0.0051, "each step is a fixed two hundredth of a second");
 
-			// Posted, the messages arrive as a person's would: between steps, when the loop pumps.
-			const auto post = [this](const UINT message, const char32_t key, const bool repeat = false)
+			// Queued, the keys arrive as a person's would: between steps, when the loop pumps.
+			const auto down = [this](const char32_t key, const bool repeat = false)
 			{
-				const LPARAM flags = message == WM_KEYUP ? 0xC0000001 : repeat ? 0x40000001 : 0;
-				PostMessageW(_window, message, key, flags);
+				ui::post_key(frame(), key, true, repeat);
 			};
-			// Alt's own messages carry the context bit, as the keyboard's do.
-			const auto post_system = [this](const UINT message, const char32_t key)
+			const auto up = [this](const char32_t key)
 			{
-				const LPARAM flags = message == WM_SYSKEYUP ? 0xC0000001 : 0x20000001;
-				PostMessageW(_window, message, key, flags);
+				ui::post_key(frame(), key, false);
 			};
 
 			switch (_stage)
@@ -121,7 +158,7 @@ namespace
 			case 0:
 				if (_steps == 3)
 				{
-					post(WM_KEYDOWN, 'A');
+					down('A');
 					_stage = 1;
 				}
 				break;
@@ -135,7 +172,7 @@ namespace
 				break;
 			case 2:
 				check(keys().held('A') && !keys().pressed('A'), "it stays held, pressed only once");
-				post(WM_KEYUP, 'A');
+				up('A');
 				_stage = 3;
 				break;
 			case 3:
@@ -143,8 +180,8 @@ namespace
 				{
 					check(keys().released('A'), "a key let go is released in the first step after");
 					// Both reach the window before the next step: that step still sees the tap.
-					post(WM_KEYDOWN, 'B');
-					post(WM_KEYUP, 'B');
+					down('B');
+					up('B');
 					_stage = 4;
 				}
 				break;
@@ -153,10 +190,10 @@ namespace
 				{
 					check(keys().released('B') && !keys().held('B'), "a tap between steps is kept");
 					// Held, the key repeats; the command it invoked does not.
-					post(WM_KEYDOWN, platform::keys::F5);
-					post(WM_KEYDOWN, platform::keys::F5, true);
-					post(WM_KEYDOWN, platform::keys::F5, true);
-					post(WM_KEYUP, platform::keys::F5);
+					down(platform::keys::F5);
+					down(platform::keys::F5, true);
+					down(platform::keys::F5, true);
+					up(platform::keys::F5);
 					_stage = 5;
 				}
 				break;
@@ -166,7 +203,7 @@ namespace
 					check(_accelerated == 1, "a menu's accelerator invokes its command once, held or not");
 					check(!keys().pressed(platform::keys::F5) && !keys().held(platform::keys::F5),
 					      "and is not a key the steps read");
-					post(WM_KEYDOWN, 'C');
+					down('C');
 					_stage = 6;
 				}
 				break;
@@ -175,11 +212,11 @@ namespace
 				{
 					// Alt alone puts the menu bar in menu mode, which takes the keys - the release of one held from
 					// before included - until Escape leaves it.
-					post_system(WM_SYSKEYDOWN, platform::keys::ALT);
-					post_system(WM_SYSKEYUP, platform::keys::ALT);
-					post(WM_KEYUP, 'C');
-					post(WM_KEYDOWN, platform::keys::ESCAPE);
-					post(WM_KEYUP, platform::keys::ESCAPE);
+					down(platform::keys::ALT);
+					up(platform::keys::ALT);
+					up('C');
+					down(platform::keys::ESCAPE);
+					up(platform::keys::ESCAPE);
 					_stage = 7;
 					_menu_mode_at = _steps;
 				}
@@ -188,17 +225,28 @@ namespace
 				if (!keys().held('C') || _steps > _menu_mode_at + 40)
 				{
 					check(!keys().held('C'), "a key held as the menu bar takes the keyboard is let go of with it");
+					// Held from outside, as an agent holds a game's key: down until it is let go, without repeating.
+					check(ui::send_key_down(frame(), 'D'), "a key is pressed and held from outside");
 					_stage = 8;
-					_finished_at = _steps;
 				}
+				break;
+			case 8:
+				check(keys().held('D') && _held_keyed == 1, "the steps see it held, and it does not repeat");
+				check(ui::send_key_up(frame(), 'D'), "and it is let go of from outside");
+				_stage = 9;
+				break;
+			case 9:
+				check(!keys().held('D'), "which the steps see");
+				_stage = 10;
+				_finished_at = _steps;
 				break;
 			default: break;
 			}
 
-			if ((_stage == 8 && _steps >= _finished_at + 40) || _steps == 1000)
+			if ((_stage == 10 && _steps >= _finished_at + 40) || _steps == 1000)
 			{
-				const auto elapsed = platform::monotonic_seconds() - _started;
-				check(_stage == 8, "the keys reach the steps that read them");
+				const auto elapsed = core::now() - _started;
+				check(_stage == 10, "the keys reach the steps that read them");
 				check(elapsed > _steps / static_cast<double>(steps_per_second) * 0.8,
 				      "the steps keep their rate rather than racing");
 				check(_paints > 1, "the content is painted again after its steps");
@@ -212,7 +260,6 @@ namespace
 		int late_steps() const { return _late_steps; }
 
 	private:
-		HWND _window = nullptr;
 		double _started = 0.0;
 		int _steps = 0;
 		int _stage = 0;
@@ -221,6 +268,7 @@ namespace
 		int _quit_at = 0;
 		int _late_steps = 0;
 		int _keyed = 0;
+		int _held_keyed = 0;
 		int _accelerated = 0;
 		int _paints = 0;
 		int _checks = 0;
@@ -228,6 +276,10 @@ namespace
 		bool _fixed_step_failed = false;
 		bool _fixed_step_checked = false;
 		bool _content_saw_window = false;
+		bool _scripting = false;
+		int _scripted = 0;
+		int _script_pressed_at = -1;
+		int _script_released_at = -1;
 
 		void check(const bool ok, const std::string_view what)
 		{

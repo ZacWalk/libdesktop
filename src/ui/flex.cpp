@@ -328,12 +328,11 @@ namespace ui
 			const auto all_centered = line.count != 0 &&
 			                          std::ranges::all_of(line.indices(), [&items](const size_t item_index)
 			{ return items[item_index].center_line; });
-			auto justify = all_centered ? flex_justify::center : container.justify;
-			if (auto_margin_index != line.count)
-			{
-				justify = flex_justify::start;
-			}
-			else if (justify == flex_justify::center)
+			// An auto margin takes the free space, so its line is justified at the start.
+			const auto justify = auto_margin_index != line.count ? flex_justify::start
+			                     : all_centered                  ? flex_justify::center
+			                                                     : container.justify;
+			if (justify == flex_justify::center)
 			{
 				main_cursor += free_space / 2;
 			}

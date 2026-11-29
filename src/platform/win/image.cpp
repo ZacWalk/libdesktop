@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Windows Imaging Component image loading with bounded decode policies.
+// Purpose: Windows Imaging Component image loading with bounded decode policies, and encoding a surface as PNG.
 
 #include "libdesktop/platform.h"
 
@@ -329,7 +329,7 @@ namespace
 		auto result = std::make_shared<core::surface>();
 		try
 		{
-			if (!result->alloc(static_cast<int>(width), static_cast<int>(height), core::texture_format::ARGB,
+			if (!result->alloc(static_cast<int>(width), static_cast<int>(height), core::pixel_format::bgra8,
 			                   core::orientation::top_left))
 			{
 				error = platform::image_load_error::too_large;
@@ -550,5 +550,145 @@ std::vector<std::string> platform::installed_image_extensions()
 	}
 	std::sort(result.begin(), result.end());
 	result.erase(std::unique(result.begin(), result.end()), result.end());
+	return result;
+}
+
+namespace
+{
+	bool every_pixel_opaque(const core::surface_view& image)
+	{
+		if (image.format == core::pixel_format::bgrx8) return true;
+
+		for (auto y = 0; y < image.height; ++y)
+		{
+			const auto* const line = image.pixels + y * image.stride;
+			for (auto x = 0; x < image.width; ++x)
+				if (line[x * 4 + 3] != 0xff) return false;
+		}
+
+		return true;
+	}
+
+	HRESULT write_png_pixels(IWICBitmapFrameEncode* frame, const core::surface_view& image, const bool opaque)
+	{
+		const auto width = static_cast<size_t>(image.width);
+		std::vector<uint8_t> row(width * (opaque ? 3 : 4));
+		auto hr = S_OK;
+
+		for (auto y = 0; y < image.height && SUCCEEDED(hr); ++y)
+		{
+			const auto* const line = image.pixels + y * image.stride;
+
+			if (opaque)
+			{
+				for (size_t x = 0; x < width; ++x) std::memcpy(&row[x * 3], &line[x * 4], 3);
+			}
+			else
+			{
+				std::memcpy(row.data(), line, row.size());
+			}
+
+			hr = frame->WritePixels(1, static_cast<UINT>(row.size()), static_cast<UINT>(row.size()), row.data());
+		}
+
+		return hr;
+	}
+}
+
+namespace
+{
+	// The picture as a PNG with each row filtered as the option says - none, or each as suits it best - or empty, with
+	// why in the log.
+	std::vector<uint8_t> encode_png_filtered(IWICImagingFactory* const factory, const core::surface_view& image,
+	                                         const bool opaque, const WICPngFilterOption filter_option)
+	{
+		const core::sizei extent{image.width, image.height};
+		const auto wanted = opaque ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
+		auto format = wanted;
+		ComPtr<IStream> stream;
+		ComPtr<IWICBitmapEncoder> encoder;
+		ComPtr<IWICBitmapFrameEncode> frame;
+		ComPtr<IPropertyBag2> options;
+
+		auto hr = factory ? CreateStreamOnHGlobal(nullptr, TRUE, &stream) : E_NOINTERFACE;
+		if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+		if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+		if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, &options);
+
+		if (SUCCEEDED(hr) && options)
+		{
+			// An encoder that does not know the option keeps its own.
+			PROPBAG2 filter{};
+			filter.pstrName = const_cast<LPOLESTR>(L"FilterOption");
+			VARIANT value;
+			VariantInit(&value);
+			value.vt = VT_UI1;
+			value.bVal = static_cast<BYTE>(filter_option);
+			options->Write(1, &filter, &value);
+		}
+
+		if (SUCCEEDED(hr)) hr = frame->Initialize(options.Get());
+		if (SUCCEEDED(hr)) hr = frame->SetSize(static_cast<UINT>(extent.cx), static_cast<UINT>(extent.cy));
+		if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+		if (SUCCEEDED(hr) && !IsEqualGUID(format, wanted)) hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+		if (SUCCEEDED(hr)) hr = write_png_pixels(frame.Get(), image, opaque);
+		if (SUCCEEDED(hr)) hr = frame->Commit();
+		if (SUCCEEDED(hr)) hr = encoder->Commit();
+
+		STATSTG written{};
+		HGLOBAL memory = nullptr;
+		if (SUCCEEDED(hr)) hr = stream->Stat(&written, STATFLAG_NONAME);
+		if (SUCCEEDED(hr)) hr = GetHGlobalFromStream(stream.Get(), &memory);
+
+		std::vector<uint8_t> result;
+
+		if (SUCCEEDED(hr))
+		{
+			const auto* const bytes = static_cast<const uint8_t*>(GlobalLock(memory));
+
+			if (bytes)
+			{
+				result.assign(bytes, bytes + static_cast<size_t>(written.cbSize.QuadPart));
+				GlobalUnlock(memory);
+			}
+			else
+			{
+				hr = E_OUTOFMEMORY;
+			}
+		}
+
+		if (FAILED(hr))
+		{
+			core::log(__FUNCTION__, std::format("WIC could not encode the PNG (0x{:08x})", static_cast<uint32_t>(hr)));
+			return {};
+		}
+
+		return result;
+	}
+}
+
+std::vector<uint8_t> platform::encode_png(const core::surface_view& image)
+{
+	if (!image.pixels || image.width <= 0 || image.height <= 0 || !core::is_packed(image.format))
+	{
+		core::log(__FUNCTION__, "Only a packed surface is encoded as PNG");
+		return {};
+	}
+
+	com_apartment apartment;
+
+	if (!apartment.ready())
+	{
+		core::log(__FUNCTION__, com_failure_diagnostic(apartment.result()));
+		return {};
+	}
+
+	const auto factory = make_factory();
+	const auto opaque = every_pixel_opaque(image);
+
+	// A window's flat areas deflate smallest unfiltered, and a photograph's gradients filtered: each is tried.
+	auto result = encode_png_filtered(factory.Get(), image, opaque, WICPngFilterNone);
+	auto filtered = encode_png_filtered(factory.Get(), image, opaque, WICPngFilterAdaptive);
+	if (!filtered.empty() && (result.empty() || filtered.size() < result.size())) result = std::move(filtered);
 	return result;
 }

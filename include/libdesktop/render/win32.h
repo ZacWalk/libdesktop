@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "libdesktop/render.h"
 #include "libdesktop/platform/win32.h"
 
 #undef SelectBitmap
@@ -354,7 +355,7 @@ public:
 	struct entry
 	{
 		core::sizei dims;
-		core::texture_format format = core::texture_format::None;
+		core::pixel_format format = core::pixel_format::none;
 		ComPtr<ID3D11Texture2D> texture;
 		// Null for a texture that was never drawn; it is given views when it next is.
 		texture_views_ptr views;
@@ -367,7 +368,7 @@ public:
 	void give(entry e);
 
 	// The oldest entry of this size and format that no scene still draws, or one with no texture.
-	entry take(core::sizei dims, core::texture_format format);
+	entry take(core::sizei dims, core::pixel_format format);
 
 	void clear();
 
@@ -375,7 +376,7 @@ public:
 
 	size_t bytes() const { return _bytes; }
 
-	static size_t texture_bytes(core::sizei dims, core::texture_format format);
+	static size_t texture_bytes(core::sizei dims, core::pixel_format format);
 
 private:
 	std::vector<entry> _entries; // oldest first

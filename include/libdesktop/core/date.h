@@ -10,6 +10,12 @@
 
 #pragma once
 
+#include "libdesktop/core/primitives.h"
+#include "libdesktop/core/strings.h"
+
+#include <string>
+#include <string_view>
+
 namespace core
 {
 	struct day_t

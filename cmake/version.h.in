@@ -1,0 +1,16 @@
+// This file is part of libdesktop, a C++20 platform layer for desktop applications
+// Copyright 2026  Zac Walker
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Purpose: The version of libdesktop an application is built against. Generated from the version in CMakeLists.txt's
+// project() each time the build is configured: edit that, not this.
+
+#pragma once
+
+#define LIBDESKTOP_VERSION_MAJOR @libdesktop_VERSION_MAJOR@
+#define LIBDESKTOP_VERSION_MINOR @libdesktop_VERSION_MINOR@
+#define LIBDESKTOP_VERSION_PATCH @libdesktop_VERSION_PATCH@
+#define LIBDESKTOP_VERSION_STRING "@libdesktop_VERSION@"
