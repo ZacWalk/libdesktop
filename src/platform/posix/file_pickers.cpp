@@ -10,6 +10,7 @@
 
 #include "libdesktop/platform.h"
 #include "../agent.h"
+#include "system.h"
 
 #include <mutex>
 
@@ -43,15 +44,17 @@ bool platform::browse_for_folder(window* owner, core::folder_path& path, const s
 {
 	if (detail::agent_skips("a folder picker")) return false;
 	const auto pickers = current_pickers();
-	if (!pickers || !pickers->browse_for_folder) return false;
-
-	// What the picker was given stays as it was unless the user chose.
-	auto chosen = path;
-	if (!pickers->browse_for_folder(owner, chosen, title)) return false;
-	path = chosen;
-	return true;
+	if (pickers && pickers->browse_for_folder)
+	{
+		// What the picker was given stays as it was unless the user chose.
+		auto chosen = path;
+		if (!pickers->browse_for_folder(owner, chosen, title)) return false;
+		path = chosen;
+		return true;
+	}
+	if (const auto native = sys::native_browse_for_folder(owner, path, title)) return *native;
+	return false;
 }
-
 
 bool platform::prompt_for_open_paths(std::vector<core::file_path>& paths,
                                      const std::vector<file_dialog_filter>& filters, const bool allow_multiple)
@@ -65,12 +68,15 @@ bool platform::prompt_for_open_paths(window* owner, std::vector<core::file_path>
 {
 	if (detail::agent_skips("an open picker")) return false;
 	const auto pickers = current_pickers();
-	if (!pickers || !pickers->open_paths) return false;
-
-	auto chosen = paths;
-	if (!pickers->open_paths(owner, chosen, filters, allow_multiple, title) || chosen.empty()) return false;
-	paths = std::move(chosen);
-	return true;
+	if (pickers && pickers->open_paths)
+	{
+		auto chosen = paths;
+		if (!pickers->open_paths(owner, chosen, filters, allow_multiple, title) || chosen.empty()) return false;
+		paths = std::move(chosen);
+		return true;
+	}
+	if (const auto native = sys::native_open_paths(owner, paths, filters, allow_multiple, title)) return *native;
+	return false;
 }
 
 bool platform::prompt_for_save_path(core::file_path& path, const std::vector<file_dialog_filter>& filters)
@@ -83,10 +89,13 @@ bool platform::prompt_for_save_path(window* owner, core::file_path& path,
 {
 	if (detail::agent_skips("a save picker")) return false;
 	const auto pickers = current_pickers();
-	if (!pickers || !pickers->save_path) return false;
-
-	auto chosen = path;
-	if (!pickers->save_path(owner, chosen, filters, title)) return false;
-	path = chosen;
-	return true;
+	if (pickers && pickers->save_path)
+	{
+		auto chosen = path;
+		if (!pickers->save_path(owner, chosen, filters, title)) return false;
+		path = chosen;
+		return true;
+	}
+	if (const auto native = sys::native_save_path(owner, path, filters, title)) return *native;
+	return false;
 }

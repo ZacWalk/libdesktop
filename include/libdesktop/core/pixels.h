@@ -489,7 +489,10 @@ namespace core
 
 	constexpr int calc_stride(const int cx, const int bytes_per_pixel) noexcept
 	{
-		return (cx * bytes_per_pixel + 15) & ~15;
+		if (cx <= 0 || bytes_per_pixel <= 0) return 0;
+		const auto bytes = static_cast<int64_t>(cx) * bytes_per_pixel + 15;
+		if (bytes > std::numeric_limits<int>::max()) return 0;
+		return static_cast<int>(bytes & ~int64_t{15});
 	}
 
 	inline double calc_mega_pixels(const double x, const double y) noexcept
@@ -509,9 +512,9 @@ namespace core
 		{
 			if (this == &other) return *this;
 			_max = other._max;
-			memcpy_s(_r, alloc_size, other._r, alloc_size);
-			memcpy_s(_g, alloc_size, other._g, alloc_size);
-			memcpy_s(_b, alloc_size, other._b, alloc_size);
+			std::memcpy(_r, other._r, alloc_size);
+			std::memcpy(_g, other._g, alloc_size);
+			std::memcpy(_b, other._b, alloc_size);
 
 			return *this;
 		}
@@ -597,12 +600,63 @@ namespace core
 		v.chroma_stride;
 	};
 
+	namespace detail
+	{
+		template <class FormatEnum, class OrientationType> consteval void check_view_enums() noexcept
+		{
+			if constexpr (std::is_enum_v<FormatEnum>)
+			{
+				if constexpr (requires { FormatEnum::bgrx8; })
+					static_assert(std::to_underlying(FormatEnum::bgrx8) == std::to_underlying(pixel_format::bgrx8));
+				if constexpr (requires { FormatEnum::nv12; })
+					static_assert(std::to_underlying(FormatEnum::nv12) == std::to_underlying(pixel_format::nv12));
+				if constexpr (requires { FormatEnum::bgra8; })
+					static_assert(std::to_underlying(FormatEnum::bgra8) == std::to_underlying(pixel_format::bgra8));
+				if constexpr (requires { FormatEnum::rgbx16; })
+					static_assert(std::to_underlying(FormatEnum::rgbx16) == std::to_underlying(pixel_format::rgbx16));
+				if constexpr (requires { FormatEnum::rgba16; })
+					static_assert(std::to_underlying(FormatEnum::rgba16) == std::to_underlying(pixel_format::rgba16));
+				if constexpr (requires { FormatEnum::p010; })
+					static_assert(std::to_underlying(FormatEnum::p010) == std::to_underlying(pixel_format::p010));
+			}
+			if constexpr (std::is_enum_v<OrientationType>)
+			{
+				if constexpr (requires { OrientationType::top_left; })
+					static_assert(std::to_underlying(OrientationType::top_left) ==
+					              std::to_underlying(orientation::top_left));
+				if constexpr (requires { OrientationType::top_right; })
+					static_assert(std::to_underlying(OrientationType::top_right) ==
+					              std::to_underlying(orientation::top_right));
+				if constexpr (requires { OrientationType::bottom_right; })
+					static_assert(std::to_underlying(OrientationType::bottom_right) ==
+					              std::to_underlying(orientation::bottom_right));
+				if constexpr (requires { OrientationType::bottom_left; })
+					static_assert(std::to_underlying(OrientationType::bottom_left) ==
+					              std::to_underlying(orientation::bottom_left));
+				if constexpr (requires { OrientationType::left_top; })
+					static_assert(std::to_underlying(OrientationType::left_top) ==
+					              std::to_underlying(orientation::left_top));
+				if constexpr (requires { OrientationType::right_top; })
+					static_assert(std::to_underlying(OrientationType::right_top) ==
+					              std::to_underlying(orientation::right_top));
+				if constexpr (requires { OrientationType::right_bottom; })
+					static_assert(std::to_underlying(OrientationType::right_bottom) ==
+					              std::to_underlying(orientation::right_bottom));
+				if constexpr (requires { OrientationType::left_bottom; })
+					static_assert(std::to_underlying(OrientationType::left_bottom) ==
+					              std::to_underlying(orientation::left_bottom));
+			}
+		}
+	}
+
 	// A view as another library's view of the same shape - libfiles::image_view for its encoders, libmug::image_view
-	// for its detector - member by member, the format and the orientation cast. Their planar views assume BT.601:
-	// a different matrix returns an empty view rather than silently relabeling it.
+	// for its detector - member by member, the format and the orientation cast (verified at compile time for every
+	// overlapping enumerator). Their planar views assume BT.601: a different matrix returns an empty view rather than
+	// silently relabeling it.
 	template <view_shaped View> constexpr View view_as(const surface_view& v) noexcept
 	{
 		if constexpr (std::is_same_v<View, surface_view>) return v;
+		detail::check_view_enums<decltype(View::format), decltype(View::orientation)>();
 		if ((v.format == pixel_format::nv12 || v.format == pixel_format::p010) && v.yuv_space &&
 		    *v.yuv_space != color_space::rec601_limited && *v.yuv_space != color_space::rec601_full)
 			return {};
@@ -624,6 +678,7 @@ namespace core
 	template <view_shaped View> constexpr surface_view view_of(const View& v) noexcept
 	{
 		if constexpr (std::is_same_v<View, surface_view>) return v;
+		detail::check_view_enums<decltype(View::format), decltype(View::orientation)>();
 		surface_view result;
 		result.pixels = v.pixels;
 		result.stride = v.stride;
@@ -801,9 +856,35 @@ namespace core
 			// half-height interleaved chroma plane, so the buffer is 1.5x the luma size.
 			const auto is_yuv = fmt == pixel_format::nv12 || fmt == pixel_format::p010;
 			const auto bytes_per_luma = bytes_per_pixel(fmt);
+			const auto stride = calc_stride(cx, bytes_per_luma);
 
-			_stride = calc_stride(cx, bytes_per_luma);
-			const auto size = is_yuv ? (_stride * cy * 3_z / 2_z) : (_stride * cy);
+			if (stride <= 0)
+			{
+				const auto message = std::format("pixel stride overflow {}x{}", cx, cy);
+				core::log(__FUNCTION__, message);
+				throw app_exception(message);
+			}
+
+			const auto stride_z = static_cast<size_t>(stride);
+			const auto cy_z = static_cast<size_t>(cy);
+			constexpr auto max_bytes = std::numeric_limits<size_t>::max() - 64_z;
+			if (cy_z > max_bytes / stride_z)
+			{
+				const auto message = std::format("pixel buffer overflow {}x{}", cx, cy);
+				core::log(__FUNCTION__, message);
+				throw app_exception(message);
+			}
+
+			const auto plane = stride_z * cy_z;
+			if (is_yuv && plane / 2_z > max_bytes / 3_z)
+			{
+				const auto message = std::format("pixel buffer overflow {}x{}", cx, cy);
+				core::log(__FUNCTION__, message);
+				throw app_exception(message);
+			}
+
+			_stride = stride_z;
+			const auto size = is_yuv ? (plane / 2_z * 3_z) : plane;
 
 			// Allocated again at the size it already has, a surface keeps its block and is written over: at a
 			// video frame's size a fresh block is fresh pages to fault in and clear, every frame.
@@ -837,7 +918,7 @@ namespace core
 
 			for (int y = 0; y < _dimensions.cy; ++y)
 			{
-				memcpy_s(_pixels.get() + y * stride_out, stride_out, p + y * stride_in, copy_bytes);
+				std::memcpy(_pixels.get() + y * stride_out, p + y * stride_in, copy_bytes);
 			}
 		}
 
@@ -848,8 +929,8 @@ namespace core
 			if (!has_addressable_pixels(_format) || !has_addressable_pixels(s._format) ||
 			    is_wide(_format) != is_wide(s._format) || src.left < 0 || src.top < 0 || src.right > s._dimensions.cx ||
 			    src.bottom > s._dimensions.cy || src.width() < 1 || src.height() < 1 || location.x < 0 ||
-			    location.y < 0 || location.x + src.width() > _dimensions.cx ||
-			    location.y + src.height() > _dimensions.cy)
+			    location.y < 0 || static_cast<int64_t>(location.x) + src.width() > _dimensions.cx ||
+			    static_cast<int64_t>(location.y) + src.height() > _dimensions.cy)
 			{
 				return;
 			}
@@ -857,12 +938,12 @@ namespace core
 			const ptrdiff_t stride_this = _stride;
 			const ptrdiff_t stride_src = s._stride;
 			const ptrdiff_t pixel_bytes = calc_bytes_per_pixel(_format);
-			const ptrdiff_t copy_bytes_len = src.width() * pixel_bytes;
+			const size_t copy_bytes_len = static_cast<size_t>(src.width() * pixel_bytes);
 
 			for (int y = 0; y < src.height(); ++y)
 			{
-				memcpy_s(_pixels.get() + (y + location.y) * stride_this + location.x * pixel_bytes, stride_this,
-				         s._pixels.get() + (y + src.top) * stride_src + src.left * pixel_bytes, copy_bytes_len);
+				std::memcpy(_pixels.get() + (y + location.y) * stride_this + location.x * pixel_bytes,
+				            s._pixels.get() + (y + src.top) * stride_src + src.left * pixel_bytes, copy_bytes_len);
 			}
 		}
 

@@ -41,7 +41,7 @@ namespace
 		{
 			auto reload = std::make_shared<ui::command>();
 			reload->text = "&Reload";
-			reload->accelerators.push_back({platform::keys::F5, 0});
+			reload->accelerators.push_back({platform::key::f5, 0});
 			reload->invoke = [this]
 			{
 				++_accelerated;
@@ -59,9 +59,9 @@ namespace
 		ui::element_ptr make_content() override
 		{
 			// Made once the window is: what it needs of the window - its scale - is there to read.
-			_content_saw_window = frame()->handle().has_value() && frame()->scale_factor() > 0.0;
+			_content_saw_window = frame().handle().has_value() && frame().scale_factor() > 0.0;
 
-			return std::make_shared<ui::canvas_element>([this](render::draw_context& dc, const core::recti bounds)
+			return std::make_unique<ui::canvas_element>([this](render::draw_context& dc, const core::recti bounds)
 			{
 				++_paints;
 				dc.draw_rect(bounds, core::color(0.2f, 0.4f, 0.6f, 1.0f));
@@ -71,17 +71,18 @@ namespace
 		bool start(std::string_view) override
 		{
 			const auto content = content_bounds();
-			const auto client = frame()->window_bounds();
-			check(content.top > 0, "the content sits below the menu bar");
+			const auto client = frame().window_bounds();
+			check(platform::has_global_menu_bar() ? content.top == 0 : content.top > 0,
+			      "the content sits below the menu bar");
 			check(content.left == 0 && content.width() > 0 && content.height() > 0, "and fills the window across");
 			check(!client.is_empty(), "the window is made");
 			check(_content_saw_window, "before the content, which can read its scale");
-			const auto extent = frame()->client_extent();
+			const auto extent = frame().client_extent();
 			check(!extent.is_empty(), "its client area has a size");
 			const core::pointi inside{extent.cx / 2, extent.cy / 3};
-			check(frame()->screen_to_client(frame()->client_to_screen(inside)) == inside,
+			check(frame().screen_to_client(frame().client_to_screen(inside)) == inside,
 			      "a point taken to the screen and back is where it was");
-			const auto placement = window()->placement();
+			const auto placement = window().placement();
 			check(placement && !placement->bounds.is_empty() && !placement->maximized,
 			      "the window says where it returns to, restored");
 			check(ui::is_hidden_from_desktop(frame()), "and is kept from the desktop while it paints");
@@ -95,11 +96,11 @@ namespace
 			return true;
 		}
 
-		bool key(const char32_t key, platform::key_state) override
+		bool key(const platform::key key, platform::key_state) override
 		{
-			if (key == 'A') ++_keyed;
-			if (key == 'D') ++_held_keyed;
-			return key == 'A';
+			if (key == platform::key::a) ++_keyed;
+			if (key == platform::key::d) ++_held_keyed;
+			return key == platform::key::a;
 		}
 
 		// Steps run by number first, as a capture's are, with the script before each holding the keys they read; then
@@ -111,8 +112,8 @@ namespace
 			const auto run = run_steps(6, [this, &asked](const int step)
 			{
 				asked.push_back(step);
-				if (step == 2) keys().down('S');
-				if (step == 4) keys().up('S');
+				if (step == 2) keys().down(platform::key::s);
+				if (step == 4) keys().up(platform::key::s);
 				return true;
 			});
 			check(run == 6 && asked == std::vector<int>{0, 1, 2, 3, 4, 5},
@@ -128,8 +129,8 @@ namespace
 		{
 			if (_scripting)
 			{
-				if (keys().pressed('S')) _script_pressed_at = _scripted;
-				if (keys().released('S')) _script_released_at = _scripted;
+				if (keys().pressed(platform::key::s)) _script_pressed_at = _scripted;
+				if (keys().released(platform::key::s)) _script_released_at = _scripted;
 				++_scripted;
 				return;
 			}
@@ -144,11 +145,11 @@ namespace
 			check_once(seconds > 0.0049 && seconds < 0.0051, "each step is a fixed two hundredth of a second");
 
 			// Queued, the keys arrive as a person's would: between steps, when the loop pumps.
-			const auto down = [this](const char32_t key, const bool repeat = false)
+			const auto down = [this](const platform::key key, const bool repeat = false)
 			{
 				ui::post_key(frame(), key, true, repeat);
 			};
-			const auto up = [this](const char32_t key)
+			const auto up = [this](const platform::key key)
 			{
 				ui::post_key(frame(), key, false);
 			};
@@ -158,42 +159,44 @@ namespace
 			case 0:
 				if (_steps == 3)
 				{
-					down('A');
+					down(platform::key::a);
 					_stage = 1;
 				}
 				break;
 			case 1:
-				if (keys().held('A'))
+				if (keys().held(platform::key::a))
 				{
-					check(keys().pressed('A'), "a key held is pressed in the first step that sees it");
+					check(keys().pressed(platform::key::a), "a key held is pressed in the first step that sees it");
 					check(_keyed == 1, "and offered to the application");
 					_stage = 2;
 				}
 				break;
 			case 2:
-				check(keys().held('A') && !keys().pressed('A'), "it stays held, pressed only once");
-				up('A');
+				check(keys().held(platform::key::a) && !keys().pressed(platform::key::a),
+				      "it stays held, pressed only once");
+				up(platform::key::a);
 				_stage = 3;
 				break;
 			case 3:
-				if (!keys().held('A'))
+				if (!keys().held(platform::key::a))
 				{
-					check(keys().released('A'), "a key let go is released in the first step after");
+					check(keys().released(platform::key::a), "a key let go is released in the first step after");
 					// Both reach the window before the next step: that step still sees the tap.
-					down('B');
-					up('B');
+					down(platform::key::b);
+					up(platform::key::b);
 					_stage = 4;
 				}
 				break;
 			case 4:
-				if (keys().pressed('B'))
+				if (keys().pressed(platform::key::b))
 				{
-					check(keys().released('B') && !keys().held('B'), "a tap between steps is kept");
+					check(keys().released(platform::key::b) && !keys().held(platform::key::b),
+					      "a tap between steps is kept");
 					// Held, the key repeats; the command it invoked does not.
-					down(platform::keys::F5);
-					down(platform::keys::F5, true);
-					down(platform::keys::F5, true);
-					up(platform::keys::F5);
+					down(platform::key::f5);
+					down(platform::key::f5, true);
+					down(platform::key::f5, true);
+					up(platform::key::f5);
 					_stage = 5;
 				}
 				break;
@@ -201,42 +204,44 @@ namespace
 				if (_accelerated > 0)
 				{
 					check(_accelerated == 1, "a menu's accelerator invokes its command once, held or not");
-					check(!keys().pressed(platform::keys::F5) && !keys().held(platform::keys::F5),
+					check(!keys().pressed(platform::key::f5) && !keys().held(platform::key::f5),
 					      "and is not a key the steps read");
-					down('C');
+					down(platform::key::c);
 					_stage = 6;
 				}
 				break;
 			case 6:
-				if (keys().held('C'))
+				if (keys().held(platform::key::c))
 				{
 					// Alt alone puts the menu bar in menu mode, which takes the keys - the release of one held from
 					// before included - until Escape leaves it.
-					down(platform::keys::ALT);
-					up(platform::keys::ALT);
-					up('C');
-					down(platform::keys::ESCAPE);
-					up(platform::keys::ESCAPE);
+					down(platform::key::alt);
+					up(platform::key::alt);
+					up(platform::key::c);
+					down(platform::key::escape);
+					up(platform::key::escape);
 					_stage = 7;
 					_menu_mode_at = _steps;
 				}
 				break;
 			case 7:
-				if (!keys().held('C') || _steps > _menu_mode_at + 40)
+				if (!keys().held(platform::key::c) || _steps > _menu_mode_at + 40)
 				{
-					check(!keys().held('C'), "a key held as the menu bar takes the keyboard is let go of with it");
+					check(!keys().held(platform::key::c),
+					      "a key held as the menu bar takes the keyboard is let go of with it");
 					// Held from outside, as an agent holds a game's key: down until it is let go, without repeating.
-					check(ui::send_key_down(frame(), 'D'), "a key is pressed and held from outside");
+					check(ui::send_key_down(frame(), platform::key::d), "a key is pressed and held from outside");
 					_stage = 8;
 				}
 				break;
 			case 8:
-				check(keys().held('D') && _held_keyed == 1, "the steps see it held, and it does not repeat");
-				check(ui::send_key_up(frame(), 'D'), "and it is let go of from outside");
+				check(keys().held(platform::key::d) && _held_keyed == 1,
+				      "the steps see it held, and it does not repeat");
+				check(ui::send_key_up(frame(), platform::key::d), "and it is let go of from outside");
 				_stage = 9;
 				break;
 			case 9:
-				check(!keys().held('D'), "which the steps see");
+				check(!keys().held(platform::key::d), "which the steps see");
 				_stage = 10;
 				_finished_at = _steps;
 				break;
@@ -308,9 +313,9 @@ namespace
 int main(const int argc, char** argv)
 {
 	core::set_app_name("LibDesktop-Shell-Smoke");
-	const auto app = std::make_shared<shell_check>();
+	shell_check app;
 	const auto result = platform::run(app, argc, argv);
-	const auto quit_ok = result == passed_code && app->late_steps() == 0;
+	const auto quit_ok = result == passed_code && app.late_steps() == 0;
 	platform::write_stdout(std::format("{} quit ends the steps and run returns its code\n", quit_ok ? "PASS" : "FAIL"));
-	return quit_ok && app->failures() == 0 ? 0 : 1;
+	return quit_ok && app.failures() == 0 ? 0 : 1;
 }

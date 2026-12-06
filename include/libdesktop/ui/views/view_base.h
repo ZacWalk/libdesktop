@@ -10,6 +10,7 @@
 #pragma once
 
 #include "libdesktop/ui/controls.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/views/scrollbar.h"
 #include "libdesktop/ui/views/view_theme.h"
 
@@ -38,10 +39,12 @@ namespace ui
 
 		explicit view_base(const view_theme& theme) noexcept : _theme(theme)
 		{
+			traits.kind = control_kind::view;
 			traits.focus_on_click = true;
 			// A view lays out its document from its own corner, wherever the tree puts it.
 			traits.local_coordinates = true;
 		}
+		explicit view_base(const view_theme&& theme) = delete;
 
 		void clamp_scroll_offset() noexcept
 		{
@@ -98,9 +101,9 @@ namespace ui
 		virtual void scroll_column(int width);
 		[[nodiscard]] core::recti scroll_column_bounds() const noexcept
 		{
-			return _scroll_column > 0 ? core::recti{_view_extent.cx - _scroll_column, 0, _view_extent.cx,
-			                                        _view_extent.cy}
-			                          : core::recti{};
+			return _scroll_column > 0
+			           ? core::recti{_view_extent.cx - _scroll_column, 0, _view_extent.cx, _view_extent.cy}
+			           : core::recti{};
 		}
 		// The track in the column's lower half, empty while nothing scrolls
 		[[nodiscard]] core::recti scroll_column_track() const noexcept;
@@ -136,115 +139,120 @@ namespace ui
 			draw_scrollbars(dc);
 		}
 
-		void on_placed(render::measure_context& mc) override
+		bool on_event(const control_event& event) override
 		{
-			_view_extent = bounds.extent();
-			_hscroll.set_dpi_scale(mc.scale_factor);
-			_vscroll.set_dpi_scale(mc.scale_factor);
-			clamp_scroll_offset();
-		}
-
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			const auto client = client_rect();
-			const auto vertical = _scroll_column > 0 ? scroll_column_press(e.loc)
-			                                         : _vscroll.handle_mouse_down(e.loc, client);
-			if (vertical || _hscroll.handle_mouse_down(e.loc, client))
+			return ui::dispatch(event,
+			                    [this](const placed_event& e)
 			{
-				if (auto* const h = host()) h->capture_pointer(true);
-				invalidate();
-			}
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			const auto client = client_rect();
-			int position = 0;
-			if (_vscroll.tracking)
+				_view_extent = bounds.extent();
+				_hscroll.set_dpi_scale(e.mc().scale_factor);
+				_vscroll.set_dpi_scale(e.mc().scale_factor);
+				clamp_scroll_offset();
+			},
+			                    [this](const pointer_down_event& e)
 			{
-				if (_scroll_column > 0) scroll_column_drag(e.loc);
-				else if (_vscroll.handle_mouse_move(e.loc, client, position))
+				const auto client = client_rect();
+				const auto vertical = _scroll_column > 0 ? scroll_column_press(e.loc)
+				                                         : _vscroll.handle_mouse_down(e.loc, client);
+				if (vertical || _hscroll.handle_mouse_down(e.loc, client))
 				{
+					if (auto* const h = host()) h->capture_pointer(true);
+					invalidate();
+				}
+			},
+			                    [this](const pointer_move_event& e)
+			{
+				const auto client = client_rect();
+				int position = 0;
+				if (_vscroll.tracking)
+				{
+					if (_scroll_column > 0) scroll_column_drag(e.loc);
+					else if (_vscroll.handle_mouse_move(e.loc, client, position))
+					{
+						_scroll_offset.y = position;
+						_vscroll.update(_content_extent.cy, _view_extent.cy, position);
+						invalidate();
+					}
+					return;
+				}
+				if (_hscroll.tracking)
+				{
+					if (_hscroll.handle_mouse_move(e.loc, client, position))
+					{
+						_scroll_offset.x = position;
+						_hscroll.update(_content_extent.cx, _view_extent.cx, position);
+						invalidate();
+					}
+					return;
+				}
+
+				const auto over = _scroll_column > 0 ? scroll_column_track().contains(e.loc)
+				                                     : _vscroll.hit_test(e.loc, client);
+				const auto changed = _vscroll.set_hover(over) | _hscroll.set_hover(_hscroll.hit_test(e.loc, client));
+				if (changed || e.captured) invalidate();
+			},
+			                    [this](const pointer_up_event& e)
+			{
+				const auto client = client_rect();
+				int position = 0;
+				bool handled = false;
+				if (_vscroll.tracking && _scroll_column > 0)
+				{
+					scroll_column_release(e.loc);
+					handled = true;
+				}
+				else if (_vscroll.tracking)
+				{
+					handled = _vscroll.handle_mouse_up(e.loc, client, position);
 					_scroll_offset.y = position;
 					_vscroll.update(_content_extent.cy, _view_extent.cy, position);
-					invalidate();
 				}
-				return;
-			}
-			if (_hscroll.tracking)
-			{
-				if (_hscroll.handle_mouse_move(e.loc, client, position))
+				else if (_hscroll.tracking)
 				{
+					handled = _hscroll.handle_mouse_up(e.loc, client, position);
 					_scroll_offset.x = position;
 					_hscroll.update(_content_extent.cx, _view_extent.cx, position);
+				}
+				if (handled)
+				{
+					if (auto* const h = host()) h->capture_pointer(false);
 					invalidate();
 				}
-				return;
-			}
-
-			const auto over = _scroll_column > 0 ? scroll_column_track().contains(e.loc)
-			                                     : _vscroll.hit_test(e.loc, client);
-			const auto changed = _vscroll.set_hover(over) | _hscroll.set_hover(_hscroll.hit_test(e.loc, client));
-			if (changed || e.captured) invalidate();
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			const auto client = client_rect();
-			int position = 0;
-			bool handled = false;
-			if (_vscroll.tracking && _scroll_column > 0)
+			},
+			                    [this](const pointer_leave_event&)
 			{
-				scroll_column_release(e.loc);
-				handled = true;
-			}
-			else if (_vscroll.tracking)
+				_vscroll.hover_tracking = false;
+				_hscroll.hover_tracking = false;
+				if (_vscroll.set_hover(false) | _hscroll.set_hover(false)) invalidate();
+			},
+			                    // A scrollbar dragged when the pointer was taken stays where it was dragged to.
+			                    [this](const capture_lost_event&)
 			{
-				handled = _vscroll.handle_mouse_up(e.loc, client, position);
-				_scroll_offset.y = position;
-				_vscroll.update(_content_extent.cy, _view_extent.cy, position);
-			}
-			else if (_hscroll.tracking)
-			{
-				handled = _hscroll.handle_mouse_up(e.loc, client, position);
-				_scroll_offset.x = position;
-				_hscroll.update(_content_extent.cx, _view_extent.cx, position);
-			}
-			if (handled)
-			{
-				if (auto* const h = host()) h->capture_pointer(false);
+				if (!_vscroll.tracking && !_hscroll.tracking) return;
+				_vscroll.end_tracking();
+				_hscroll.end_tracking();
+				_vscroll.hover_tracking = false;
+				_hscroll.hover_tracking = false;
 				invalidate();
-			}
-		}
-
-		void on_pointer_leave(const platform::pointer_event& /*e*/) override
-		{
-			_vscroll.hover_tracking = false;
-			_hscroll.hover_tracking = false;
-			if (_vscroll.set_hover(false) | _hscroll.set_hover(false)) invalidate();
-		}
-
-		// A scrollbar dragged when the pointer was taken stays where it was dragged to.
-		void on_capture_lost() override
-		{
-			if (!_vscroll.tracking && !_hscroll.tracking) return;
-			_vscroll.end_tracking();
-			_hscroll.end_tracking();
-			_vscroll.hover_tracking = false;
-			_hscroll.hover_tracking = false;
-			invalidate();
-		}
-
-		bool on_wheel(const platform::wheel_event& e) override
-		{
-			if (e.delta == 0) return false;
-			const auto before = _scroll_offset;
-			if (e.keys.shift) _scroll_offset.x += e.delta;
-			else _scroll_offset.y -= e.delta;
-			clamp_scroll_offset();
-			if (_scroll_offset == before) return false;
-			invalidate();
-			return true;
+			},
+			                    [this](const wheel_event& e) -> bool
+			{
+				if (e.delta == 0) return false;
+				const auto before = _scroll_offset;
+				if (e.axis == platform::wheel_axis::horizontal) _scroll_offset.x += e.delta;
+				else if (e.keys.shift) _scroll_offset.x += e.delta;
+				else _scroll_offset.y -= e.delta;
+				clamp_scroll_offset();
+				if (_scroll_offset == before) return false;
+				invalidate();
+				return true;
+			}, [this](const scale_changed_event&)
+			{
+				const auto s = scale();
+				_hscroll.set_dpi_scale(s);
+				_vscroll.set_dpi_scale(s);
+				invalidate();
+			});
 		}
 
 		platform::cursor cursor_at(const core::pointi loc) const override
@@ -254,14 +262,6 @@ namespace ui
 				return platform::cursor::up_down;
 			if (_hscroll.hit_test(loc, client)) return platform::cursor::left_right;
 			return platform::cursor::normal;
-		}
-
-		void scale_changed() override
-		{
-			const auto s = scale();
-			_hscroll.set_dpi_scale(s);
-			_vscroll.set_dpi_scale(s);
-			invalidate();
 		}
 	};
 }

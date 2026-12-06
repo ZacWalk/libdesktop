@@ -90,7 +90,8 @@ namespace
 		};
 
 		const auto roomy = ui::arrange_bar(bounds, slots, gap, ui::bar_alignment::leading);
-		assert_equal(true, roomy.slots[0] == core::recti(10, 2, 130, 38), "the first slot starts the bar, centred in it");
+		assert_equal(true, roomy.slots[0] == core::recti(10, 2, 130, 38),
+		             "the first slot starts the bar, centred in it");
 		assert_equal(true, roomy.slots[1].is_empty(), "a slot with nothing to show is not placed");
 		assert_equal(true, roomy.slots[2] == core::recti(134, 5, 284, 35), "so the next sits one gap after the first");
 		assert_equal(true, roomy.remainder == core::recti(288, 0, 410, 40), "and the trailing end keeps what is left");
@@ -111,32 +112,46 @@ namespace
 	void should_centre_the_address_until_the_window_narrows()
 	{
 		ui::test::fake_measure_context mc({8, 16});
+		auto leading = toolbar_of(5);
+		auto leading_compact = toolbar_of(1);
+		auto trailing = toolbar_of(3);
+		auto trailing_compact = toolbar_of(1);
+		auto caption = toolbar_of(3, {40, 40});
 		ui::title_bar_parts parts;
-		parts.leading = toolbar_of(5);
-		parts.leading_compact = toolbar_of(1);
-		parts.trailing = toolbar_of(3);
-		parts.trailing_compact = toolbar_of(1);
-		parts.caption = toolbar_of(3, {40, 40});
+		parts.leading = leading.get();
+		parts.leading_compact = leading_compact.get();
+		parts.trailing = trailing.get();
+		parts.trailing_compact = trailing_compact.get();
+		parts.caption = caption.get();
 
 		const auto wide = ui::arrange_title_bar(mc, core::recti(0, 0, 3000, 48), parts);
 		assert_equal(1000, wide.address.width(), "a wide window gives the address its most");
 		assert_equal(1500, wide.address.center().x, "centred in the bar");
-		assert_equal(true, wide.leading == parts.leading && wide.trailing == parts.trailing,
+		assert_equal(true, wide.leading.get() == leading.get() && wide.trailing.get() == trailing.get(),
 		             "with the whole history before it and all that follows after it");
 		assert_equal(true, wide.leading_bounds.right < wide.address.left, "the history ends before the address");
 		assert_equal(true, wide.trailing_bounds.left > wide.address.right, "what follows starts after it");
-		assert_equal(true, wide.caption.right <= 3000 && wide.caption.width() == 120, "the caption buttons end the bar");
+		assert_equal(true, wide.caption.right <= 3000 && wide.caption.width() == 120,
+		             "the caption buttons end the bar");
 		assert_equal(true, wide.title.right < wide.leading_bounds.left, "the name has the room before the history");
 
 		const auto narrow = ui::arrange_title_bar(mc, core::recti(0, 0, 700, 48), parts);
-		assert_equal(true, narrow.trailing == parts.trailing_compact, "narrowed, what follows gives way to the menu");
+		assert_equal(true, narrow.trailing.get() == trailing_compact.get(),
+		             "narrowed, what follows gives way to the menu");
 		assert_equal(true, narrow.address.right < narrow.trailing_bounds.left, "the address ends before the menu");
-		assert_equal(true, narrow.trailing_bounds.right < narrow.caption.left, "which ends before the caption");
+		if (platform::caption_buttons_on_left())
+			assert_equal(true, narrow.caption.right < narrow.leading_bounds.left && narrow.trailing_bounds.right <= 700,
+			             "caption leads on the left and menu ends within the bar");
+		else assert_equal(true, narrow.trailing_bounds.right < narrow.caption.left, "which ends before the caption");
 		assert_equal(true, narrow.leading_bounds.right < narrow.address.left, "and the history still starts it");
 
 		const auto narrower = ui::arrange_title_bar(mc, core::recti(0, 0, 480, 48), parts);
-		assert_equal(true, narrower.leading == parts.leading_compact, "narrower, the history gives way to Back");
-		assert_equal(true, narrower.address.right < narrower.caption.left, "and the address stays off the caption");
+		assert_equal(true, narrower.leading.get() == leading_compact.get(), "narrower, the history gives way to Back");
+		if (platform::caption_buttons_on_left())
+			assert_equal(true, narrower.caption.right < narrower.address.left && narrower.address.right <= 480,
+			             "and the address stays off the left caption");
+		else
+			assert_equal(true, narrower.address.right < narrower.caption.left, "and the address stays off the caption");
 	}
 
 	// The title bar drags the window by its own ground: the name and the empty bar, not its toolbars or the address
@@ -144,22 +159,27 @@ namespace
 	void should_drag_the_window_by_the_title_bar_s_ground()
 	{
 		ui::test::fake_measure_context mc({8, 16});
+		auto leading = toolbar_of(5);
+		auto trailing = toolbar_of(2);
+		auto trailing_compact = toolbar_of(1);
+		auto caption = toolbar_of(3, {40, 40});
 		ui::title_bar_parts parts;
-		parts.leading = toolbar_of(5);
-		parts.trailing = toolbar_of(2);
-		parts.trailing_compact = toolbar_of(1);
-		parts.caption = toolbar_of(3, {40, 40});
-		const auto bar = std::make_shared<ui::title_bar>(parts);
+		parts.leading = leading.get();
+		parts.trailing = trailing.get();
+		parts.trailing_compact = trailing_compact.get();
+		parts.caption = caption.get();
+		const auto bar = std::make_unique<ui::title_bar>(parts);
 		bar->name(icon_index{}, "Application");
 		ui::edit_styles styles;
 		const auto address = ui::detail::make_edit(styles, "address", {});
-		bar->address(address);
+		bar->address(address.get());
 
 		const auto height = bar->measure(mc, 2000).cy;
 		assert_equal(true, height >= ui::address_height(mc), "the bar is taller than its address box");
 		bar->layout(mc, core::recti(0, 0, 2000, height));
 		const auto& placed = bar->arrangement();
-		assert_equal(true, address->is_visible() && address->bounds == placed.address, "the address box holds the edit");
+		assert_equal(true, address->is_visible() && address->bounds == placed.address,
+		             "the address box holds the edit");
 		assert_equal(false, bar->is_caption_area(placed.address.center()), "a press on the address is the edit's");
 		assert_equal(false, bar->is_caption_area(placed.leading_bounds.center()), "one on a toolbar is the toolbar's");
 		assert_equal(false, bar->is_caption_area(placed.caption.center()), "as one on a caption button is");
@@ -169,14 +189,19 @@ namespace
 		assert_equal(4, static_cast<int>(bar->shown().size()), "the history, address, what follows and the caption");
 
 		const auto task = toolbar_of(1, {60, 30});
-		bar->navigation(false, task);
+		bar->navigation(false, task.get());
 		bar->layout(mc, core::recti(0, 0, 2000, height));
 		assert_equal(false, address->is_visible(), "a task hides the address");
-		assert_equal(true, task->is_visible() && task->bounds.right == placed.caption.left - mc.padding2,
-		             "and puts its own bar at the right, next to the caption buttons");
-		assert_equal(true, std::ranges::find(bar->shown(), ui::control_ptr(parts.trailing_compact)) != bar->shown().end(),
+		if (platform::caption_buttons_on_left())
+			assert_equal(true, task->is_visible() && task->bounds.right == 2000 - mc.padding1 - mc.padding2,
+			             "and puts its own bar at the right");
+		else
+			assert_equal(true, task->is_visible() && task->bounds.right == placed.caption.left - mc.padding2,
+			             "and puts its own bar at the right, next to the caption buttons");
+		const auto shown = bar->shown();
+		assert_equal(true, std::ranges::find(shown, static_cast<ui::control*>(trailing_compact.get())) != shown.end(),
 		             "keeping the menu");
-		assert_equal(false, parts.leading->is_visible(), "while the history goes");
+		assert_equal(false, leading->is_visible(), "while the history goes");
 	}
 
 	void should_place_the_main_menu_with_the_address_bar_buttons()
@@ -193,17 +218,25 @@ namespace
 		ui::toolbar_styles styles;
 		styles.button_extent = {40, 40};
 
+		auto leading = toolbar_of(5);
+		auto leading_compact = toolbar_of(1);
+		auto trailing = toolbar_of(3);
+		auto menu = ui::make_toolbar(styles, {more});
+		auto caption = toolbar_of(3, {40, 40});
 		ui::title_bar_parts parts;
-		parts.leading = toolbar_of(5);
-		parts.leading_compact = toolbar_of(1);
-		parts.trailing = toolbar_of(3);
-		parts.menu = ui::make_toolbar(styles, {more});
-		parts.caption = toolbar_of(3, {40, 40});
+		parts.leading = leading.get();
+		parts.leading_compact = leading_compact.get();
+		parts.trailing = trailing.get();
+		parts.menu = menu.get();
+		parts.caption = caption.get();
 
 		const auto wide = ui::arrange_title_bar(mc, core::recti(0, 0, 3000, 48), parts);
 		assert_equal(40, wide.menu.width(), "the main menu's button has its place");
 		assert_equal(wide.trailing_bounds.right + mc.padding1, wide.menu.left, "beside the address tools");
-		assert_equal(true, wide.caption.left - wide.menu.right > mc.padding2, "away from the caption buttons");
+		if (platform::caption_buttons_on_left())
+			assert_equal(true, wide.caption.right < wide.leading_bounds.left && wide.menu.right <= 3000,
+			             "away from the left caption buttons");
+		else assert_equal(true, wide.caption.left - wide.menu.right > mc.padding2, "away from the caption buttons");
 		assert_equal(1500, wide.address.center().x, "and the address is still centred");
 
 		const auto narrow = ui::arrange_title_bar(mc, core::recti(0, 0, 480, 48), parts);
@@ -211,7 +244,7 @@ namespace
 		assert_equal(narrow.trailing_bounds.right + mc.padding1, narrow.menu.left,
 		             "and it stays beside the address tools without overlapping");
 		auto no_tools = parts;
-		no_tools.trailing.reset();
+		no_tools.trailing = nullptr;
 		const auto menu_alone = ui::arrange_title_bar(mc, core::recti(0, 0, 3000, 48), no_tools);
 		assert_equal(menu_alone.address.right + mc.padding1, menu_alone.menu.left,
 		             "the menu follows the address directly with no other tools");
@@ -219,27 +252,35 @@ namespace
 		auto none = parts;
 		none.menu = nullptr;
 		const auto without = ui::arrange_title_bar(mc, core::recti(0, 0, 3000, 48), none);
-		assert_equal(true, without.menu.is_empty() && without.trailing_bounds.right < without.caption.left,
-		             "a bar with no such button has no place for one");
+		if (platform::caption_buttons_on_left())
+			assert_equal(true, without.menu.is_empty() && without.trailing_bounds.right <= 3000,
+			             "a bar with no such button has no place for one");
+		else
+			assert_equal(true, without.menu.is_empty() && without.trailing_bounds.right < without.caption.left,
+			             "a bar with no such button has no place for one");
 
-		const auto bar = std::make_shared<ui::title_bar>(parts);
+		const auto bar = std::make_unique<ui::title_bar>(parts);
 		bar->name(icon_index{}, "Application");
 		const auto height = bar->measure(mc, 1200).cy;
-		ui::test::fake_window window(bar, {1200, height});
-		window.click(parts.menu->button_bounds(more).center());
+		ui::test::fake_window window(*bar, {1200, height});
+		window.click(menu->button_bounds(more).center());
 		assert_equal(1_z, window.menus.size(), "a press on the button drops its menu down");
-		assert_equal(true, parts.menu->open_menu(more), "and so does a key");
+		assert_equal(true, menu->open_menu(more), "and so does a key");
 		assert_equal(2_z, window.menus.size(), "from the button");
 		assert_equal(2, opened, "made as it opens each time");
-		assert_equal(false, parts.menu->open_menu(std::make_shared<ui::command>()), "a command it has no button for");
+		assert_equal(false, menu->open_menu(std::make_shared<ui::command>()), "a command it has no button for");
 
 		const auto task = toolbar_of(1, {60, 30});
-		bar->navigation(false, task);
+		bar->navigation(false, task.get());
 		window.layout();
 		const auto& hidden = bar->arrangement();
-		assert_equal(true, parts.menu->is_visible() && hidden.menu.right < task->bounds.left &&
-		                       task->bounds.right < hidden.caption.left,
-		             "a task keeps the menu and puts its own button next to the window caption");
+		const auto task_ok = platform::caption_buttons_on_left()
+		                         ? hidden.caption.right < hidden.menu.left && hidden.menu.right < task->bounds.left &&
+		                               task->bounds.right <= 1200
+		                         : hidden.menu.right < task->bounds.left && task->bounds.right < hidden.caption.left;
+		assert_equal(true, menu->is_visible() && !trailing->is_visible() && task_ok,
+		             "a task keeps the menu, hides navigation-only trailing tools, and puts its own button next to "
+		             "the window caption");
 	}
 
 	// The status bar's parts are kept clear of the corner the window is resized by; an optional part is the first
@@ -247,12 +288,12 @@ namespace
 	void should_give_the_status_what_the_bar_s_parts_leave()
 	{
 		ui::test::fake_measure_context mc({8, 16});
-		const auto bar = std::make_shared<ui::status_bar>();
+		const auto bar = std::make_unique<ui::status_bar>();
 		const auto lead = toolbar_of(1);
 		const auto view = toolbar_of(3);
 		const auto slider = ui::detail::make_slider(0, 10, {});
-		bar->leading({{lead}});
-		bar->trailing({{view}, {slider, 100, true}});
+		bar->leading({{lead.get()}});
+		bar->trailing({{view.get()}, {slider.get(), 100, true}});
 		bar->text("12 photos");
 
 		const auto height = bar->measure(mc, 1000).cy;
@@ -268,6 +309,48 @@ namespace
 		assert_equal(true, view->is_visible(), "before the commands");
 	}
 
+	// A bar borrows its parts from the application, which may let one go first, even between the bar's layout and its
+	// drawing: the bar leaves it out of what it shows, draws and walks from then on, and never reaches it again.
+	void should_leave_out_a_part_its_owner_has_let_go_of()
+	{
+		ui::test::fake_measure_context mc({8, 16});
+		auto leading = toolbar_of(2);
+		auto trailing = toolbar_of(1);
+		auto caption = toolbar_of(3, {40, 40});
+		ui::title_bar_parts parts;
+		parts.leading = leading.get();
+		parts.trailing = trailing.get();
+		parts.caption = caption.get();
+		const auto title = std::make_unique<ui::title_bar>(parts);
+		title->name(icon_index{}, "Application");
+		const auto height = title->measure(mc, 2000).cy;
+		title->layout(mc, core::recti(0, 0, 2000, height));
+		assert_equal(3_z, title->shown().size(), "the history, what follows and the caption");
+
+		trailing.reset();
+		ui::test::recording_draw_context dc;
+		title->render(dc, {});
+		auto walked = 0;
+		title->visit_children([&walked](ui::element&) { ++walked; });
+		assert_equal(2_z, title->shown().size(), "what the application let go of is left out of what the bar shows");
+		assert_equal(2, walked, "and of its walk");
+		assert_equal(false, static_cast<bool>(title->arrangement().trailing), "and of its arrangement");
+		title->layout(mc, core::recti(0, 0, 2000, height));
+		assert_equal(2_z, title->shown().size(), "laid out again, the bar arranges what is left");
+
+		const auto status = std::make_unique<ui::status_bar>();
+		const auto lead = toolbar_of(1);
+		auto view = toolbar_of(3);
+		status->leading({{lead.get()}});
+		status->trailing({{view.get()}});
+		status->text("12 photos");
+		status->layout(mc, core::recti(0, 0, 1000, status->measure(mc, 1000).cy));
+		view.reset();
+		status->render(dc, {});
+		const auto shown = status->shown();
+		assert_equal(true, shown.size() == 1 && shown.front() == lead.get(), "the status bar keeps what is left");
+	}
+
 	// Maximize shows while the window is restored and Restore while it is maximized, each the button snap layouts are
 	// offered over; close runs what the application says closing means.
 	void should_show_the_caption_button_that_applies()
@@ -275,12 +358,17 @@ namespace
 		auto closed = 0;
 		const auto commands = ui::make_caption_commands(ui::no_frame(), [&closed] { ++closed; });
 		assert_equal(4, static_cast<int>(commands.size()), "minimize, maximize, restore and close");
-		assert_equal(true, commands[1]->visible && !commands[2]->visible, "a window not maximized offers Maximize");
-		assert_equal(true, ui::is_maximize_caption(*commands[1]) && ui::is_maximize_caption(*commands[2]),
+		const size_t max_i = platform::caption_buttons_on_left() ? 2 : 1;
+		const size_t res_i = platform::caption_buttons_on_left() ? 3 : 2;
+		const size_t cls_i = platform::caption_buttons_on_left() ? 0 : 3;
+		assert_equal(true, commands[max_i]->visible && !commands[res_i]->visible,
+		             "a window not maximized offers Maximize");
+		assert_equal(true, ui::is_maximize_caption(*commands[max_i]) && ui::is_maximize_caption(*commands[res_i]),
 		             "both are the maximize caption button");
-		commands[3]->invoke();
+		commands[cls_i]->invoke();
 		assert_equal(1, closed, "close runs the application's close");
-		assert_equal(false, ui::update_caption_commands(commands, ui::no_frame()), "nothing changed, nothing to update");
+		assert_equal(false, ui::update_caption_commands(commands, ui::no_frame()),
+		             "nothing changed, nothing to update");
 	}
 
 	// Artwork as platform::load_app_icon gives it, 128 pixels square with straight alpha: an opaque red square in the
@@ -311,11 +399,14 @@ namespace
 	void should_draw_the_application_s_logo_before_its_name()
 	{
 		ui::test::fake_measure_context mc({8, 16});
+		auto leading = toolbar_of(2);
+		auto trailing = toolbar_of(1);
+		auto caption = toolbar_of(3, {40, 40});
 		ui::title_bar_parts parts;
-		parts.leading = toolbar_of(2);
-		parts.trailing = toolbar_of(1);
-		parts.caption = toolbar_of(3, {40, 40});
-		const auto bar = std::make_shared<ui::title_bar>(parts);
+		parts.leading = leading.get();
+		parts.trailing = trailing.get();
+		parts.caption = caption.get();
+		const auto bar = std::make_unique<ui::title_bar>(parts);
 		bar->name(icon_index{}, "Application");
 		bar->logo(red_square_artwork());
 
@@ -364,17 +455,84 @@ namespace
 		assert_equal(true, dc.textures.back().texture && dc.textures.back().texture != drawn.texture,
 		             "until the graphics it was made for are freed");
 	}
+
+	void should_place_caption_buttons_on_the_left_when_requested()
+	{
+		ui::test::fake_measure_context mc({8, 16});
+		auto leading = toolbar_of(5);
+		auto leading_compact = toolbar_of(1);
+		auto trailing = toolbar_of(3);
+		auto trailing_compact = toolbar_of(1);
+		auto menu = toolbar_of(1, {40, 40});
+		auto caption = toolbar_of(3, {40, 40});
+		ui::title_bar_parts parts;
+		parts.leading = leading.get();
+		parts.leading_compact = leading_compact.get();
+		parts.trailing = trailing.get();
+		parts.trailing_compact = trailing_compact.get();
+		parts.menu = menu.get();
+		parts.caption = caption.get();
+
+		const auto wide = ui::arrange_title_bar(mc, core::recti(0, 0, 1600, 48), parts, true);
+		assert_equal(mc.padding1, wide.caption.left, "left-side caption starts at the leading edge");
+		assert_equal(120, wide.caption.width(), "keeping its full width");
+		assert_equal(true, wide.title.left > wide.caption.right, "title begins after the left-side caption");
+		assert_equal(true, wide.leading_bounds.left > wide.caption.right, "history sits to the right of the caption");
+		assert_equal(true, wide.address.right < wide.trailing_bounds.left, "trailing tools follow the address");
+		assert_equal(true, wide.menu.right <= 1600 - mc.padding1, "menu stays within the trailing edge");
+
+		const auto narrow = ui::arrange_title_bar(mc, core::recti(0, 0, 560, 48), parts, true);
+		assert_equal(mc.padding1, narrow.caption.left, "narrowed, left-side caption keeps its leading place");
+		assert_equal(true, narrow.address.left >= narrow.caption.right,
+		             "and the address never overlaps the left-side caption");
+		assert_equal(true, narrow.menu.right <= 560 - mc.padding1, "nor overflows the right edge");
+
+		auto native_parts = parts;
+		native_parts.native_insets = {.left = 92, .right = 0, .height = 36, .native_buttons = true};
+		const auto native_wide = ui::arrange_title_bar(mc, core::recti(0, 0, 1600, 48), native_parts, true);
+		assert_equal(true, native_wide.caption.is_empty(), "native OS traffic lights omit custom caption buttons");
+		assert_equal(true, native_wide.title.left >= 92 + mc.padding2,
+		             "title starts clear of the native traffic-light inset");
+	}
+
+	void should_wire_title_bar_from_window_frame()
+	{
+		struct inset_frame final : ui::null_frame
+		{
+			platform::titlebar_insets native_titlebar_insets() const override
+			{
+				return {.left = 88, .right = 0, .height = 32, .native_buttons = true};
+			}
+		};
+
+		inset_frame frame;
+		auto address = ui::detail::make_edit({}, "hello", {});
+		auto menu_cmd = std::make_shared<ui::command>();
+		menu_cmd->text = "Menu";
+
+		auto bar = ui::make_title_bar(frame, {}, icon_index{}, "Demo", address.get(), menu_cmd);
+		assert_equal_strict("Demo"s, bar->name(), "make_title_bar sets the bar name");
+		assert_equal(true, bar->address() == address.get(), "make_title_bar binds the address control");
+		assert_equal(true, bar->native_insets().native_buttons, "make_title_bar copies native titlebar insets");
+		assert_equal(88, bar->native_insets().left, "preserving the native inset width");
+	}
 }
 
 void register_ui_app_bars_tests(test_registry& tests)
 {
 	tests.add("Should arrange a bar from its trailing end"s, should_arrange_a_bar_from_its_trailing_end);
 	tests.add("Should arrange a bar from its leading end"s, should_arrange_a_bar_from_its_leading_end);
-	tests.add("Should centre the address until the window narrows"s, should_centre_the_address_until_the_window_narrows);
+	tests.add("Should centre the address until the window narrows"s,
+	          should_centre_the_address_until_the_window_narrows);
 	tests.add("Should drag the window by the title bar's ground"s, should_drag_the_window_by_the_title_bar_s_ground);
 	tests.add("Should place the main menu with the address bar buttons"s,
 	          should_place_the_main_menu_with_the_address_bar_buttons);
 	tests.add("Should give the status what the bar's parts leave"s, should_give_the_status_what_the_bar_s_parts_leave);
+	tests.add("Should leave out a part its owner has let go of"s, should_leave_out_a_part_its_owner_has_let_go_of);
 	tests.add("Should show the caption button that applies"s, should_show_the_caption_button_that_applies);
-	tests.add("Should draw the application's logo before its name"s, should_draw_the_application_s_logo_before_its_name);
+	tests.add("Should draw the application's logo before its name"s,
+	          should_draw_the_application_s_logo_before_its_name);
+	tests.add("Should place caption buttons on the left when requested"s,
+	          should_place_caption_buttons_on_the_left_when_requested);
+	tests.add("Should wire title bar from window frame"s, should_wire_title_bar_from_window_frame);
 }

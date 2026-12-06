@@ -15,6 +15,7 @@
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/app_bars.h"
 #include "libdesktop/ui/elements.h"
+#include "libdesktop/ui/menu.h"
 #include "controls_internal.h"
 
 namespace ui
@@ -112,8 +113,8 @@ namespace ui
 			kind type = kind::item;
 			command_ptr command;
 			// A row of buttons: the container that lays them out, and each shown button's element.
-			std::shared_ptr<elements> row;
-			std::vector<std::shared_ptr<menu_button>> cells;
+			elements_ptr row;
+			std::vector<menu_button*> cells;
 			core::recti bounds;
 			// An item's height: its line of text with room around it.
 			int line_height = 0;
@@ -129,13 +130,15 @@ namespace ui
 		};
 
 		// One level of the menu, drawn in its own popup.
-		class menu_popup final : public frame_host, public std::enable_shared_from_this<menu_popup>
+		class menu_popup final : public frame_host
 		{
 		public:
 			using kind = menu_row::kind;
 
-			drawn_menu* owner_menu = nullptr;
-			size_t level = 0;
+			// The menu this is a level of, which owns it: the menu deletes the popup's frame as it lets the popup go, so
+			// the popup hears nothing after, though it may last to the end of an event of its own.
+			drawn_menu& owner_menu;
+			const size_t level;
 			std::vector<menu_row> rows;
 			int selected = -1;
 			// The button selected in a selected row of them.
@@ -159,7 +162,8 @@ namespace ui
 			bubble_window_ptr tooltip;
 			bool tooltip_shown = false;
 
-			explicit menu_popup(const std::vector<command_ptr>& commands)
+			menu_popup(drawn_menu& menu, const size_t level_in, const std::vector<command_ptr>& commands) :
+				owner_menu(menu), level(level_in)
 			{
 				for (const auto& c : commands)
 				{
@@ -171,15 +175,16 @@ namespace ui
 					else if (!c->buttons.empty())
 					{
 						r.type = kind::buttons;
-						r.row = std::make_shared<elements>();
+						r.row = std::make_unique<elements>();
 						r.row->flex_container.wrap = flex_wrap::no_wrap;
 						r.row->flex_container.align_items = flex_align::stretch;
 
 						for (const auto& b : c->buttons)
 						{
 							if (!b || !b->visible) continue;
-							r.cells.push_back(std::make_shared<menu_button>(b));
-							r.row->add(r.cells.back());
+							auto cell = std::make_unique<menu_button>(b);
+							r.cells.push_back(cell.get());
+							r.row->add(std::move(cell));
 						}
 					}
 
@@ -348,17 +353,17 @@ namespace ui
 
 				if (beside)
 				{
-					const auto reason = std::make_shared<elements>();
-					reason->add(std::make_shared<text_element>(r.command->disabled_reason, render::font_face::dialog,
+					auto reason = std::make_unique<elements>();
+					reason->add(std::make_unique<text_element>(r.command->disabled_reason, render::font_face::dialog,
 					                                           render::text_style::multiline,
 					                                           element_options(flex_item::line_break)));
-					content = reason;
+					content = std::move(reason);
 					anchor = r.bounds.offset(screen.top_left());
 				}
 				else
 				{
 					if (hover_cell < 0 || hover_cell >= static_cast<int>(r.cells.size())) return;
-					const auto& cell = r.cells[static_cast<size_t>(hover_cell)];
+					auto* const cell = r.cells[static_cast<size_t>(hover_cell)];
 					content = make_command_tooltip(*cell->command);
 					anchor = cell->bounds.offset(screen.top_left());
 				}
@@ -366,7 +371,7 @@ namespace ui
 				if (!content) return;
 				if (!tooltip) tooltip = frame->create_bubble();
 				if (!tooltip) return;
-				tooltip->show(content, anchor, -1, hover_bubble::default_preferred_size, beside);
+				tooltip->show(std::move(content), anchor, -1, hover_bubble::default_preferred_size, beside);
 				tooltip_shown = true;
 			}
 
@@ -426,16 +431,18 @@ namespace ui
 			}
 
 			// The next item or button whose name starts with the letter typed.
-			void select_by_letter(const char32_t letter)
+			void select_by_letter(const platform::key letter)
 			{
-				const auto starts_with = [letter](const command_ptr& c)
+				const auto ch = platform::key_to_ascii(letter);
+				if (ch == '\0') return;
+				const auto target = static_cast<int>(static_cast<unsigned char>(ch));
+				const auto starts_with = [target](const command_ptr& c)
 				{
 					if (!c) return false;
 					const auto shown = parse_mnemonic(c->text).text;
 					if (shown.empty()) return false;
 					auto t = std::string_view(shown).begin();
-					return core::to_upper(core::pop_utf8_char(t, std::string_view(shown).end())) ==
-					       core::to_upper(letter);
+					return core::to_upper(core::pop_utf8_char(t, std::string_view(shown).end())) == target;
 				};
 
 				const auto count = static_cast<int>(rows.size());
@@ -466,7 +473,7 @@ namespace ui
 			}
 
 			// The item rows whose label marks this key with '&', top to bottom.
-			std::vector<int> rows_marked(const char32_t key) const
+			std::vector<int> rows_marked(const platform::key key) const
 			{
 				std::vector<int> result;
 				for (size_t i = 0; i < rows.size(); ++i)
@@ -591,92 +598,95 @@ namespace ui
 				}
 			}
 
-			void on_pointer_move(const platform::pointer_event& /*e*/) override;
-			void on_pointer_down(const platform::pointer_event& /*e*/) override;
-			void on_pointer_up(const platform::pointer_event& /*e*/) override;
-			void on_pointer_leave(const platform::pointer_event& /*e*/) override;
+			bool on_event(const frame_event& e) override;
 			std::vector<command_ptr> menu(core::pointi loc) override;
-			void tick() override;
 		};
 
-		class drawn_menu final : public menu_session
+		class drawn_menu final
 		{
 		public:
-			menu_host& _host;
-			std::vector<std::shared_ptr<menu_popup>> _levels;
+			menu_host _host;
+			std::vector<std::unique_ptr<menu_popup>> _levels;
 			command_ptr _chosen;
 			bool _done = false;
 
-			explicit drawn_menu(menu_host& host) : _host(host) {}
+			explicit drawn_menu(const menu_host host) : _host(host) {}
 
-			~drawn_menu() override { close_from(0); }
+			~drawn_menu() { close_from(0); }
 
 			drawn_menu(const drawn_menu&) = delete;
 			drawn_menu& operator=(const drawn_menu&) = delete;
 
-			bool done() const override { return _done; }
+			bool done() const { return _done; }
 
-			void cancel() override { _done = true; }
+			void cancel() { _done = true; }
 
-			std::vector<frame_ptr> popups() const override
+			std::vector<frame_id> popups() const
 			{
-				std::vector<frame_ptr> result;
+				std::vector<frame_id> result;
 				for (const auto& l : _levels)
-					if (l->frame) result.push_back(l->frame);
+					if (l->frame) result.push_back(l->frame->id());
 				return result;
 			}
 
-			std::vector<menu_level_state> levels() const override
+			std::vector<menu_level_state> levels() const
 			{
 				std::vector<menu_level_state> result;
 
 				for (const auto& l : _levels)
 				{
 					menu_level_state level;
-					level.popup = l->frame;
+					level.popup = l->frame ? l->frame->id() : 0;
 					level.opened_from = l->opened_from;
 
 					for (size_t i = 0; i < l->rows.size(); ++i)
 					{
 						const auto& r = l->rows[i];
-						menu_row_state row;
-						row.bounds = r.bounds;
-						row.selected = l->selected == static_cast<int>(i);
-						row.command = r.command;
+						const auto selected = l->selected == static_cast<int>(i);
 
 						switch (r.type)
 						{
-						case menu_row::kind::separator: row.type = menu_row_state::kind::separator; break;
-						case menu_row::kind::content: row.type = menu_row_state::kind::content; break;
+						case menu_row::kind::separator: level.rows.emplace_back(menu_separator_row{r.bounds}); break;
+						case menu_row::kind::content: level.rows.emplace_back(menu_content_row{r.bounds}); break;
 						case menu_row::kind::item:
+						{
+							menu_item_row row;
+							row.command = r.command;
 							row.text = parse_mnemonic(r.command->text).text;
 							row.keys = primary_accelerator_text(*r.command);
 							if (r.says_why()) row.reason = r.command->disabled_reason;
 							row.enabled = r.command->enable;
 							row.checked = r.command->checked;
 							row.submenu = r.has_submenu();
+							row.selected = selected;
+							row.bounds = r.bounds;
+							level.rows.emplace_back(std::move(row));
 							break;
+						}
 						case menu_row::kind::buttons:
-							row.type = menu_row_state::kind::buttons;
+						{
+							menu_buttons_row row;
+							row.bounds = r.bounds;
+							row.cells.reserve(r.cells.size());
 
 							for (size_t c = 0; c < r.cells.size(); ++c)
 							{
 								const auto& cell = r.cells[c];
-								menu_row_state shown;
+								menu_item_row shown;
 								shown.command = cell->command;
 								shown.text = parse_mnemonic(cell->command->text).text;
 								shown.keys = primary_accelerator_text(*cell->command);
 								if (!cell->command->enable) shown.reason = cell->command->disabled_reason;
 								shown.enabled = cell->command->enable;
 								shown.checked = cell->command->checked;
-								shown.selected = row.selected && l->selected_cell == static_cast<int>(c);
+								shown.selected = selected && l->selected_cell == static_cast<int>(c);
 								shown.bounds = cell->bounds;
 								row.cells.push_back(std::move(shown));
 							}
+							level.rows.emplace_back(std::move(row));
 							break;
 						}
-
-						level.rows.push_back(std::move(row));
+						}
 					}
 
 					result.push_back(std::move(level));
@@ -721,13 +731,13 @@ namespace ui
 			{
 				while (_levels.size() > level)
 				{
-					const auto popup = _levels.back();
+					// Goes as this returns, or once the event closing it has, where that is running in the popup.
+					const auto popup = std::move(_levels.back());
 					_levels.pop_back();
 					popup->hide_tooltip();
 					popup->tooltip.reset();
 					if (popup->frame) popup->frame->destroy();
 					popup->frame.reset();
-					popup->owner_menu = nullptr;
 				}
 			}
 
@@ -741,37 +751,35 @@ namespace ui
 				return r;
 			}
 
-			std::shared_ptr<menu_popup> make_popup(const size_t level, const std::vector<command_ptr>& commands)
+			std::unique_ptr<menu_popup> make_popup(const size_t level, const std::vector<command_ptr>& commands)
 			{
 				auto* const mc = _host.menu_measure();
 				if (!mc || commands.empty() || level >= max_menu_depth) return nullptr;
 
-				auto popup = std::make_shared<menu_popup>(commands);
-				popup->owner_menu = this;
-				popup->level = level;
+				auto popup = std::make_unique<menu_popup>(*this, level, commands);
 				popup->measure(*mc);
 				return popup;
 			}
 
-			bool show(const std::shared_ptr<menu_popup>& popup, const core::recti r)
+			bool show(std::unique_ptr<menu_popup> popup, const core::recti r)
 			{
-				const auto parent = popup->level > 0 && popup->level - 1 < _levels.size()
-				                        ? _levels[popup->level - 1]->frame
-				                        : frame_ptr{};
-				popup->frame = _host.create_menu_popup(popup, parent);
+				auto* const parent = popup->level > 0 && popup->level - 1 < _levels.size()
+				                         ? _levels[popup->level - 1]->frame.get()
+				                         : nullptr;
+				popup->frame = _host.create_menu_popup(*popup, parent);
 				if (!popup->frame) return false;
 
 				popup->screen = r;
 				popup->frame->window_bounds(r, true);
 				popup->frame->invalidate();
-				_levels.push_back(popup);
+				_levels.push_back(std::move(popup));
 				return true;
 			}
 
 			// Below or above a button, as the window it belongs to leaves room, and at a point's top left.
 			bool open_root(const std::vector<command_ptr>& commands, const core::recti button, const core::recti owner)
 			{
-				const auto popup = make_popup(0, shown(commands));
+				auto popup = make_popup(0, shown(commands));
 				if (!popup) return false;
 
 				const auto size = popup->extent;
@@ -808,14 +816,14 @@ namespace ui
 					}
 				}
 
-				return show(popup, fit(r, work));
+				return show(std::move(popup), fit(r, work));
 			}
 
 			void open_submenu(const size_t level, const int row, const bool select_first)
 			{
 				if (level >= _levels.size()) return;
 
-				const auto parent = _levels[level];
+				auto* const parent = _levels[level].get();
 				if (!parent->has_submenu(row)) return;
 				const auto& command = parent->rows[static_cast<size_t>(row)].command;
 				if (!command->enable) return;
@@ -831,7 +839,7 @@ namespace ui
 				close_from(level + 1);
 				parent->select(row);
 
-				const auto popup = make_popup(level + 1, shown(command->menu()));
+				auto popup = make_popup(level + 1, shown(command->menu()));
 				if (!popup) return;
 				popup->opened_from = row;
 
@@ -848,7 +856,7 @@ namespace ui
 					                r.bottom);
 				}
 
-				if (show(popup, fit(r, work)) && select_first) popup->select_edge(false);
+				if (show(std::move(popup), fit(r, work)) && select_first) _levels.back()->select_edge(false);
 			}
 
 			void choose(const command_ptr& command)
@@ -863,7 +871,7 @@ namespace ui
 			void activate(const size_t level, const int row, const bool by_keyboard)
 			{
 				if (level >= _levels.size()) return;
-				const auto popup = _levels[level];
+				auto* const popup = _levels[level].get();
 				if (!popup->valid(row)) return;
 
 				if (popup->has_submenu(row))
@@ -876,18 +884,18 @@ namespace ui
 				}
 			}
 
-			bool takes_horizontal_key(const char32_t key) const override
+			bool takes_horizontal_key(const platform::key key) const
 			{
 				if (_levels.empty()) return false;
-				const auto popup = _levels.back();
+				auto* const popup = _levels.back().get();
 				const auto level = _levels.size() - 1;
 
-				if (key == platform::keys::LEFT) return popup->can_move_cell(-1) || level > 0;
-				if (key == platform::keys::RIGHT) return popup->can_move_cell(1) || popup->has_submenu(popup->selected);
+				if (key == platform::key::left) return popup->can_move_cell(-1) || level > 0;
+				if (key == platform::key::right) return popup->can_move_cell(1) || popup->has_submenu(popup->selected);
 				return false;
 			}
 
-			bool key_down(const char32_t key, const platform::key_state keys) override
+			bool key_down(const platform::key key, const platform::key_state keys)
 			{
 				if (_levels.empty())
 				{
@@ -896,42 +904,42 @@ namespace ui
 				}
 
 				const auto level = _levels.size() - 1;
-				const auto popup = _levels.back();
+				auto* const popup = _levels.back().get();
 
-				if (key == platform::keys::ESCAPE)
+				if (key == platform::key::escape)
 				{
 					if (level > 0) close_from(level);
 					else cancel();
 				}
-				else if (key == platform::keys::LEFT)
+				else if (key == platform::key::left)
 				{
 					if (!popup->move_cell(-1) && level > 0) close_from(level);
 				}
-				else if (key == platform::keys::F10 ||
-				         (keys.alt && key != platform::keys::DOWN && key != platform::keys::UP))
+				else if (key == platform::key::f10 ||
+				         (keys.alt && key != platform::key::down && key != platform::key::up))
 				{
 					cancel();
 				}
-				else if (key == platform::keys::DOWN || key == platform::keys::UP)
+				else if (key == platform::key::down || key == platform::key::up)
 				{
-					popup->step(key == platform::keys::DOWN ? 1 : -1);
+					popup->step(key == platform::key::down ? 1 : -1);
 				}
-				else if (key == platform::keys::HOME || key == platform::keys::END)
+				else if (key == platform::key::home || key == platform::key::end)
 				{
-					popup->select_edge(key == platform::keys::END);
+					popup->select_edge(key == platform::key::end);
 				}
-				else if (key == platform::keys::RIGHT)
+				else if (key == platform::key::right)
 				{
 					if (!popup->move_cell(1) && popup->has_submenu(popup->selected))
 					{
 						open_submenu(level, popup->selected, true);
 					}
 				}
-				else if (key == platform::keys::RETURN || key == platform::keys::SPACE)
+				else if (key == platform::key::enter || key == platform::key::space)
 				{
 					activate(level, popup->selected, true);
 				}
-				else if ((key >= U'A' && key <= U'Z') || (key >= U'0' && key <= U'9'))
+				else if (platform::is_letter(key) || platform::is_digit(key))
 				{
 					// A marked letter works as in a native menu: the one item marking it is chosen at once, and
 					// several take turns being selected. A menu marking none selects by first letter instead.
@@ -965,101 +973,123 @@ namespace ui
 			}
 		};
 
-		void menu_popup::on_pointer_move(const platform::pointer_event& e)
+		bool menu_popup::on_event(const frame_event& event)
 		{
-			if (!owner_menu) return;
-			const auto [row, cell] = row_at(e.loc);
-			hover_button(row, cell);
-			if (row < 0 || (row == selected && cell == selected_cell)) return;
-
-			const auto row_changed = row != selected;
-			select(row, cell);
-
-			// A submenu follows the pointer once it rests, so passing over items on the way to one leaves it open.
-			if (row_changed)
+			return ui::dispatch(event,
+			                    [this](const pointer_move_event& e)
 			{
-				pending = has_submenu(row) ? row : -1;
-				pending_since = core::now_ms();
-			}
-		}
+				const auto [row, cell] = row_at(e.loc);
+				hover_button(row, cell);
+				if (row < 0 || (row == selected && cell == selected_cell)) return;
 
-		void menu_popup::on_pointer_down(const platform::pointer_event& e)
-		{
-			if (e.button != platform::pointer_button::left) return;
-			if (!owner_menu) return;
-			const auto [row, cell] = row_at(e.loc);
-			if (has_submenu(row)) owner_menu->open_submenu(level, row, false);
-		}
+				const auto row_changed = row != selected;
+				select(row, cell);
 
-		void menu_popup::on_pointer_up(const platform::pointer_event& e)
-		{
-			if (e.button != platform::pointer_button::left) return;
-			if (!owner_menu) return;
-			const auto [row, cell] = row_at(e.loc);
-			if (row < 0) return;
-			select(row, cell);
-			owner_menu->activate(level, row, false);
-		}
+				// A submenu follows the pointer once it rests, so passing over items on the way to one leaves it open.
+				if (row_changed)
+				{
+					pending = has_submenu(row) ? row : -1;
+					pending_since = core::now_ms();
+				}
+			},
+			                    [this](const pointer_down_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				const auto [row, cell] = row_at(e.loc);
+				if (has_submenu(row)) owner_menu.open_submenu(level, row, false);
+			},
+			                    [this](const pointer_up_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				const auto [row, cell] = row_at(e.loc);
+				if (row < 0) return;
+				select(row, cell);
+				owner_menu.activate(level, row, false);
+			},
+			                    [this](const pointer_leave_event&)
+			{
+				pending = -2;
+				hover_button(-1, -1);
+				// The row whose submenu is open is lit again, as the way back to it, whatever the pointer passed
+				// over on its way out.
+				const auto& levels = owner_menu._levels;
+				select(levels.size() > level + 1 ? levels[level + 1]->opened_from : -1);
+			}, [this](const tick_event&)
+			{
+				show_tooltip_once_rested();
+				if (pending == -2) return;
+				if (core::now_ms() - pending_since < submenu_delay_ms) return;
 
-		void menu_popup::on_pointer_leave(const platform::pointer_event& /*e*/)
-		{
-			if (!owner_menu) return;
-			pending = -2;
-			hover_button(-1, -1);
-			// The row whose submenu is open is lit again, as the way back to it, whatever the pointer passed
-			// over on its way out.
-			const auto& levels = owner_menu->_levels;
-			select(levels.size() > level + 1 ? levels[level + 1]->opened_from : -1);
+				const auto row = pending;
+				pending = -2;
+
+				if (row >= 0) owner_menu.open_submenu(level, row, false);
+				else owner_menu.close_from(level + 1);
+			});
 		}
 
 		std::vector<command_ptr> menu_popup::menu(const core::pointi loc)
 		{
 			// A right press chooses too, as with a native menu tracked with the right button.
-			if (owner_menu)
+			const auto [row, cell] = row_at(loc);
+			if (row >= 0)
 			{
-				const auto [row, cell] = row_at(loc);
-
-				if (row >= 0)
-				{
-					select(row, cell);
-					owner_menu->activate(level, row, false);
-				}
+				select(row, cell);
+				owner_menu.activate(level, row, false);
 			}
 
 			return {};
 		}
-
-		void menu_popup::tick()
-		{
-			if (!owner_menu) return;
-			show_tooltip_once_rested();
-			if (pending == -2) return;
-			if (core::now_ms() - pending_since < submenu_delay_ms) return;
-
-			const auto row = pending;
-			pending = -2;
-
-			if (row >= 0) owner_menu->open_submenu(level, row, false);
-			else owner_menu->close_from(level + 1);
-		}
 	}
 }
 
-void ui::track_drawn_menu(menu_host& host, const core::recti button_bounds, const core::recti owner_bounds,
+struct ui::menu_session::impl
+{
+	drawn_menu menu;
+	explicit impl(const menu_host host) : menu(host) {}
+};
+
+bool ui::menu_session::done() const
+{
+	return _impl.menu.done();
+}
+void ui::menu_session::cancel()
+{
+	_impl.menu.cancel();
+}
+bool ui::menu_session::key_down(const platform::key key, const platform::key_state keys)
+{
+	return _impl.menu.key_down(key, keys);
+}
+bool ui::menu_session::takes_horizontal_key(const platform::key key) const
+{
+	return _impl.menu.takes_horizontal_key(key);
+}
+std::vector<ui::frame_id> ui::menu_session::popups() const
+{
+	return _impl.menu.popups();
+}
+std::vector<ui::menu_level_state> ui::menu_session::levels() const
+{
+	return _impl.menu.levels();
+}
+
+void ui::track_drawn_menu(menu_host host, const core::recti button_bounds, const core::recti owner_bounds,
                           const std::vector<command_ptr>& commands)
 {
 	command_ptr chosen;
 
 	{
 		ui::menu_scope open;
-		drawn_menu menu(host);
-		if (!menu.open_root(commands, button_bounds, owner_bounds)) return;
+		menu_session::impl state(host);
+		if (!state.menu.open_root(commands, button_bounds, owner_bounds)) return;
 
+		menu_session session(state);
 		const auto previous = open_drawn_menu;
-		open_drawn_menu = &menu;
-		host.run_menu_loop(menu);
+		open_drawn_menu = &session;
+		host.run_menu_loop(session);
 		open_drawn_menu = previous;
-		chosen = menu._chosen;
+		chosen = state.menu._chosen;
 	}
 
 	// Invoked once the menu has gone, so a command that opens a dialog or another menu finds none in the way.

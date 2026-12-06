@@ -16,12 +16,32 @@
 
 namespace render
 {
+	// Process-wide renderer configuration: prefers passing options explicitly over mutating globals.
+	struct startup_config
+	{
+		bool gpu = false;
+		bool yuv_textures_allowed = true;
+		void (*on_yuv_fault)() = nullptr;
+		std::function<std::unique_ptr<surface_scaler>()> make_surface_scaler;
+	};
+
+	// Read-only view of the active renderer's runtime capabilities.
+	struct renderer_capabilities
+	{
+		bool gpu_active = false;
+		bool animations_enabled = false;
+		bool yuv_textures_enabled = false;
+		bool p010_textures_enabled = false;
+	};
+
 	// Chooses the renderer for the process, once, before the first device: Direct3D 11 where gpu is
 	// asked for and works, otherwise the software renderer. Later calls change nothing.
 	bool startup(bool gpu);
+	bool startup(startup_config config);
 	void shutdown();
 	// False after startup(false), when Direct3D failed, and for the rest of the session after a loss.
 	bool gpu_active();
+	renderer_capabilities capabilities();
 
 	// The text size everything is scaled from, in pixels at 96 DPI; default_font_size until set.
 	// Every device follows a change, and its windows are repainted.
@@ -36,32 +56,44 @@ namespace render
 		bool layered = false;
 	};
 
-	class window_device
+	class window_device final
 	{
 	public:
-		virtual ~window_device() = default;
+		~window_device();
+		window_device(const window_device&) = delete;
+		window_device& operator=(const window_device&) = delete;
 
 		// Draws a frame with draw, between begin_draw and the present, unless nothing drawn now could
 		// be seen: then the device skips it and repaints the whole window once it can. Damage is in
 		// client pixels; empty is the whole window, and pixels outside it must not depend on it.
-		virtual void paint(core::recti damage, const std::function<void(draw_context_device&)>& draw) = 0;
+		void paint(core::recti damage, core::function_ref<void(draw_context_device&)> draw);
 		// Presents the last scene again without drawing it: its vertices or textures changed. Only changed, in
 		// client pixels, need be painted again - the software renderer replays just that region - and
 		// empty is the whole window.
-		virtual void redraw(core::recti changed = {}) = 0;
-		virtual void resize(core::sizei client, bool minimized) = 0;
-		virtual void scale_changed(double scale) = 0;
+		void redraw(core::recti changed = {});
+		void resize(core::sizei client, bool minimized);
+		void scale_changed(double scale);
 		// A timer the device started on its window - its wait for the window to be seen again. True
 		// when the id was the device's.
-		virtual bool timer(uint32_t id) = 0;
+		bool timer(uint32_t id);
 		// Sets the process-wide alpha of a layered presentation. Non-layered devices ignore it.
-		virtual void set_layer_alpha(int alpha) = 0;
+		void set_layer_alpha(int alpha);
+		// Captures the rendered client surface (from the GPU swapchain/render target or software buffer) so
+		// screenshots and agent mode keep working on backends like SDL_GPU/Metal where SDL_GetWindowSurface is null.
+		core::surface_ptr capture() const;
 
 		// The context layout measures with, and painting draws with; its metrics follow the scale.
-		virtual draw_context_device& context() = 0;
+		draw_context_device& context();
+
+	private:
+		struct impl;
+		explicit window_device(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend std::unique_ptr<window_device> create_window_device(platform::window&, const device_options&);
 	};
 
-	using window_device_ptr = std::shared_ptr<window_device>;
+	using window_device_ptr = std::unique_ptr<window_device>;
 
 	window_device_ptr create_window_device(platform::window& window, const device_options& options);
 }

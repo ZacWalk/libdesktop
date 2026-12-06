@@ -11,7 +11,7 @@
 // and the table of work the handler reads without a lock.
 
 #include "platform/posix/environment_override.h"
-#include "libdesktop/platform/linux.h"
+#include "libdesktop/platform/posix.h"
 #include "platform/test_support.h"
 #include "test.h"
 
@@ -172,7 +172,7 @@ namespace
 		}
 		else if (mode == "hang")
 		{
-			platform::test_linux_crash_handler({.in_handler = never_finish, .watchdog_seconds = 1});
+			platform::test_posix_crash_handler({.in_handler = never_finish, .watchdog_seconds = 1});
 			fault_at_null();
 		}
 
@@ -343,10 +343,10 @@ namespace
 		const auto maps = section_of(text, "maps");
 		assert_equal(true, maps.find(platform::running_app_path().str()) != std::string::npos,
 		             "the memory map names the program, which gives the load base");
-		assert_equal(true, maps.find("r-xp") != std::string::npos, "and what is mapped where");
-		assert_equal(true, section_of(text, "status").find("VmRSS") != std::string::npos, "the process's status");
-		assert_equal(true, text.find("\nload-base: 0x") != std::string::npos, "the load base");
-		assert_equal(true, text.find("\npc: 0x") != std::string::npos, "the address the fault was at");
+		assert_equal(true, maps.contains("r-xp"), "and what is mapped where");
+		assert_equal(true, section_of(text, "status").contains("VmRSS"), "the process's status");
+		assert_equal(true, text.contains("\nload-base: 0x"), "the load base");
+		assert_equal(true, text.contains("\npc: 0x"), "the address the fault was at");
 
 		assert_equal(true, platform::remove_crash_report(run.reports[0]), "it is removed once handled");
 		assert_equal(true, platform::pending_crash_reports().empty(), "and none is left to find");
@@ -400,8 +400,7 @@ namespace
 
 		assert_equal(SIGSEGV, report->signal, "it names the signal");
 		assert_equal(SI_TKILL, report->code, "and that it was sent, not faulted");
-		assert_equal(true, read_test_file(run.reports[0]).find("\naddress:") == std::string::npos,
-		             "which has no address");
+		assert_equal(true, !read_test_file(run.reports[0]).contains("\naddress:"), "which has no address");
 	}
 
 	void should_report_a_fault_on_a_worker_thread()
@@ -507,25 +506,22 @@ namespace
 		if (run.reports.empty()) return;
 
 		const auto raw = read_test_file(run.reports[0]);
-		assert_equal(true,
-		             raw.find("-- work ") != std::string::npos && raw.find("/photos/one.jpg") != std::string::npos,
+		assert_equal(true, raw.contains("-- work ") && raw.contains("/photos/one.jpg"),
 		             "the report on the machine holds the work");
-		assert_equal(true, raw.find(mapped_name) != std::string::npos, "and the files that were mapped");
+		assert_equal(true, raw.contains(mapped_name), "and the files that were mapped");
 
 		const auto report = platform::read_crash_report(run.reports[0]);
 		assert_equal(true, report.has_value(), "it is read");
 		if (!report) return;
 
 		const auto& shared = report->shareable;
-		assert_equal(true,
-		             shared.find("-- text ") != std::string::npos && shared.find("Reports: 1") != std::string::npos,
+		assert_equal(true, shared.contains("-- text ") && shared.contains("Reports: 1"),
 		             "what is sent on keeps the application's text");
-		assert_equal(true,
-		             shared.find("-- backtrace") != std::string::npos && shared.find("-- maps") != std::string::npos,
+		assert_equal(true, shared.contains("-- backtrace") && shared.contains("-- maps"),
 		             "and the parts a person reads");
-		assert_equal(true, shared.find("-- work") == std::string::npos && shared.find("/photos/") == std::string::npos,
+		assert_equal(true, !shared.contains("-- work") && !shared.contains("/photos/"),
 		             "but not the work, whose paths are the user's");
-		assert_equal(true, shared.find(mapped_name) == std::string::npos, "nor the files that were mapped");
+		assert_equal(true, !shared.contains(mapped_name), "nor the files that were mapped");
 		assert_equal(true, shared.find("(file)") != std::string::npos, "which are left as files");
 		assert_equal(true, shared.find(platform::running_app_path().name()) != std::string::npos,
 		             "the program is still named, as it is where its symbols are found");
@@ -533,7 +529,7 @@ namespace
 		// Wherever the program lives, the account that owns its folder is not named in what is sent on.
 		const auto home = std::string(platform::known_path(platform::known_folder::home).text());
 		const auto account = home.substr(home.rfind('/') + 1);
-		assert_equal(true, home.starts_with("/home/") ? shared.find(home) == std::string::npos : true,
+		assert_equal(true, home.starts_with("/home/") ? !shared.contains(home) : true,
 		             "the account's folder is left out of every path", account);
 	}
 
@@ -564,8 +560,7 @@ namespace
 			assert_equal("Version 1", report->text, "the text");
 			assert_equal(static_cast<uint64_t>(1), static_cast<uint64_t>(report->work.size()),
 			             "and the work that was whole, but not the work that was cut");
-			assert_equal(true, report->shareable.find("/a/b.jpg") == std::string::npos,
-			             "whichever it was, it is not sent on");
+			assert_equal(true, !report->shareable.contains("/a/b.jpg"), "whichever it was, it is not sent on");
 		}
 
 		for (const auto* const hostile :

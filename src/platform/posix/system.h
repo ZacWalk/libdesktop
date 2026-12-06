@@ -6,8 +6,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: What the SDL and POSIX backends ask of the system beneath them that each Unix answers its own way. Each seam
-// is declared here, implemented once for each system - in src/platform/linux on Linux - and says what a macOS
-// implementation would use. A seam does one small thing; the policy around it stays in the shared code that calls it.
+// is declared here and implemented once per system - in src/platform/linux on Linux and src/platform/macos on macOS.
+// A seam does one small thing; the policy around it stays in the shared code that calls it.
 
 #pragma once
 
@@ -136,16 +136,32 @@ namespace platform::sys
 	// The folder this user's login session keeps its sockets and locks in, which only the user can use, or none where
 	// the session has none and the caller makes a private folder in /tmp. Linux's is $XDG_RUNTIME_DIR, or under Flatpak
 	// the $XDG_RUNTIME_DIR/app/$FLATPAK_ID every instance of the application shares; a macOS implementation would
-	// answer none.
+	// query confstr(_CS_DARWIN_USER_TEMP_DIR, ...) for the per-user private temp directory.
 	std::optional<std::string> session_folder();
 
 	// The program, found in PATH, that hands a file's URL or an address to the desktop's handler for it. Linux's
 	// xdg-open; a macOS implementation would answer open.
 	std::string_view desktop_opener();
 
+#if defined(LIBDESKTOP_STATIC_JPEG) || !defined(__APPLE__)
+#ifndef LIBDESKTOP_STATIC_JPEG
 	// The library the JPEG decoder is loaded from at run time, for the ABI jpeglib.h describes. Linux names the
-	// libjpeg.so soname of that ABI; a macOS implementation would name the matching libjpeg dylib.
+	// libjpeg.so soname of that ABI.
 	const char* libjpeg_library();
+#endif
+#else
+	// Native JPEG header probe and decode when the system does not ship libjpeg (macOS ImageIO: CGImageSource).
+	struct jpeg_header_info
+	{
+		uint32_t width = 0;
+		uint32_t height = 0;
+		uint16_t orientation = 1;
+	};
+
+	bool native_jpeg_available();
+	std::optional<jpeg_header_info> probe_native_jpeg(std::span<const uint8_t> bytes);
+	core::surface_ptr decode_native_jpeg(std::span<const uint8_t> bytes, core::sizei target, std::string& error);
+#endif
 
 	// Watches folders and reports which changed. Linux's inotify watches one directory at a time, so a tree is watched
 	// folder by folder, to 4096 of them; a macOS implementation would use FSEvents, which watches a tree whole and
@@ -193,15 +209,42 @@ namespace platform::sys
 		std::vector<std::string> paths;
 	};
 
+	// High-level native file clipboard seams for OSes whose file managers do not exchange files as single-blob
+	// MIME data (macOS Finder uses multi-item NSPasteboard NSURL objects). Returning nullopt falls through to SDL's
+	// MIME-based file_formats() path below, which Linux uses.
+	std::optional<bool> set_native_clipboard_files(bool cut, std::span<const std::string> paths);
+	std::optional<copied_files> get_native_clipboard_files();
+
 	// The formats the desktop's file managers put files on a clipboard in and read them from, before the text SDL
-	// offers them as. Linux's are the freedesktop file managers' (clipboard_formats.cpp); a macOS implementation would
-	// offer the file URLs the Finder pastes.
+	// offers them as. Linux's are the freedesktop file managers' (clipboard_formats.cpp); macOS answers via
+	// set_native_clipboard_files / get_native_clipboard_files instead.
 	std::span<const std::string_view> file_formats();
 	// The bytes of one of those formats for paths copied or cut.
 	std::string file_format_data(std::string_view format, bool cut, std::span<const std::string> paths);
 	// The files a clipboard names, and whether they were cut, from what it holds in each of file_formats(), in their
 	// order, empty for a format it does not offer.
 	copied_files files_named(std::span<const std::string> held);
+
+	// Configures a top-level SDL window with native transparent full-size-content titlebar (e.g. macOS traffic lights)
+	// and reports the physical pixel insets those buttons occupy. Returns false on platforms that use borderless
+	// drawn captions instead.
+	bool configure_native_drawn_caption(void* sdl_window, titlebar_insets& insets);
+	// Refreshes the insets after a scale or fullscreen change.
+	void refresh_native_titlebar_insets(void* sdl_window, titlebar_insets& insets);
+	// Applies a dark or light native window appearance where the desktop supports it (macOS NSWindow.appearance).
+	void set_native_dark_caption(void* sdl_window, bool dark);
+	// Installs an OS dock/taskbar reopen callback (macOS applicationShouldHandleReopen:) that activates or restores
+	// the main window when the user clicks the Dock icon while windows are hidden or minimized. Pass empty to remove.
+	void install_dock_reopen_handler(core::move_only_function<void()> on_reopen);
+
+	// Optional OS-native file and folder pickers (e.g. macOS NSOpenPanel / NSSavePanel or SDL_ShowOpenFileDialog).
+	// Returning nullopt falls through to the pickers installed by the layer above via set_file_pickers().
+	std::optional<bool> native_browse_for_folder(window* owner, core::folder_path& path, std::string_view title);
+	std::optional<bool> native_open_paths(window* owner, std::vector<core::file_path>& paths,
+	                                      std::span<const file_dialog_filter> filters, bool allow_multiple,
+	                                      std::string_view title);
+	std::optional<bool> native_save_path(window* owner, core::file_path& path,
+	                                     std::span<const file_dialog_filter> filters, std::string_view title);
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Crash reports. A seam a signal handler calls makes no call a signal handler may not.
@@ -212,7 +255,8 @@ namespace platform::sys
 	uint32_t crash_thread_id();
 
 	// The calling thread's name, ended by a NUL and empty where it has none, from a signal handler. Linux's
-	// prctl(PR_GET_NAME); a macOS implementation would use pthread_getname_np.
+	// prctl(PR_GET_NAME); a macOS implementation would read a thread_local buffer set by core::sys::name_thread,
+	// since pthread_getname_np is not async-signal-safe on Darwin.
 	void crash_thread_name(char (&name)[32]);
 
 	// Sends a signal to the calling thread alone, from a signal handler. Linux's tgkill system call; a macOS

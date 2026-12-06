@@ -17,6 +17,7 @@
 #include "libdesktop/core.h"
 #include "libdesktop/platform/input.h"
 #include "libdesktop/platform/settings.h"
+#include "libdesktop/platform/threads.h"
 
 namespace platform
 {
@@ -35,7 +36,8 @@ namespace platform
 
 	// What the process tells the application from outside its message loop, on whichever thread
 	// failed: a crash, once its minidump is written (an empty path when none could be), and a
-	// termination by Windows' recovery, before which the application may save its state.
+	// termination by Windows' recovery, before which the application may save its state. The dump is
+	// deleted when crash returns, so an application that keeps it moves it.
 	class process_events
 	{
 	public:
@@ -116,6 +118,55 @@ namespace platform
 
 	desktop_appearance system_appearance();
 
+	// Whether the desktop hosts one system menu bar at the top of the screen (macOS NSMenu) rather than drawing a
+	// menu bar inside each window.
+	bool has_global_menu_bar();
+	// Whether native window caption buttons sit at the top-left (macOS traffic lights) rather than top-right.
+	bool caption_buttons_on_left();
+	// Idiomatic menu text for revealing a file in the system file manager ("Reveal in File &Explorer" on Windows,
+	// "Reveal in &Finder" on macOS, "Open Containing &Folder" on Linux).
+	std::string_view reveal_in_file_browser_label();
+
+	// Role hint allowing platforms with a system Application menu (macOS) to hoist standard items into it without
+	// duplicating them under File/Help.
+	enum class app_menu_role : uint8_t
+	{
+		none,
+		about,
+		settings,
+		quit,
+	};
+
+	// Portable declarative menu item mirrored into a native global menu bar on platforms where has_global_menu_bar()
+	// is true (macOS NSMenu). Optional on_update / on_open hooks refresh dynamic state on demand when a menu opens.
+	struct app_menu_item
+	{
+		std::string title;
+		std::string id;
+		std::optional<keyboard_accelerator_t> accelerator;
+		app_menu_role role = app_menu_role::none;
+		bool separator = false;
+		bool enabled = true;
+		bool checked = false;
+		std::function<void()> invoke;
+		std::function<void(app_menu_item&)> on_update;
+		std::function<std::vector<app_menu_item>()> on_open;
+		std::vector<app_menu_item> children;
+	};
+
+	// Mirrors the application's top-level menus into the system's global menu bar (no-op when !has_global_menu_bar()).
+	void set_app_menu_bar(std::span<const app_menu_item> menus);
+
+	// Controls how the desktop represents the running process (e.g. macOS NSApplicationActivationPolicy): regular shows
+	// a Dock icon and menu bar; accessory hides them for menubar/tray-only utilities. No-op where unsupported.
+	enum class app_activation_policy : uint8_t
+	{
+		regular,
+		accessory,
+	};
+
+	void set_app_activation_policy(app_activation_policy policy);
+
 	core::recti desktop_bounds(bool work_area);
 	bool is_ui_thread();
 }
@@ -155,6 +206,9 @@ namespace platform
 		virtual void frame_tick() {}
 		virtual void system_event(os_event_type /*e*/) {}
 		virtual void folder_changed(core::folder_path /*folder*/) {}
+		// Files handed to the running application by the desktop shell (e.g. macOS Finder Open With / Dock drops).
+		// Returning true marks them handled; false falls back to delivering them as a drop on the application window.
+		virtual bool open_files(std::span<const core::file_path> /*paths*/) { return false; }
 		virtual bool can_exit() { return true; }
 		virtual void exit() {}
 		virtual void final_exit() {}
@@ -167,7 +221,113 @@ namespace platform
 	// The application's main calls this and returns what it returns: process setup (COM, DPI
 	// awareness, the UI thread, the log, crash handling), the console for a headless mode, the
 	// event loop with idle, frame ticks and folder notifications, and teardown.
-	int run(const std::shared_ptr<app>& a, int argc, char** argv);
+	int run(app& a, int argc, char** argv);
+
+	// Zero-inheritance compile-time adapter for platform::run: any struct providing `bool init(std::string_view)` (plus
+	// whichever optional lifecycle methods it implements) runs without deriving from platform::app or overriding virtuals.
+	template <class App>
+		requires(!std::derived_from<std::remove_cvref_t<App>, app> &&
+	             requires(App& a, std::string_view cmd) { { a.init(cmd) } -> std::convertible_to<bool>; })
+	int run_app(App& instance, const int argc, char** argv)
+	{
+		struct adapter final : app
+		{
+			App& target;
+			explicit adapter(App& t) noexcept : target(t) {}
+
+			bool pre_init() override
+			{
+				if constexpr (requires { target.pre_init(); }) return target.pre_init();
+				else return true;
+			}
+			bool parse_command_line(const std::string_view cmd) override
+			{
+				if constexpr (requires { target.parse_command_line(cmd); }) return target.parse_command_line(cmd);
+				else return false;
+			}
+			int run_console_mode() override
+			{
+				if constexpr (requires { target.run_console_mode(); }) return target.run_console_mode();
+				else return 0;
+			}
+			std::shared_ptr<core::mcp::server> agent_server() override
+			{
+				if constexpr (requires { target.agent_server(); }) return target.agent_server();
+				else return {};
+			}
+			bool load_settings(const setting_file_ptr& store) override
+			{
+				if constexpr (requires { target.load_settings(store); }) return target.load_settings(store);
+				else return true;
+			}
+			bool init(const std::string_view cmd) override { return target.init(cmd); }
+			bool owns_loop() const override
+			{
+				if constexpr (requires(const App& c) { c.owns_loop(); }) return target.owns_loop();
+				else return false;
+			}
+			int main_loop() override
+			{
+				if constexpr (requires { target.main_loop(); }) return target.main_loop();
+				else return 0;
+			}
+			void idle() override
+			{
+				if constexpr (requires { target.idle(); }) target.idle();
+			}
+			void frame_tick() override
+			{
+				if constexpr (requires { target.frame_tick(); }) target.frame_tick();
+			}
+			void system_event(const os_event_type e) override
+			{
+				if constexpr (requires { target.system_event(e); }) target.system_event(e);
+			}
+			void folder_changed(const core::folder_path folder) override
+			{
+				if constexpr (requires { target.folder_changed(folder); }) target.folder_changed(folder);
+			}
+			bool open_files(const std::span<const core::file_path> paths) override
+			{
+				if constexpr (requires { target.open_files(paths); }) return target.open_files(paths);
+				else return false;
+			}
+			bool can_exit() override
+			{
+				if constexpr (requires { target.can_exit(); }) return target.can_exit();
+				else return true;
+			}
+			void exit() override
+			{
+				if constexpr (requires { target.exit(); }) target.exit();
+			}
+			void final_exit() override
+			{
+				if constexpr (requires { target.final_exit(); }) target.final_exit();
+			}
+			void fail(const std::string_view message, const std::string_view more_text) override
+			{
+				if constexpr (requires { target.fail(message, more_text); }) target.fail(message, more_text);
+			}
+			std::string restart_command_line() override
+			{
+				if constexpr (requires { target.restart_command_line(); }) return target.restart_command_line();
+				else return {};
+			}
+			void crash(const core::file_path dump_file_path) override
+			{
+				if constexpr (requires { target.crash(dump_file_path); }) target.crash(dump_file_path);
+			}
+			void save_recovery_state() override
+			{
+				if constexpr (requires { target.save_recovery_state(); }) target.save_recovery_state();
+			}
+		};
+
+		adapter bound(instance);
+		return run(bound, argc, argv);
+	}
+
 	// True while run serves an agent session (app::agent_server).
 	bool is_agent_session();
 	// Whether an agent session may open another program, a folder or a web page - open, run, show_in_file_browser, an
@@ -205,7 +365,7 @@ namespace platform
 	// Calls frame once, on the UI thread, at the display's next refresh, whatever the frame delay: what animates asks
 	// again from frame while it still moves, and frames stop once nothing asks. False, and nothing called, outside
 	// run's loop.
-	bool request_frame(std::function<void()> frame);
+	bool request_frame(core::move_only_function<void()> frame);
 
 	// A folder whose changes are reported to app::folder_changed. Watched with its subfolders, a change in
 	// one of them is reported as the subfolder it happened in.
@@ -224,29 +384,52 @@ namespace platform
 	void end_progress();
 	// Queues task for execution by the UI thread's main or modal loop: false, and nothing runs, for an empty task or once
 	// the UI thread takes no more.
-	bool run_ui(std::function<void()> task);
+	bool run_ui(core::move_only_function<void()> task);
+
+	// What an object queues for the UI thread, or hands as a callback to something that calls it there later, that
+	// should run only while the object is still there. The object owns a ui_scope and queues through it; what finds
+	// the scope gone when its turn comes is dropped, so the work may capture its owner by reference. The scope is made
+	// and destroyed on the UI thread, and its work runs there; the work may be queued from any thread.
+	class ui_scope
+	{
+	public:
+		ui_scope();
+		~ui_scope();
+		ui_scope(const ui_scope&) = delete;
+		ui_scope& operator=(const ui_scope&) = delete;
+
+		// As platform::run_ui, but task does not run once the scope has gone.
+		bool run_ui(core::move_only_function<void()> task) const;
+
+		// f, called on the UI thread, doing nothing - and answering a value-initialized result - once the scope has
+		// gone: a callback for a dictionary, a popup or a list that outlives the call that handed it over. Like
+		// std::function, it can be called whether it is const or not, and calls f as it was given, mutable or not.
+		template <class F> auto guard(F f) const { return _alive.guard(std::move(f)); }
+
+	private:
+		detail::lifetime _alive;
+	};
 	// Delivers e synchronously on the UI thread.
 	void send_system_event(os_event_type e);
 	// Runs after app::final_exit and before platform COM/OLE teardown.
-	void add_shutdown_hook(std::function<void()> hook);
+	void add_shutdown_hook(core::move_only_function<void()> hook);
 
 	// What a modal loop's owner sees of input first, wherever it is going: an open menu takes the
 	// keyboard, and closes on a press outside it or when the application loses activation.
-	class modal_filter
+	// Plain non-virtual callback struct (synchronous for the duration of run_modal_loop).
+	struct modal_filter
 	{
-	public:
-		virtual ~modal_filter() = default;
 		// True when the filter consumed the event.
-		virtual bool key_down(char32_t /*key*/, key_state /*keys*/) { return false; }
+		core::function_ref<bool(key k, key_state keys)> key_down{};
 		// Every release in the loop is the filter's, so none reaches a window; it may pass one on.
-		virtual void key_up(char32_t /*key*/, key_state /*keys*/) {}
-		virtual bool pointer_down(window& /*target*/, core::pointi /*screen*/) { return false; }
-		virtual void activation_lost() {}
+		core::function_ref<void(key k, key_state keys)> key_up{};
+		core::function_ref<bool(window& target, core::pointi screen)> pointer_down{};
+		core::function_ref<void()> activation_lost{};
 	};
 
 	// Handles events until done answers true, or the timeout passes - max() waits as long as it takes; false on the
 	// timeout. Events that arrive once done answers true are left for the loop outside, so the filter sees none after
 	// its loop has finished: the release of a press that closed a menu reaches the window under it unfiltered.
-	bool run_modal_loop(const std::function<bool()>& done, modal_filter* filter = nullptr,
+	bool run_modal_loop(core::function_ref<bool()> done, modal_filter* filter = nullptr,
 	                    std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 }

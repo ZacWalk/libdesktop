@@ -27,8 +27,14 @@ namespace os::detail
 	{
 		if (text.empty() || text.size() > INT_MAX) return {};
 		const auto size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-		std::wstring result(static_cast<size_t>(size), L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), size);
+		if (size <= 0) return {};
+		std::wstring result;
+		result.resize_and_overwrite(static_cast<size_t>(size), [&](wchar_t* const buf, const size_t cap) noexcept
+		{
+			const auto written = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), buf,
+			                                         static_cast<int>(cap));
+			return written > 0 ? static_cast<size_t>(written) : 0uz;
+		});
 		return result;
 	}
 
@@ -37,9 +43,14 @@ namespace os::detail
 		if (text.empty() || text.size() > INT_MAX) return {};
 		const auto size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
 		                                      nullptr, nullptr);
-		std::string result(static_cast<size_t>(size), '\0');
-		WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), size, nullptr,
-		                    nullptr);
+		if (size <= 0) return {};
+		std::string result;
+		result.resize_and_overwrite(static_cast<size_t>(size), [&](char* const buf, const size_t cap) noexcept
+		{
+			const auto written = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), buf,
+			                                         static_cast<int>(cap), nullptr, nullptr);
+			return written > 0 ? static_cast<size_t>(written) : 0uz;
+		});
 		return result;
 	}
 }

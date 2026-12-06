@@ -9,14 +9,31 @@
 // tooltips of their commands.
 
 #include "libdesktop/ui/app_bars.h"
+#include "libdesktop/ui/menu_bar.h"
 #include "libdesktop/ui/text/table_layout.h"
 #include "controls_internal.h"
 
 namespace
 {
-	core::sizei toolbar_extent(render::measure_context& mc, const ui::toolbar_ptr& bar, const int width_limit)
+	core::sizei toolbar_extent(render::measure_context& mc, ui::toolbar* const bar, const int width_limit)
 	{
 		return bar ? bar->measure_toolbar(mc, width_limit) : core::sizei{};
+	}
+
+	core::sizei toolbar_extent(render::measure_context& mc, const platform::borrowed<ui::toolbar>& bar,
+	                           const int width_limit)
+	{
+		return toolbar_extent(mc, bar.get(), width_limit);
+	}
+
+	// Those of the controls borrowed that their owners still hold, in order.
+	std::vector<ui::control*> still_held(const std::vector<platform::borrowed<ui::control>>& controls)
+	{
+		std::vector<ui::control*> result;
+		result.reserve(controls.size());
+		for (const auto& c : controls)
+			if (auto* const control = c.get()) result.push_back(control);
+		return result;
 	}
 
 	// The palette's bar colours, which the bar's toolbars draw their buttons from too.
@@ -29,10 +46,10 @@ namespace
 		return colors;
 	}
 
-	void render_controls(render::draw_context& dc, const std::vector<ui::control_ptr>& controls,
+	void render_controls(render::draw_context& dc, const std::vector<ui::control*>& controls,
 	                     const core::pointi element_offset)
 	{
-		for (const auto& control : controls)
+		for (auto* const control : controls)
 			if (control && control->is_visible()) control->render(dc, element_offset);
 	}
 
@@ -62,7 +79,7 @@ namespace
 	}
 }
 
-ui::bar_arrangement ui::arrange_bar(const core::recti bounds, const std::vector<bar_slot>& slots, const int gap,
+ui::bar_arrangement ui::arrange_bar(const core::recti bounds, const std::span<const bar_slot> slots, const int gap,
                                     const bar_alignment alignment)
 {
 	// A leading bar is a trailing one seen in a mirror: its slots in reverse, arranged from the right and reflected
@@ -182,7 +199,7 @@ int ui::status_bar_height(render::measure_context& mc, const int tallest)
 }
 
 ui::title_bar_arrangement ui::arrange_title_bar(render::measure_context& mc, const core::recti area,
-                                                const title_bar_parts& parts)
+                                                const title_bar_parts& parts, const bool caption_on_left)
 {
 	title_bar_arrangement result;
 	const auto width_limit = std::max(0, area.width());
@@ -193,9 +210,27 @@ ui::title_bar_arrangement ui::arrange_title_bar(render::measure_context& mc, con
 	const auto scale300 = core::round(300 * mc.scale_factor);
 	const auto scale1000 = core::round(1000 * mc.scale_factor);
 
-	const auto caption_extent = toolbar_extent(mc, parts.caption, width_limit);
-	const auto caption_left = area.right - mc.padding1 - caption_extent.cx;
-	if (parts.caption)
+	const auto use_native_caption = parts.native_insets.native_buttons;
+	const auto caption_extent = use_native_caption ? core::sizei{} : toolbar_extent(mc, parts.caption, width_limit);
+	auto content_left = area.left + std::max(0, parts.native_insets.left);
+	auto caption_left = area.right - mc.padding1 - std::max(0, parts.native_insets.right) - caption_extent.cx;
+	if (use_native_caption)
+	{
+		// Native OS caption controls (macOS traffic lights) occupy the reserved insets; do not place custom buttons.
+		caption_left = area.right - mc.padding1 - std::max(0, parts.native_insets.right);
+	}
+	else if (caption_on_left)
+	{
+		if (parts.caption && caption_extent.cx > 0)
+		{
+			const auto top = centre_y(caption_extent.cy);
+			const auto left = content_left + mc.padding1;
+			result.caption = core::recti(left, top, left + caption_extent.cx, top + caption_extent.cy);
+			content_left = result.caption.right + mc.padding1;
+		}
+		caption_left = area.right - mc.padding1 - std::max(0, parts.native_insets.right);
+	}
+	else if (parts.caption)
 	{
 		const auto top = centre_y(caption_extent.cy);
 		result.caption = core::recti(caption_left, top, caption_left + caption_extent.cx, top + caption_extent.cy);
@@ -205,8 +240,8 @@ ui::title_bar_arrangement ui::arrange_title_bar(render::measure_context& mc, con
 	const auto menu_space = menu_extent.cx > 0 ? menu_extent.cx + mc.padding1 : 0;
 	const auto caption_x = caption_left - menu_space;
 
-	auto leading = parts.leading;
-	auto trailing = parts.trailing;
+	auto* leading = parts.leading.get();
+	auto* trailing = parts.trailing.get();
 	auto leading_extent = toolbar_extent(mc, leading, width_limit);
 	auto trailing_extent = toolbar_extent(mc, trailing, width_limit);
 	const auto title_room = parts.title_room > 0 ? parts.title_room : mc.icon_cxy + 2 * mc.padding2;
@@ -215,25 +250,26 @@ ui::title_bar_arrangement ui::arrange_title_bar(render::measure_context& mc, con
 	const auto address_centre = (area.left + area.right) / 2;
 	auto address_left = address_centre - address_width / 2;
 
-	if (address_left <= area.left + leading_extent.cx + mc.padding1 ||
+	if (address_left <= content_left + leading_extent.cx + mc.padding1 ||
 	    address_left + address_width + trailing_extent.cx + mc.padding1 >= caption_x)
 	{
 		// Keep the main menu: it holds the destinations whose buttons no longer fit.
-		if (parts.trailing_compact)
+		if (auto* const compact = parts.trailing_compact.get())
 		{
-			trailing = parts.trailing_compact;
+			trailing = compact;
 			trailing_extent = toolbar_extent(mc, trailing, width_limit);
 		}
 
 		const auto right = caption_x - trailing_extent.cx - 2 * mc.padding1;
 
-		if (parts.leading_compact && right - (area.left + title_room) - leading_extent.cx < scale300)
+		auto* const leading_compact = parts.leading_compact.get();
+		if (leading_compact && right - (content_left + title_room) - leading_extent.cx < scale300)
 		{
-			leading = parts.leading_compact;
+			leading = leading_compact;
 			leading_extent = toolbar_extent(mc, leading, width_limit);
 		}
 
-		const auto left = area.left + title_room + leading_extent.cx + mc.padding1;
+		const auto left = content_left + title_room + leading_extent.cx + mc.padding1;
 		address_width = std::min(address_width, std::max(0, right - left));
 		address_left = std::clamp(address_centre - address_width / 2, left, std::max(left, right - address_width));
 	}
@@ -246,15 +282,16 @@ ui::title_bar_arrangement ui::arrange_title_bar(render::measure_context& mc, con
 	                                 address_left - mc.padding1, leading_top + leading_extent.cy);
 	const auto trailing_top = centre_y(trailing_extent.cy);
 	const core::recti trailing_bounds(address_right + mc.padding1, trailing_top,
-	                                  address_right + mc.padding1 + trailing_extent.cx, trailing_top + trailing_extent.cy);
+	                                  address_right + mc.padding1 + trailing_extent.cx,
+	                                  trailing_top + trailing_extent.cy);
 
-	if (leading && leading_extent.cx > 0 && leading_bounds.left > area.left && leading_bounds.right < caption_x)
+	if (leading && leading_extent.cx > 0 && leading_bounds.left > content_left && leading_bounds.right < caption_x)
 	{
 		result.leading = leading;
 		result.leading_bounds = leading_bounds;
 	}
 
-	if (!address.is_empty() && address.right < caption_x) result.address = address;
+	if (!address.is_empty() && address.left >= content_left && address.right < caption_x) result.address = address;
 
 	if (trailing && trailing_extent.cx > 0 && trailing_bounds.right < caption_x)
 	{
@@ -266,13 +303,13 @@ ui::title_bar_arrangement ui::arrange_title_bar(render::measure_context& mc, con
 	{
 		const auto after = result.trailing ? result.trailing_bounds.right : result.address.right;
 		const auto max_left = caption_left - menu_space;
-		const auto left = after > area.left ? std::min(after + mc.padding1, max_left) : max_left;
+		const auto left = after > content_left ? std::min(after + mc.padding1, max_left) : max_left;
 		const auto top = centre_y(menu_extent.cy);
 		result.menu = core::recti(left, top, left + menu_extent.cx, top + menu_extent.cy);
 	}
 
-	const auto title_left = area.left + mc.padding2;
-	const auto title_right = result.leading            ? result.leading_bounds.left - mc.padding1
+	const auto title_left = content_left + mc.padding2;
+	const auto title_right = result.leading               ? result.leading_bounds.left - mc.padding1
 	                         : !result.address.is_empty() ? result.address.left - mc.padding1
 	                         : result.trailing            ? result.trailing_bounds.left - mc.padding1
 	                         : !result.menu.is_empty()    ? result.menu.left - mc.padding1
@@ -281,12 +318,17 @@ ui::title_bar_arrangement ui::arrange_title_bar(render::measure_context& mc, con
 	return result;
 }
 
-std::vector<ui::command_ptr> ui::make_caption_commands(const window_frame_ptr& frame, std::function<void()> close)
+std::vector<ui::command_ptr> ui::make_caption_commands(const window_frame& frame, std::function<void()> close)
 {
-	const std::weak_ptr<window_frame> weak = frame;
+	// The commands can outlast the window, so they find it again by id when they are invoked.
+	const auto id = frame.id();
+	const auto window = [id]
+	{
+		return find_window_frame(id);
+	};
 	const auto& icons = chrome_icons();
-	const auto make = [](const std::string_view text, const icon_index icon, const caption_glyph glyph,
-	                     std::function<void()> invoke)
+	const auto make =
+		[](const std::string_view text, const icon_index icon, const caption_glyph glyph, std::function<void()> invoke)
 	{
 		auto command = std::make_shared<ui::command>();
 		command->text = text;
@@ -296,36 +338,56 @@ std::vector<ui::command_ptr> ui::make_caption_commands(const window_frame_ptr& f
 		command->invoke = std::move(invoke);
 		return command;
 	};
-	const auto system = [weak](const platform::sys_command_type type)
+	const auto system = [window](const platform::sys_command_type type)
 	{
-		return [weak, type]
+		return [window, type]
 		{
-			if (const auto f = weak.lock()) f->sys_command(type);
+			if (auto* const f = window()) f->sys_command(type);
 		};
 	};
 
-	std::vector<command_ptr> result{
-		make("Minimize", icons.minimize, caption_glyph::minimize, system(platform::sys_command_type::minimize)),
-		make("Maximize", icons.maximize, caption_glyph::maximize, system(platform::sys_command_type::maximize)),
-		make("Restore", icons.restore, caption_glyph::restore, system(platform::sys_command_type::restore)),
-		make("Close", icons.close, caption_glyph::close,
-	         [weak, close = std::move(close)]
+	auto minimize = make("Minimize", icons.minimize, caption_glyph::minimize,
+	                     system(platform::sys_command_type::minimize));
+	auto maximize = make("Maximize", icons.maximize, caption_glyph::maximize,
+	                     system(platform::sys_command_type::maximize));
+	auto restore = make("Restore", icons.restore, caption_glyph::restore, system(platform::sys_command_type::restore));
+	auto close_cmd = make("Close", icons.close, caption_glyph::close, [window, close = std::move(close)]
 	{
 		if (close) close();
-		else if (const auto f = weak.lock()) f->close();
-	}),
-	};
+		else if (auto* const f = window()) f->close();
+	});
+
+	std::vector<command_ptr> result;
+	if (platform::caption_buttons_on_left())
+	{
+		result = {std::move(close_cmd), std::move(minimize), std::move(maximize), std::move(restore)};
+	}
+	else
+	{
+		result = {std::move(minimize), std::move(maximize), std::move(restore), std::move(close_cmd)};
+	}
 	update_caption_commands(result, frame);
 	return result;
 }
 
-bool ui::update_caption_commands(const std::vector<command_ptr>& commands, const window_frame_ptr& frame)
+bool ui::update_caption_commands(const std::vector<command_ptr>& commands, const window_frame& frame)
 {
-	if (commands.size() < 3 || !commands[1] || !commands[2]) return false;
-	const auto maximized = frame && frame->is_maximized();
-	const auto changed = commands[1]->visible == maximized || commands[2]->visible != maximized;
-	commands[1]->visible = !maximized;
-	commands[2]->visible = maximized;
+	const auto maximized = frame.is_maximized();
+	auto changed = false;
+	for (const auto& cmd : commands)
+	{
+		if (!cmd) continue;
+		if (cmd->caption == caption_glyph::maximize)
+		{
+			changed |= cmd->visible == maximized;
+			cmd->visible = !maximized;
+		}
+		else if (cmd->caption == caption_glyph::restore)
+		{
+			changed |= cmd->visible != maximized;
+			cmd->visible = maximized;
+		}
+	}
 	return changed;
 }
 
@@ -350,52 +412,57 @@ void ui::title_bar::logo(core::const_surface_ptr artwork)
 	_logo_texture_side = 0;
 }
 
-void ui::title_bar::address(control_ptr control)
+void ui::title_bar::address(control* const control)
 {
-	if (_address == control) return;
-	if (_address) _address->is_visible(false);
-	_address = std::move(control);
+	if (_address.is(control) && _address) return;
+	if (auto* const previous = _address.get()) previous->is_visible(false);
+	_address = control;
 }
 
-void ui::title_bar::navigation(const bool shown, toolbar_ptr bar)
+void ui::title_bar::navigation(const bool shown, toolbar* const bar)
 {
-	if (_task_bar && _task_bar != bar) _task_bar->is_visible(false);
+	if (auto* const previous = _task_bar.get(); previous && previous != bar) previous->is_visible(false);
 	_navigation = shown;
-	_task_bar = std::move(bar);
+	_task_bar = bar;
+}
+
+std::vector<ui::control*> ui::title_bar::shown() const
+{
+	return still_held(_shown);
 }
 
 bool ui::title_bar::is_caption_area(const core::pointi loc) const
 {
 	if (!is_visible() || !bounds.contains(loc) || _arranged.address.contains(loc)) return false;
-	return std::ranges::none_of(_shown, [&loc](const control_ptr& control)
-	{ return control && control->is_visible() && control->bounds.contains(loc); });
+	return std::ranges::none_of(shown(), [&loc](const control* const control)
+	{ return control->is_visible() && control->bounds.contains(loc); });
 }
 
 core::sizei ui::title_bar::measure(render::measure_context& mc, const int width_limit) const
 {
 	auto tallest = _logo ? logo_side(mc) : 0;
-	for (const auto& bar : {_parts.leading, _parts.trailing, _parts.menu, _parts.caption, _task_bar})
-		tallest = std::max(tallest, toolbar_extent(mc, bar, width_limit).cy);
+	for (const auto* const bar : {&_parts.leading, &_parts.trailing, &_parts.menu, &_parts.caption, &_task_bar})
+		tallest = std::max(tallest, toolbar_extent(mc, *bar, width_limit).cy);
+	if (_parts.native_insets.native_buttons) tallest = std::max(tallest, _parts.native_insets.height);
 	return {width_limit, title_bar_height(mc, tallest)};
 }
 
 void ui::title_bar::layout(render::measure_context& mc, const core::recti bounds_in)
 {
 	bounds = bounds_in;
-	for (const auto& control : _shown)
-		if (control) control->is_visible(false);
+	for (auto* const control : shown()) control->is_visible(false);
 	_shown.clear();
 	_arranged = {};
 	_name_bounds = {};
 	_logo_side = 0;
 	if (bounds.is_empty()) return;
 
-	const auto place = [this, &mc](const control_ptr& control, const core::recti r)
+	const auto place = [this, &mc](control* const control, const core::recti r)
 	{
 		if (!control || r.is_empty()) return;
 		control->is_visible(true);
 		control->layout(mc, r);
-		_shown.push_back(control);
+		_shown.emplace_back(control);
 	};
 	const auto centre_y = [this](const int height)
 	{
@@ -410,26 +477,45 @@ void ui::title_bar::layout(render::measure_context& mc, const core::recti bounds
 	core::recti task_bounds;
 	if (_navigation)
 	{
-		auto parts = _parts;
-		if (_logo && parts.title_room <= 0) parts.title_room = mark + 2 * mc.padding2;
-		_arranged = arrange_title_bar(mc, bounds, parts);
-		place(_arranged.leading, _arranged.leading_bounds);
-		place(_address, _arranged.address);
-		place(_arranged.trailing, _arranged.trailing_bounds);
+		const auto saved_room = _parts.title_room;
+		if (_logo && _parts.title_room <= 0) _parts.title_room = mark + 2 * mc.padding2;
+		_arranged = arrange_title_bar(mc, bounds, _parts);
+		_parts.title_room = saved_room;
+		place(_arranged.leading.get(), _arranged.leading_bounds);
+		place(_address.get(), _arranged.address);
+		place(_arranged.trailing.get(), _arranged.trailing_bounds);
 		room = _arranged.title;
 	}
 	else
 	{
-		const auto caption_extent = toolbar_extent(mc, _parts.caption, width_limit);
-		auto right = bounds.right - mc.padding1 - caption_extent.cx;
-		if (_parts.caption)
+		const auto use_native_caption = _parts.native_insets.native_buttons;
+		const auto caption_extent = use_native_caption ? core::sizei{}
+		                                               : toolbar_extent(mc, _parts.caption, width_limit);
+		auto content_left = bounds.left + std::max(0, _parts.native_insets.left);
+		auto right = bounds.right - mc.padding1 - std::max(0, _parts.native_insets.right) - caption_extent.cx;
+		if (use_native_caption)
+		{
+			right = bounds.right - mc.padding1 - std::max(0, _parts.native_insets.right);
+		}
+		else if (platform::caption_buttons_on_left())
+		{
+			if (_parts.caption && caption_extent.cx > 0)
+			{
+				const auto top = centre_y(caption_extent.cy);
+				const auto left = content_left + mc.padding1;
+				_arranged.caption = core::recti(left, top, left + caption_extent.cx, top + caption_extent.cy);
+				content_left = _arranged.caption.right + mc.padding1;
+			}
+			right = bounds.right - mc.padding1 - std::max(0, _parts.native_insets.right);
+		}
+		else if (_parts.caption)
 		{
 			const auto top = centre_y(caption_extent.cy);
 			_arranged.caption = core::recti(right, top, right + caption_extent.cx, top + caption_extent.cy);
 		}
 
 		const auto task_extent = toolbar_extent(mc, _task_bar, width_limit);
-		if (_task_bar && task_extent.cx > 0 && right - mc.padding2 - task_extent.cx >= bounds.left)
+		if (_task_bar && task_extent.cx > 0 && right - mc.padding2 - task_extent.cx >= content_left)
 		{
 			const auto top = centre_y(task_extent.cy);
 			const auto end = right - mc.padding2;
@@ -438,7 +524,7 @@ void ui::title_bar::layout(render::measure_context& mc, const core::recti bounds
 		}
 
 		const auto more_extent = toolbar_extent(mc, _parts.menu, width_limit);
-		if (_parts.menu && more_extent.cx > 0 && right - mc.padding2 - more_extent.cx >= bounds.left)
+		if (_parts.menu && more_extent.cx > 0 && right - mc.padding2 - more_extent.cx >= content_left)
 		{
 			const auto top = centre_y(more_extent.cy);
 			const auto end = right - mc.padding2;
@@ -446,9 +532,13 @@ void ui::title_bar::layout(render::measure_context& mc, const core::recti bounds
 			right = _arranged.menu.left;
 		}
 
-		const auto menu = _parts.trailing_compact ? _parts.trailing_compact : _parts.trailing;
+		// When the app already separates its main menu into _parts.menu, hide navigation-only _parts.trailing
+		// during tasks unless an explicit trailing_compact toolbar was supplied for task mode.
+		auto* const menu = _parts.trailing_compact ? _parts.trailing_compact.get()
+		                   : _parts.menu           ? nullptr
+		                                           : _parts.trailing.get();
 		const auto menu_extent = toolbar_extent(mc, menu, width_limit);
-		if (menu && menu_extent.cx > 0 && right - menu_extent.cx - mc.padding1 > bounds.left)
+		if (menu && menu_extent.cx > 0 && right - menu_extent.cx - mc.padding1 > content_left)
 		{
 			const auto top = centre_y(menu_extent.cy);
 			_arranged.trailing = menu;
@@ -457,32 +547,31 @@ void ui::title_bar::layout(render::measure_context& mc, const core::recti bounds
 			right = _arranged.trailing_bounds.left;
 		}
 
-		const auto name_left = bounds.left + mc.padding2;
+		const auto name_left = content_left + mc.padding2;
 		room = core::recti(name_left, bounds.top, std::max(name_left, right - mc.padding1), bounds.bottom);
-		place(_arranged.trailing, _arranged.trailing_bounds);
+		place(_arranged.trailing.get(), _arranged.trailing_bounds);
 		_arranged.title = room;
 	}
 
-	place(_parts.menu, _arranged.menu);
-	place(_task_bar, task_bounds);
-	place(_parts.caption, _arranged.caption);
+	place(_parts.menu.get(), _arranged.menu);
+	place(_task_bar.get(), task_bounds);
+	place(_parts.caption.get(), _arranged.caption);
 
 	// The name: its logo or icon always where there is room for it, and as much of its text as fits.
 	const auto mark_width = _logo || _icon != icon_index{} ? mark + mc.padding2 : 0;
 	const auto text_room = std::max(0, room.width() - mark_width);
 	_shown_name = text_room > mc.padding2 ? table_layout::fit_text(mc, _name, text_room, render::font_face::title)
 	                                      : std::string{};
-	const auto text_width = _shown_name.empty()
-	                            ? 0
-	                            : mc.measure_text(_shown_name, render::font_face::title, render::text_style::single_line,
-	                                              text_room)
-	                                  .cx;
+	const auto text_width = _shown_name.empty() ? 0
+	                                            : mc.measure_text(_shown_name, render::font_face::title,
+	                                                              render::text_style::single_line, text_room)
+	                                                  .cx;
 	const auto height = std::max(mc.text_line_height(render::font_face::title), _logo_side);
 	const auto top = centre_y(height);
-	_name_bounds = room.width() >= mark_width ? core::recti(room.left, top,
-	                                                        room.left + std::min(room.width(), mark_width + text_width),
-	                                                        top + height)
-	                                          : core::recti{};
+	_name_bounds = room.width() >= mark_width
+	                   ? core::recti(room.left, top, room.left + std::min(room.width(), mark_width + text_width),
+	                                 top + height)
+	                   : core::recti{};
 }
 
 void ui::title_bar::render(render::draw_context& dc, const core::pointi element_offset) const
@@ -514,7 +603,7 @@ void ui::title_bar::render(render::draw_context& dc, const core::pointi element_
 			             drawn::solid(style::colors.view_text, dc.colors.alpha), {});
 	}
 
-	render_controls(dc, _shown, element_offset);
+	render_controls(dc, shown(), element_offset);
 	dc.colors = saved;
 }
 
@@ -547,9 +636,21 @@ void ui::title_bar::dispatch_event(const element_event& event)
 	_logo_texture_side = 0;
 }
 
-void ui::title_bar::visit_children(const std::function<void(const element_ptr&)>& visit) const
+void ui::title_bar::visit_children(core::function_ref<void(element&)> visit) const
 {
-	for (const auto& control : _shown) visit(control);
+	for (auto* const control : shown()) visit(*control);
+}
+
+ui::title_bar_ptr ui::make_title_bar(const window_frame& frame, title_bar_parts parts, const icon_index icon,
+                                     std::string name, control* const address, const command_ptr& global_menu)
+{
+	parts.native_insets = frame.native_titlebar_insets();
+	auto bar = std::make_unique<title_bar>(std::move(parts));
+	bar->name(icon, std::move(name));
+	bar->logo(platform::load_app_icon());
+	if (address) bar->address(address);
+	if (global_menu) publish_app_menu_bar(global_menu);
+	return bar;
 }
 
 ui::status_bar::status_bar() noexcept
@@ -562,15 +663,20 @@ ui::status_bar::status_bar() noexcept
 void ui::status_bar::leading(std::vector<part> parts)
 {
 	for (const auto& p : _leading)
-		if (p.control) p.control->is_visible(false);
+		if (auto* const control = p.control.get()) control->is_visible(false);
 	_leading = std::move(parts);
 }
 
 void ui::status_bar::trailing(std::vector<part> parts)
 {
 	for (const auto& p : _trailing)
-		if (p.control) p.control->is_visible(false);
+		if (auto* const control = p.control.get()) control->is_visible(false);
 	_trailing = std::move(parts);
+}
+
+std::vector<ui::control*> ui::status_bar::shown() const
+{
+	return still_held(_shown);
 }
 
 void ui::status_bar::text(std::string text)
@@ -588,16 +694,15 @@ core::sizei ui::status_bar::measure(render::measure_context& mc, const int width
 	auto tallest = 0;
 	for (const auto* parts : {&_leading, &_trailing})
 		for (const auto& p : *parts)
-			if (const auto bar = std::dynamic_pointer_cast<toolbar>(p.control))
-				tallest = std::max(tallest, bar->measure_toolbar(mc, width_limit).cy);
+			if (auto* const c = p.control.get(); c && c->traits.kind == control_kind::toolbar)
+				tallest = std::max(tallest, static_cast<toolbar*>(c)->measure_toolbar(mc, width_limit).cy);
 	return {width_limit, status_bar_height(mc, tallest)};
 }
 
 void ui::status_bar::layout(render::measure_context& mc, const core::recti bounds_in)
 {
 	bounds = bounds_in;
-	for (const auto& control : _shown)
-		if (control) control->is_visible(false);
+	for (auto* const control : shown()) control->is_visible(false);
 	_shown.clear();
 	_text_bounds = {};
 	if (bounds.is_empty()) return;
@@ -611,9 +716,10 @@ void ui::status_bar::layout(render::measure_context& mc, const core::recti bound
 		for (const auto& p : parts)
 		{
 			bar_slot slot;
-			if (const auto bar = std::dynamic_pointer_cast<toolbar>(p.control))
-				slot.extent = bar->measure_toolbar(mc, width_limit);
-			else if (p.control) slot.extent = {core::round(p.width * mc.scale_factor), control_height};
+			auto* const control = p.control.get();
+			if (control && control->traits.kind == control_kind::toolbar)
+				slot.extent = static_cast<toolbar*>(control)->measure_toolbar(mc, width_limit);
+			else if (control) slot.extent = {core::round(p.width * mc.scale_factor), control_height};
 			slot.optional = p.optional;
 			slots.push_back(slot);
 		}
@@ -623,11 +729,11 @@ void ui::status_bar::layout(render::measure_context& mc, const core::recti bound
 	{
 		for (size_t i = 0; i < parts.size(); ++i)
 		{
-			const auto& control = parts[i].control;
+			auto* const control = parts[i].control.get();
 			if (!control || arranged.slots[i].is_empty()) continue;
 			control->is_visible(true);
 			control->layout(mc, arranged.slots[i]);
-			_shown.push_back(control);
+			_shown.emplace_back(control);
 		}
 	};
 
@@ -657,10 +763,10 @@ void ui::status_bar::render(render::draw_context& dc, const core::pointi element
 		const auto height = std::max(2, core::round(6 * dc.scale_factor));
 		const auto top = text_area.top + (text_area.height() - height) / 2;
 		const core::recti track(text_area.left, top, text_area.left + width, top + height);
-		drawn::draw_progress(
-			dc, track, *_progress,
-			drawn::solid(core::average(style::colors.toolbar_background, style::colors.view_text), alpha * 0.5f),
-			drawn::solid(style::colors.view_selected_background, alpha));
+		drawn::draw_progress(dc, track, *_progress,
+		                     drawn::solid(core::average(style::colors.toolbar_background, style::colors.view_text),
+		                                  alpha * 0.5f),
+		                     drawn::solid(style::colors.view_selected_background, alpha));
 		text_area.left = track.right + dc.padding2;
 	}
 
@@ -673,19 +779,19 @@ void ui::status_bar::render(render::draw_context& dc, const core::pointi element
 		             render::text_style::single_line, drawn::solid(style::colors.view_text, alpha), {});
 	}
 
-	render_controls(dc, _shown, element_offset);
+	render_controls(dc, shown(), element_offset);
 	dc.colors = saved;
 }
 
-void ui::status_bar::visit_children(const std::function<void(const element_ptr&)>& visit) const
+void ui::status_bar::visit_children(core::function_ref<void(element&)> visit) const
 {
-	for (const auto& control : _shown) visit(control);
+	for (auto* const control : shown()) visit(*control);
 }
 
-void ui::command_tooltips::hover(const frame_ptr& frame, const command_ptr& command, const core::recti window_bounds)
+void ui::command_tooltips::hover(const frame& frame, const command_ptr& command, const core::recti window_bounds)
 {
 	if (command == _command && window_bounds == _bounds) return;
-	_frame = frame;
+	_frame = frame.id();
 	_command = command;
 	_bounds = window_bounds;
 	_since = core::now_ms();
@@ -698,11 +804,11 @@ ui::element_ptr ui::make_command_tooltip(const command& c)
 	if (heading.empty()) return {};
 	if (const auto keys = primary_accelerator_text(c); !keys.empty()) heading += "  (" + keys + ")";
 
-	auto content = std::make_shared<elements>();
-	content->add(std::make_shared<text_element>(heading, render::font_face::dialog, render::text_style::multiline,
+	auto content = std::make_unique<elements>();
+	content->add(std::make_unique<text_element>(heading, render::font_face::dialog, render::text_style::multiline,
 	                                            element_options(flex_item::line_break)));
 	if (!c.enable && !c.disabled_reason.empty())
-		content->add(std::make_shared<text_element>(c.disabled_reason, render::font_face::dialog,
+		content->add(std::make_unique<text_element>(c.disabled_reason, render::font_face::dialog,
 		                                            render::text_style::multiline,
 		                                            element_options(flex_item::line_break)));
 	return content;
@@ -711,14 +817,14 @@ ui::element_ptr ui::make_command_tooltip(const command& c)
 void ui::command_tooltips::tick()
 {
 	if (_shown || !_command || is_command_active() || core::now_ms() - _since < delay.count()) return;
-	const auto f = _frame.lock();
+	auto* const f = find_frame(_frame);
 	if (!f) return;
 
-	const auto content = make_command_tooltip(*_command);
+	auto content = make_command_tooltip(*_command);
 	if (!content) return;
 	if (!_bubble) _bubble = f->create_bubble();
 	if (!_bubble) return;
-	_bubble->show(content, _bounds, -1, hover_bubble::default_preferred_size, false);
+	_bubble->show(std::move(content), _bounds, -1, hover_bubble::default_preferred_size, false);
 	_shown = true;
 }
 

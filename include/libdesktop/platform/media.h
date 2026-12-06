@@ -10,6 +10,7 @@
 #pragma once
 
 #include "libdesktop/core.h"
+#include "libdesktop/platform/input.h"
 
 namespace platform
 {
@@ -87,10 +88,24 @@ namespace platform
 		uint64_t channel_mask = 0;
 	};
 
+	enum class audio_backend : uint8_t
+	{
+		custom,
+		win32,
+		sdl,
+	};
+
 	class audio_output
 	{
+	protected:
+		audio_backend _backend = audio_backend::custom;
+
+		explicit audio_output(const audio_backend backend = audio_backend::custom) noexcept : _backend(backend) {}
+
 	public:
 		virtual ~audio_output() = default;
+
+		[[nodiscard]] audio_backend backend() const noexcept { return _backend; }
 
 		// The endpoint it plays on, which create_audio_output takes to open it again.
 		virtual std::string id() = 0;
@@ -128,17 +143,27 @@ namespace platform
 
 	// A decoded short sound held by the mixer. A voice remains attached to its output engine until
 	// the last owner releases it, so shutdown does not truncate an already-created sound.
-	struct sound_buffer
+	class sound_buffer final
 	{
-		virtual ~sound_buffer() = default;
+	public:
+		~sound_buffer();
+		sound_buffer(const sound_buffer&) = delete;
+		sound_buffer& operator=(const sound_buffer&) = delete;
 
-		virtual void play(bool loop = false) = 0;
-		virtual void stop() = 0;
-		virtual void set_frequency(uint32_t hz) = 0;
-		virtual void set_volume(float gain) = 0;
-		virtual void set_pan(float pan) = 0;
-		[[nodiscard]] virtual std::optional<uint32_t> play_position() const = 0;
-		virtual void set_play_position(uint32_t pos) = 0;
+		void play(bool loop = false);
+		void stop();
+		void set_frequency(uint32_t hz);
+		void set_volume(float gain);
+		void set_pan(float pan);
+		[[nodiscard]] std::optional<uint32_t> play_position() const;
+		void set_play_position(uint32_t pos);
+
+	private:
+		struct impl;
+		explicit sound_buffer(std::unique_ptr<impl> state) noexcept;
+		std::unique_ptr<impl> _impl;
+
+		friend std::shared_ptr<sound_buffer> create_sound_buffer(std::span<const uint8_t>);
 	};
 
 	using sound_buffer_ptr = std::shared_ptr<sound_buffer>;
@@ -178,6 +203,6 @@ namespace platform
 	std::vector<sound_device> list_audio_playback_devices();
 
 	// What a window shows now, as a surface: on Windows its own composed content, on Linux the window's own pixels.
-	core::surface_ptr capture_window_surface(const std::any& window_handle);
+	core::surface_ptr capture_window_surface(native_window_handle window_handle);
 
 }

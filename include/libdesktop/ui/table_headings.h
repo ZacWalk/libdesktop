@@ -40,31 +40,34 @@ namespace ui
 	// with the numbers in it by value. A row with no key for the column follows those that have one.
 	class table_sort_key
 	{
-		std::string _text;
-		double _number = 0.0;
-		uint8_t _kind = 0;
+		std::variant<std::monostate, double, std::string> _value;
 
 	public:
 		table_sort_key() = default;
 
 		template <typename T>
 			requires std::is_arithmetic_v<T>
-		table_sort_key(const T number) : _number(static_cast<double>(number)), _kind(1)
+		table_sort_key(const T number) : _value(static_cast<double>(number))
 		{
 		}
 
-		table_sort_key(const std::string_view text) : _text(text), _kind(2) {}
+		table_sort_key(const std::string_view text) : _value(std::string(text)) {}
 
 		table_sort_key(const char* text) : table_sort_key(std::string_view(text)) {}
 
-		[[nodiscard]] bool empty() const { return _kind == 0; }
+		[[nodiscard]] bool empty() const noexcept { return std::holds_alternative<std::monostate>(_value); }
 
 		// Numbers before text, so a column that mixes them keeps each kind together.
 		[[nodiscard]] int compare(const table_sort_key& other) const
 		{
-			if (_kind != other._kind) return _kind < other._kind ? -1 : 1;
-			if (_kind == 1) return _number < other._number ? -1 : (other._number < _number ? 1 : 0);
-			if (_kind == 2) return core::icmp_natural(_text, other._text);
+			if (_value.index() != other._value.index()) return _value.index() < other._value.index() ? -1 : 1;
+			if (const auto* n = std::get_if<double>(&_value))
+			{
+				const auto m = std::get<double>(other._value);
+				return *n < m ? -1 : (m < *n ? 1 : 0);
+			}
+			if (const auto* s = std::get_if<std::string>(&_value))
+				return core::icmp_natural(*s, std::get<std::string>(other._value));
 			return 0;
 		}
 	};
@@ -165,39 +168,43 @@ namespace ui
 		bool _tracking = false;
 
 	public:
-		table_heading_controller(const element_host_ptr& host, const core::recti bounds,
-		                         std::function<void(bool)> pressed, std::function<void()> click) :
+		table_heading_controller(element_host& host, const core::recti bounds, std::function<void(bool)> pressed,
+		                         std::function<void()> click) :
 			controller(host, bounds), _pressed(std::move(pressed)), _click(std::move(click))
 		{
 		}
 
-		~table_heading_controller() override { escape(); }
+	protected:
+		void released() noexcept override { cancel_press(); }
 
+	public:
 		platform::cursor cursor() const override { return platform::cursor::link; }
 
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			_tracking = true;
-			if (_pressed) _pressed(true);
-			_host->invalidate(host_invalid::redraw);
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			const auto clicked = _tracking && _bounds.contains(e.loc);
-			escape();
-			if (clicked && _click) _click();
-		}
-
-		bool escape() override
+		bool cancel_press()
 		{
 			if (!_tracking) return false;
 			_tracking = false;
 			if (_pressed) _pressed(false);
-			_host->invalidate(host_invalid::redraw);
+			_host.invalidate(host_invalid::redraw);
 			return true;
+		}
+
+		bool on_event(const controller_event& event) override
+		{
+			return ui::dispatch(event,
+			                    [this](const pointer_down_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				_tracking = true;
+				if (_pressed) _pressed(true);
+				_host.invalidate(host_invalid::redraw);
+			}, [this](const pointer_up_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				const auto clicked = _tracking && _bounds.contains(e.loc);
+				cancel_press();
+				if (clicked && _click) _click();
+			}, [this](const escape_event&) -> bool { return cancel_press(); });
 		}
 	};
 
@@ -222,52 +229,54 @@ namespace ui
 		bool _dragging = false;
 
 	public:
-		table_divider_controller(const element_host_ptr& host, const core::recti bounds,
-		                         table_divider_actions actions) : controller(host, bounds), _actions(std::move(actions))
+		table_divider_controller(element_host& host, const core::recti bounds, table_divider_actions actions) :
+			controller(host, bounds), _actions(std::move(actions))
 		{
 			if (_actions.active) _actions.active(true);
-			_host->invalidate(host_invalid::redraw);
+			_host.invalidate(host_invalid::redraw);
 		}
 
-		~table_divider_controller() override
+	protected:
+		void released() noexcept override
 		{
-			escape();
+			cancel_drag();
 			if (_actions.active) _actions.active(false);
-			_host->invalidate(host_invalid::redraw);
+			_host.invalidate(host_invalid::redraw);
 		}
 
+	public:
 		platform::cursor cursor() const override { return platform::cursor::left_right; }
 
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			_dragging = _actions.begin && _actions.begin(e.loc.x);
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			if (_dragging && _actions.move) _actions.move(e.loc.x);
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			on_pointer_move({.loc = e.loc});
-			if (!std::exchange(_dragging, false)) return;
-			if (_actions.finish) _actions.finish();
-		}
-
-		void on_double_click(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			if (std::exchange(_dragging, false) && _actions.finish) _actions.finish();
-			if (_actions.fit) _actions.fit();
-		}
-
-		bool escape() override
+		bool cancel_drag()
 		{
 			if (!std::exchange(_dragging, false)) return false;
 			return !_actions.cancel || _actions.cancel();
+		}
+
+		bool on_event(const controller_event& event) override
+		{
+			return ui::dispatch(event,
+			                    [this](const pointer_down_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				_dragging = _actions.begin && _actions.begin(e.loc.x);
+			},
+			                    [this](const pointer_move_event& e)
+			{
+				if (_dragging && _actions.move) _actions.move(e.loc.x);
+			},
+			                    [this](const pointer_up_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				if (_dragging && _actions.move) _actions.move(e.loc.x);
+				if (!std::exchange(_dragging, false)) return;
+				if (_actions.finish) _actions.finish();
+			}, [this](const double_click_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				if (std::exchange(_dragging, false) && _actions.finish) _actions.finish();
+				if (_actions.fit) _actions.fit();
+			}, [this](const escape_event&) -> bool { return cancel_drag(); });
 		}
 	};
 

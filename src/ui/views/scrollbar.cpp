@@ -55,13 +55,13 @@ int ui::scrollbar::track_to(const core::pointi point, const core::recti client) 
 }
 
 int ui::scrollbar::position_for_thumb(const int thumb_origin, const int track_start,
-                                    const int track_extent) const noexcept
+                                      const int track_extent) const noexcept
 {
 	if (!can_scroll()) return 0;
 	const auto travel = track_extent - thumb(track_start, track_extent).length;
-	return travel > 0 ? core::mul_div(std::clamp(thumb_origin - track_start, 0, travel), content_size - page_size,
-	                                 travel)
-	                  : position;
+	return travel > 0
+	           ? core::mul_div(std::clamp(thumb_origin - track_start, 0, travel), content_size - page_size, travel)
+	           : position;
 }
 
 bool ui::scrollbar::set_hover(const bool over) noexcept

@@ -14,6 +14,7 @@
 
 #include <format>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,9 +50,14 @@ namespace core
 	// Whether two spellings that differ only in case name one file. This is a compile-time property
 	// rather than a per-mount one because a hash functor receives only the key, so consulting the
 	// filesystem would mean I/O inside every hash probe - on the UI thread and under the index lock.
-	// Identity is a different question from type: file_type_by_extension and file_group_by_name stay
-	// case-insensitive on both platforms and must not be swept along with this.
-	constexpr bool case_insensitive_path_identity = windows_path_semantics;
+	// Windows NTFS and macOS APFS default to case-insensitive path identity; Linux filesystems are
+	// case-sensitive. Identity is a different question from type: file_type_by_extension and
+	// file_group_by_name stay case-insensitive on every platform and must not be swept along with this.
+#if defined(_WIN32) || defined(__APPLE__)
+	constexpr bool case_insensitive_path_identity = true;
+#else
+	constexpr bool case_insensitive_path_identity = false;
+#endif
 
 	// Compares one interned path component against another under that rule. Interning is exact, so
 	// one id is one spelling and identity never needs a comparison at all. Ordering folds case on
@@ -239,7 +245,7 @@ namespace core
 			constexpr size_t root_length = windows_path_semantics ? 3 : 1;
 			while (sv.size() > root_length && core::is_slash(sv.back())) sv.remove_suffix(1);
 
-			const auto has_wrong_slash = sv.find(foreign_path_sep) != std::string_view::npos;
+			const auto has_wrong_slash = sv.contains(foreign_path_sep);
 			const auto is_drive_missing_slash = windows_path_semantics && sv.size() == 2 && sv[1] == ':';
 
 			if (!has_wrong_slash && !is_drive_missing_slash)
@@ -301,11 +307,17 @@ namespace core
 		folder_path(folder_path&&) noexcept = default;
 		folder_path& operator=(folder_path&&) noexcept = default;
 
-		// Not noexcept: interning the text can throw std::bad_alloc when the string pool is full.
-		folder_path(const std::string_view sr)
+		// Text from outside the program - settings, a command line, what someone typed - may name no folder: is_valid()
+		// says so, and parse() turns it away. Not noexcept: interning the text can throw std::bad_alloc when the string
+		// pool is full.
+		folder_path(const std::string_view sr) { _s = cached_normalized_folder(sr); }
+
+		// The folder text names, or none for text that names no folder.
+		[[nodiscard]] static std::optional<folder_path> parse(const std::string_view text)
 		{
-			_s = cached_normalized_folder(sr);
-			assert_true(is_valid());
+			folder_path folder(text);
+			if (folder.is_empty() || !folder.is_valid()) return std::nullopt;
+			return folder;
 		}
 
 		const core::cached text() const { return _s; }
@@ -439,11 +451,16 @@ namespace core
 		core::cached _name;
 
 	public:
-		// Not noexcept: interning the text can throw std::bad_alloc when the string pool is full.
-		file_path(const std::string_view sv)
+		// Text from outside the program may name no path: is_valid() says so, and parse() turns it away. Not noexcept:
+		// interning the text can throw std::bad_alloc when the string pool is full.
+		file_path(const std::string_view sv) { un_pack(sv); }
+
+		// The path text names, or none for text that names none.
+		[[nodiscard]] static std::optional<file_path> parse(const std::string_view text)
 		{
-			un_pack(sv);
-			assert_true(is_valid());
+			file_path path(text);
+			if (path.is_empty() || !path.is_valid()) return std::nullopt;
+			return path;
 		}
 
 		file_path() noexcept = default;
@@ -452,6 +469,8 @@ namespace core
 		file_path(file_path&&) noexcept = default;
 		file_path& operator=(file_path&&) noexcept = default;
 
+		// A path made of parts is valid when they are - a valid folder and, but for a folder held as a path, a name - as
+		// is_valid() answers, for parts that came from outside the program.
 		file_path(const folder_path folder, const std::string_view name_in, const std::string_view ext_in) :
 			_folder(folder)
 		{
@@ -462,22 +481,15 @@ namespace core
 			name += ext_in;
 
 			_name = core::cache(name);
-			assert_true(is_valid());
 		}
 
 		// A folder held as a path: folder() is that folder and the name is empty, as a list holding folders and files
 		// side by side keeps a folder. To name a folder within its parent, build the path from the folder's text.
-		explicit file_path(const folder_path folder) : _folder(folder) { assert_true(is_valid()); }
+		explicit file_path(const folder_path folder) : _folder(folder) {}
 
-		file_path(const folder_path folder, const std::string_view name) : _folder(folder), _name(core::cache(name))
-		{
-			assert_true(is_valid());
-		}
+		file_path(const folder_path folder, const std::string_view name) : _folder(folder), _name(core::cache(name)) {}
 
-		file_path(const folder_path folder, const core::cached name) : _folder(folder), _name(name)
-		{
-			assert_true(is_valid());
-		}
+		file_path(const folder_path folder, const core::cached name) : _folder(folder), _name(name) {}
 
 		void un_pack(const std::string_view path)
 		{
@@ -559,17 +571,8 @@ namespace core
 		{
 			if (is_empty()) return true;
 
-			if (!_folder.is_empty() && _name.is_empty())
-			{
-				return true;
-			}
-
-			if (_folder.is_empty() || _name.is_empty())
-			{
-				return false;
-			}
-
-			return _folder.is_valid();
+			// A name needs a folder, and a folder held as a path is valid as the folder is.
+			return !_folder.is_empty() && _folder.is_valid();
 		}
 
 		bool is_save_valid() const

@@ -2,12 +2,15 @@
 
 set(libdesktop_render_headers
     include/libdesktop/render.h
+    include/libdesktop/render/color_adjust.h
     include/libdesktop/render/context.h
     include/libdesktop/render/counters.h
+    include/libdesktop/render/paint.h
     include/libdesktop/render/probes.h
     include/libdesktop/render/device.h
     include/libdesktop/render/software.h
     include/libdesktop/render/text.h
+    include/libdesktop/render/text_highlights.h
     include/libdesktop/render/win32.h
 )
 
@@ -43,7 +46,7 @@ if(libdesktop_core_x86)
     endif()
 endif()
 
-target_compile_features(libdesktop-render PUBLIC cxx_std_20)
+target_compile_features(libdesktop-render PUBLIC cxx_std_23)
 target_link_libraries(libdesktop-render PUBLIC libdesktop::platform)
 target_include_directories(libdesktop-render PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_precompile_headers(libdesktop-render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/libdesktop/render.h")
@@ -61,6 +64,7 @@ if(LIBDESKTOP_BACKEND STREQUAL "win")
     target_compile_definitions(libdesktop-render PRIVATE UNICODE _UNICODE)
     target_sources(libdesktop-render PRIVATE
         include/libdesktop/render/win32.h
+        src/render/win/internal.h
         src/render/win/d3d11.cpp
         src/render/win/font.cpp
         src/render/win/software_present.cpp
@@ -87,7 +91,7 @@ if(LIBDESKTOP_BACKEND STREQUAL "win")
     set(libdesktop_render_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/render_shaders")
     file(MAKE_DIRECTORY "${libdesktop_render_shader_dir}")
 
-    set(libdesktop_pixel_shaders audio_vis_ps circle_ps font_ps pano_ps polygon_ps rgb_bicubic_ps rgb_ps solid_ps yuv_bicubic_ps yuv_ps
+    set(libdesktop_pixel_shaders audio_vis_ps circle_ps font_ps pano_ps polygon_ps rgb_bicubic_ps rgb_plain_ps rgb_ps solid_ps yuv_bicubic_ps yuv_ps
         yuv_hdr_bicubic_ps yuv_hdr_ps)
     set(libdesktop_vertex_shaders vs)
     set(libdesktop_render_shader_outputs "")
@@ -132,12 +136,28 @@ if(LIBDESKTOP_BACKEND STREQUAL "win")
     add_dependencies(libdesktop-render libdesktop_render_shaders)
 
     target_link_libraries(libdesktop-render PUBLIC d3d11 dxgi dwrite dxguid windowscodecs)
-elseif(LIBDESKTOP_BACKEND STREQUAL "linux")
-    # SDL's window surface presents what the software renderer draws, and Pango, fontconfig and FreeType set the text.
+elseif(LIBDESKTOP_SDL_POSIX)
+    # SDL's window surface presents what the software renderer draws; each Unix picks its native text engine
+    # (Pango/fontconfig/FreeType on Linux; CoreText on macOS).
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl3.cmake")
-    target_sources(libdesktop-render PRIVATE src/render/sdl/window_device.cpp src/render/pango/text.cpp)
+    target_sources(libdesktop-render PRIVATE src/render/sdl/window_device.cpp)
+    target_link_libraries(libdesktop-render PRIVATE SDL3::SDL3-static)
 
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(LIBDESKTOP_TEXT_STACK REQUIRED IMPORTED_TARGET GLOBAL pangoft2 fontconfig freetype2)
-    target_link_libraries(libdesktop-render PRIVATE PkgConfig::LIBDESKTOP_TEXT_STACK SDL3::SDL3-static)
+    if(LIBDESKTOP_BACKEND STREQUAL "linux")
+        target_sources(libdesktop-render PRIVATE src/render/pango/text.cpp)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(LIBDESKTOP_TEXT_STACK REQUIRED IMPORTED_TARGET GLOBAL pangoft2 fontconfig freetype2)
+        target_link_libraries(libdesktop-render PRIVATE PkgConfig::LIBDESKTOP_TEXT_STACK)
+    elseif(LIBDESKTOP_BACKEND STREQUAL "macos")
+        target_sources(libdesktop-render PRIVATE src/render/coretext/text.mm)
+        set_source_files_properties(src/render/coretext/text.mm PROPERTIES
+            COMPILE_OPTIONS "-fobjc-arc"
+            SKIP_PRECOMPILE_HEADERS ON)
+        target_link_libraries(libdesktop-render PRIVATE
+            "-framework CoreFoundation"
+            "-framework CoreGraphics"
+            "-framework CoreText"
+            "-framework Foundation"
+        )
+    endif()
 endif()

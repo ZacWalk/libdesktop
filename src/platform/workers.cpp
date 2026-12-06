@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <deque>
 #include <thread>
+#include <variant>
 
 using namespace std::chrono_literals;
 using work_clock = std::chrono::steady_clock;
@@ -56,7 +57,7 @@ namespace
 
 	struct due_work
 	{
-		std::function<void()> run;
+		core::move_only_function<void()> run;
 		std::chrono::microseconds waited{};
 	};
 
@@ -66,7 +67,7 @@ namespace
 		replace,
 	};
 
-	bool place(queue_state& queue, std::function<void()> work, const placing how,
+	bool place(queue_state& queue, core::move_only_function<void()> work, const placing how,
 	           const std::optional<work_clock::duration> hold)
 	{
 		if (!work) return false;
@@ -76,7 +77,7 @@ namespace
 		std::function<void()> arrived;
 
 		{
-			std::lock_guard lock(queue.mutex);
+			std::scoped_lock lock(queue.mutex);
 			if (queue.closed) return false;
 
 			const auto now = work_clock::now();
@@ -104,7 +105,7 @@ namespace
 	std::vector<due_work> take_due(queue_state& queue, const size_t most, const bool draining)
 	{
 		std::vector<due_work> result;
-		std::lock_guard lock(queue.mutex);
+		std::scoped_lock lock(queue.mutex);
 		if (queue.items.empty()) return result;
 
 		const auto now = work_clock::now();
@@ -128,7 +129,7 @@ namespace
 	// When work is due: now, or when a replace_after lets the queue go; none where nothing waits.
 	std::optional<work_clock::time_point> due_at(const queue_state& queue)
 	{
-		std::lock_guard lock(queue.mutex);
+		std::scoped_lock lock(queue.mutex);
 		if (queue.items.empty()) return std::nullopt;
 		return queue.held_until.value_or(work_clock::time_point::min());
 	}
@@ -139,7 +140,7 @@ namespace
 		std::function<void()> arrived;
 
 		{
-			std::lock_guard lock(queue.mutex);
+			std::scoped_lock lock(queue.mutex);
 			queue.closed = true;
 			queue.held_until.reset();
 			std::swap(dropped, queue.items);
@@ -147,7 +148,7 @@ namespace
 		}
 	}
 
-	void run_logged(std::function<void()>& work, const std::string_view where)
+	void run_logged(core::move_only_function<void()>& work, const std::string_view where)
 	{
 		try
 		{
@@ -163,18 +164,17 @@ namespace
 		}
 	}
 
-	// What hears that the process is closing.
-	class closable
+	// What hears that the process is closing, bound at compile time without a virtual base.
+	struct closing_watcher
 	{
-	public:
-		virtual ~closable() = default;
-		virtual void process_closing() = 0;
+		std::weak_ptr<void> owner;
+		void (*close)(void*) = nullptr;
 	};
 
 	struct closing_registry
 	{
 		std::mutex mutex;
-		std::vector<std::weak_ptr<closable>> watchers;
+		std::vector<closing_watcher> watchers;
 	};
 
 	closing_registry& registry()
@@ -183,17 +183,17 @@ namespace
 		return *value;
 	}
 
-	void watch_closing(const std::shared_ptr<closable>& watcher)
+	template <class T> void watch_closing(const std::shared_ptr<T>& watcher)
 	{
 		auto& r = registry();
-		std::lock_guard lock(r.mutex);
-		std::erase_if(r.watchers, [](const std::weak_ptr<closable>& w) { return w.expired(); });
-		r.watchers.emplace_back(watcher);
+		std::scoped_lock lock(r.mutex);
+		std::erase_if(r.watchers, [](const closing_watcher& w) { return w.owner.expired(); });
+		r.watchers.push_back({watcher, [](void* const p) { static_cast<T*>(p)->process_closing(); }});
 	}
 
 	// What a worker's threads share with each other and its owner, kept alive by each thread, so a worker stopped
 	// and let go by its own work leaves nothing its thread still reads destroyed.
-	class worker_core final : public closable, public std::enable_shared_from_this<worker_core>
+	class worker_core final : public std::enable_shared_from_this<worker_core>
 	{
 	public:
 		worker_core(std::vector<queue_state_ptr> queues, platform::worker_options options) :
@@ -210,7 +210,7 @@ namespace
 
 			for (const auto& queue : _queues)
 			{
-				std::lock_guard lock(queue->mutex);
+				std::scoped_lock lock(queue->mutex);
 				queue->arrived = [weak]
 				{
 					if (const auto core = weak.lock()) core->signal();
@@ -221,7 +221,7 @@ namespace
 		void signal()
 		{
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				++_signals;
 			}
 			_changed.notify_all();
@@ -231,7 +231,7 @@ namespace
 		void request_stop(const bool drain)
 		{
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_stop) return;
 				_stop = true;
 				_drain = drain;
@@ -239,10 +239,10 @@ namespace
 			_changed.notify_all();
 		}
 
-		void process_closing() override
+		void process_closing()
 		{
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				_closing = true;
 			}
 			_changed.notify_all();
@@ -269,7 +269,7 @@ namespace
 				auto draining = false;
 
 				{
-					std::lock_guard lock(_mutex);
+					std::scoped_lock lock(_mutex);
 					if (_closing || (_stop && !_drain)) break;
 					seen = _signals;
 					draining = _stop;
@@ -314,7 +314,7 @@ namespace
 			// while what it captured is still alive.
 			auto ended = false;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				ended = _stop || _closing;
 			}
 			if (ended) close_queues();
@@ -324,21 +324,21 @@ namespace
 		void hook(const std::function<void()>& f, const std::string_view what) const
 		{
 			if (!f) return;
-			auto call = f;
+			core::move_only_function<void()> call = f;
 			run_logged(call, std::format("{} {}", _options.name, what));
 		}
 
 		// A stop that drops what waits, or a close, also drops what this batch has not yet begun.
 		bool abandoning()
 		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 			return _closing || (_stop && !_drain);
 		}
 
 		void run_batch(const std::string& queue, std::vector<due_work>& batch)
 		{
 			const auto& observer = _options.observer;
-			if (observer) observer->batch_begins(queue, batch.size());
+			if (observer && observer->batch_begins) observer->batch_begins(queue, batch.size());
 
 			for (auto& piece : batch)
 			{
@@ -348,7 +348,7 @@ namespace
 				// What it captured goes now, not after the batch.
 				piece.run = nullptr;
 
-				if (observer)
+				if (observer && observer->ran)
 				{
 					const auto took = std::chrono::duration_cast<std::chrono::microseconds>(work_clock::now() -
 					                                                                        started);
@@ -356,7 +356,7 @@ namespace
 				}
 			}
 
-			if (observer) observer->batch_ends(queue);
+			if (observer && observer->batch_ends) observer->batch_ends(queue);
 		}
 
 		const std::vector<queue_state_ptr> _queues;
@@ -369,17 +369,17 @@ namespace
 		bool _closing = false;
 	};
 
-	class worker_handle final : public platform::worker
+	class worker_handle final
 	{
 	public:
 		explicit worker_handle(std::shared_ptr<worker_core> core) : _core(std::move(core)) {}
 
-		~worker_handle() override
+		~worker_handle()
 		{
 			finish(false);
 
 			// Let go by its own work: its threads end once that work returns, holding what they need.
-			std::lock_guard lock(_join_mutex);
+			std::scoped_lock lock(_join_mutex);
 			for (auto& thread : _threads)
 				if (thread.joinable()) thread.detach();
 		}
@@ -404,7 +404,7 @@ namespace
 			}
 		}
 
-		void stop() override { finish(false); }
+		void stop() { finish(false); }
 
 		void finish(const bool drain)
 		{
@@ -413,7 +413,7 @@ namespace
 			// Work stopping its own worker: its thread ends once that work returns, and a stop from elsewhere joins it.
 			if (std::ranges::find(_ids, std::this_thread::get_id()) != _ids.end()) return;
 
-			std::lock_guard lock(_join_mutex);
+			std::scoped_lock lock(_join_mutex);
 			for (auto& thread : _threads)
 				if (thread.joinable()) thread.join();
 			_threads.clear();
@@ -441,167 +441,430 @@ namespace
 		return handle;
 	}
 
-	// Its queue is shared with its thread alone, so an executor let go by its own work still runs what waits.
-	class serial_executor_impl final : public platform::serial_executor
+	// Pooled strand: runs work from its queues on the shared worker pool with zero dedicated threads when idle.
+	class strand_core final : public std::enable_shared_from_this<strand_core>
 	{
-	public:
-		serial_executor_impl(std::string name, const platform::thread_purpose purpose) :
-			_queue(std::make_shared<queue_state>(name))
+		static thread_local std::vector<const strand_core*> _active_on_thread;
+
+		const std::vector<queue_state_ptr> _queues;
+		const platform::strand_options _options;
+		const int _max_concurrency;
+		std::mutex _mutex;
+		std::condition_variable _idle_cv;
+		int _in_flight = 0;
+		bool _stop = false;
+		bool _closing = false;
+		std::optional<work_clock::time_point> _scheduled_timer;
+
+		bool abandoning()
 		{
-			platform::worker_options options;
-			options.name = std::move(name);
-			options.purpose = purpose;
-			_worker = make_worker({_queue}, std::move(options), false);
-		}
-
-		~serial_executor_impl() override { stop(platform::pending_work::run); }
-
-		bool post(std::function<void()> work) override
-		{
-			return place(*_queue, std::move(work), placing::add, std::nullopt);
-		}
-
-		bool replace(std::function<void()> work) override
-		{
-			return place(*_queue, std::move(work), placing::replace, std::nullopt);
-		}
-
-		bool replace_after(const std::chrono::milliseconds delay, std::function<void()> work) override
-		{
-			return place(*_queue, std::move(work), placing::replace, std::max(delay, 0ms));
-		}
-
-		void stop(const platform::pending_work pending) override
-		{
-			if (_worker) _worker->finish(pending == platform::pending_work::run);
-		}
-
-	private:
-		queue_state_ptr _queue;
-		std::unique_ptr<worker_handle> _worker;
-	};
-
-	// What a worker thread's loop and its owner share, kept alive by the thread.
-	class thread_control final : public platform::worker_thread, public closable
-	{
-	public:
-		bool stopping() const override
-		{
-			std::lock_guard lock(_mutex);
+			std::scoped_lock lock(_mutex);
 			return _stop || _closing;
 		}
 
-		bool wait(const std::chrono::milliseconds timeout) override
+		void run_batch(const std::string& queue, std::vector<due_work>& batch)
 		{
-			std::unique_lock lock(_mutex);
-			const auto woken = [this]
-			{
-				return _woken || _stop || _closing;
-			};
-			if (timeout == std::chrono::milliseconds::max()) _changed.wait(lock, woken);
-			else _changed.wait_for(lock, timeout, woken);
-			if (!_stop && !_closing) _wake_event.reset();
-			return std::exchange(_woken, false);
-		}
+			const auto& observer = _options.observer;
+			if (observer && observer->batch_begins) observer->batch_begins(queue, batch.size());
 
-		void wake() override
-		{
+			for (auto& piece : batch)
 			{
-				std::lock_guard lock(_mutex);
-				_woken = true;
-				_wake_event.set();
+				if (abandoning()) break;
+				const auto started = work_clock::now();
+				run_logged(piece.run, queue);
+				piece.run = nullptr;
+
+				if (observer && observer->ran)
+				{
+					const auto took = std::chrono::duration_cast<std::chrono::microseconds>(work_clock::now() -
+					                                                                        started);
+					observer->ran(queue, piece.waited, took);
+				}
 			}
-			_changed.notify_all();
+
+			if (observer && observer->batch_ends) observer->batch_ends(queue);
 		}
 
-		void request_stop() override
+		void execute_one(const std::string& queue_name, std::vector<due_work> batch)
 		{
+			_active_on_thread.push_back(this);
+			const core::scope_exit pop_active([] { _active_on_thread.pop_back(); });
+
+			run_batch(queue_name, batch);
+			if (_options.after_batch)
 			{
-				std::lock_guard lock(_mutex);
-				_stop = true;
-				_wake_event.set();
+				core::move_only_function<void()> call = _options.after_batch;
+				run_logged(call, std::format("{} after_batch", _options.name));
 			}
-			_changed.notify_all();
+
+			bool close_now = false;
+			{
+				std::scoped_lock lock(_mutex);
+				if (_in_flight > 0) --_in_flight;
+				if (_in_flight == 0) _idle_cv.notify_all();
+				close_now = _stop || _closing;
+			}
+
+			if (close_now) close_queues();
+			else schedule();
 		}
 
-		// From the loop itself: it ends once the loop returns.
-		void stop() override { request_stop(); }
-
-		const core::thread_event& wake_event() const override { return _wake_event; }
-
-		void process_closing() override
-		{
-			{
-				std::lock_guard lock(_mutex);
-				_closing = true;
-				_wake_event.set();
-			}
-			_changed.notify_all();
-		}
-
-	private:
-		mutable std::mutex _mutex;
-		std::condition_variable _changed;
-		core::thread_event _wake_event{true, false};
-		bool _woken = false;
-		bool _stop = false;
-		bool _closing = false;
-	};
-
-	class thread_handle final : public platform::worker_thread
-	{
 	public:
-		explicit thread_handle(std::shared_ptr<thread_control> control) : _control(std::move(control)) {}
-
-		~thread_handle() override
+		strand_core(std::vector<queue_state_ptr> queues, platform::strand_options options) :
+			_queues(std::move(queues)), _options(std::move(options)),
+			_max_concurrency(std::max(1, _options.max_concurrency))
 		{
-			stop();
-
-			// Let go by its own loop: the thread ends once the loop returns.
-			std::lock_guard lock(_join_mutex);
-			if (_thread.joinable()) _thread.detach();
 		}
 
-		template <class F> void start(F&& f)
+		void connect()
 		{
-			_thread = std::thread(std::forward<F>(f));
-			_id = _thread.get_id();
+			const std::weak_ptr<strand_core> weak = shared_from_this();
+			for (const auto& queue : _queues)
+			{
+				std::scoped_lock lock(queue->mutex);
+				queue->arrived = [weak]
+				{
+					if (const auto core = weak.lock()) core->schedule();
+				};
+			}
 		}
 
-		bool stopping() const override { return _control->stopping(); }
-		bool wait(const std::chrono::milliseconds timeout) override { return _control->wait(timeout); }
-		void wake() override { _control->wake(); }
-		void request_stop() override { _control->request_stop(); }
-		const core::thread_event& wake_event() const override { return _control->wake_event(); }
-
-		void stop() override
+		void schedule()
 		{
-			_control->request_stop();
-			if (std::this_thread::get_id() == _id) return;
-			std::lock_guard lock(_join_mutex);
-			if (_thread.joinable()) _thread.join();
+			const auto most = _max_concurrency > 1 ? size_t{1} : std::numeric_limits<size_t>::max();
+			std::vector<std::pair<std::string, std::vector<due_work>>> to_dispatch;
+			std::optional<work_clock::time_point> timer_to_schedule;
+
+			{
+				std::scoped_lock lock(_mutex);
+				if (_stop || _closing) return;
+
+				while (_in_flight < _max_concurrency)
+				{
+					bool took = false;
+					std::optional<work_clock::time_point> nearest;
+
+					for (const auto& queue : _queues)
+					{
+						auto batch = take_due(*queue, most, false);
+						if (!batch.empty())
+						{
+							++_in_flight;
+							to_dispatch.emplace_back(queue->name, std::move(batch));
+							took = true;
+							break;
+						}
+						if (const auto due = due_at(*queue)) nearest = nearest ? std::min(*nearest, *due) : *due;
+					}
+
+					if (!took)
+					{
+						if (nearest && (!_scheduled_timer || *nearest < *_scheduled_timer))
+						{
+							_scheduled_timer = *nearest;
+							timer_to_schedule = *nearest;
+						}
+						break;
+					}
+				}
+			}
+
+			if (timer_to_schedule)
+			{
+				const std::weak_ptr<strand_core> weak = shared_from_this();
+				platform::detail::schedule_delayed(*timer_to_schedule, [weak, due = *timer_to_schedule]
+				{
+					if (const auto core = weak.lock())
+					{
+						{
+							std::scoped_lock lock(core->_mutex);
+							if (core->_scheduled_timer && *core->_scheduled_timer <= due)
+								core->_scheduled_timer.reset();
+						}
+						core->schedule();
+					}
+				});
+			}
+
+			for (auto& [qname, batch] : to_dispatch)
+			{
+				auto self = shared_from_this();
+				const bool accepted = platform::run_on_pool([self, qname = std::move(qname),
+				                                             batch = std::move(batch)]() mutable
+				{ self->execute_one(qname, std::move(batch)); },
+				                                            _options.purpose, _options.priority);
+
+				if (!accepted)
+				{
+					std::scoped_lock lock(_mutex);
+					if (_in_flight > 0) --_in_flight;
+					if (_in_flight == 0) _idle_cv.notify_all();
+				}
+			}
 		}
 
-	private:
-		std::shared_ptr<thread_control> _control;
-		std::thread _thread;
-		std::thread::id _id;
-		std::mutex _join_mutex;
+		void process_closing()
+		{
+			{
+				std::scoped_lock lock(_mutex);
+				_closing = true;
+			}
+			close_queues();
+			_idle_cv.notify_all();
+		}
+
+		void close_queues()
+		{
+			for (const auto& queue : _queues) close_queue(*queue);
+		}
+
+		void stop()
+		{
+			{
+				std::scoped_lock lock(_mutex);
+				_stop = true;
+			}
+			close_queues();
+
+			if (std::ranges::find(_active_on_thread, this) != _active_on_thread.end()) return;
+
+			std::unique_lock lock(_mutex);
+			_idle_cv.wait(lock, [this] { return _in_flight == 0; });
+		}
 	};
+
+	thread_local std::vector<const strand_core*> strand_core::_active_on_thread;
+
+	struct strand_handle final
+	{
+		explicit strand_handle(std::shared_ptr<strand_core> core) : _core(std::move(core)) {}
+		~strand_handle() { stop(); }
+		strand_handle(const strand_handle&) = delete;
+		strand_handle& operator=(const strand_handle&) = delete;
+		strand_handle(strand_handle&&) noexcept = default;
+		strand_handle& operator=(strand_handle&&) noexcept = default;
+
+		void stop()
+		{
+			if (_core) _core->stop();
+		}
+
+		std::shared_ptr<strand_core> _core;
+	};
+}
+
+struct platform::worker::impl
+{
+	std::variant<std::unique_ptr<worker_handle>, strand_handle> target;
+
+	void stop()
+	{
+		std::visit([](auto& h)
+		{
+			if constexpr (std::is_same_v<std::decay_t<decltype(h)>, std::unique_ptr<worker_handle>>)
+			{
+				if (h) h->stop();
+			}
+			else
+			{
+				h.stop();
+			}
+		}, target);
+	}
+};
+
+struct platform::serial_executor::impl
+{
+	queue_state_ptr queue;
+	std::unique_ptr<worker_handle> worker;
+
+	impl(std::string name, const platform::thread_purpose purpose) : queue(std::make_shared<queue_state>(name))
+	{
+		platform::worker_options options;
+		options.name = std::move(name);
+		options.purpose = purpose;
+		worker = make_worker({queue}, std::move(options), false);
+	}
+
+	~impl() { stop(platform::pending_work::run); }
+
+	void stop(const platform::pending_work pending)
+	{
+		if (worker) worker->finish(pending == platform::pending_work::run);
+	}
+};
+
+struct platform::worker_thread::impl final
+{
+	mutable std::mutex mutex;
+	std::condition_variable changed;
+	core::thread_event wake_ev{true, false};
+	bool woken = false;
+	bool stop_flag = false;
+	bool closing = false;
+	std::thread thread;
+	std::thread::id id;
+	std::mutex join_mutex;
+
+	bool stopping() const
+	{
+		std::scoped_lock lock(mutex);
+		return stop_flag || closing;
+	}
+
+	bool wait(const std::chrono::milliseconds timeout)
+	{
+		std::unique_lock lock(mutex);
+		const auto is_woken = [this]
+		{
+			return woken || stop_flag || closing;
+		};
+		if (timeout == std::chrono::milliseconds::max()) changed.wait(lock, is_woken);
+		else changed.wait_for(lock, timeout, is_woken);
+		if (!stop_flag && !closing) wake_ev.reset();
+		return std::exchange(woken, false);
+	}
+
+	void wake()
+	{
+		{
+			std::scoped_lock lock(mutex);
+			woken = true;
+			wake_ev.set();
+		}
+		changed.notify_all();
+	}
+
+	void request_stop()
+	{
+		{
+			std::scoped_lock lock(mutex);
+			stop_flag = true;
+			wake_ev.set();
+		}
+		changed.notify_all();
+	}
+
+	void join()
+	{
+		request_stop();
+		if (std::this_thread::get_id() == id) return;
+		std::scoped_lock lock(join_mutex);
+		if (thread.joinable()) thread.join();
+	}
+
+	void detach_if_needed()
+	{
+		std::scoped_lock lock(join_mutex);
+		if (thread.joinable()) thread.detach();
+	}
+
+	void process_closing()
+	{
+		{
+			std::scoped_lock lock(mutex);
+			closing = true;
+			wake_ev.set();
+		}
+		changed.notify_all();
+	}
+};
+
+platform::worker::worker(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::worker::~worker() = default;
+
+void platform::worker::stop()
+{
+	if (_impl) _impl->stop();
+}
+
+platform::serial_executor::serial_executor(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::serial_executor::~serial_executor() = default;
+
+bool platform::serial_executor::post(core::move_only_function<void()> work)
+{
+	return _impl && place(*_impl->queue, std::move(work), placing::add, std::nullopt);
+}
+
+bool platform::serial_executor::replace(core::move_only_function<void()> work)
+{
+	return _impl && place(*_impl->queue, std::move(work), placing::replace, std::nullopt);
+}
+
+bool platform::serial_executor::replace_after(const std::chrono::milliseconds delay,
+                                              core::move_only_function<void()> work)
+{
+	return _impl && place(*_impl->queue, std::move(work), placing::replace, std::max(delay, 0ms));
+}
+
+void platform::serial_executor::stop(const pending_work pending)
+{
+	if (_impl) _impl->stop(pending);
+}
+
+platform::worker_thread::worker_thread(std::shared_ptr<impl> state, const bool owns_thread) noexcept :
+	_impl(std::move(state)), _owns_thread(owns_thread)
+{
+}
+
+platform::worker_thread::~worker_thread()
+{
+	if (_owns_thread && _impl)
+	{
+		_impl->join();
+		_impl->detach_if_needed();
+	}
+}
+
+bool platform::worker_thread::stopping() const
+{
+	return _impl->stopping();
+}
+
+bool platform::worker_thread::wait(const std::chrono::milliseconds timeout)
+{
+	return _impl->wait(timeout);
+}
+
+void platform::worker_thread::wake()
+{
+	_impl->wake();
+}
+
+void platform::worker_thread::request_stop()
+{
+	_impl->request_stop();
+}
+
+void platform::worker_thread::stop()
+{
+	if (_owns_thread) _impl->join();
+	else _impl->request_stop();
+}
+
+const core::thread_event& platform::worker_thread::wake_event() const
+{
+	return _impl->wake_ev;
 }
 
 void platform::detail::process_closing()
 {
-	std::vector<std::shared_ptr<closable>> live;
+	std::vector<std::pair<std::shared_ptr<void>, void (*)(void*)>> live;
 
 	{
 		auto& r = registry();
-		std::lock_guard lock(r.mutex);
+		std::scoped_lock lock(r.mutex);
 		for (const auto& watcher : r.watchers)
-			if (auto c = watcher.lock()) live.emplace_back(std::move(c));
+			if (auto c = watcher.owner.lock()) live.emplace_back(std::move(c), watcher.close);
 	}
 
-	for (const auto& c : live) c->process_closing();
+	for (const auto& [owner, close] : live) close(owner.get());
 }
 
 platform::work_queue::work_queue(std::string name) : _state(std::make_shared<state>(std::move(name)))
@@ -635,7 +898,7 @@ bool platform::work_queue::replace_after(const std::chrono::milliseconds delay, 
 
 size_t platform::work_queue::size() const
 {
-	std::lock_guard lock(_state->mutex);
+	std::scoped_lock lock(_state->mutex);
 	return _state->items.size();
 }
 
@@ -644,7 +907,7 @@ void platform::work_queue::close()
 	close_queue(*_state);
 }
 
-platform::worker_ptr platform::start_worker(std::vector<work_queue*> queues, worker_options options)
+platform::worker_ptr platform::start_worker(const std::vector<work_queue*>& queues, worker_options options)
 {
 	if (is_closing()) return nullptr;
 
@@ -656,7 +919,8 @@ platform::worker_ptr platform::start_worker(std::vector<work_queue*> queues, wor
 
 	try
 	{
-		return make_worker(std::move(states), std::move(options), true);
+		auto handle = make_worker(std::move(states), std::move(options), true);
+		return worker_ptr(new worker(std::make_unique<worker::impl>(worker::impl{std::move(handle)})));
 	}
 	catch (const std::exception& error)
 	{
@@ -665,12 +929,30 @@ platform::worker_ptr platform::start_worker(std::vector<work_queue*> queues, wor
 	}
 }
 
+platform::worker_ptr platform::start_strand(const std::vector<work_queue*>& queues, strand_options options)
+{
+	if (is_closing()) return nullptr;
+
+	std::vector<queue_state_ptr> states;
+	states.reserve(queues.size());
+	for (auto* const queue : queues)
+		if (queue) states.emplace_back(detail::work_queue_access::state_of(*queue));
+	if (states.empty()) return nullptr;
+
+	auto core = std::make_shared<strand_core>(std::move(states), std::move(options));
+	core->connect();
+	watch_closing(core);
+	core->schedule();
+	return worker_ptr(new worker(std::make_unique<worker::impl>(worker::impl{strand_handle{std::move(core)}})));
+}
+
 platform::serial_executor_ptr platform::create_serial_executor(const std::string_view name,
                                                                const thread_purpose purpose)
 {
 	try
 	{
-		return std::make_unique<serial_executor_impl>(std::string(name), purpose);
+		return serial_executor_ptr(
+			new serial_executor(std::make_unique<serial_executor::impl>(std::string(name), purpose)));
 	}
 	catch (const std::exception& error)
 	{
@@ -680,25 +962,27 @@ platform::serial_executor_ptr platform::create_serial_executor(const std::string
 }
 
 platform::worker_thread_ptr platform::start_thread(const std::string_view name,
-                                                   std::function<void(worker_thread&)> loop,
+                                                   core::move_only_function<void(worker_thread&)> loop,
                                                    const thread_purpose purpose)
 {
 	if (!loop || is_closing()) return nullptr;
 
-	auto control = std::make_shared<thread_control>();
-	watch_closing(control);
-	auto handle = std::make_unique<thread_handle>(control);
+	auto state = std::make_shared<worker_thread::impl>();
+	watch_closing(state);
+	auto handle = worker_thread_ptr(new worker_thread(state, true));
+	auto* const self = handle.get();
 
 	try
 	{
-		handle->start([control, name = std::string(name), loop = std::move(loop), purpose]
+		std::scoped_lock lock(state->join_mutex);
+		state->thread = std::thread([state, self, name = std::string(name), loop = std::move(loop), purpose]() mutable
 		{
 			if (!name.empty()) core::set_thread_description(name);
 			const thread_init init(purpose);
 
 			try
 			{
-				loop(*control);
+				loop(*self);
 			}
 			catch (const std::exception& error)
 			{
@@ -709,6 +993,7 @@ platform::worker_thread_ptr platform::start_thread(const std::string_view name,
 				core::log(name, "unknown exception");
 			}
 		});
+		state->id = state->thread.get_id();
 	}
 	catch (const std::exception& error)
 	{

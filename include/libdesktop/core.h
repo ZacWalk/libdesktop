@@ -25,6 +25,7 @@
 
 #include <bit>
 #include <new>
+#include <numbers>
 #include <string>
 #include <string_view>
 #include <charconv>
@@ -42,18 +43,12 @@
 #include <queue>
 #include <iterator>
 #include <limits>
-#include <locale>
-#include <sstream>
-#include <fstream>
-#include <regex>
 #include <numeric>
 #include <any>
-#include <iomanip>
 #include <optional>
 #include <span>
 #include <variant>
 #include <format>
-#include <filesystem>
 
 namespace core
 {
@@ -64,9 +59,9 @@ namespace core
 #include <mutex>
 
 #ifndef M_PI
-constexpr double M_PI = 3.141592653589793238463;
+constexpr double M_PI = std::numbers::pi;
 #endif
-constexpr float M_PIF = 3.14159265358979f;
+constexpr float M_PIF = std::numbers::pi_v<float>;
 
 #include "libdesktop/core/util.h"
 #include "libdesktop/core/geometry.h"

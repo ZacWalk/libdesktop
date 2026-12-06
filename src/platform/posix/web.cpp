@@ -39,8 +39,8 @@
 #include <string_view>
 #include <vector>
 
-df_assert_movable(platform::web_request);
-df_assert_movable(platform::web_response);
+core_assert_movable(platform::web_request);
+core_assert_movable(platform::web_response);
 
 namespace
 {
@@ -174,7 +174,7 @@ namespace
 
 		if (!req.query.empty())
 		{
-			target += target.find('?') == std::string::npos ? '?' : '&';
+			target += !target.contains('?') ? '?' : '&';
 			bool is_first = true;
 
 			for (const auto& [name, value] : req.query)
@@ -507,8 +507,7 @@ platform::web_host_ptr platform::connect_to_host(const std::string_view host, co
 	result->loopback = posix_detail::is_loopback_host(host);
 	result->name = std::string(host);
 	result->user_agent = std::string(user_agent);
-	result->authority = host.find(':') != std::string_view::npos && host.front() != '[' ? std::format("[{}]", host)
-	                                                                                    : std::string(host);
+	result->authority = host.contains(':') && host.front() != '[' ? std::format("[{}]", host) : std::string(host);
 	if (port != 0) result->authority += std::format(":{}", port);
 	return result;
 }
@@ -736,18 +735,20 @@ namespace
 
 void platform::posix_detail::download_and_verify_to(const web_host_ptr& host, const std::string_view file_name,
                                                     const core::folder_path& folder,
-                                                    const std::function<void(core::file_path)>& complete)
+                                                    const core::function_ref<void(core::file_path)> complete)
 {
 	const auto path = download_verified(host, file_name, folder);
 	if (complete) complete(path);
 }
 
-// Windows holds an installer to its Authenticode signature, the author's. A file here carries none to check,
-// so it is held to the digest its publisher serves beside it: that it is the file published, and whole, over TLS
-// from the host the caller named.
+// Windows holds an installer to its Authenticode signature against expected_signer. A file here carries none to
+// check, so it is held to the digest its publisher serves beside it: that it is the file published, and whole, over
+// TLS from the host the caller named.
 void platform::download_and_verify(const std::string_view host, const std::string_view file_name,
-                                   const std::function<void(core::file_path)>& complete)
+                                   const std::string_view /*expected_signer*/,
+                                   const core::function_ref<void(core::file_path)> complete)
 {
-	posix_detail::download_and_verify_to(connect_to_host(host), file_name, known_path(known_folder::downloads),
-	                                     complete);
+	const auto updates_folder = known_path(known_folder::app_cache_data).combine("updates");
+	create_folder(updates_folder);
+	posix_detail::download_and_verify_to(connect_to_host(host), file_name, updates_folder, complete);
 }

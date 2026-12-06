@@ -1,6 +1,6 @@
 # libdesktop-core: portable C++20 types, utilities, pixels and image primitives.
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/.dd/dependencies.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
 
 dd_dependency_arguments("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json" rapidjson
     libdesktop_rapidjson_acquisition)
@@ -16,8 +16,6 @@ set(libdesktop_core_headers
     include/libdesktop/core/fuzzy.h
     include/libdesktop/core/geometry.h
     include/libdesktop/core/json.h
-    include/libdesktop/core/kdtree.h
-    include/libdesktop/core/log.h
     include/libdesktop/core/map.h
     include/libdesktop/core/mcp.h
     include/libdesktop/core/path.h
@@ -62,11 +60,17 @@ endif()
 
 if(LIBDESKTOP_BACKEND STREQUAL "win")
     list(APPEND libdesktop_core_sources src/core/win/primitives.cpp src/core/win/primitives.h)
-elseif(LIBDESKTOP_BACKEND STREQUAL "linux")
-    # The primitives any POSIX system shares, and Linux's answers to the seams they ask the system through.
+elseif(LIBDESKTOP_SDL_POSIX)
+    # The primitives any POSIX system shares, and the OS's answers to the seams they ask the system through.
     list(APPEND libdesktop_core_sources
-        src/core/posix/primitives.cpp src/core/posix/primitives.h src/core/posix/system.h
-        src/core/linux/system.cpp)
+        src/core/posix/primitives.cpp src/core/posix/primitives.h src/core/posix/system.h)
+    if(LIBDESKTOP_BACKEND STREQUAL "linux")
+        list(APPEND libdesktop_core_sources src/core/linux/system.cpp)
+    elseif(LIBDESKTOP_BACKEND STREQUAL "macos")
+        list(APPEND libdesktop_core_sources src/core/macos/system.cpp)
+        # Skip PCH so #define __STDC_WANT_LIB_EXT1__ 1 takes effect before Darwin's <string.h> for ::memset_s.
+        set_source_files_properties(src/core/macos/system.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    endif()
 endif()
 
 # libdesktop/version.h, from the project's version, beside the public headers and on the same include path.
@@ -77,7 +81,7 @@ list(APPEND libdesktop_core_sources "${libdesktop_BINARY_DIR}/include/libdesktop
 add_library(libdesktop-core STATIC ${libdesktop_core_sources})
 add_library(libdesktop::core ALIAS libdesktop-core)
 
-target_compile_features(libdesktop-core PUBLIC cxx_std_20)
+target_compile_features(libdesktop-core PUBLIC cxx_std_23)
 target_include_directories(libdesktop-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${libdesktop_BINARY_DIR}/include")
 target_include_directories(libdesktop-core SYSTEM PUBLIC "${rapidjson_SOURCE_DIR}/include")
@@ -92,6 +96,11 @@ if(MSVC)
     endif()
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(libdesktop-core PRIVATE -Wall -Wno-unknown-pragmas -Wno-multichar)
+    if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+        # Apple Clang's libc++ gates C++20 std::jthread / std::stop_token behind -fexperimental-library.
+        target_compile_options(libdesktop-core PUBLIC $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-fexperimental-library>)
+        target_link_options(libdesktop-core PUBLIC -fexperimental-library)
+    endif()
     if(libdesktop_core_x86)
         # GCC rejects a precompiled header built without -mavx2, so this one file compiles without it.
         set_source_files_properties(src/core/pixel_blend_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2

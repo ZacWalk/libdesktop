@@ -21,7 +21,7 @@ import zlib
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from mcp_client import optimize_png, png_chunk, png_chunks, typed_arguments  # noqa: E402
+from mcp_client import optimize_png, png_chunk, png_chunks, server_config, typed_arguments  # noqa: E402
 
 
 def paeth(a, b, c):
@@ -172,6 +172,19 @@ class TypedArguments(unittest.TestCase):
                           "names": ["a", "b"], "checks": {"Keep": True}, "extra": 1})
         with self.assertRaises(ValueError):
             typed_arguments(schema, ["count"])
+
+
+class ServerConfig(unittest.TestCase):
+    def test_formats_config_for_each_client(self):
+        exe = os.path.abspath("dui.exe")
+        vscode = server_config(exe, name="dui", client="vscode", allow="write,capture", args=["C:\\dos"])
+        self.assertEqual(vscode, {"servers": {"dui": {"type": "stdio", "command": exe,
+                                                      "args": ["-mcp", "-mcp-allow:write,capture", "C:\\dos"]}}})
+        copilot = server_config(exe, client="copilot", ui="visible")
+        self.assertEqual(copilot, {"mcpServers": {"dui": {"type": "stdio", "command": exe,
+                                                          "args": ["-mcp", "-mcp-ui:visible"]}}})
+        claude = server_config(exe, name="dos", client="claude", allow="write")
+        self.assertEqual(claude, {"mcpServers": {"dos": {"command": exe, "args": ["-mcp", "-mcp-allow:write"]}}})
 
 
 if __name__ == "__main__":

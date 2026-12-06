@@ -2,14 +2,14 @@
 
 The vocabulary the other three libraries and their applications are written
 in. It opens no window and touches no file, so a model, a parser or a codec
-adapter can link it alone, and its suite runs wherever a C++20 compiler does.
+adapter can link it alone, and its suite runs wherever a C++23 compiler does.
 
 ## Using it
 
 Link `libdesktop::core` and include `libdesktop/core.h`: the compiler dialect,
 the standard library the code is written against, and the core headers in
 dependency order. `core/base64.h`, `core/cpu_features.h`, `core/fuzzy.h`,
-`core/kdtree.h`, `core/log.h`, `core/mcp.h` and `core/simd.h` are included where
+`core/mcp.h` and `core/simd.h` are included where
 used. Each of the four namespaces has `std::literals` in it.
 `libdesktop/version.h`, which the build writes from the version
 `CMakeLists.txt`'s `project()` gives, is on the same include path.
@@ -28,16 +28,15 @@ Each header's comments are its reference.
 | **Foundation** | |
 | `core.h` | The umbrella |
 | `version.h` | The version built: `LIBDESKTOP_VERSION_MAJOR`, `LIBDESKTOP_VERSION_MINOR` and `LIBDESKTOP_VERSION_PATCH`, numbers the preprocessor compares, and `LIBDESKTOP_VERSION_STRING` |
-| `core/dialect.h` | What differs between MSVC and GCC or Clang, so portable code keeps one spelling: SAL annotations compiled away, and the MSVC CRT names the code uses, over glibc's C library or Apple's |
+| `core/dialect.h` | What differs between MSVC and GCC or Clang, wrapped in neutral `core::` helpers (`aligned_alloc`, `aligned_realloc`, `aligned_free`, `local_time`, `to_lower_wide`, `to_upper_wide`) alongside SAL annotations compiled away on GCC/Clang |
 | `core/util.h` | The application's name and ID, the log, `blob`, `cspan`, `file_size`, `scope_exit`, `no_copy`, `cancel_token`, translatable `text_t`, clocks and performance timers |
 | `core/primitives.h` | Locks (`mutex`, `shared_lock`, `exclusive_lock`, `try_exclusive_lock`), `thread_event`, tick counts, UTC time, secure random bytes and the CPU feature flags |
 | `core/cpu_features.h` | Run-time SSE2 and AVX2 queries |
-| `core/log.h` | `log_func`, which logs a scope's start and exit |
 | **Text and data** | |
 | `core/strings.h` | UTF-8, UTF-16 and UTF-32 conversion, code-point stepping and truncation, case folding, comparison, natural ordering, wildcards, splitting, trimming, number formatting, and interned strings (`cached`) |
 | `core/base64.h` | Base64 encoding and decoding |
 | `core/fuzzy.h` | Fuzzy matching of typed terms against names, as a quick open ranks files: scores, and the runs of bytes that matched |
-| `core/json.h` | RapidJSON documents, and readers that check a value's type before taking it |
+| `core/json.h` | RapidJSON documents, `core::json::parse` returning `core::expected<json_doc, std::string>`, and readers that check a value's type before taking it |
 | `core/json_writer.h` | `core::json::writer`, which builds a JSON value as it goes; not in `core.h` |
 | `core/mcp.h` | A Model Context Protocol server: the tools an application offers an agent, their schemas, calls and results |
 | **Paths, dates and collections** | |
@@ -45,7 +44,6 @@ Each header's comments are its reference.
 | `core/selector.h` | `item_selector`: files chosen by path pattern, with or without subfolders |
 | `core/date.h` | `date_t`, a point in time, and `day_t`, a calendar date and time of day |
 | `core/map.h` | Hash maps and sets keyed by paths and by case-folded text |
-| `core/kdtree.h` | A k-d tree over caller-owned points: nearest neighbour and rectangle queries |
 | **Geometry and pixels** | |
 | `core/geometry.h` | Points, sizes, rectangles, affine transforms and quads, in integers and doubles |
 | `core/pixels.h` | Colours (`color32`, `color`), pixel formats, orientation, colour space and chroma siting, `surface` and its `surface_view`, views of another library's shape (`view_as`, `view_of`, `packed_view`), blending, resizing and tone mapping |
@@ -79,8 +77,9 @@ client to read; it must be quick and must not log.
 
 `core::mcp::server` serves an application's tools to an agent over the Model
 Context Protocol: newline-delimited JSON-RPC, a line in and a message out, over
-a transport the caller supplies. On Windows and Linux `platform::run` serves it
-on stdin and stdout ([platform.md](platform.md#the-application)). It speaks both
+a transport the caller supplies. On Windows, Linux and macOS `platform::run`
+serves it on stdin and stdout ([platform.md](platform.md#the-application)). It
+speaks both
 revisions in use - 2026-07-28, whose requests carry their revision and the
 client's capabilities in `_meta` and which `server/discover` describes, and the
 `initialize` handshake of the three before it - and offers tools only.
@@ -102,7 +101,7 @@ structured result, and `structured_result` pairs it with its text.
 
 The host an application serves its tools through - the switches, what a session
 may do, its jobs and the tools any window answers - is ui's
-([agent.md](agent.md)).
+([mcp.md](mcp.md)).
 
 ## Text
 
@@ -138,11 +137,19 @@ candidates, so ranking thousands allocates once.
 a folder is meant, and built from interned components. Either separator is
 accepted; the preferred one is written. Whether two spellings differing only in
 case are one path is the file system's rule, fixed at compile time:
-case-insensitive on Windows, case-sensitive on Linux. Case-folded comparison
+case-insensitive on Windows and macOS, case-sensitive on Linux. Case-folded
+comparison
 stays right on both for file types, tags and other vocabulary, but not for a
 container keyed by path: key it with the path types' own comparison and hash, as
 the maps in `core/map.h` do. Turning a path into the form an OS call takes is
 [platform's](platform.md#files-and-settings).
+
+Text from outside the program - settings, a command line, what someone typed -
+may name no path, another system's or a relative one. A path made from it, or
+from parts, answers so through `is_valid()` rather than stopping the program,
+and so does an `item_selector` rooted in it; `folder_path::parse` and
+`file_path::parse` answer the path the text names, or none, for a boundary that
+turns such text away.
 
 ## Dates
 
@@ -224,12 +231,14 @@ No core header includes an OS header. What a process-local primitive needs from
 the system - the locks (an SRWLOCK on Windows), thread events, UTC time and its
 calendar conversion, secure random bytes, the arena interned strings live in,
 debug output and thread names - is implemented in `src/core/win` on Windows, and
-on Linux in `src/core/posix` over the seams `src/core/posix/system.h` declares:
-a thread's id and name, random bytes, and memory cleared where the compiler
-cannot drop the clearing. `src/core/linux/system.cpp` answers them with
+on Linux and macOS in `src/core/posix` over the seams `src/core/posix/system.h`
+declares: a thread's id and name, random bytes, and memory cleared where the
+compiler cannot drop the clearing. `src/core/linux/system.cpp` answers them with
 `gettid`, `getrandom`, the two-argument `pthread_setname_np` and
-`explicit_bzero`; each seam says what a macOS implementation would use. The rest
-of core is standard C++, the one clock among it ([Time](platform.md#time)).
+`explicit_bzero`; `src/core/macos/system.cpp` answers them with
+`pthread_threadid_np`, `arc4random_buf`, the single-argument
+`pthread_setname_np` and `memset_s`. The rest of core is standard C++, the one
+clock among it ([Time](platform.md#time)).
 
 ## Tests
 
@@ -242,7 +251,4 @@ cancellation.
 ## Known gaps
 
 - A few names are global: `M_PI` (where the C library has none) and `M_PIF`,
-  `log_func`, the `df_assert_*` macros and, on GCC and Clang, the MSVC CRT names
-  `core/dialect.h` supplies.
-- On GCC and Clang, `core/dialect.h`'s `_snscanf_s` is a bounded `sscanf`, and
-  can read damaged text differently from MSVC's.
+  `log_func` and the `core_assert_*` macros.

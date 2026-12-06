@@ -86,6 +86,37 @@ namespace
 		assert_equal(true, platform::sdl_detail::display_at({0, 0, 10, 10}, {}) == nullptr,
 		             "and without displays, none");
 	}
+
+	// Mixed-DPI displays (such as a 2x Retina laptop beside a 1x external monitor) pack cleanly without overlapping
+	// physical rectangles, and points round-trip accurately between SDL logical points and physical pixels.
+	void should_pack_mixed_dpi_displays_without_overlap()
+	{
+		using platform::sdl_detail::display_geometry;
+		std::vector<display_geometry> displays{
+			{1, {0, 0, 1440, 900}, {0, 25, 1440, 875}, 2.0f},
+			{2, {1440, 0, 1920, 1080}, {1440, 0, 1920, 1040}, 1.0f},
+		};
+		platform::sdl_detail::layout_physical_displays(displays);
+
+		assert_equal(true, displays[0].physical_bounds == core::recti(0, 0, 2880, 1800),
+		             "Retina primary spans its physical pixel size at the origin");
+		assert_equal(true, displays[1].physical_bounds == core::recti(2880, 0, 4800, 1080),
+		             "adjacent 1x monitor sits immediately right of the Retina display without overlapping");
+		assert_equal(true, displays[0].physical_bounds.intersection(displays[1].physical_bounds).is_empty(),
+		             "physical display rectangles never overlap");
+
+		const auto p1 = platform::sdl_detail::sdl_point_to_physical(100.0f, 50.0f, displays);
+		assert_equal(true, p1 == core::pointi(200, 100), "Retina logical point scales by 2x");
+		const auto p2 = platform::sdl_detail::sdl_point_to_physical(1540.0f, 80.0f, displays);
+		assert_equal(true, p2 == core::pointi(2980, 80), "external monitor logical point maps into packed physical");
+
+		float scale = 0.0f;
+		const auto back1 = platform::sdl_detail::physical_point_to_sdl(p1, displays, scale);
+		assert_equal(true, back1 == core::pointi(100, 50) && scale == 2.0f, "Retina point round-trips with 2x scale");
+		const auto back2 = platform::sdl_detail::physical_point_to_sdl(p2, displays, scale);
+		assert_equal(true, back2 == core::pointi(1540, 80) && scale == 1.0f,
+		             "external monitor point round-trips with 1x scale");
+	}
 }
 
 void register_window_icon_tests(test_registry& tests)
@@ -94,4 +125,5 @@ void register_window_icon_tests(test_registry& tests)
 	tests.add("Should reject malformed embedded window icons", should_reject_malformed_window_icons);
 	tests.add("Should place a rectangle on the display it overlaps most",
 	          should_place_a_rectangle_on_the_display_it_overlaps_most);
+	tests.add("Should pack mixed-DPI displays without overlap", should_pack_mixed_dpi_displays_without_overlap);
 }

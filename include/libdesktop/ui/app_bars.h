@@ -47,8 +47,13 @@ namespace ui
 	// then are whole slots dropped from the end furthest from the one they are aligned to: for a trailing bar, where
 	// its commands sit, the trailing end is the last to go, and the last slot standing is clipped to the bar rather
 	// than dropped. A slot with no width takes no room, not even a gap.
-	bar_arrangement arrange_bar(core::recti bounds, const std::vector<bar_slot>& slots, int gap,
+	bar_arrangement arrange_bar(core::recti bounds, std::span<const bar_slot> slots, int gap,
 	                            bar_alignment alignment = bar_alignment::trailing);
+	inline bar_arrangement arrange_bar(const core::recti bounds, const std::initializer_list<bar_slot> slots,
+	                                   const int gap, const bar_alignment alignment = bar_alignment::trailing)
+	{
+		return arrange_bar(bounds, std::span<const bar_slot>(slots.begin(), slots.size()), gap, alignment);
+	}
 
 	// The address box's height: a line of the dialog face and its padding.
 	int address_height(render::measure_context& mc);
@@ -58,31 +63,34 @@ namespace ui
 	// A status bar holding parts the tallest of which is tallest high: a line of text and its padding at least.
 	int status_bar_height(render::measure_context& mc, int tallest);
 
-	// What a title bar holds round its address box. The compact toolbars stand in for the others once the window is
-	// too narrow for them beside the address: the history down to Back, what follows the address down to the main
-	// menu, which holds the destinations whose buttons no longer fit.
+	// What a title bar holds round its address box, borrowed from the application, which owns them: one it lets go of
+	// is shown no more. The compact toolbars stand in for the others once the window is too narrow for them beside the
+	// address: the history down to Back, what follows the address down to the main menu, which holds the destinations
+	// whose buttons no longer fit.
 	struct title_bar_parts
 	{
-		toolbar_ptr leading;
-		toolbar_ptr leading_compact;
-		toolbar_ptr trailing;
-		toolbar_ptr trailing_compact;
+		platform::borrowed<toolbar> leading;
+		platform::borrowed<toolbar> leading_compact;
+		platform::borrowed<toolbar> trailing;
+		platform::borrowed<toolbar> trailing_compact;
 		// The main menu's button, beside the address tools during navigation and in the right-hand group otherwise.
-		toolbar_ptr menu;
-		// The window's own buttons, at the end.
-		toolbar_ptr caption;
+		platform::borrowed<toolbar> menu;
+		// The window's own buttons, at the end (or omitted when native_insets.native_buttons is true on macOS).
+		platform::borrowed<toolbar> caption;
 		// The least the name keeps at the start: its icon and padding where zero.
 		int title_room = 0;
+		// Safe insets occupied by native OS window buttons (macOS full-size content view traffic lights).
+		platform::titlebar_insets native_insets{};
 	};
 
 	// Where arrange_title_bar puts each part, in the bar's coordinates: an empty place for a part with no room.
 	struct title_bar_arrangement
 	{
 		// The toolbar shown, the part's own or its compact one.
-		toolbar_ptr leading;
+		platform::borrowed<toolbar> leading;
 		core::recti leading_bounds;
 		core::recti address;
-		toolbar_ptr trailing;
+		platform::borrowed<toolbar> trailing;
 		core::recti trailing_bounds;
 		core::recti menu;
 		core::recti caption;
@@ -92,9 +100,10 @@ namespace ui
 
 	// The address box centred in area, half as wide as the toolbars leave and between 300 and 1000 pixels at 100%,
 	// the history buttons before it, the trailing toolbar and main menu after it, and the caption buttons at the
-	// end. A window too narrow for that keeps the main menu and moves the address off centre into the room left, down
-	// to Back before it.
-	title_bar_arrangement arrange_title_bar(render::measure_context& mc, core::recti area, const title_bar_parts& parts);
+	// trailing end (or leading end when caption_on_left is true, as on macOS). A window too narrow for that keeps
+	// the main menu and moves the address off centre into the room left, down to Back before it.
+	title_bar_arrangement arrange_title_bar(render::measure_context& mc, core::recti area, const title_bar_parts& parts,
+	                                        bool caption_on_left = platform::caption_buttons_on_left());
 
 	// The pointer resting in one place long enough for a tooltip to show: it starts again when the pointer moves
 	// further than tolerance, unless it is following the pointer. Times are core::now_ms.
@@ -125,8 +134,8 @@ namespace ui
 	// that applies, maximize being the button Windows offers snap layouts over - and close, which runs close or,
 	// given none, closes the window. Their glyphs are chrome_icons()', or shapes where it has none.
 	// update_caption_commands shows the one of maximize and restore that applies now, and answers whether that changed.
-	std::vector<command_ptr> make_caption_commands(const window_frame_ptr& frame, std::function<void()> close = {});
-	bool update_caption_commands(const std::vector<command_ptr>& commands, const window_frame_ptr& frame);
+	std::vector<command_ptr> make_caption_commands(const window_frame& frame, std::function<void()> close = {});
+	bool update_caption_commands(const std::vector<command_ptr>& commands, const window_frame& frame);
 
 	// A title bar: the name at the start - the application's logo or an icon, and text - and the parts arrange_title_bar
 	// places round the address box, which holds the control the application puts there: an edit, its breadcrumbs. With
@@ -147,17 +156,20 @@ namespace ui
 		// at every scale. Null for none.
 		void logo(core::const_surface_ptr artwork);
 		const core::const_surface_ptr& logo() const { return _logo; }
-		// The address box's control; none for none.
-		void address(control_ptr control);
-		const control_ptr& address() const { return _address; }
+		// The address box's control, borrowed like the parts; none for none.
+		void address(control* control);
+		control* address() const { return _address.get(); }
 		// Whether the history and address show; when hidden, bar goes next to the caption buttons.
-		void navigation(bool shown, toolbar_ptr bar = {});
+		void navigation(bool shown, toolbar* bar = nullptr);
 		bool navigation() const { return _navigation; }
+		// Updates the safe area reserved for OS-drawn caption controls (e.g., macOS native traffic lights).
+		void native_insets(const platform::titlebar_insets insets) { _parts.native_insets = insets; }
+		platform::titlebar_insets native_insets() const { return _parts.native_insets; }
 		const title_bar_arrangement& arrangement() const { return _arranged; }
 		// Where the name is drawn, logo or icon and text.
 		core::recti name_bounds() const { return _name_bounds; }
 		// The controls shown now, in the order Tab visits them.
-		const std::vector<control_ptr>& shown() const { return _shown; }
+		std::vector<control*> shown() const;
 
 		// Whether a press at loc, in the bar's coordinates, drags the window: on the bar and off its controls and
 		// address box.
@@ -166,7 +178,7 @@ namespace ui
 		core::sizei measure(render::measure_context& mc, int width_limit) const override;
 		void layout(render::measure_context& mc, core::recti bounds_in) override;
 		void render(render::draw_context& dc, core::pointi element_offset) const override;
-		void visit_children(const std::function<void(const element_ptr&)>& visit) const override;
+		void visit_children(core::function_ref<void(element&)> visit) const override;
 		void dispatch_event(const element_event& event) override;
 
 	private:
@@ -174,9 +186,9 @@ namespace ui
 
 		title_bar_parts _parts;
 		title_bar_arrangement _arranged;
-		control_ptr _address;
-		toolbar_ptr _task_bar;
-		std::vector<control_ptr> _shown;
+		platform::borrowed<control> _address;
+		platform::borrowed<toolbar> _task_bar;
+		std::vector<platform::borrowed<control>> _shown;
 		icon_index _icon{};
 		std::string _name;
 		std::string _shown_name;
@@ -189,19 +201,25 @@ namespace ui
 		bool _navigation = true;
 	};
 
-	using title_bar_ptr = std::shared_ptr<title_bar>;
+	using title_bar_ptr = std::unique_ptr<title_bar>;
+
+	// Builds a title_bar wired to frame's native title-bar insets (e.g. macOS traffic lights), sets its icon/name,
+	// application logo, and optional address control, and publishes global_menu to the OS global menu bar where one
+	// exists. Eliminates repeated window-chrome setup across applications with custom title bars.
+	title_bar_ptr make_title_bar(const window_frame& frame, title_bar_parts parts, icon_index icon, std::string name,
+	                             control* address = nullptr, const command_ptr& global_menu = {});
 
 	// A status bar: what the application starts it with, the status - a line of text after a pill that fills as work
-	// goes, or slides while how much is unknown - and the parts it ends with, which are kept clear of the corner the
-	// window is resized by. As the bar narrows the trailing parts give way as arrange_bar gives slots up, an optional
-	// part first, then the leading ones, and the status takes what is left. It draws on the palette's toolbar
-	// background, its toolbars too.
+	// goes, or slides while how much is unknown - and the parts it ends with, borrowed from the application, which
+	// owns them, and kept clear of the corner the window is resized by. As the bar narrows the trailing parts give way
+	// as arrange_bar gives slots up, an optional part first, then the leading ones, and the status takes what is left.
+	// It draws on the palette's toolbar background, its toolbars too.
 	class status_bar final : public element
 	{
 	public:
 		struct part
 		{
-			control_ptr control;
+			platform::borrowed<ui::control> control;
 			// Its width in pixels at 100% for a control that is not a toolbar - a slider; a toolbar measures itself.
 			int width = 0;
 			bool optional = false;
@@ -219,23 +237,23 @@ namespace ui
 		// Whether the pill slides, so the host repaints text_bounds() as it ticks.
 		bool animating() const { return _progress && *_progress < 0.0; }
 		core::recti text_bounds() const { return _text_bounds; }
-		const std::vector<control_ptr>& shown() const { return _shown; }
+		std::vector<control*> shown() const;
 
 		core::sizei measure(render::measure_context& mc, int width_limit) const override;
 		void layout(render::measure_context& mc, core::recti bounds_in) override;
 		void render(render::draw_context& dc, core::pointi element_offset) const override;
-		void visit_children(const std::function<void(const element_ptr&)>& visit) const override;
+		void visit_children(core::function_ref<void(element&)> visit) const override;
 
 	private:
 		std::vector<part> _leading;
 		std::vector<part> _trailing;
-		std::vector<control_ptr> _shown;
+		std::vector<platform::borrowed<control>> _shown;
 		std::string _text;
 		std::optional<double> _progress;
 		core::recti _text_bounds;
 	};
 
-	using status_bar_ptr = std::shared_ptr<status_bar>;
+	using status_bar_ptr = std::unique_ptr<status_bar>;
 
 	// The tooltip a bar's command shows once the pointer has rested on it: its tooltip text or name, its keys, and why
 	// it is dimmed. A host passes on what frame_host::command_hover tells it, and calls tick from its own tick.
@@ -245,13 +263,13 @@ namespace ui
 		// How long the pointer rests before a tooltip shows.
 		static constexpr std::chrono::milliseconds delay{500};
 
-		void hover(const frame_ptr& frame, const command_ptr& command, core::recti window_bounds);
+		void hover(const frame& frame, const command_ptr& command, core::recti window_bounds);
 		void tick();
 		void hide();
 		bool is_visible() const { return _shown; }
 
 	private:
-		std::weak_ptr<frame> _frame;
+		frame_id _frame = 0;
 		bubble_window_ptr _bubble;
 		command_ptr _command;
 		core::recti _bounds;

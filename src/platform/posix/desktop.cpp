@@ -15,94 +15,12 @@
 // depend on it out of the interface.
 
 #include "libdesktop/platform.h"
-#include "libdesktop/platform/linux.h"
+#include "libdesktop/platform/posix.h"
 #include "system.h"
 
 #include <unistd.h>
 #include <sys/stat.h>
 #include <limits.h>
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
-// Shell verbs, most with no counterpart here.
-///////////////////////////////////////////////////////////////////////////////////////////////////
-
-bool platform::has_burner()
-{
-	return false;
-}
-
-bool platform::burn_to_cd(const std::vector<core::file_path>&, const std::vector<core::folder_path>&)
-{
-	return false;
-}
-
-// Printing, the desktop background, the properties sheet and scanning have no implementation here, so each capability
-// query answers false and keeps its command out of an application's interface.
-bool platform::can_print()
-{
-	return false;
-}
-
-void platform::print(const std::vector<core::file_path>&, const std::vector<core::folder_path>&)
-{
-}
-
-bool platform::can_set_desktop_wallpaper()
-{
-	return false;
-}
-
-void platform::set_desktop_wallpaper(core::file_path)
-{
-}
-
-bool platform::can_show_file_properties()
-{
-	return false;
-}
-
-void platform::show_file_properties(const std::vector<core::file_path>&, const std::vector<core::folder_path>&)
-{
-}
-
-// Selecting the item in the file manager is org.freedesktop.FileManager1's, which nothing here calls; opening its folder
-// in the desktop's handler for folders shows the file manager there, which open logs when it cannot.
-void platform::show_in_file_browser(const core::file_path path)
-{
-	(void)platform::open(path.folder().text());
-}
-
-void platform::show_in_file_browser(const core::folder_path path)
-{
-	(void)platform::open(path.text());
-}
-
-std::vector<platform::open_with_entry> platform::assoc_handlers(std::string_view)
-{
-	return {};
-}
-
-bool platform::can_scan()
-{
-	return false;
-}
-
-platform::scan_result platform::scan(core::folder_path)
-{
-	return {};
-}
-
-// The drives scan_drives lists include removable ones, but nothing here dismounts or powers one down, so an
-// application that offers Eject must be told not to.
-bool platform::can_eject()
-{
-	return false;
-}
-
-bool platform::eject(core::folder_path)
-{
-	return false;
-}
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Deletion and file operations.
@@ -268,9 +186,9 @@ namespace
 
 		for (const auto& file : contents.files)
 		{
-			if (platform::test_linux_before_copy_folder_file_path)
+			if (platform::test_posix_before_copy_folder_file_path)
 			{
-				platform::test_linux_before_copy_folder_file_path(destination.combine_file(file.name));
+				platform::test_posix_before_copy_folder_file_path(destination.combine_file(file.name));
 			}
 
 			auto result = platform::copy_file(source.combine_file(file.name), destination.combine_file(file.name),
@@ -349,9 +267,9 @@ namespace
 	}
 }
 
-std::function<void(core::file_path)> platform::test_linux_before_claim_file_path;
-std::function<void(core::folder_path)> platform::test_linux_before_claim_folder_path;
-std::function<void(core::file_path)> platform::test_linux_before_copy_folder_file_path;
+std::function<void(core::file_path)> platform::test_posix_before_claim_file_path;
+std::function<void(core::folder_path)> platform::test_posix_before_claim_folder_path;
+std::function<void(core::file_path)> platform::test_posix_before_copy_folder_file_path;
 
 platform::file_op_result platform::delete_items(const std::vector<core::file_path>& files,
                                                 const std::vector<core::folder_path>& folders, const delete_mode mode)
@@ -360,10 +278,13 @@ platform::file_op_result platform::delete_items(const std::vector<core::file_pat
 
 	for (const auto& file : files)
 	{
-		if (const auto trashed = wastebasket(file.str()))
+		if (wastebasket)
 		{
-			if (trashed->failed()) return *trashed;
-			continue;
+			if (const auto trashed = wastebasket(file.str()))
+			{
+				if (trashed->failed()) return *trashed;
+				continue;
+			}
 		}
 
 		if (const auto result = delete_file(file); result.failed()) return result;
@@ -371,10 +292,13 @@ platform::file_op_result platform::delete_items(const std::vector<core::file_pat
 
 	for (const auto& folder : folders)
 	{
-		if (const auto trashed = wastebasket(folder.text()))
+		if (wastebasket)
 		{
-			if (trashed->failed()) return *trashed;
-			continue;
+			if (const auto trashed = wastebasket(folder.text()))
+			{
+				if (trashed->failed()) return *trashed;
+				continue;
+			}
 		}
 
 		if (const auto result = delete_folder_contents(folder); result.failed()) return result;
@@ -420,7 +344,7 @@ platform::file_op_result platform::move_or_copy(const std::vector<core::file_pat
 		{
 			destination = replace_existing ? target.combine_file(file.name())
 			                               : collision_file_candidate(target, file.name(), attempt);
-			if (test_linux_before_claim_file_path) test_linux_before_claim_file_path(destination);
+			if (test_posix_before_claim_file_path) test_posix_before_claim_file_path(destination);
 
 			copied = copy_file(file, destination, !replace_existing, false);
 			if (!copied.failed() || copied.code != file_op_result_code::already_exists || replace_existing) break;
@@ -460,7 +384,7 @@ platform::file_op_result platform::move_or_copy(const std::vector<core::file_pat
 		{
 			destination = replace_existing ? target.combine(folder.name())
 			                               : collision_folder_candidate(target, folder.name(), attempt);
-			if (test_linux_before_claim_folder_path) test_linux_before_claim_folder_path(destination);
+			if (test_posix_before_claim_folder_path) test_posix_before_claim_folder_path(destination);
 
 			copied = copy_folder_contents(folder, destination, replace_existing);
 			if (!copied.failed() || copied.code != file_op_result_code::already_exists || replace_existing) break;
@@ -513,20 +437,6 @@ core::file_path platform::running_app_path()
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-// Shell metadata. There are no property handlers here, so the app's own pipeline covers these.
-///////////////////////////////////////////////////////////////////////////////////////////////////
-
-platform::metadata_result platform::read_shell_metadata(core::file_path)
-{
-	return {};
-}
-
-platform::file_op_result platform::write_shell_tags(core::file_path, const std::vector<std::string>&)
-{
-	return {file_op_result_code::failed, "shell tags are not available in this build"};
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
 // The text clipboard and drag. The event loop installs the text clipboard; the file and image clipboard, and the files
 // dropped on a window, are SDL's (sdl/clipboard.cpp); the file pickers are in file_pickers.cpp, and a layer above
 // supplies them. SDL cannot start a drag out of the application, so there is none.
@@ -567,7 +477,7 @@ bool platform::set_clipboard(const std::string_view text)
 	return write && write(text);
 }
 
-platform::drop_effect platform::perform_drag(const std::any&, const std::vector<core::file_path>&,
+platform::drop_effect platform::perform_drag(platform::native_window_handle, const std::vector<core::file_path>&,
                                              const std::vector<core::folder_path>&)
 {
 	return drop_effect::none;
@@ -579,35 +489,6 @@ void platform::show_startup_failure(const std::string_view message)
 	const auto stem = core::app_file_stem();
 	std::fprintf(stderr, "%.*s: %.*s\n", static_cast<int>(stem.size()), stem.data(), static_cast<int>(message.size()),
 	             message.data());
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
-// Installers, mail and sharing. The web client is in web.cpp.
-///////////////////////////////////////////////////////////////////////////////////////////////////
-
-platform::file_op_result platform::install(core::file_path, core::folder_path, bool, bool)
-{
-	return {file_op_result_code::failed, "install is not available in this build"};
-}
-
-platform::mail_result platform::send_mail(std::string_view, std::string_view, std::string_view, const attachments_t&)
-{
-	return mail_result::failed;
-}
-
-bool platform::can_send_mail()
-{
-	return false;
-}
-
-bool platform::can_share_files()
-{
-	return false;
-}
-
-bool platform::share_files(const std::vector<core::file_path>&, std::string_view)
-{
-	return false;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////

@@ -23,10 +23,11 @@ render::gpu_counters render::gpu_perf;
 
 namespace render::detail
 {
-	// The platform backend owns its factories and supplies these three operations. Keeping their
+	// The platform backend owns its factories and supplies these operations. Keeping their
 	// seam here means the portable device-loss sequence is the same on every platform.
 	bool backend_startup(bool use_gpu);
 	void backend_shutdown();
+	bool backend_recover_gpu();
 	bool backend_downgrade();
 	bool backend_gpu_active();
 	void hook_perf_summary();
@@ -50,6 +51,8 @@ namespace
 	bool renderer_initialised = false;
 	bool renderer_gpu_active = false;
 	bool handling_device_loss = false;
+	int gpu_recovery_attempts = 0;
+	double last_device_loss_time = -1000.0;
 }
 
 namespace render
@@ -79,9 +82,27 @@ namespace render
 		detail::backend_shutdown();
 	}
 
+	bool startup(startup_config config)
+	{
+		yuv_textures_allowed = config.yuv_textures_allowed;
+		if (config.on_yuv_fault) on_yuv_fault = config.on_yuv_fault;
+		if (config.make_surface_scaler) make_surface_scaler = std::move(config.make_surface_scaler);
+		return startup(config.gpu);
+	}
+
 	bool gpu_active()
 	{
 		return renderer_gpu_active;
+	}
+
+	renderer_capabilities capabilities()
+	{
+		return {
+			.gpu_active = renderer_gpu_active,
+			.animations_enabled = animations_enabled(),
+			.yuv_textures_enabled = yuv_textures_enabled,
+			.p010_textures_enabled = p010_textures_enabled,
+		};
 	}
 
 	void set_base_font_size(const int size)
@@ -150,6 +171,35 @@ namespace render::detail
 				if (device.prepare_loss) device.prepare_loss();
 			}
 
+			constexpr int max_gpu_recoveries = 2;
+			constexpr double min_recovery_gap_s = 5.0;
+			const auto now = core::now();
+			const auto can_recover = gpu_recovery_attempts < max_gpu_recoveries &&
+			                         (now - last_device_loss_time) >= min_recovery_gap_s;
+			last_device_loss_time = now;
+
+			if (can_recover)
+			{
+				++gpu_recovery_attempts;
+				if (backend_recover_gpu())
+				{
+					core::log("render::device_lost", std::format("Recovered Direct3D device (attempt {}/{})",
+					                                             gpu_recovery_attempts, max_gpu_recoveries));
+					renderer_gpu_active = true;
+					for (const auto& device : devices)
+					{
+						if (device.rebuild_loss) device.rebuild_loss();
+					}
+					for (const auto& device : devices)
+					{
+						if (device.invalidate) device.invalidate();
+					}
+					handling_device_loss = false;
+					return;
+				}
+			}
+
+			platform::fail_crash_guard(platform::crash_guard::gpu_render);
 			if (!backend_downgrade())
 			{
 				handling_device_loss = false;

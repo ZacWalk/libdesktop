@@ -14,6 +14,7 @@
 #pragma once
 
 #include "libdesktop/ui/controls.h"
+#include "libdesktop/ui/tab_view.h"
 
 namespace ui
 {
@@ -70,24 +71,25 @@ namespace ui
 		                   core::color fill);
 	}
 
-	// The edit, which render_edit.cpp makes.
+	// The edit, which edit.cpp makes.
 	edit_ptr make_drawn_edit(const edit_styles& styles, std::string_view text,
-	                         std::function<void(const std::string&)> changed);
+	                         core::move_only_function<void(const std::string&)> changed);
 
 	// The controls as they are made, apart from any frame and any layout.
 	namespace detail
 	{
 		edit_ptr make_edit(const edit_styles& styles, std::string_view text,
-		                   std::function<void(const std::string&)> changed);
-		slider_control_ptr make_slider(int min, int max, std::function<void(int, bool)> changed);
+		                   core::move_only_function<void(const std::string&)> changed);
+		slider_control_ptr make_slider(int min, int max, core::move_only_function<void(int, bool)> changed);
 		button_ptr make_button(icon_index icon, std::string_view title, std::string_view details,
-		                       std::function<void()> invoke, bool default_button);
+		                       core::move_only_function<void()> invoke, bool default_button);
 		button_ptr make_check_button(bool checked, std::string_view text, bool is_radio,
-		                             std::function<void(bool)> changed, int radio_group);
-		date_time_control_ptr make_date_time_control(core::date_t value, std::function<void(core::date_t)> changed,
+		                             core::move_only_function<void(bool)> changed, int radio_group);
+		date_time_control_ptr make_date_time_control(core::date_t value,
+		                                             core::move_only_function<void(core::date_t)> changed,
 		                                             bool include_time);
 		dropdown_list_ptr make_dropdown_list(std::vector<std::string> items, int selected,
-		                                     std::function<void(int)> changed);
+		                                     core::move_only_function<void(int)> changed);
 		progress_bar_ptr make_progress_bar(std::optional<double> fraction);
 		// A tab view of pages, its events the strip's but for close: where that is empty, the view takes the page out.
 		tab_view_ptr make_tab_view(std::vector<tab_page> pages, int selected, tab_events events,

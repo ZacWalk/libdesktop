@@ -2,15 +2,32 @@ cmake_minimum_required(VERSION 3.21)
 
 project(libdesktop LANGUAGES CXX VERSION 0.1.0)
 
-# The backends each system builds: Windows its own (src/<library>/win); Linux the SDL and POSIX backends any Unix
-# desktop shares, the services Linux alone has beneath them, and Pango's text.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Release builds are compiled for speed. A release preset that builds RelWithDebInfo for its PDBs would otherwise have
+# CMake downgrade /O2's implied /Ob2 to /Ob1, limiting inlining to functions marked inline. Replaced rather than
+# appended, since appending /Ob2 leaves both on the command line and makes every compile report D9025.
+if(MSVC)
+    foreach(lang C CXX)
+        string(REPLACE "/Ob1" "/Ob2" CMAKE_${lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+    endforeach()
+endif()
+
+# The backends each system builds: Windows its own (src/<library>/win); Unix desktops share SDL + POSIX
+# (LIBDESKTOP_SDL_POSIX) over a per-OS folder (src/<library>/linux on Linux, src/<library>/macos on macOS).
 if(WIN32)
     set(LIBDESKTOP_BACKEND win)
+    set(LIBDESKTOP_SDL_POSIX FALSE)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(LIBDESKTOP_BACKEND linux)
+    set(LIBDESKTOP_SDL_POSIX TRUE)
+elseif(APPLE)
+    set(LIBDESKTOP_BACKEND macos)
+    set(LIBDESKTOP_SDL_POSIX TRUE)
+    enable_language(OBJCXX)
 else()
-    message(FATAL_ERROR "There is no libdesktop backend for ${CMAKE_SYSTEM_NAME} yet: libdesktop builds on Windows "
-                        "and Linux.")
+    message(FATAL_ERROR "There is no libdesktop backend for ${CMAKE_SYSTEM_NAME}: libdesktop builds on Windows, "
+                        "Linux, and macOS.")
 endif()
 
 # Built on its own, a Debug build checks what MSVC's Debug library checks - an index past the end, a clamp whose bounds
@@ -69,7 +86,7 @@ if(PROJECT_IS_TOP_LEVEL)
     target_compile_definitions(libdesktop_core_tests PRIVATE LIBDESKTOP_TESTS_PROJECT_VERSION="${libdesktop_VERSION}")
 
     add_test(NAME libdesktop-core COMMAND libdesktop_core_tests)
-    set_tests_properties(libdesktop-core PROPERTIES LABELS "libdesktop-core;headless")
+    set_tests_properties(libdesktop-core PROPERTIES LABELS "libdesktop-core;headless" TIMEOUT 120)
 
     add_executable(libdesktop_platform_tests
         tests/platform/platform_machine_tests.cpp
@@ -112,13 +129,12 @@ if(PROJECT_IS_TOP_LEVEL)
         # What Linux alone has beneath them.
         target_sources(libdesktop_platform_tests PRIVATE
             tests/platform/linux/trash_tests.cpp tests/platform/linux/mount_table_tests.cpp
-            tests/platform/linux/mounts_tests.cpp tests/platform/linux/mtp_tests.cpp
+            tests/platform/linux/mounts_tests.cpp
             tests/platform/linux/crash_tests.cpp tests/platform/linux/clipboard_format_tests.cpp
             tests/platform/linux/runtime_folder_tests.cpp tests/platform/linux/launch_tests.cpp
             tests/platform/linux/web_tests.cpp)
         target_include_directories(libdesktop_platform_tests PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux")
-        target_link_libraries(libdesktop_platform_tests PRIVATE PkgConfig::LIBMTP)
         # A crash report names the program's build, which the tests look for in the file the linker wrote.
         target_link_options(libdesktop_platform_tests PRIVATE -Wl,--build-id)
     endif()
@@ -131,7 +147,7 @@ if(PROJECT_IS_TOP_LEVEL)
 
     add_test(NAME libdesktop-platform COMMAND libdesktop_platform_tests)
     set_tests_properties(libdesktop-platform PROPERTIES
-        LABELS "libdesktop-platform;headless" RESOURCE_LOCK libdesktop-clipboard)
+        LABELS "libdesktop-platform;headless" RESOURCE_LOCK libdesktop-clipboard TIMEOUT 120)
 
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
@@ -161,7 +177,7 @@ if(PROJECT_IS_TOP_LEVEL)
     libdesktop_enable_msvc_exceptions(libdesktop_render_tests)
 
     add_test(NAME libdesktop-render COMMAND libdesktop_render_tests)
-    set_tests_properties(libdesktop-render PROPERTIES LABELS "libdesktop-render;headless")
+    set_tests_properties(libdesktop-render PROPERTIES LABELS "libdesktop-render;headless" TIMEOUT 120)
 
     # What the software renderer costs a frame, with no window. The whole run takes minutes, so CTest runs it only
     # when asked for its configuration (ctest -C bench -L libdesktop-render-bench); headless draws each scene once.
@@ -182,10 +198,12 @@ if(PROJECT_IS_TOP_LEVEL)
         tests/ui/ui_tests.cpp tests/ui/render_tests.cpp tests/ui/render_primitives_tests.cpp
         tests/ui/render_controls_tests.cpp tests/ui/render_elements_tests.cpp
         tests/ui/ui_menu_bar_tests.cpp tests/ui/ui_app_bars_tests.cpp tests/ui/ui_media_controls_tests.cpp
+        tests/ui/ui_widgets_tests.cpp
         tests/ui/ui_text_tests.cpp tests/ui/ui_view_tests.cpp
         tests/ui/ui_list_view_tests.cpp tests/ui/ui_doc_view_tests.cpp tests/ui/ui_markdown_view_tests.cpp
         tests/ui/text_tests.cpp tests/ui/ui_shell_tests.cpp tests/ui/ui_file_picker_tests.cpp
         tests/ui/ui_modal_dialog_tests.cpp tests/ui/ui_question_tests.cpp tests/ui/ui_compose_tests.cpp
+        tests/ui/ui_pane_tests.cpp tests/ui/ui_accessibility_tests.cpp
         tests/ui/ui_completion_tests.cpp tests/ui/ui_agent_tests.cpp tests/ui/dialog_frame.h tests/test.h)
     target_link_libraries(libdesktop_ui_tests PRIVATE libdesktop::ui)
     # The drawn dialogs - the picker's model and dialog, the form dialog, the question - are internal to ui, which its
@@ -196,6 +214,7 @@ if(PROJECT_IS_TOP_LEVEL)
         "${CMAKE_CURRENT_SOURCE_DIR}/include/libdesktop/ui.h")
     if(WIN32)
         target_compile_definitions(libdesktop_ui_tests PRIVATE UNICODE _UNICODE)
+        target_include_directories(libdesktop_ui_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/render")
         target_sources(libdesktop_ui_tests PRIVATE tests/ui/win/render_tests.cpp tests/tests.manifest)
     endif()
     if(MSVC)
@@ -207,7 +226,7 @@ if(PROJECT_IS_TOP_LEVEL)
 
     add_test(NAME libdesktop-ui COMMAND libdesktop_ui_tests)
     set_tests_properties(libdesktop-ui PROPERTIES
-        LABELS "libdesktop-ui;headless" RESOURCE_LOCK libdesktop-clipboard)
+        LABELS "libdesktop-ui;headless" RESOURCE_LOCK libdesktop-clipboard TIMEOUT 120)
 
     # Each public header compiled alone, in a translation unit of its own, so that none leans on what another included
     # before it. The Windows headers are for Windows' own code; version.h is the one the build writes.
@@ -256,17 +275,22 @@ if(PROJECT_IS_TOP_LEVEL)
     # Frames asked for come at the display's refresh, beside the application's slower ticks.
     add_test(NAME libdesktop-platform-frames COMMAND libdesktop_platform_smoke --check-frames)
     set_tests_properties(libdesktop-platform-frames PROPERTIES LABELS "libdesktop-platform;headless" TIMEOUT 30)
+    if(APPLE)
+        set(libdesktop_headless_video_driver "dummy")
+    else()
+        set(libdesktop_headless_video_driver "offscreen")
+    endif()
     if(NOT WIN32)
-        # The event loop opens a display, and SDL's offscreen driver is one without a screen.
+        # The event loop opens a display; SDL's offscreen (Linux) / dummy (macOS) driver needs no screen.
         set_tests_properties(libdesktop-platform-folder-watch libdesktop-platform-ui-wait libdesktop-platform-frames
-            PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
+            PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=${libdesktop_headless_video_driver}")
 
         # An output still held when the event loop ends is closed before SDL quits; SDL's dummy driver is an
         # audio device with no sound card behind it.
         add_test(NAME libdesktop-platform-audio COMMAND libdesktop_platform_smoke --check-audio)
         set_tests_properties(libdesktop-platform-audio PROPERTIES
             LABELS "libdesktop-platform;headless" TIMEOUT 30
-            ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy")
+            ENVIRONMENT "SDL_VIDEODRIVER=${libdesktop_headless_video_driver};SDL_AUDIO_DRIVER=dummy")
 
         # An application that crashes inside the event loop's first call leaves a report, and still ends with its signal.
         add_test(NAME libdesktop-platform-crash COMMAND libdesktop_platform_smoke --check-crash)
@@ -319,7 +343,7 @@ if(PROJECT_IS_TOP_LEVEL)
     add_test(NAME libdesktop-ui-shell COMMAND libdesktop_ui_shell_smoke)
     set_tests_properties(libdesktop-ui-shell PROPERTIES LABELS "libdesktop-ui;headless" TIMEOUT 30)
     if(NOT WIN32)
-        set_tests_properties(libdesktop-ui-shell PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy")
+        set_tests_properties(libdesktop-ui-shell PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=${libdesktop_headless_video_driver};SDL_AUDIO_DRIVER=dummy")
     endif()
 
     # The README's example: an application composed with compose.h and no drawing code of its own, run offscreen to
@@ -334,7 +358,7 @@ if(PROJECT_IS_TOP_LEVEL)
     add_test(NAME libdesktop-hello COMMAND libdesktop_hello --offscreen)
     set_tests_properties(libdesktop-hello PROPERTIES LABELS "libdesktop-ui;headless" TIMEOUT 30)
     if(NOT WIN32)
-        set_tests_properties(libdesktop-hello PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy")
+        set_tests_properties(libdesktop-hello PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=${libdesktop_headless_video_driver};SDL_AUDIO_DRIVER=dummy")
     endif()
     # The one line every application's agent session is tested with.
     libdesktop_add_agent_test(libdesktop_hello NAME libdesktop-hello-agent-smoke LABELS "libdesktop-ui;headless")
@@ -358,7 +382,7 @@ if(PROJECT_IS_TOP_LEVEL)
             LABELS "libdesktop-ui;headless" TIMEOUT 180)
         if(NOT WIN32)
             set_tests_properties(libdesktop-hello-agent libdesktop-ui-agent-loop PROPERTIES
-                ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy")
+                ENVIRONMENT "SDL_VIDEODRIVER=${libdesktop_headless_video_driver};SDL_AUDIO_DRIVER=dummy")
         endif()
         # The client's own work: a PNG compressed again keeps its pixels, and arguments are typed by their schema.
         add_test(NAME libdesktop-mcp-client COMMAND "${Python3_EXECUTABLE}"

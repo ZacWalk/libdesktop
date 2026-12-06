@@ -15,8 +15,8 @@
 
 #include <utility>
 
-df_assert_movable(platform::web_request);
-df_assert_movable(platform::web_response);
+core_assert_movable(platform::web_request);
+core_assert_movable(platform::web_response);
 
 bool platform::is_online()
 {

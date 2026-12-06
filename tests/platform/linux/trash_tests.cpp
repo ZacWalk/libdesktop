@@ -9,8 +9,11 @@
 // are on, and what each delete mode does with one it cannot.
 
 #include "trash.h"
+#include <fstream>
 #include "test.h"
+#include <fstream>
 #include "platform/test_support.h"
+#include <fstream>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -269,7 +272,7 @@ namespace
 
 		assert_equal(true, result.failed(), "the move fails");
 		assert_equal(EACCES, result.error.value(), "with the error of the rename");
-		assert_equal(true, result.error_message.find("stays.txt") != std::string::npos, "naming the item");
+		assert_equal(true, result.error_message.contains("stays.txt"), "naming the item");
 		assert_equal_strict("kept", read_text(file), "the item is where it was");
 		assert_equal_strict("", names_in(fixture.trash() / "info"), "the .trashinfo is removed");
 		assert_equal_strict("", names_in(fixture.trash() / "files"), "and nothing is in files/");
@@ -392,9 +395,10 @@ namespace
 		// recycle destroys nothing: there is no one to ask, so what has no Trash is left.
 		const auto refused = platform::delete_items({file_at(drive / "photo.jpg")}, {}, platform::delete_mode::recycle);
 		assert_equal(true, refused.failed(), "recycle fails for an item on a Windows drive");
-		assert_equal(true, refused.error_message.find("Windows drive") != std::string::npos, "and says why");
+		assert_equal(true, refused.error_message.contains("Windows drive"), "and says why");
 		assert_equal(true, fs::exists(drive / "photo.jpg"), "the item is left");
-		const auto only = platform::delete_items({file_at(drive / "photo.jpg")}, {}, platform::delete_mode::recycle_only);
+		const auto only = platform::delete_items({file_at(drive / "photo.jpg")}, {},
+		                                         platform::delete_mode::recycle_only);
 		assert_equal(true, only.failed() && fs::exists(drive / "photo.jpg"), "and recycle_only leaves it the same way");
 
 		// recycle_where_possible destroys the rest, having been agreed to as permanent.
@@ -432,7 +436,7 @@ namespace
 		const auto refused = platform::delete_items({file_at(memory / "scratch.txt")}, {},
 		                                            platform::delete_mode::recycle);
 		assert_equal(true, refused.failed(), "recycle refuses it");
-		assert_equal(true, refused.error_message.find("tmpfs") != std::string::npos, "and says why");
+		assert_equal(true, refused.error_message.contains("tmpfs"), "and says why");
 		assert_equal(true, fs::exists(memory / "scratch.txt"), "the item is left");
 		assert_equal(false, fs::exists(no_trash), "and no trash is made there");
 

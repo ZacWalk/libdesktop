@@ -188,7 +188,8 @@ namespace
 		assert_equal(true, stream != nullptr, "valid audio stream", "mixer creation");
 		if (stream)
 		{
-			const std::array<int16_t, 2> samples{0, 32767};
+			// 500 ms at 8 kHz so the background mixer thread cannot drain the block before queued_blocks() is read.
+			const std::vector<int16_t> samples(4000, 0);
 			assert_equal(true, stream->write(samples), "stream write", "queue state");
 			assert_equal(1, stream->queued_blocks(), "queued stream block", "queue state");
 			stream->stop();

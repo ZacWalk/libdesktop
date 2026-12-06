@@ -7,7 +7,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 """Presses every button of any libdesktop application through its agent session, drawn out of sight
-(docs/agent.md#sweeping-an-application). In each state it is given - the window as it starts, or as a states file's
+(docs/mcp.md#sweeping-an-application). In each state it is given - the window as it starts, or as a states file's
 tool calls leave it - it runs every command the session may run, opens every menu and submenu, right-clicks each kind of
 thing the window lists for its context menu, and hovers each button for its bubble. It pictures each menu, dialog and
 view it reaches, checks that the process lives, that no tool fails, that the log shows no new error and that the window

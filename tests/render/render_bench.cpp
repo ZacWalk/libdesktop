@@ -25,6 +25,7 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <numbers>
 #include <string>
 #include <thread>
 #include <vector>
@@ -190,10 +191,10 @@ namespace
 				points.emplace_back(cx + radius * std::cos(a), cy + radius * std::sin(a));
 			}
 		};
-		corner(l + radius, t + radius, 3.141592653589793);
-		corner(r - radius, t + radius, 3.141592653589793 * 1.5);
+		corner(l + radius, t + radius, std::numbers::pi);
+		corner(r - radius, t + radius, std::numbers::pi * 1.5);
 		corner(r - radius, b - radius, 0.0);
-		corner(l + radius, b - radius, 3.141592653589793 / 2.0);
+		corner(l + radius, b - radius, std::numbers::pi / 2.0);
 		return points;
 	}
 

@@ -6,11 +6,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: Starting programs over POSIX: a command line split into words, or a program's words as they are, run with no
-// shell, and a file or address handed to the desktop's handler, the program system.h's desktop_opener names. Each
-// starts detached, and is reaped when it ends.
+// shell; a file or address handed to the desktop's handler, the program system.h's desktop_opener names; and the
+// console open_terminal plans, in its folder. Each starts detached, and is reaped when it ends.
 
 #include "libdesktop/platform.h"
 #include "../agent.h"
+#include "../process_internal.h"
 #include "desktop_internal.h"
 #include "system.h"
 
@@ -85,11 +86,28 @@ namespace
 		}
 	}
 
+	// The folder a program starts in: glibc names one from 2.29, as macOS and musl do.
+	bool start_in(posix_spawn_file_actions_t& actions, const std::string& folder)
+	{
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 29)
+		return posix_spawn_file_actions_addchdir_np(&actions, folder.c_str()) == 0;
+#else
+		(void)actions;
+		core::log("run", std::format("This C library cannot start a program in {}", folder));
+		return false;
+#endif
+#else
+		return posix_spawn_file_actions_addchdir_np(&actions, folder.c_str()) == 0;
+#endif
+	}
+
 	// No terminal, no input and no output, so a program that outlives this process cannot hold the pipes this one's
 	// output goes down; a session of its own, which closing this process's terminal does not end; none of this
 	// process's other descriptors; and the default signal handling, which an agent session that ignores SIGPIPE would
 	// otherwise pass on.
-	bool spawn_detached(const std::string& program, const std::vector<std::string>& words, std::string handler = {})
+	bool spawn_detached(const std::string& program, const std::vector<std::string>& words, std::string handler = {},
+	                    const std::string& folder = {})
 	{
 		std::vector<char*> argv;
 		argv.reserve(words.size() + 1);
@@ -111,6 +129,7 @@ namespace
 		ready = ready && posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0;
 #endif
 #endif
+		if (!folder.empty()) ready = ready && start_in(actions, folder);
 
 		sigset_t no_signals;
 		sigset_t all_signals;
@@ -119,6 +138,10 @@ namespace
 		short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
 #ifdef POSIX_SPAWN_SETSID
 		flags |= POSIX_SPAWN_SETSID;
+#endif
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+		// macOS has no posix_spawn_file_actions_addclosefrom_np; this flag closes every fd not named in file_actions.
+		flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
 		ready = ready && posix_spawnattr_setsigmask(&attributes, &no_signals) == 0 &&
 		        posix_spawnattr_setsigdefault(&attributes, &all_signals) == 0 &&
@@ -129,11 +152,32 @@ namespace
 		const auto error = posix_spawn(&child, program.c_str(), &actions, &attributes, argv.data(), environ);
 		if (error != 0)
 		{
-			core::log("run", std::format("Cannot start {}: {}", program, std::strerror(error)));
+			const auto where = folder.empty() ? std::string() : std::format(" in {}", folder);
+			core::log("run", std::format("Cannot start {}{}: {}", program, where, std::strerror(error)));
 			return false;
 		}
 		reap_in_background(child, std::move(handler));
 		return true;
+	}
+
+	// The program's words: its own name, then each argument as it is; nothing where one holds a NUL, which no program
+	// can be given.
+	std::optional<std::vector<std::string>> words_of(const core::file_path& exe,
+	                                                 const std::span<const std::string> arguments)
+	{
+		std::vector<std::string> words;
+		words.reserve(arguments.size() + 1);
+		words.push_back(exe.str());
+		for (const auto& argument : arguments)
+		{
+			if (argument.contains('\0'))
+			{
+				core::log("run", "An argument holds a NUL, which no program can be given");
+				return std::nullopt;
+			}
+			words.push_back(argument);
+		}
+		return words;
 	}
 
 	// Where the desktop's handler is not installed there is nothing to open with.
@@ -151,7 +195,7 @@ namespace
 
 	bool open_path(const std::string& path)
 	{
-		if (path.empty() || path.find('\0') != std::string::npos) return false;
+		if (path.empty() || path.contains('\0')) return false;
 		if (::access(path.c_str(), F_OK) != 0)
 		{
 			core::log("open", std::format("{} cannot be opened: {}", path, std::strerror(errno)));
@@ -263,7 +307,7 @@ bool platform::open(const core::file_path path)
 bool platform::open(const std::string_view path)
 {
 	if (detail::agent_skips_opening(path)) return false;
-	if (has_url_scheme(path)) return path.find('\0') == std::string_view::npos && open_in_desktop(std::string(path));
+	if (has_url_scheme(path)) return !path.contains('\0') && open_in_desktop(std::string(path));
 	return open_path(std::string(path));
 }
 
@@ -281,7 +325,7 @@ bool platform::run(const std::string_view cmd)
 	}
 
 	const auto& name = words->front();
-	const auto program = name.find('/') == std::string::npos ? find_executable(name).str() : name;
+	const auto program = !name.contains('/') ? find_executable(name).str() : name;
 	if (program.empty())
 	{
 		core::log(__FUNCTION__, std::format("{} is not a program on the search path", name));
@@ -310,18 +354,15 @@ bool platform::run(const core::file_path exe, const std::string_view cmd)
 bool platform::launch(const core::file_path exe, const std::span<const std::string> arguments)
 {
 	if (exe.is_empty() || detail::agent_skips_opening(exe.str())) return false;
+	const auto words = words_of(exe, arguments);
+	return words && spawn_detached(exe.str(), *words);
+}
 
-	std::vector<std::string> words;
-	words.reserve(arguments.size() + 1);
-	words.push_back(exe.str());
-	for (const auto& argument : arguments)
-	{
-		if (argument.find('\0') != std::string::npos)
-		{
-			core::log(__FUNCTION__, "An argument holds a NUL, which no program can be given");
-			return false;
-		}
-		words.push_back(argument);
-	}
-	return spawn_detached(exe.str(), words);
+// Every console starts in its folder, which one with no option of its own for it - xterm - needs; one that ends in
+// failure, as a console's client may at once, is logged by its name.
+bool platform::detail::start_terminal(const terminal_launch& launch)
+{
+	const auto words = words_of(launch.exe, launch.arguments);
+	return words && spawn_detached(launch.exe.str(), *words, std::string(launch.exe.name().sv()),
+	                               std::string(launch.working_dir.text().sv()));
 }

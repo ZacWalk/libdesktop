@@ -236,138 +236,180 @@ namespace
 		}
 		return {file_op_result_code::ok};
 	}
+}
 
-	class atomic_writer final : public platform::atomic_file_writer
+struct platform::atomic_file_writer::impl
+{
+	platform::file_ptr _stage;
+	core::file_path _stage_path;
+	core::file_path _destination;
+	platform::atomic_file_writer_options _options;
+	bool _committed = false;
+	bool _discarded = false;
+	file_op_result _failure{file_op_result_code::ok};
+
+	file_op_result remember(file_op_result result)
 	{
-		platform::file_ptr _stage;
-		core::file_path _stage_path;
-		core::file_path _destination;
-		platform::atomic_file_writer_options _options;
-		bool _committed = false;
-		bool _discarded = false;
-		file_op_result _failure{file_op_result_code::ok};
+		if (_failure.success()) _failure = std::move(result);
+		return _failure;
+	}
 
-		file_op_result remember(file_op_result result)
+	// Removed through its token while the writer holds it, so nothing that took its name is removed in its place.
+	// By its name, which only the writer uses, once the writer has closed it, or where the token cannot remove it
+	// and the name still holds it: a read-only copy on Windows, a file system without the renames a POSIX token
+	// delete takes.
+	void discard_stage()
+	{
+		if (_discarded) return;
+		_discarded = true;
+		if (_stage)
 		{
-			if (_failure.success()) _failure = std::move(result);
-			return _failure;
-		}
-
-		// Removed through its token while the writer holds it, so nothing that took its name is removed in its place.
-		// By its name, which only the writer uses, once the writer has closed it, or where the token cannot remove it
-		// and the name still holds it: a read-only copy on Windows, a file system without the renames a POSIX token
-		// delete takes.
-		void discard_stage()
-		{
-			if (_discarded) return;
-			_discarded = true;
-			if (_stage)
-			{
-				const auto removed = platform::delete_file(_stage);
-				const auto named = removed.failed() && platform::detail::describe_held(_stage).named;
-				_stage.reset();
-				if (removed.success()) return;
-				if (!named)
-				{
-					core::log(__FUNCTION__, std::format("Another file has the stage's name, and is left there: {}",
-					                                    _stage_path.str()));
-					return;
-				}
-			}
-			auto removed = platform::delete_file(_stage_path);
-			// A copy of a read-only file is read-only, and Windows removes such a file only once it may be written.
-			if (removed.failed() && platform::exists(_stage_path))
-			{
-				platform::set_file_attributes(_stage_path, {}, false);
-				removed = platform::delete_file(_stage_path);
-			}
-			if (removed.failed()) core::log(__FUNCTION__, removed.error_message);
-		}
-
-		// A replace held to nothing renames the stage over whatever is there by name, once the stage is closed.
-		file_op_result publish()
-		{
-			return publication{_stage, _destination, _options}.publish([this]
-			{
-				_stage.reset();
-				return platform::move_file(_stage_path, _destination, false);
-			});
-		}
-
-	public:
-		atomic_writer(platform::file_ptr stage, const core::file_path& stage_path, const core::file_path& destination,
-		              platform::atomic_file_writer_options options) :
-			_stage(std::move(stage)), _stage_path(stage_path), _destination(destination), _options(std::move(options))
-		{
-		}
-
-		~atomic_writer() override
-		{
-			if (!_committed) discard_stage();
-		}
-
-		file_op_result write(const std::span<const uint8_t> bytes) override
-		{
-			if (!_failure.success()) return _failure;
-			if (forced(platform::atomic_file_test_failure::write))
-				return remember({file_op_result_code::failed, "The atomic writer write was forced to fail."});
-			if (!_stage) return remember({file_op_result_code::failed, "The atomic writer has no stage."});
-			if (_stage->write(bytes.data(), bytes.size()) == bytes.size()) return {file_op_result_code::ok};
-			return remember(platform::detail::last_file_error("The atomic writer wrote fewer bytes than requested."));
-		}
-
-		file_op_result write_at(const uint64_t offset, const std::span<const uint8_t> bytes) override
-		{
-			if (!_failure.success()) return _failure;
-			if (forced(platform::atomic_file_test_failure::write))
-				return remember({file_op_result_code::failed, "The atomic writer write was forced to fail."});
-			if (!_stage) return remember({file_op_result_code::failed, "The atomic writer has no stage."});
-			if (_stage->write_at(offset, bytes.data(), bytes.size()) == bytes.size()) return {file_op_result_code::ok};
-			return remember(platform::detail::last_file_error("The atomic writer wrote fewer bytes than requested."));
-		}
-
-		file_op_result read_at(const uint64_t offset, const std::span<uint8_t> bytes) const override
-		{
-			if (!_failure.success()) return _failure;
-			if (!_stage) return {file_op_result_code::failed, "The atomic writer has no stage."};
-			if (_stage->read_at(offset, bytes.data(), bytes.size()) == bytes.size()) return {file_op_result_code::ok};
-			return {file_op_result_code::failed, "The stage holds fewer bytes than were asked for."};
-		}
-
-		uint64_t size() const override { return _stage ? _stage->size() : 0; }
-
-		file_op_result flush() override
-		{
-			if (!_failure.success()) return _failure;
-			if (forced(platform::atomic_file_test_failure::flush))
-				return remember({file_op_result_code::failed, "The atomic writer flush was forced to fail."});
-			if (!_stage || !_stage->flush()) return remember(platform::detail::last_file_error());
-			return {file_op_result_code::ok};
-		}
-
-		file_op_result commit() override
-		{
-			if (!_failure.success()) return _failure;
-			if (_committed) return remember({file_op_result_code::failed, "The atomic writer was already committed."});
-			if (forced(platform::atomic_file_test_failure::commit))
-				return remember({file_op_result_code::failed, "The atomic writer commit was forced to fail."});
-
-			auto flushed = flush();
-			if (!flushed.success()) return flushed;
-			auto published = publish();
-			if (published.failed())
-			{
-				auto result = remember(std::move(published));
-				discard_stage();
-				return result;
-			}
-			_committed = true;
+			const auto removed = platform::delete_file(_stage);
+			const auto named = removed.failed() && platform::detail::describe_held(_stage).named;
 			_stage.reset();
-			return published;
+			if (removed.success()) return;
+			if (!named)
+			{
+				core::log(__FUNCTION__,
+				          std::format("Another file has the stage's name, and is left there: {}", _stage_path.str()));
+				return;
+			}
 		}
+		auto removed = platform::delete_file(_stage_path);
+		// A copy of a read-only file is read-only, and Windows removes such a file only once it may be written.
+		if (removed.failed() && platform::exists(_stage_path))
+		{
+			platform::set_file_attributes(_stage_path, {}, false);
+			removed = platform::delete_file(_stage_path);
+		}
+		if (removed.failed()) core::log(__FUNCTION__, removed.error_message);
+	}
 
-		core::file_path staged_path() const override { return _stage_path; }
-	};
+	// A replace held to nothing renames the stage over whatever is there by name, once the stage is closed.
+	file_op_result publish()
+	{
+		return publication{_stage, _destination, _options}.publish([this]
+		{
+			_stage.reset();
+			return platform::move_file(_stage_path, _destination, false);
+		});
+	}
+
+	impl(platform::file_ptr stage, const core::file_path& stage_path, const core::file_path& destination,
+	     platform::atomic_file_writer_options options) :
+		_stage(std::move(stage)), _stage_path(stage_path), _destination(destination), _options(std::move(options))
+	{
+	}
+
+	~impl()
+	{
+		if (!_committed) discard_stage();
+	}
+
+	file_op_result write(const std::span<const uint8_t> bytes)
+	{
+		if (!_failure.success()) return _failure;
+		if (forced(platform::atomic_file_test_failure::write))
+			return remember({file_op_result_code::failed, "The atomic writer write was forced to fail."});
+		if (!_stage) return remember({file_op_result_code::failed, "The atomic writer has no stage."});
+		if (_stage->write(bytes.data(), bytes.size()) == bytes.size()) return {file_op_result_code::ok};
+		return remember(platform::detail::last_file_error("The atomic writer wrote fewer bytes than requested."));
+	}
+
+	file_op_result write_at(const uint64_t offset, const std::span<const uint8_t> bytes)
+	{
+		if (!_failure.success()) return _failure;
+		if (forced(platform::atomic_file_test_failure::write))
+			return remember({file_op_result_code::failed, "The atomic writer write was forced to fail."});
+		if (!_stage) return remember({file_op_result_code::failed, "The atomic writer has no stage."});
+		if (_stage->write_at(offset, bytes.data(), bytes.size()) == bytes.size()) return {file_op_result_code::ok};
+		return remember(platform::detail::last_file_error("The atomic writer wrote fewer bytes than requested."));
+	}
+
+	file_op_result read_at(const uint64_t offset, const std::span<uint8_t> bytes) const
+	{
+		if (!_failure.success()) return _failure;
+		if (!_stage) return {file_op_result_code::failed, "The atomic writer has no stage."};
+		if (_stage->read_at(offset, bytes.data(), bytes.size()) == bytes.size()) return {file_op_result_code::ok};
+		return {file_op_result_code::failed, "The stage holds fewer bytes than were asked for."};
+	}
+
+	uint64_t size() const { return _stage ? _stage->size() : 0; }
+
+	file_op_result flush()
+	{
+		if (!_failure.success()) return _failure;
+		if (forced(platform::atomic_file_test_failure::flush))
+			return remember({file_op_result_code::failed, "The atomic writer flush was forced to fail."});
+		if (!_stage || !_stage->flush()) return remember(platform::detail::last_file_error());
+		return {file_op_result_code::ok};
+	}
+
+	file_op_result commit()
+	{
+		if (!_failure.success()) return _failure;
+		if (_committed) return remember({file_op_result_code::failed, "The atomic writer was already committed."});
+		if (forced(platform::atomic_file_test_failure::commit))
+			return remember({file_op_result_code::failed, "The atomic writer commit was forced to fail."});
+
+		auto flushed = flush();
+		if (!flushed.success()) return flushed;
+		auto published = publish();
+		if (published.failed())
+		{
+			auto result = remember(std::move(published));
+			discard_stage();
+			return result;
+		}
+		_committed = true;
+		_stage.reset();
+		return published;
+	}
+
+	core::file_path staged_path() const { return _stage_path; }
+};
+
+platform::atomic_file_writer::atomic_file_writer(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::atomic_file_writer::~atomic_file_writer() = default;
+
+platform::file_op_result platform::atomic_file_writer::write(const std::span<const uint8_t> bytes)
+{
+	return _impl->write(bytes);
+}
+
+platform::file_op_result platform::atomic_file_writer::write_at(const uint64_t offset,
+                                                                const std::span<const uint8_t> bytes)
+{
+	return _impl->write_at(offset, bytes);
+}
+
+platform::file_op_result platform::atomic_file_writer::read_at(const uint64_t offset,
+                                                               const std::span<uint8_t> bytes) const
+{
+	return _impl->read_at(offset, bytes);
+}
+
+uint64_t platform::atomic_file_writer::size() const
+{
+	return _impl->size();
+}
+
+platform::file_op_result platform::atomic_file_writer::flush()
+{
+	return _impl->flush();
+}
+
+platform::file_op_result platform::atomic_file_writer::commit()
+{
+	return _impl->commit();
+}
+
+core::file_path platform::atomic_file_writer::staged_path() const
+{
+	return _impl->staged_path();
 }
 
 core::file_path platform::canonical_path(const core::file_path& path)
@@ -398,8 +440,7 @@ bool platform::is_path_within(const core::folder_path& root, const core::folder_
 platform::atomic_file_writer_open_result platform::create_atomic_file_writer_result(
 	const core::file_path& given, const atomic_file_writer_options& options)
 {
-	if (given.is_empty())
-		return {nullptr, {file_op_result_code::failed, "The atomic writer destination is empty."}};
+	if (given.is_empty()) return {nullptr, {file_op_result_code::failed, "The atomic writer destination is empty."}};
 	if (forced(atomic_file_test_failure::open))
 		return {nullptr, {file_op_result_code::failed, "The atomic writer open was forced to fail."}};
 	if (auto refused = unexpected(options); refused.failed()) return {nullptr, std::move(refused)};
@@ -418,7 +459,9 @@ platform::atomic_file_writer_open_result platform::create_atomic_file_writer_res
 		file_op_result made{file_op_result_code::ok};
 		auto stage = detail::create_stage(stage_path, options.copy_of, made);
 		if (stage)
-			return {std::make_shared<atomic_writer>(std::move(stage), stage_path, destination, options),
+			return {atomic_file_writer_ptr(
+						new atomic_file_writer(std::make_unique<atomic_file_writer::impl>(std::move(stage), stage_path,
+			                                                                              destination, options))),
 			        {file_op_result_code::ok}};
 		if (made.code != file_op_result_code::already_exists) return {nullptr, std::move(made)};
 	}
@@ -431,8 +474,8 @@ platform::atomic_file_writer_ptr platform::create_atomic_file_writer(const core:
 }
 
 platform::file_op_result platform::write_file_atomically(const core::file_path& destination,
-                                                        const std::span<const uint8_t> bytes,
-                                                        const atomic_commit commit)
+                                                         const std::span<const uint8_t> bytes,
+                                                         const atomic_commit commit)
 {
 	atomic_file_writer_options options;
 	options.commit = commit;

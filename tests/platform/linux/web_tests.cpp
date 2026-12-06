@@ -25,7 +25,7 @@ namespace
 		// download_and_verify asks the host over TLS on the standard port, which nothing here answers.
 		auto calls = 0;
 		auto is_empty = false;
-		platform::download_and_verify("127.0.0.1", "app.bin", [&](const core::file_path downloaded)
+		platform::download_and_verify("127.0.0.1", "app.bin", "Example Publisher", [&](const core::file_path downloaded)
 		{
 			++calls;
 			is_empty = downloaded.is_empty();

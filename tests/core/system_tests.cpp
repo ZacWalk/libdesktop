@@ -2,12 +2,16 @@
 
 #include "libdesktop/core.h"
 #include "libdesktop/core/base64.h"
-#include "libdesktop/core/kdtree.h"
 #include "libdesktop/core/simd.h"
 #include "libdesktop/version.h"
 #include "test.h"
 
 #include <clocale>
+#include <numbers>
+
+static_assert(sizeof(core::mutex) == sizeof(uintptr_t), "core::mutex must carry no vptr overhead");
+static_assert(std::is_trivially_destructible_v<core::mutex>, "core::mutex must remain trivially destructible");
+static_assert(!std::is_polymorphic_v<core::no_copy>, "core::no_copy must not introduce a vtable");
 
 using namespace std::literals;
 
@@ -220,6 +224,32 @@ static void should_hold_a_folder_as_a_file_path()
 	assert_equal(core::windows_path_semantics ? "c:\\" : "/", root.folder().text(), "and is its folder");
 }
 
+// Text from outside the program - settings, a command line, what someone typed - may name no path. Made into a path it
+// says so, as is_valid() answers, rather than stopping the program; parsed, it is turned away.
+static void should_turn_away_text_that_names_no_path()
+{
+	const auto folder_text = core::windows_path_semantics ? "c:\\work\\apps" : "/work/apps";
+	const auto file_text = core::windows_path_semantics ? "c:\\work\\apps\\notes.txt" : "/work/apps/notes.txt";
+	assert_equal(folder_text, core::folder_path::parse(folder_text).value_or(core::folder_path{}).text(),
+	             "a folder's text names it");
+	assert_equal(file_text, core::file_path::parse(file_text).value_or(core::file_path{}).str(),
+	             "as a file's names the file");
+
+	// A single name is a server's on Windows and a second one of its shares, so what names nothing on either system is a
+	// relative path deeper than that
+	for (const auto text : {""sv, "relative/folder/notes.txt"sv})
+	{
+		assert_equal(false, core::folder_path::parse(text).has_value(), "text that names no folder is turned away");
+		assert_equal(false, core::file_path::parse(text).has_value(), "as is text that names no file");
+	}
+
+	const core::folder_path relative("relative/folder");
+	assert_equal(false, relative.is_valid(), "made into a folder anyway, it says it names none");
+	assert_equal(false, relative.combine_file("notes.txt").is_valid(), "as does a file in it");
+	assert_equal(false, core::file_path(relative).is_valid(), "and the folder held as a path");
+	assert_equal(false, core::item_selector(relative).is_valid(), "and what selects in it");
+}
+
 static void should_adopt_vector_bytes_without_copying()
 {
 	std::vector<uint8_t> encoded = {1, 2, 3, 4};
@@ -329,7 +359,7 @@ static void should_round_trip_base64()
 
 static void should_rotate_points()
 {
-	constexpr auto quarter_turn = 3.14159265358979323846 / 2.0;
+	constexpr auto quarter_turn = std::numbers::pi / 2.0;
 	const core::pointd origin(0, 0);
 	const core::pointd point(2, 3);
 
@@ -693,43 +723,6 @@ static void should_case_fold_korean()
 	assert_equal(true, core::icmp(family, "\uC5EC\uD589") != 0, "different Korean words differ");
 }
 
-static void should_query_kdtree_bounds()
-{
-	// A 10x10 integer grid of points; offset encodes the original index.
-	kd_points pts;
-	for (int gx = 0; gx < 10; ++gx)
-	{
-		for (int gy = 0; gy < 10; ++gy)
-		{
-			pts.emplace_back(static_cast<float>(gx), static_cast<float>(gy), static_cast<uint32_t>(gx * 10 + gy), 0, 0,
-			                 0.0f);
-		}
-	}
-
-	kd_tree tree;
-	tree.build(pts); // reorders pts, but offset travels with each point
-
-	// x in {3,4,5} and y in {3,4,5} => 9 points.
-	std::vector<kd_coordinates_t> found;
-	tree.find_in_bounds(pts, 2.5f, 2.5f, 5.5f, 5.5f, found);
-	assert_equal(9, static_cast<int>(found.size()), "window count", "kd bounds");
-
-	for (const auto& c : found)
-	{
-		assert_equal(true, c.x >= 2.5f && c.x <= 5.5f && c.y >= 2.5f && c.y <= 5.5f, "point in range", "kd bounds");
-	}
-
-	// A window far from every point returns nothing.
-	std::vector<kd_coordinates_t> none;
-	tree.find_in_bounds(pts, 100.0f, 100.0f, 200.0f, 200.0f, none);
-	assert_equal(0, static_cast<int>(none.size()), "empty window", "kd bounds");
-
-	// A window covering everything returns all points exactly once.
-	std::vector<kd_coordinates_t> all;
-	tree.find_in_bounds(pts, -1.0f, -1.0f, 100.0f, 100.0f, all);
-	assert_equal(100, static_cast<int>(all.size()), "full window", "kd bounds");
-}
-
 static void should_intersect_rectangle_bounds()
 {
 	core::rectd out;
@@ -769,103 +762,6 @@ static void should_intersect_rectangle_bounds()
 	             core::equiv(1.0, aliased.X) && core::equiv(1.0, aliased.Y) && core::equiv(1.0, aliased.Width) &&
 	                 core::equiv(1.0, aliased.Height),
 	             "aliased result");
-}
-
-static void should_find_the_closest_kdtree_point()
-{
-	// Deliberately elongated (x spans 4, y spans 400): a node's bounding box prunes such a spread
-	// far more tightly than a bounding circle, so a pruning error surfaces here as a wrong answer.
-	kd_points pts;
-	std::vector<std::pair<float, float>> expected;
-	uint32_t seed = 12345;
-	const auto next_rand = [&seed]
-	{
-		seed = seed * 1664525u + 1013904223u;
-		return static_cast<float>(seed % 100000u) * 0.00001f;
-	};
-
-	for (uint32_t i = 0; i < 400; ++i)
-	{
-		const auto x = next_rand() * 4.0f;
-		const auto y = next_rand() * 400.0f;
-		pts.emplace_back(x, y, i * 3 + 1, 7, i, 0.0f);
-		expected.emplace_back(x, y);
-	}
-
-	kd_tree tree;
-	tree.build(pts);
-
-	// Query points inside, at the corners of, and far outside the data extent.
-	const std::vector<std::pair<float, float>> queries{{0.0f, 0.0f},      {2.0f, 200.0f},   {3.9f, 399.0f},
-	                                                   {0.1f, 12.5f},     {-40.0f, -40.0f}, {900.0f, 900.0f},
-	                                                   {-1000.0f, 25.0f}, {2.0f, 100000.0f}};
-
-	for (const auto& [qx, qy] : queries)
-	{
-		auto best_d2 = std::numeric_limits<double>::max();
-
-		for (const auto& [px, py] : expected)
-		{
-			const double dx = px - qx, dy = py - qy;
-			best_d2 = std::min(best_d2, dx * dx + dy * dy);
-		}
-
-		const auto found = tree.find_closest(pts, qx, qy);
-		const double fdx = found.x - qx, fdy = found.y - qy;
-		const auto found_d2 = fdx * fdx + fdy * fdy;
-
-		assert_equal(true, std::abs(found_d2 - best_d2) <= 1e-6 * std::max(1.0, best_d2),
-		             "matches the brute-force nearest", "kd closest");
-
-		// The build reorders coordinates and record fields in lockstep, so the record that comes
-		// back must still be the one that owns the coordinate it came back with.
-		assert_equal(true, found.id < expected.size(), "record identifies a point", "kd closest");
-		assert_equal(true,
-		             core::equiv(found.x, expected[found.id].first) && core::equiv(found.y, expected[found.id].second),
-		             "record travels with its coordinate", "kd closest");
-		assert_equal(static_cast<int>(found.id * 3 + 1), static_cast<int>(found.offset),
-		             "every record field travels together", "kd closest");
-	}
-
-	// An empty set has no tree and therefore no answer.
-	kd_points none;
-	kd_tree empty;
-	empty.build(none);
-	assert_equal(true, empty.is_empty(), "an empty point set builds no nodes", "kd closest");
-}
-
-// The gazetteer stores degrees, and a degree of longitude is only a degree of latitude's worth of
-// ground at the equator. Searching the raw plane therefore ranked somewhere far to the east as
-// nearer than somewhere just up the road, and at sixty degrees the error is a factor of two.
-static void should_weigh_longitude_by_latitude_when_finding_the_closest()
-{
-	// x is latitude and y is longitude, as the gazetteer tree stores them.
-	kd_points pts;
-	pts.emplace_back(60.0f, 1.0f, 0, 0, 0, 0.0f); // one degree east: about 56 km at this latitude
-	pts.emplace_back(60.8f, 0.0f, 0, 0, 1, 0.0f); // 0.8 degrees north: about 89 km
-
-	kd_tree tree;
-	tree.build(pts);
-
-	// Unweighted, the northern point wins on raw degrees (0.8 against 1.0) despite being half as
-	// far again on the ground.
-	const auto raw = tree.find_closest(pts, 60.0f, 0.0f);
-	assert_equal(1u, raw.id, "raw degrees pick the point that is fewer degrees away");
-
-	// cos(60 degrees) is a half, so the eastern point's degree counts for half a degree and it wins
-	// - which is the answer the ground agrees with.
-	const auto weighted = tree.find_closest(pts, 60.0f, 0.0f, 0.5f);
-	assert_equal(0u, weighted.id, "weighting longitude picks the point that is actually nearer");
-
-	// At the equator the weighting is one and nothing changes.
-	kd_points equator;
-	equator.emplace_back(0.0f, 1.0f, 0, 0, 0, 0.0f);
-	equator.emplace_back(0.8f, 0.0f, 0, 0, 1, 0.0f);
-
-	kd_tree equator_tree;
-	equator_tree.build(equator);
-	assert_equal(1u, equator_tree.find_closest(equator, 0.0f, 0.0f, 1.0f).id,
-	             "on the equator a degree is a degree either way");
 }
 
 static void should_bucket_performance_latency()
@@ -943,6 +839,130 @@ void register_render_surface_tests(test_registry& tests);
 void register_mcp_tests(test_registry& tests);
 void register_core_fuzzy_tests(test_registry& tests);
 
+static int add_two(const int x)
+{
+	return x + 2;
+}
+
+static void should_invoke_function_ref_and_replace_tokens()
+{
+	const core::function_ref<int(int)> empty_fn;
+	assert_equal(false, static_cast<bool>(empty_fn), "default function_ref is empty");
+
+	const core::function_ref<int(int)> from_ptr(&add_two);
+	assert_equal(true, static_cast<bool>(from_ptr), "function pointer binds");
+	assert_equal(7, from_ptr(5), "function pointer call");
+
+	int sum = 0;
+	const auto apply = [](const core::function_ref<void(int)> fn)
+	{
+		fn(3);
+		fn(4);
+	};
+	apply([&sum](const int v) { sum += v; });
+	assert_equal(7, sum, "capturing lambda call");
+
+	const auto replaced = core::replace_tokens("hello {who}, {n}!", [](std::string& out, const std::string_view token)
+	{
+		if (token == "who") out += "world";
+		else if (token == "n") out += "42";
+	});
+	assert_equal("hello world, 42!", replaced, "replace_tokens substitutes into std::string");
+}
+
+static void should_invoke_move_only_function_expected_and_fair_mutex()
+{
+	// Move-only SBO lambda (capturing std::unique_ptr)
+	core::move_only_function<int(int)> empty;
+	assert_equal(false, static_cast<bool>(empty), "default move_only_function is empty");
+
+	auto ptr = std::make_unique<int>(10);
+	core::move_only_function<int(int)> small([p = std::move(ptr)](const int x) { return *p + x; });
+	assert_equal(true, static_cast<bool>(small), "small move-only lambda binds");
+	auto moved_small = std::move(small);
+	// NOLINTNEXTLINE(bugprone-use-after-move): explicitly verifying moved-from move_only_function is empty
+	assert_equal(false, static_cast<bool>(small), "moved-from move_only_function is empty");
+	assert_equal(15, moved_small(5), "small move-only lambda invokes");
+
+	// Heap-allocated large capture (> 32 bytes)
+	std::array<uint64_t, 8> big_buf{1, 2, 3, 4, 5, 6, 7, 8};
+	auto big_ptr = std::make_unique<int>(100);
+	core::move_only_function<int()> large([big_buf, p = std::move(big_ptr)]()
+	{ return static_cast<int>(big_buf[0] + big_buf[7]) + *p; });
+	auto moved_large = std::move(large);
+	assert_equal(109, moved_large(), "large move-only lambda invokes");
+
+	// core::expected<T, E> including T == E and void specialization
+	const core::expected<int, std::string> ok_val(42);
+	assert_equal(true, ok_val.has_value(), "expected value present");
+	assert_equal(42, *ok_val, "expected value dereferences");
+	assert_equal(42, ok_val.value_or(0), "value_or returns held value");
+
+	const core::expected<int, std::string> err_val(core::unexpected<std::string>("boom"));
+	assert_equal(false, err_val.has_value(), "expected error absent");
+	assert_equal("boom"s, err_val.error(), "expected error text");
+	assert_equal(7, err_val.value_or(7), "value_or returns fallback");
+
+	const core::expected<std::string, std::string> same_type_ok("ok"s);
+	const core::expected<std::string, std::string> same_type_err(core::unexpected<std::string>("err"));
+	assert_equal("ok"s, *same_type_ok, "expected<T, T> holds value");
+	assert_equal("err"s, same_type_err.error(), "expected<T, T> holds error");
+
+	const core::expected<void, int> void_ok;
+	const core::expected<void, int> void_err(core::unexpected<int>(5));
+	assert_equal(true, void_ok.has_value(), "expected<void, E> ok");
+	assert_equal(false, void_err.has_value(), "expected<void, E> error");
+	assert_equal(5, void_err.error(), "expected<void, E> error value");
+
+	// core::mutex shared/exclusive contention sanity
+	core::mutex rw;
+	int shared_state = 0;
+	{
+		core::exclusive_lock lock(rw);
+		shared_state = 1;
+	}
+	{
+		core::shared_lock lock(rw);
+		assert_equal(1, shared_state, "shared lock reads written value");
+	}
+	{
+		core::try_exclusive_lock lock(rw);
+		assert_equal(true, lock.locked(), "try_exclusive_lock succeeds uncontended");
+	}
+
+	auto* p = static_cast<uint8_t*>(core::aligned_alloc(64, 32));
+	assert_equal(true, p != nullptr && (reinterpret_cast<uintptr_t>(p) % 32) == 0,
+	             "aligned_alloc honours alignment");
+	if (p)
+	{
+		for (uint8_t i = 0; i < 64; ++i) p[i] = i;
+		p = static_cast<uint8_t*>(core::aligned_realloc(p, 128, 32));
+		assert_equal(true, p != nullptr && (reinterpret_cast<uintptr_t>(p) % 32) == 0,
+		             "aligned_realloc preserves alignment");
+		if (p)
+		{
+			assert_equal(uint8_t{63}, p[63], "aligned_realloc preserves prior bytes");
+			core::aligned_free(p);
+		}
+	}
+
+	std::tm local{};
+	assert_equal(true, core::local_time(std::time_t{86400}, local), "core::local_time converts valid epoch time");
+
+	const auto ok_json = core::json::parse(R"({"name":"libdesktop","version":23})");
+	assert_equal(true, ok_json.has_value(), "core::json::parse parses valid JSON");
+	if (ok_json) assert_equal_strict("libdesktop"s, core::json::safe_string(*ok_json, "name"), "reads parsed field");
+
+	const auto bad_json = core::json::parse(R"({"broken": )");
+	assert_equal(false, bad_json.has_value(), "core::json::parse returns error on invalid JSON");
+	assert_equal(true, !bad_json.error().empty(), "with a non-empty diagnostic");
+
+	std::function<void()> empty_std_fn;
+	const core::move_only_function<void()> from_empty_std_fn(std::move(empty_std_fn));
+	assert_equal(false, static_cast<bool>(from_empty_std_fn),
+	             "empty std::function produces an empty move_only_function");
+}
+
 void register_core_system_tests(test_registry& tests)
 {
 	tests.add("Should natural compare"s, should_icmp_natural);
@@ -950,6 +970,7 @@ void register_core_system_tests(test_registry& tests)
 	tests.add("Should cancel superseded tokens"s, should_cancel_superseded_tokens);
 	tests.add("Should parse root child paths"s, should_parse_files_directly_under_the_root);
 	tests.add("Should hold a folder as a file path"s, should_hold_a_folder_as_a_file_path);
+	tests.add("Should turn away text that names no path"s, should_turn_away_text_that_names_no_path);
 	tests.add("Should adopt vector bytes without copying"s, should_adopt_vector_bytes_without_copying);
 	tests.add("Should intern strings"s, should_intern_strings);
 	tests.add("Should round-trip base64"s, should_round_trip_base64);
@@ -971,16 +992,15 @@ void register_core_system_tests(test_registry& tests)
 	tests.add("Should not start with more than the text holds"s, should_not_start_with_more_than_the_text_holds);
 	tests.add("Should handle Cyrillic case folding"s, should_handle_cyrillic_case_folding);
 	tests.add("Should case-fold Korean"s, should_case_fold_korean);
-	tests.add("Should query kd-tree bounds"s, should_query_kdtree_bounds);
 	tests.add("Should intersect rectangle bounds"s, should_intersect_rectangle_bounds);
-	tests.add("Should find the closest kd-tree point"s, should_find_the_closest_kdtree_point);
-	tests.add("Should weigh longitude by latitude when finding the closest"s,
-	          should_weigh_longitude_by_latitude_when_finding_the_closest);
 	tests.add("Should bucket performance latency"s, should_bucket_performance_latency);
 	tests.add("Should know the application by its ID"s, should_know_the_application_by_its_id);
 	tests.add("Should leave the account out of text that leaves the machine"s,
 	          should_leave_the_account_out_of_text_that_leaves_the_machine);
 	tests.add("Should give the version it was built as"s, should_give_the_version_it_was_built_as);
+	tests.add("Should invoke function_ref and replace_tokens"s, should_invoke_function_ref_and_replace_tokens);
+	tests.add("Should invoke move_only_function, expected and mutex"s,
+	          should_invoke_move_only_function_expected_and_fair_mutex);
 }
 
 int main(const int argc, char* argv[])

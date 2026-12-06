@@ -23,18 +23,17 @@ namespace
 
 		bool parse_command_line(const std::string_view command_line) override
 		{
-			_check = command_line.find("--offscreen") != std::string_view::npos;
+			_check = command_line.contains("--offscreen");
 			initial_options().offscreen = _check;
 			return serve_agent(command_line);
 		}
 
 		ui::element_ptr make_content() override
 		{
-			_greeting = ui::heading("Hello, World");
-			const auto name = ui::text_input("World", [this](const std::string& typed) { greet(typed); });
-
-			return ui::column({.gap = 12, .padding = 16}, _greeting,
-			                  ui::row({.gap = 8}, ui::label("Name"), ui::grow(name)),
+			return ui::column({.gap = 12, .padding = 16}, ui::bind(_greeting, ui::heading("Hello, World")),
+			                  ui::row({.gap = 8}, ui::label("Name"),
+			                          ui::grow(
+										  ui::text_input("World", [this](const std::string& typed) { greet(typed); }))),
 			                  ui::grow(ui::tabs({{"General", general()}, {"Appearance", appearance()}})),
 			                  ui::row({.justify = ui::flex_justify::end, .gap = 8},
 			                          ui::push_button("Close", [this] { quit(0); }, ui::button_role::primary)));
@@ -49,8 +48,8 @@ namespace
 
 	private:
 		bool _check = false;
-		std::shared_ptr<ui::text_element> _greeting;
-		ui::progress_bar_ptr _done;
+		ui::text_element* _greeting = nullptr;
+		ui::progress_bar* _done = nullptr;
 
 		void greet(const std::string& name)
 		{
@@ -70,13 +69,12 @@ namespace
 
 		ui::element_ptr appearance()
 		{
-			_done = ui::progress(0.3);
-			const auto done = ui::slider(30, 0, 100,
-			                             [this](const int percent, bool) { _done->value(percent / 100.0); });
-
 			return ui::column({.gap = 8, .padding = 12},
 			                  ui::row({.gap = 8}, ui::label("Theme"), ui::dropdown({"System", "Light", "Dark"})),
-			                  ui::row({.gap = 8}, ui::label("Done"), ui::grow(done)), _done);
+			                  ui::row({.gap = 8}, ui::label("Done"),
+			                          ui::grow(ui::slider(30, 0, 100, [this](const int percent, bool)
+			{ _done->value(percent / 100.0); }))),
+			                  ui::bind(_done, ui::progress(0.3)));
 		}
 	};
 }

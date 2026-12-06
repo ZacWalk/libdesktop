@@ -11,6 +11,7 @@
 
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/elements.h"
+#include "libdesktop/ui/pane.h"
 #include "libdesktop/ui/scroll_map.h"
 #include "libdesktop/ui/table_element.h"
 #include "libdesktop/ui/test_support.h"
@@ -29,15 +30,17 @@ namespace
 	class flex_test_measure_context final : public render::measure_context
 	{
 	public:
+		flex_test_measure_context() { bind_measure(*this); }
+
 		core::sizei measure_text(std::string_view /*text*/, render::font_face /*font*/, render::text_style /*style*/,
-		                         int /*cx*/, int /*cy*/ = 0) override
+		                         int /*cx*/, int /*cy*/ = 0)
 		{
 			return {};
 		}
 
-		int text_line_height(render::font_face /*font*/) override { return 0; }
+		int text_line_height(render::font_face /*font*/) { return 0; }
 
-		render::text_layout_ptr create_text_layout(render::font_face /*font*/) override { return {}; }
+		render::text_layout_ptr create_text_layout(render::font_face /*font*/) { return {}; }
 	};
 
 	class flex_test_element final : public ui::element
@@ -75,8 +78,8 @@ namespace
 	class windowless_test_host : public ui::element_host
 	{
 	public:
-		const ui::frame_ptr frame() const override { return ui::no_frame(); }
-		const ui::frame_ptr owner() override { return nullptr; }
+		ui::frame& frame() const override { return ui::no_frame(); }
+		ui::frame& owner() override { return ui::no_frame(); }
 
 		void on_window_layout(render::measure_context& /*mc*/, const core::sizei /*extent*/,
 		                      bool /*is_minimized*/) override
@@ -87,13 +90,11 @@ namespace
 		void resize(const core::sizei extent) { _extent = extent; }
 	};
 
-	class scroller_test_host final :
-		public std::enable_shared_from_this<scroller_test_host>,
-		public windowless_test_host
+	class scroller_test_host final : public windowless_test_host
 	{
 	public:
 		void controller_changed() override {}
-		void invalidate_element(const ui::element_ptr& /*e*/) override {}
+		void invalidate_element(const ui::element& /*e*/) override {}
 		void invalidate(const ui::host_invalid /*what*/) override {}
 
 		ui::controller_ptr controller_from_location(core::pointi /*loc*/, ui::hit_test_context& /*ctx*/) override
@@ -105,9 +106,7 @@ namespace
 	// A host that has never been attached, or whose window has already been destroyed. Diffractor
 	// 1.27.0 shipped a startup crash of exactly this shape: a panel borrowed another view's frame only
 	// when it was visible, but kept populating, counting and invalidating while hidden.
-	class detached_test_host final :
-		public std::enable_shared_from_this<detached_test_host>,
-		public windowless_test_host
+	class detached_test_host final : public windowless_test_host
 	{
 	public:
 		int controller_requests = 0;
@@ -115,7 +114,7 @@ namespace
 		int invalidations = 0;
 
 		void controller_changed() override { ++controller_changes; }
-		void invalidate_element(const ui::element_ptr& /*e*/) override { ++invalidations; }
+		void invalidate_element(const ui::element& /*e*/) override { ++invalidations; }
 		void invalidate(const ui::host_invalid /*what*/) override { ++invalidations; }
 
 		ui::controller_ptr controller_from_location(const core::pointi /*loc*/, ui::hit_test_context& /*ctx*/) override
@@ -125,125 +124,131 @@ namespace
 		}
 	};
 
-	// A gesture that guards its own completion on having been cancelled, which every controller in the
-	// tree does. What is under test is whether it is still there to be asked.
-	class cancellable_test_controller final : public ui::controller
+	struct cancellable_state
 	{
-	public:
 		bool tracking = false;
 		bool cancelled = false;
 		int performed = 0;
+	};
 
-		cancellable_test_controller(ui::element_host_ptr host, const core::recti bounds) :
-			controller(std::move(host), bounds)
+	// A gesture that guards its own completion on having been cancelled, which every controller in the
+	// tree does. What is under test is whether it is still there to be asked. Its state is its host's.
+	class cancellable_test_controller final : public ui::controller
+	{
+	public:
+		cancellable_state& state;
+
+		cancellable_test_controller(ui::element_host& host, const core::recti bounds, cancellable_state& state_in) :
+			controller(host, bounds), state(state_in)
 		{
 		}
 
-		void on_pointer_down(const platform::pointer_event& e) override
+		bool on_event(const ui::controller_event& event) override
 		{
-			if (e.button != platform::pointer_button::left) return;
-			controller::on_pointer_down({.loc = e.loc, .keys = e.keys});
-			tracking = true;
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			if (!cancelled) ++performed;
-			tracking = false;
-		}
-
-		bool escape() override
-		{
-			if (!tracking) return false;
-			cancelled = true;
-			return true;
+			return ui::dispatch(event,
+			                    [this](const ui::pointer_down_event& e)
+			{
+				if (e.button == platform::pointer_button::left) state.tracking = true;
+			},
+			                    [this](const ui::pointer_up_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				if (!state.cancelled) ++state.performed;
+				state.tracking = false;
+			}, [this](const ui::escape_event&) -> bool
+			{
+				if (!state.tracking) return false;
+				state.cancelled = true;
+				return true;
+			});
 		}
 	};
 
-	class cancelling_test_host final :
-		public std::enable_shared_from_this<cancelling_test_host>,
-		public windowless_test_host
+	class cancelling_test_host final : public windowless_test_host
 	{
 	public:
-		std::vector<std::shared_ptr<cancellable_test_controller>> built;
+		std::vector<std::unique_ptr<cancellable_state>> built;
+
+		// Destroyed in place, it lets its gesture go before what the gesture refers to.
+		~cancelling_test_host() override { reset_controller(); }
 
 		void controller_changed() override {}
-		void invalidate_element(const ui::element_ptr& /*e*/) override {}
+		void invalidate_element(const ui::element& /*e*/) override {}
 		void invalidate(const ui::host_invalid /*what*/) override {}
 
 		ui::controller_ptr controller_from_location(const core::pointi /*loc*/, ui::hit_test_context& /*ctx*/) override
 		{
-			auto controller = std::make_shared<cancellable_test_controller>(shared_from_this(),
-			                                                                core::recti(0, 0, 200, 400));
-			built.emplace_back(controller);
-			return controller;
+			auto& state = *built.emplace_back(std::make_unique<cancellable_state>());
+			return std::make_unique<cancellable_test_controller>(*this, core::recti(0, 0, 200, 400), state);
 		}
 	};
 
 	class idle_escape_test_controller final : public ui::controller
 	{
 	public:
-		bool escaped = false;
+		bool& escaped;
 
-		idle_escape_test_controller(ui::element_host_ptr host, const core::recti bounds) :
-			controller(std::move(host), bounds)
+		idle_escape_test_controller(ui::element_host& host, const core::recti bounds, bool& escaped_in) :
+			controller(host, bounds), escaped(escaped_in)
 		{
 		}
 
-		bool escape() override
+		bool on_event(const ui::controller_event& event) override
 		{
-			escaped = true;
-			return true;
+			return ui::dispatch(event, [this](const ui::escape_event&) -> bool
+			{
+				escaped = true;
+				return true;
+			});
 		}
 	};
 
-	class idle_escape_test_host final :
-		public std::enable_shared_from_this<idle_escape_test_host>,
-		public windowless_test_host
+	class idle_escape_test_host final : public windowless_test_host
 	{
 	public:
-		std::shared_ptr<idle_escape_test_controller> built;
+		bool escaped = false;
+
+		// Destroyed in place, it lets its gesture go before what the gesture refers to.
+		~idle_escape_test_host() override { reset_controller(); }
 
 		void controller_changed() override {}
-		void invalidate_element(const ui::element_ptr& /*e*/) override {}
+		void invalidate_element(const ui::element& /*e*/) override {}
 		void invalidate(const ui::host_invalid /*what*/) override {}
 
 		ui::controller_ptr controller_from_location(const core::pointi /*loc*/, ui::hit_test_context& /*ctx*/) override
 		{
-			built = std::make_shared<idle_escape_test_controller>(shared_from_this(), core::recti(0, 0, 200, 400));
-			return built;
+			return std::make_unique<idle_escape_test_controller>(*this, core::recti(0, 0, 200, 400), escaped);
 		}
 	};
 
 	// Answers one controller over a fixed region, having first recorded an occluder, so what the host
 	// caches can be told apart from what the controller itself claims.
-	class stability_test_host final :
-		public std::enable_shared_from_this<stability_test_host>,
-		public windowless_test_host
+	class stability_test_host final : public windowless_test_host
 	{
 	public:
 		core::recti answer_bounds{0, 0, 200, 400};
 		core::recti occluder;
 		int builds = 0;
+		cancellable_state gesture;
+
+		// Destroyed in place, it lets its gesture go before what the gesture refers to.
+		~stability_test_host() override { reset_controller(); }
 
 		void controller_changed() override {}
-		void invalidate_element(const ui::element_ptr& /*e*/) override {}
+		void invalidate_element(const ui::element& /*e*/) override {}
 		void invalidate(const ui::host_invalid /*what*/) override {}
 
 		ui::controller_ptr controller_from_location(const core::pointi /*loc*/, ui::hit_test_context& ctx) override
 		{
 			++builds;
 			ctx.occluded(occluder);
-			return std::make_shared<cancellable_test_controller>(shared_from_this(), answer_bounds);
+			return std::make_unique<cancellable_test_controller>(*this, answer_bounds, gesture);
 		}
 	};
 
 	// An element that answers for part of itself. can_invoke is a style bit rather than a virtual, so
 	// the bits are set rather than overridden.
-	class invoke_counting_element final :
-		public std::enable_shared_from_this<invoke_counting_element>,
-		public ui::element
+	class invoke_counting_element final : public ui::element
 	{
 	public:
 		int invokes = 0;
@@ -260,7 +265,7 @@ namespace
 			if (event.type == ui::element_event_type::invoke) ++invokes;
 		}
 
-		ui::controller_ptr controller_from_location(const ui::element_host_ptr& host, const core::pointi loc,
+		ui::controller_ptr controller_from_location(ui::element_host& host, const core::pointi loc,
 		                                            const core::pointi element_offset,
 		                                            ui::hit_test_context& ctx) override
 		{
@@ -275,7 +280,10 @@ namespace
 		ui::element_ptr held;
 		core::pointi moved;
 
-		void visit_children(const std::function<void(const ui::element_ptr&)>& visit) const override { visit(held); }
+		void visit_children(core::function_ref<void(ui::element&)> visit) const override
+		{
+			if (held) visit(*held);
+		}
 
 		core::pointi children_offset() const override { return moved; }
 	};
@@ -286,10 +294,10 @@ static void should_layout_flex_elements()
 	using namespace ui;
 
 	flex_test_measure_context mc;
-	auto first = std::make_shared<flex_test_element>(core::sizei{40, 10});
-	auto second = std::make_shared<flex_test_element>(core::sizei{40, 20});
-	auto third = std::make_shared<flex_test_element>(core::sizei{40, 15});
-	const std::vector<element_ptr> wrapping{first, second, third};
+	auto first = std::make_unique<flex_test_element>(core::sizei{40, 10});
+	auto second = std::make_unique<flex_test_element>(core::sizei{40, 20});
+	auto third = std::make_unique<flex_test_element>(core::sizei{40, 15});
+	const std::vector<element*> wrapping{first.get(), second.get(), third.get()};
 	const auto wrapped = calc_flex_layout(wrapping, mc, {100, 0}, {});
 	assert_equal(5, wrapped.layout_bounds[0].top, "short item is centered on first flex line");
 	assert_equal(0, wrapped.layout_bounds[1].top, "second item remains on first flex line");
@@ -298,7 +306,7 @@ static void should_layout_flex_elements()
 
 	first->flex.grow = 1.0f;
 	second->flex.grow = 1.0f;
-	const std::vector<element_ptr> growing{first, second};
+	const std::vector<element*> growing{first.get(), second.get()};
 	const auto grown = calc_flex_layout(growing, mc, {100, 0}, {});
 	assert_equal(50, grown.layout_bounds[0].width(), "first flex item shares free space");
 	assert_equal(50, grown.layout_bounds[1].width(), "second flex item shares free space");
@@ -327,9 +335,9 @@ static void should_layout_flex_elements()
 	assert_equal(55, shrunk.layout_bounds[0].width(), "flex shrink respects first minimum");
 	assert_equal(45, shrunk.layout_bounds[1].width(), "flex shrink redistributes after minimum");
 
-	auto column_first = std::make_shared<flex_test_element>(core::sizei{30, 10});
-	auto column_second = std::make_shared<flex_test_element>(core::sizei{40, 20});
-	const std::vector<element_ptr> column_elements{column_first, column_second};
+	auto column_first = std::make_unique<flex_test_element>(core::sizei{30, 10});
+	auto column_second = std::make_unique<flex_test_element>(core::sizei{40, 20});
+	const std::vector<element*> column_elements{column_first.get(), column_second.get()};
 	flex_container_layout column;
 	column.direction = flex_direction::column;
 	column.wrap = flex_wrap::no_wrap;
@@ -338,9 +346,9 @@ static void should_layout_flex_elements()
 	assert_equal(10, measured_column.layout_bounds[1].top, "unconstrained flex column stacks items");
 
 	mc.padding2 = 8;
-	auto divider = std::make_shared<divider_element>();
+	auto divider = std::make_unique<divider_element>();
 	divider->padding(0);
-	const std::vector<element_ptr> divided_column{divider, column_second};
+	const std::vector<element*> divided_column{divider.get(), column_second.get()};
 	const auto fixed_height_divider = calc_flex_layout(divided_column, mc, {100, 100}, column);
 	assert_equal(8, fixed_height_divider.layout_bounds[0].height(),
 	             "column divider keeps its intrinsic height instead of consuming free space");
@@ -384,9 +392,9 @@ static void should_layout_flex_elements()
 	assert_equal(80, shrunk_column.layout_bounds[0].height(), "flex column shrinks media to fit trailing controls");
 	assert_equal(80, shrunk_column.layout_bounds[1].top, "trailing control remains visible after media shrink");
 
-	auto fixed = std::make_shared<flex_test_element>(core::sizei{30, 10});
-	auto flexible_first = std::make_shared<flex_test_element>(core::sizei{40, 10});
-	auto flexible_second = std::make_shared<flex_test_element>(core::sizei{40, 10});
+	auto fixed = std::make_unique<flex_test_element>(core::sizei{30, 10});
+	auto flexible_first = std::make_unique<flex_test_element>(core::sizei{40, 10});
+	auto flexible_second = std::make_unique<flex_test_element>(core::sizei{40, 10});
 	fixed->flex.basis = 30;
 	fixed->flex.shrink = 1.0f;
 	flexible_first->flex.basis = 0;
@@ -396,16 +404,17 @@ static void should_layout_flex_elements()
 	flex_container_layout columns;
 	columns.wrap = flex_wrap::no_wrap;
 	columns.gap.cx = 5;
-	const auto column_row = calc_flex_layout(std::vector<element_ptr>{fixed, flexible_first, flexible_second}, mc,
-	                                         {100, -1}, columns);
+	const auto column_row = calc_flex_layout(std::vector<element*>{fixed.get(), flexible_first.get(),
+	                                                               flexible_second.get()},
+	                                         mc, {100, -1}, columns);
 	assert_equal(30, column_row.layout_bounds[0].width(), "fixed flex column keeps its basis");
 	assert_equal(30, column_row.layout_bounds[1].width(), "first flexible column shares remaining width");
 	assert_equal(30, column_row.layout_bounds[2].width(), "second flexible column shares remaining width");
 
-	auto capped = std::make_shared<flex_wrapping_test_element>(core::sizei{40, 10});
+	auto capped = std::make_unique<flex_wrapping_test_element>(core::sizei{40, 10});
 	capped->flex.max_size.cx = 25;
 	capped->flex.align_self = flex_align::center;
-	const std::vector<element_ptr> capped_elements{capped};
+	const std::vector<element*> capped_elements{capped.get()};
 	const auto capped_column = calc_flex_layout(capped_elements, mc, {100, -1}, column);
 	assert_equal(25, capped_column.layout_bounds[0].width(), "column item is capped by its maximum width");
 	assert_equal(20, capped_column.extent.cy, "column item measures inside its maximum width");
@@ -414,32 +423,34 @@ static void should_layout_flex_elements()
 	assert_equal(25, capped_row.layout_bounds[0].width(), "row item is capped by its maximum width");
 	assert_equal(20, capped_row.extent.cy, "row item measures inside its maximum width");
 
-	auto padded_first = std::make_shared<flex_test_element>(core::sizei{20, 10});
-	auto padded_second = std::make_shared<flex_test_element>(core::sizei{20, 10});
+	auto padded_first = std::make_unique<flex_test_element>(core::sizei{20, 10});
+	auto padded_second = std::make_unique<flex_test_element>(core::sizei{20, 10});
 	flex_container_layout centered_row;
 	centered_row.wrap = flex_wrap::no_wrap;
 	centered_row.justify = flex_justify::center;
 	centered_row.padding = {10, 0};
-	const auto centered = calc_flex_layout(std::vector<element_ptr>{padded_first, padded_second}, mc, {100, -1},
-	                                       centered_row);
+	const auto centered = calc_flex_layout(std::vector<element*>{padded_first.get(), padded_second.get()}, mc,
+	                                       {100, -1}, centered_row);
 	assert_equal(30, centered.layout_bounds[0].left, "centred line keeps the container's leading padding");
 	assert_equal(100, centered.extent.cx, "a justified line reports the whole main axis it positions within");
 
-	auto capped_cross = std::make_shared<flex_test_element>(core::sizei{20, 10});
+	auto capped_cross = std::make_unique<flex_test_element>(core::sizei{20, 10});
 	capped_cross->flex.align_self = flex_align::stretch;
 	capped_cross->flex.max_size.cy = 12;
-	auto tall = std::make_shared<flex_test_element>(core::sizei{20, 40});
+	auto tall = std::make_unique<flex_test_element>(core::sizei{20, 40});
 	flex_container_layout stretch_row;
 	stretch_row.wrap = flex_wrap::no_wrap;
-	const auto stretched = calc_flex_layout(std::vector<element_ptr>{capped_cross, tall}, mc, {100, -1}, stretch_row);
+	const auto stretched = calc_flex_layout(std::vector<element*>{capped_cross.get(), tall.get()}, mc, {100, -1},
+	                                        stretch_row);
 	assert_equal(12, stretched.layout_bounds[0].height(), "stretch respects the item's maximum cross size");
 
-	auto only_child = std::make_shared<flex_test_element>(core::sizei{20, 10});
+	auto only_child = std::make_unique<flex_test_element>(core::sizei{20, 10});
 	only_child->is_visible(false);
 	flex_container_layout hidden_column;
 	hidden_column.direction = flex_direction::column;
 	hidden_column.padding = {10, 10};
-	const auto nothing_visible = calc_flex_layout(std::vector<element_ptr>{only_child}, mc, {100, -1}, hidden_column);
+	const auto nothing_visible = calc_flex_layout(std::vector<element*>{only_child.get()}, mc, {100, -1},
+	                                              hidden_column);
 	assert_equal(0, nothing_visible.extent.cx, "a container with nothing visible occupies no width");
 	assert_equal(0, nothing_visible.extent.cy, "a container with nothing visible occupies no height");
 }
@@ -449,23 +460,27 @@ static void should_preserve_view_scroller_anchor_across_layout()
 	ui::scroller scroller;
 	constexpr core::recti client_bounds(0, 0, 100, 200);
 	constexpr core::recti scroll_bounds(90, 0, 100, 200);
-	const auto element = std::make_shared<ui::text_element>("anchor");
+	const auto element = std::make_unique<ui::text_element>("anchor");
 	element->bounds = {0, 350, 100, 450};
 
 	scroller.layout({100, 1000}, client_bounds, scroll_bounds);
 	scroller.scroll_offset({0, 300});
-	const auto anchor = scroller.capture_anchor(element);
+	const auto anchor = scroller.capture_anchor(element.get());
 	assert_equal(50, anchor.device_top, "scroll anchor captures device position");
 
 	element->bounds = {0, 500, 100, 600};
 	scroller.layout({100, 1200}, client_bounds, scroll_bounds);
-	assert_equal(450, scroller.anchor_offset(anchor, true), "current element preserves device position");
-	assert_equal(375, scroller.anchor_offset(anchor, false), "replaced element preserves scroll ratio");
+	assert_equal(450, scroller.anchor_offset(anchor, element.get()), "current element preserves device position");
+	assert_equal(375, scroller.anchor_offset(anchor, nullptr), "replaced element preserves scroll ratio");
+	const auto other = std::make_unique<ui::text_element>("other");
+	other->bounds = element->bounds;
+	assert_equal(375, scroller.anchor_offset(anchor, other.get()),
+	             "another element where the anchored one was is not taken for it");
 
 	scroller.scroll_offset({0, 0});
-	const auto top_anchor = scroller.capture_anchor(element);
+	const auto top_anchor = scroller.capture_anchor(element.get());
 	element->bounds = {0, 700, 100, 800};
-	assert_equal(0, scroller.anchor_offset(top_anchor, true), "top remains top after layout");
+	assert_equal(0, scroller.anchor_offset(top_anchor, element.get()), "top remains top after layout");
 }
 
 static void should_map_the_view_scroller_track_to_the_list()
@@ -500,18 +515,18 @@ static void should_drag_view_scroller_thumb_from_grab_point()
 
 	// A drag holds the point it grabbed: releasing without moving must leave the thumb where it
 	// was, rather than re-centring it on the cursor as an unheld press on bare track does.
-	const auto host = std::make_shared<scroller_test_host>();
+	scroller_test_host host;
 	const auto grab = scroller.thumb_origin() + 3;
 	ui::scroll_controller held(host, scroller, scroller.scroll_bounds());
-	held.on_pointer_down({.loc = {95, grab}});
-	held.on_pointer_up({.loc = {95, grab}});
+	held.send_event(ui::pointer_down_event{{.loc = {95, grab}}});
+	held.send_event(ui::pointer_up_event{{.loc = {95, grab}}});
 	assert_equal(400, scroller.scroll_offset().y, "grabbing the thumb does not move it");
 
 	const auto expected = scroller.scrollbar_pos_to_logical(scroller.thumb_origin() + 10);
 	ui::scroll_controller dragged(host, scroller, scroller.scroll_bounds());
-	dragged.on_pointer_down({.loc = {95, grab}});
-	dragged.on_pointer_move({.loc = {95, grab + 10}});
-	dragged.on_pointer_up({.loc = {95, grab + 10}});
+	dragged.send_event(ui::pointer_down_event{{.loc = {95, grab}}});
+	dragged.send_event(ui::pointer_move_event{{.loc = {95, grab + 10}}});
+	dragged.send_event(ui::pointer_up_event{{.loc = {95, grab + 10}}});
 	assert_equal(expected, scroller.scroll_offset().y, "grab offset is preserved while dragging");
 }
 
@@ -607,17 +622,16 @@ static void should_draw_the_scroll_map_behind_the_section_labels()
 	public:
 		std::vector<std::string> layers;
 
-		void draw_texture(const render::texture_ptr& texture, const core::recti bounds, const float alpha,
-		                  const render::texture_sampler sampler) override
-		{
-			layers.emplace_back("map");
-			recording_draw_context::draw_texture(texture, bounds, alpha, sampler);
-		}
+		ordered_draw() { set_command_observer(this, &ordered_draw::observe); }
 
-		void draw_text(const std::string_view text, core::recti, render::font_face, render::text_style,
-		               core::color, core::color) override
+	private:
+		static void observe(void* state, const render::draw_list& list, const size_t index)
 		{
-			layers.emplace_back(text);
+			auto& self = *static_cast<ordered_draw*>(state);
+			self.record_texture_command(list, index);
+			const auto& cmd = list.cmds[index];
+			if (cmd.op == render::draw_op::texture_rect) self.layers.emplace_back("map");
+			else if (cmd.op == render::draw_op::text) self.layers.emplace_back(list.text_of(cmd));
 		}
 	};
 	ui::scroller scroller;
@@ -685,47 +699,50 @@ static void should_draw_a_minimap_as_a_guide_to_the_list()
 		std::vector<rect_fill> headings;
 		int frame_edges = 0;
 
-		void draw_texture(const render::texture_ptr& texture, const core::recti bounds, const float alpha,
-		                  const render::texture_sampler sampler) override
-		{
-			layers.emplace_back("map");
-			recording_draw_context::draw_texture(texture, bounds, alpha, sampler);
-		}
+		ordered_draw() { set_command_observer(this, &ordered_draw::observe); }
 
-		void draw_rounded_rect(const core::recti bounds, const core::color color, const int radius) override
+	private:
+		static void observe(void* state, const render::draw_list& list, const size_t index)
 		{
-			if (bounds == track) layers.emplace_back("backdrop");
-			recording_draw_context::draw_rounded_rect(bounds, color, radius);
-		}
-
-		void draw_rect(const core::recti bounds, const core::color color) override
-		{
-			const auto on_window = bounds.left >= window.left && bounds.right <= window.right &&
-			                       bounds.top >= window.top && bounds.bottom <= window.bottom;
-			if (bounds == window) layers.emplace_back("window");
-			else if (on_window && !layers.empty() && (layers.back() == "window" || layers.back() == "frame"))
+			auto& self = *static_cast<ordered_draw*>(state);
+			self.record_texture_command(list, index);
+			const auto& cmd = list.cmds[index];
+			if (cmd.op == render::draw_op::texture_rect)
 			{
-				if (layers.back() == "window") layers.emplace_back("frame");
-				++frame_edges;
+				self.layers.emplace_back("map");
 			}
-			else if (bounds.left == track.left && bounds.right == track.right && bounds.height() == 1)
+			else if (cmd.op == render::draw_op::rounded_rect)
 			{
-				layers.emplace_back("divider");
-				dividers.emplace_back(bounds.top, color.a);
+				if (cmd.p.shape.rect == self.track) self.layers.emplace_back("backdrop");
 			}
-			else if (bounds.left == track.left && bounds.right == track.right && bounds != track)
+			else if (cmd.op == render::draw_op::fill_rect)
 			{
-				layers.emplace_back("heading");
-				headings.push_back({bounds, color});
+				const auto bounds = cmd.p.shape.rect;
+				const auto color = cmd.p.shape.color;
+				const auto on_window = bounds.left >= self.window.left && bounds.right <= self.window.right &&
+				                       bounds.top >= self.window.top && bounds.bottom <= self.window.bottom;
+				if (bounds == self.window) self.layers.emplace_back("window");
+				else if (on_window && !self.layers.empty() &&
+				         (self.layers.back() == "window" || self.layers.back() == "frame"))
+				{
+					if (self.layers.back() == "window") self.layers.emplace_back("frame");
+					++self.frame_edges;
+				}
+				else if (bounds.left == self.track.left && bounds.right == self.track.right && bounds.height() == 1)
+				{
+					self.layers.emplace_back("divider");
+					self.dividers.emplace_back(bounds.top, color.a);
+				}
+				else if (bounds.left == self.track.left && bounds.right == self.track.right && bounds != self.track)
+				{
+					self.layers.emplace_back("heading");
+					self.headings.push_back({bounds, color});
+				}
 			}
-			recording_draw_context::draw_rect(bounds, color);
-		}
-
-		void draw_text(const std::string_view text, const core::recti bounds, const render::font_face font,
-		               const render::text_style style, const core::color color, const core::color background) override
-		{
-			layers.emplace_back(text);
-			recording_draw_context::draw_text(text, bounds, font, style, color, background);
+			else if (cmd.op == render::draw_op::text)
+			{
+				self.layers.emplace_back(list.text_of(cmd));
+			}
 		}
 	};
 	ui::scroller scroller;
@@ -863,25 +880,26 @@ static void should_size_a_minimap_bar_to_its_list()
 
 static void should_survive_a_host_with_no_window()
 {
-	const auto host = std::make_shared<detached_test_host>();
-	host->resize({200, 400});
+	detached_test_host host;
+	host.resize({200, 400});
 
 	// Every entry point element_host offers, in the order a real pointer session reaches them. Each
-	// one dereferences frame() unconditionally, so a null there is an access violation.
-	host->on_pointer_move({.loc = {10, 10}, .captured = false});
-	host->on_pointer_down({.loc = {10, 10}});
-	host->on_pointer_up({.loc = {10, 10}});
-	host->on_pointer_down({.loc = {10, 10}, .button = platform::pointer_button::middle});
-	host->on_pointer_up({.loc = {10, 10}, .button = platform::pointer_button::middle});
-	host->on_double_click({.loc = {10, 10}});
-	host->on_pointer_leave({.loc = {10, 10}});
-	host->update_cursor();
-	host->show_cursor(false);
-	host->invalidate_element(nullptr);
+	// one uses frame() unconditionally, which answers ui::no_frame() where there is no window.
+	host.send_event(ui::pointer_move_event{{.loc = {10, 10}, .captured = false}});
+	host.send_event(ui::pointer_down_event{{.loc = {10, 10}}});
+	host.send_event(ui::pointer_up_event{{.loc = {10, 10}}});
+	host.send_event(ui::pointer_down_event{{.loc = {10, 10}, .button = platform::pointer_button::middle}});
+	host.send_event(ui::pointer_up_event{{.loc = {10, 10}, .button = platform::pointer_button::middle}});
+	host.send_event(ui::double_click_event{{.loc = {10, 10}}});
+	host.send_event(ui::pointer_leave_event{{.loc = {10, 10}}});
+	host.update_cursor();
+	host.show_cursor(false);
+	ui::element dummy;
+	host.invalidate_element(dummy);
 
-	assert_equal(false, host->escape_controller(), "nothing to escape without a controller");
-	assert_equal(false, host->key_down_controller(U'a', {}), "no controller claims a key");
-	assert_equal(true, host->controller_requests > 0, "hit testing still ran");
+	assert_equal(false, host.escape_controller(), "nothing to escape without a controller");
+	assert_equal(false, host.key_down_controller(platform::key::a, {}), "no controller claims a key");
+	assert_equal(true, host.controller_requests > 0, "hit testing still ran");
 
 	// Scrolling asks the host for its window twice: once to shift the pixels, once to repaint.
 	ui::scroller scroller;
@@ -896,29 +914,29 @@ static void should_survive_a_host_with_no_window()
 // with no memory of it, which then performed the gesture Escape had just refused.
 static void should_not_perform_a_cancelled_gesture_on_release()
 {
-	const auto host = std::make_shared<cancelling_test_host>();
-	host->resize({200, 400});
+	cancelling_test_host host;
+	host.resize({200, 400});
 
-	host->on_pointer_move({.loc = {10, 10}, .captured = false});
-	host->on_pointer_down({.loc = {10, 10}});
-	assert_equal(1u, static_cast<unsigned>(host->built.size()), "the press latched one controller");
+	host.send_event(ui::pointer_move_event{{.loc = {10, 10}, .captured = false}});
+	host.send_event(ui::pointer_down_event{{.loc = {10, 10}}});
+	assert_equal(1u, static_cast<unsigned>(host.built.size()), "the press latched one controller");
 
-	assert_equal(true, host->escape_controller(), "escape cancelled the gesture");
-	assert_equal(1u, static_cast<unsigned>(host->built.size()), "the cancelled controller was not replaced");
-	assert_equal(true, host->built.front()->cancelled, "the cancel reached the controller holding the button");
+	assert_equal(true, host.escape_controller(), "escape cancelled the gesture");
+	assert_equal(1u, static_cast<unsigned>(host.built.size()), "the cancelled controller was not replaced");
+	assert_equal(true, host.built.front()->cancelled, "the cancel reached the controller holding the button");
 
-	host->on_pointer_up({.loc = {12, 12}});
-	assert_equal(0, host->built.front()->performed, "the release did not perform the cancelled gesture");
+	host.send_event(ui::pointer_up_event{{.loc = {12, 12}}});
+	assert_equal(0, host.built.front()->performed, "the release did not perform the cancelled gesture");
 }
 
 static void should_offer_escape_to_an_idle_controller()
 {
-	const auto host = std::make_shared<idle_escape_test_host>();
-	host->resize({200, 400});
-	host->on_pointer_move({.loc = {10, 10}, .captured = false});
-	host->on_pointer_move({.loc = {10, 10}, .captured = false});
-	assert_equal(true, host->escape_controller(), "escape reaches the active controller");
-	assert_equal(true, host->built->escaped, "controller consumed escape");
+	idle_escape_test_host host;
+	host.resize({200, 400});
+	host.send_event(ui::pointer_move_event{{.loc = {10, 10}, .captured = false}});
+	host.send_event(ui::pointer_move_event{{.loc = {10, 10}, .captured = false}});
+	assert_equal(true, host.escape_controller(), "escape reaches the active controller");
+	assert_equal(true, host.escaped, "controller consumed escape");
 }
 
 // A controller is cached for its own region narrowed by everything the hit test passed over on the
@@ -926,36 +944,35 @@ static void should_offer_escape_to_an_idle_controller()
 // stays reachable only because the pointer reaching it forces a fresh test.
 static void should_bound_a_reused_controller_by_what_it_passed_over()
 {
-	const auto host = std::make_shared<stability_test_host>();
-	host->resize({200, 400});
-	host->occluder = core::recti(120, 0, 160, 400);
+	stability_test_host host;
+	host.resize({200, 400});
+	host.occluder = core::recti(120, 0, 160, 400);
 
-	host->on_pointer_move({.loc = {40, 40}, .captured = false});
-	assert_equal(1, host->builds, "the first move ran one hit test");
-	assert_equal(true, host->controller_bounds().contains(core::pointi(40, 40)),
-	             "the cached region covers the pointer");
-	assert_equal(120, host->controller_bounds().right, "the cached region stops at what was passed over");
+	host.send_event(ui::pointer_move_event{{.loc = {40, 40}, .captured = false}});
+	assert_equal(1, host.builds, "the first move ran one hit test");
+	assert_equal(true, host.controller_bounds().contains(core::pointi(40, 40)), "the cached region covers the pointer");
+	assert_equal(120, host.controller_bounds().right, "the cached region stops at what was passed over");
 
-	host->on_pointer_move({.loc = {60, 60}, .captured = false});
-	assert_equal(1, host->builds, "moving inside the cached region reused the controller");
+	host.send_event(ui::pointer_move_event{{.loc = {60, 60}, .captured = false}});
+	assert_equal(1, host.builds, "moving inside the cached region reused the controller");
 
-	host->on_pointer_move({.loc = {130, 60}, .captured = false});
-	assert_equal(2, host->builds, "moving onto the passed-over region forced a fresh test");
+	host.send_event(ui::pointer_move_event{{.loc = {130, 60}, .captured = false}});
+	assert_equal(2, host.builds, "moving onto the passed-over region forced a fresh test");
 }
 
 // The controller's own region is never narrowed to describe what covers it: an element wider than
 // the answer it is cached for still owns all of itself.
 static void should_not_clip_a_controller_to_what_covers_it()
 {
-	const auto host = std::make_shared<stability_test_host>();
-	host->resize({200, 400});
-	host->answer_bounds = core::recti(0, 0, 200, 400);
-	host->occluder = core::recti(120, 0, 160, 400);
+	stability_test_host host;
+	host.resize({200, 400});
+	host.answer_bounds = core::recti(0, 0, 200, 400);
+	host.occluder = core::recti(120, 0, 160, 400);
 
-	host->on_pointer_move({.loc = {40, 40}, .captured = false});
+	host.send_event(ui::pointer_move_event{{.loc = {40, 40}, .captured = false}});
 
-	assert_equal(200, host->active_controller()->bounds().right, "the controller kept its own region");
-	assert_equal(120, host->controller_bounds().right, "only the cached region was narrowed");
+	assert_equal(200, host.active_controller()->bounds().right, "the controller kept its own region");
+	assert_equal(120, host.controller_bounds().right, "only the cached region was narrowed");
 }
 
 // The regression the hit-test split fixes: the covering rect used to be subtracted from the
@@ -963,10 +980,10 @@ static void should_not_clip_a_controller_to_what_covers_it()
 // covered half of a control therefore did nothing at all.
 static void should_keep_a_partly_covered_control_clickable()
 {
-	const auto host = std::make_shared<detached_test_host>();
-	host->resize({200, 400});
+	detached_test_host host;
+	host.resize({200, 400});
 
-	const auto element = std::make_shared<invoke_counting_element>();
+	const auto element = std::make_unique<invoke_counting_element>();
 
 	ui::hit_test_context ctx{{20, 20}, core::recti(0, 0, 200, 400)};
 	ctx.occluded(core::recti(60, 0, 100, 100));
@@ -976,8 +993,8 @@ static void should_keep_a_partly_covered_control_clickable()
 	assert_equal(100, controller->bounds().right, "the controller kept the whole control");
 	assert_equal(60, ctx.stability().right, "the cover narrowed only what the answer is reused for");
 
-	controller->on_pointer_down({.loc = {70, 50}});
-	controller->on_pointer_up({.loc = {70, 50}});
+	controller->send_event(ui::pointer_down_event{{.loc = {70, 50}}});
+	controller->send_event(ui::pointer_up_event{{.loc = {70, 50}}});
 	assert_equal(1, element->invokes, "a click on the covered half still invoked");
 }
 
@@ -986,26 +1003,372 @@ static void should_keep_a_partly_covered_control_clickable()
 // made in, so the action landed somewhere the user was no longer looking.
 static void should_not_invoke_an_escaped_click()
 {
-	const auto host = std::make_shared<detached_test_host>();
-	host->resize({200, 400});
+	detached_test_host host;
+	host.resize({200, 400});
 
-	const auto element = std::make_shared<invoke_counting_element>();
+	const auto element = std::make_unique<invoke_counting_element>();
 	ui::hit_test_context ctx{{20, 20}, core::recti(0, 0, 200, 400)};
 	const auto controller = element->controller_from_location(host, {20, 20}, {}, ctx);
 	assert_equal(true, controller != nullptr, "the control answered");
 
-	controller->on_pointer_down({.loc = {20, 20}});
-	assert_equal(true, controller->escape(), "escape claimed the held press");
+	controller->send_event(ui::pointer_down_event{{.loc = {20, 20}}});
+	assert_equal(true, controller->send_event(ui::escape_event{}), "escape claimed the held press");
 
-	controller->on_pointer_up({.loc = {20, 20}});
+	controller->send_event(ui::pointer_up_event{{.loc = {20, 20}}});
 	assert_equal(0, element->invokes, "the release did not invoke the escaped click");
 
 	// The control is not left dead: the next press works as it always did.
-	controller->on_pointer_down({.loc = {20, 20}});
-	controller->on_pointer_up({.loc = {20, 20}});
+	controller->send_event(ui::pointer_down_event{{.loc = {20, 20}}});
+	controller->send_event(ui::pointer_up_event{{.loc = {20, 20}}});
 	assert_equal(1, element->invokes, "a fresh press still invokes");
 
-	assert_equal(false, controller->escape(), "escape claims nothing when no button is held");
+	assert_equal(false, controller->send_event(ui::escape_event{}), "escape claims nothing when no button is held");
+}
+
+// A handler may let go of the element it runs in - a click that replaces the subtree it is in - and of the gesture that
+// called it: the gesture is let go of at once, its hover cleanup reaching its element, and deleted during an event,
+// both are destroyed once it has returned, in the order they were let go of.
+static void should_destroy_a_replaced_pointer_target_after_its_controller()
+{
+	struct host final : windowless_test_host
+	{
+		ui::element_ptr target;
+		~host() override { reset_controller(); }
+		void controller_changed() override {}
+		void invalidate_element(const ui::element&) override {}
+		void invalidate(ui::host_invalid) override {}
+		ui::controller_ptr controller_from_location(core::pointi loc, ui::hit_test_context& ctx) override
+		{
+			return target ? ui::default_controller_from_location(*target, *this, loc, {}, ctx) : nullptr;
+		}
+	};
+
+	struct replacing_element final : ui::element
+	{
+		std::vector<char>& events;
+		explicit replacing_element(std::vector<char>& order) : element(ui::element_style::can_invoke), events(order)
+		{
+			bounds = {0, 0, 100, 100};
+		}
+		~replacing_element() override { events.push_back('D'); }
+		void hover(ui::interaction_context& ic) override
+		{
+			if (ic.loc.x < 0) events.push_back('H');
+		}
+		void dispatch_event(const ui::element_event& event) override
+		{
+			if (event.type != ui::element_event_type::invoke || !event.host) return;
+			auto& owner = static_cast<host&>(*event.host);
+			owner.reset_controller();
+			owner.target.reset();
+			events.push_back('I');
+		}
+	};
+
+	std::vector<char> events;
+	host owner;
+	owner.resize({200, 400});
+	owner.target = std::make_unique<replacing_element>(events);
+	owner.send_event(ui::pointer_down_event{{.loc = {20, 20}}});
+	{
+		// The release arrives inside an event, as the window's own input does.
+		const platform::dispatch_scope event;
+		owner.send_event(ui::pointer_up_event{{.loc = {20, 20}}});
+		assert_equal(std::string("HI"), std::string(events.begin(), events.end()),
+		             "the gesture's hover cleanup runs as it is let go of, and nothing goes while the event runs");
+	}
+	assert_equal(std::string("HID"), std::string(events.begin(), events.end()),
+	             "the outgoing element is destroyed once the event returns");
+	assert_equal(true, owner.active_controller() == nullptr, "and the host holds no gesture on it");
+}
+
+namespace
+{
+	// What a gesture and what it acts on did as they went, in order, kept by the test, which outlives them: C for the
+	// gesture reaching what it acts on as it is let go of, E for its element going, H for its host going, and D for the
+	// gesture's destructor.
+	struct teardown_log
+	{
+		std::string order;
+		bool element_gone = false;
+		bool host_gone = false;
+	};
+
+	// The element a gesture acts on, which says when it goes.
+	class logged_element final : public ui::element
+	{
+	public:
+		explicit logged_element(teardown_log& log) : _log(log) { bounds = {0, 0, 100, 100}; }
+
+		~logged_element() override
+		{
+			_log.element_gone = true;
+			_log.order += 'E';
+		}
+
+		void touch() const { _log.order += 'C'; }
+
+	private:
+		teardown_log& _log;
+	};
+
+	// A gesture made for a logged element, which names it as its target and reaches it as it is let go of, saying so
+	// if the element has gone by then; its destructor only says it ran.
+	class logged_controller final : public ui::controller
+	{
+	public:
+		logged_controller(ui::element_host& host, const logged_element& target, teardown_log& log) :
+			controller(host, target, target.bounds), _target(target), _log(log)
+		{
+		}
+
+		~logged_controller() override { _log.order += 'D'; }
+
+	protected:
+		void released() noexcept override
+		{
+			if (_log.element_gone) _log.order += '!';
+			else _target.touch();
+		}
+
+	private:
+		const logged_element& _target;
+		teardown_log& _log;
+	};
+
+	// A host whose tree is one element holding the one its gestures act on.
+	class gesture_test_host final : public windowless_test_host
+	{
+	public:
+		std::unique_ptr<holding_element> holder = std::make_unique<holding_element>();
+
+		explicit gesture_test_host(teardown_log& log) : _log(log)
+		{
+			holder->bounds = {0, 0, 200, 200};
+			holder->held = std::make_unique<logged_element>(log);
+			resize({200, 400});
+		}
+
+		// Destroyed in place, it lets its gesture go before its tree goes.
+		~gesture_test_host() override { reset_controller(); }
+
+		// A gesture on the element held, as the pointer over it makes one.
+		bool point()
+		{
+			send_event(ui::pointer_move_event{{.loc = {10, 10}, .captured = false}});
+			return active_controller() != nullptr;
+		}
+
+		void controller_changed() override {}
+		void invalidate_element(const ui::element& /*e*/) override {}
+		void invalidate(const ui::host_invalid /*what*/) override {}
+
+		void visit_elements(core::function_ref<void(ui::element&, core::pointi)> visit) override
+		{
+			if (holder) visit(*holder, {});
+		}
+
+		ui::controller_ptr controller_from_location(const core::pointi loc, ui::hit_test_context& /*ctx*/) override
+		{
+			const auto* const target = holder ? dynamic_cast<const logged_element*>(holder->held.get()) : nullptr;
+			if (!target || !target->bounds.contains(loc)) return nullptr;
+			return std::make_unique<logged_controller>(*this, *target, _log);
+		}
+
+	private:
+		teardown_log& _log;
+	};
+
+	// An element host drawing in a pane, which owns it, and which says when its destructor runs.
+	class logged_pane_host final : public ui::element_host
+	{
+	public:
+		logged_pane_host(ui::pane& pane, teardown_log& log) : _pane(pane), _log(log) {}
+
+		~logged_pane_host() override
+		{
+			_log.host_gone = true;
+			_log.order += 'H';
+		}
+
+		void touch() const { _log.order += 'C'; }
+
+		ui::frame& frame() const override { return _pane.frame(); }
+		ui::frame& owner() override { return frame(); }
+		void on_window_layout(render::measure_context& /*mc*/, core::sizei /*extent*/, bool /*minimized*/) override {}
+		void on_window_paint(render::draw_context& /*dc*/) override {}
+		void track_menu(core::recti /*bounds*/, const std::vector<ui::command_ptr>& /*commands*/) override {}
+		void controller_changed() override {}
+		void invalidate_element(const ui::element& /*e*/) override {}
+		void invalidate(const ui::host_invalid /*what*/) override {}
+		ui::controller_ptr controller_from_location(core::pointi loc, ui::hit_test_context& ctx) override;
+
+	private:
+		ui::pane& _pane;
+		teardown_log& _log;
+	};
+
+	using logged_pane = ui::pane_of<logged_pane_host>;
+
+	// A gesture over the pane as a whole, which refers to its host alone and reaches it as it is let go of, saying so if
+	// the host has gone by then; its destructor only says it ran.
+	class pane_gesture final : public ui::controller
+	{
+	public:
+		pane_gesture(logged_pane_host& host, teardown_log& log) :
+			controller(host, {0, 0, 100, 100}), _host(host), _log(log)
+		{
+		}
+
+		~pane_gesture() override { _log.order += 'D'; }
+
+	protected:
+		void released() noexcept override
+		{
+			if (_log.host_gone) _log.order += '!';
+			else _host.touch();
+		}
+
+	private:
+		logged_pane_host& _host;
+		teardown_log& _log;
+	};
+
+	ui::controller_ptr logged_pane_host::controller_from_location(core::pointi /*loc*/, ui::hit_test_context& /*ctx*/)
+	{
+		return std::make_unique<pane_gesture>(*this, _log);
+	}
+}
+
+// A gesture is let go of before what it acts on goes, so it may hold references to it and use them as it is let go
+// of: deleting the element it names as its target, or what holds that, lets it go first, and a host deleted lets its
+// own gesture go before any of it goes - at once, even during an event, when the gesture's destructor waits for the
+// event to return and reaches nothing.
+static void should_let_a_gesture_go_before_what_it_acts_on()
+{
+	{
+		teardown_log log;
+		gesture_test_host host(log);
+		assert_equal(true, host.point(), "the pointer over the element makes a gesture for it");
+		host.holder->held.reset();
+		assert_equal(std::string("CDE"), log.order, "deleting the element lets its gesture go first, reaching it");
+		assert_equal(true, host.active_controller() == nullptr, "and the host holds no gesture");
+	}
+	{
+		teardown_log log;
+		gesture_test_host host(log);
+		host.point();
+		host.holder.reset();
+		assert_equal(std::string("CDE"), log.order, "deleting what holds the element does the same");
+		assert_equal(true, host.active_controller() == nullptr, "leaving the host no gesture");
+	}
+	{
+		teardown_log log;
+		gesture_test_host host(log);
+		host.point();
+		{
+			const platform::dispatch_scope event;
+			host.holder->held.reset();
+			assert_equal(std::string("C"), log.order, "deleted during an event, the gesture is let go of at once");
+			assert_equal(true, host.active_controller() == nullptr, "leaving the host no gesture");
+		}
+		assert_equal(std::string("CDE"), log.order, "and it and the element are destroyed once the event returns");
+	}
+	{
+		teardown_log log;
+		auto pane = std::make_unique<logged_pane>(ui::frame_style{}, log);
+		pane->host().send_event(ui::pointer_move_event{{.loc = {10, 10}, .captured = false}});
+		assert_equal(true, pane->host().active_controller() != nullptr, "a pane's host makes a gesture");
+		pane.reset();
+		assert_equal(std::string("CDH"), log.order,
+		             "deleted, the pane lets its host's gesture go before its host goes");
+	}
+	{
+		teardown_log log;
+		{
+			logged_pane pane(ui::frame_style{}, log);
+			pane.host().send_event(ui::pointer_move_event{{.loc = {10, 10}, .captured = false}});
+		}
+		assert_equal(std::string("CDH"), log.order, "and so does a pane destroyed in place");
+	}
+	{
+		teardown_log log;
+		{
+			const platform::dispatch_scope event;
+			logged_pane pane(ui::frame_style{}, log);
+			pane.host().send_event(ui::pointer_move_event{{.loc = {10, 10}, .captured = false}});
+		}
+		assert_equal(std::string("CHD"), log.order,
+		             "and one destroyed in place during an event, its gesture let go of while its host is there and "
+		             "destroyed after it, reaching nothing");
+	}
+}
+
+// A child's handler may add to, take from or clear the list it is in - a click that rebuilds the panel holding it: the
+// walk goes on over the children there as it began, passing over those taken away, none of which goes until it ends,
+// and leaving those added to the next walk.
+static void should_walk_children_as_a_handler_changes_them()
+{
+	struct walked final : ui::element
+	{
+		std::string& log;
+		char name;
+		std::function<void()> on_event;
+
+		walked(std::string& walk_log, const char element_name) : log(walk_log), name(element_name) {}
+
+		~walked() override
+		{
+			log += '~';
+			log += name;
+		}
+
+		void dispatch_event(const ui::element_event& /*event*/) override
+		{
+			log += name;
+			if (on_event) on_event();
+		}
+	};
+
+	const ui::element_event invoke{ui::element_event_type::invoke, nullptr};
+	std::string log;
+	ui::elements parent;
+	const auto add = [&](const char name) -> walked&
+	{
+		auto e = std::make_unique<walked>(log, name);
+		auto& result = *e;
+		parent.add(std::move(e));
+		return result;
+	};
+
+	auto& a = add('a');
+	add('b');
+	add('c');
+	a.on_event = [&]
+	{
+		parent.clear();
+		add('d');
+	};
+	parent.dispatch_event(invoke);
+	assert_equal(true, log == "a~a~b~c" || log == "a~c~b~a",
+	             "a child clearing its list is walked to its end, then they all go");
+	log.clear();
+	parent.dispatch_event(invoke);
+	assert_equal(std::string("d"), log, "and what it added is walked next time");
+
+	log.clear();
+	parent.clear();
+	log.clear();
+	add('e');
+	auto& f = add('f');
+	add('g');
+	f.on_event = [&]
+	{
+		parent.clear();
+	};
+	parent.dispatch_event(invoke);
+	assert_equal(true, log == "ef~e~f~g" || log == "ef~g~f~e",
+	             "a sibling taken away later in the list is passed over");
 }
 
 // A region containing the pointer stops the walk; one that does not is cut away instead. Confining
@@ -1032,20 +1395,21 @@ static void should_separate_occlusion_from_exclusion()
 // composite that adds nothing of its own - a search box over its results - needs no hit testing to pass it on.
 static void should_hand_the_pointer_to_what_an_element_holds()
 {
-	const auto host = std::make_shared<detached_test_host>();
-	host->resize({200, 400});
+	detached_test_host host;
+	host.resize({200, 400});
 
-	const auto held = std::make_shared<invoke_counting_element>();
-	const auto holder = std::make_shared<holding_element>();
-	holder->held = held;
+	auto held_owned = std::make_unique<invoke_counting_element>();
+	auto* const held = held_owned.get();
+	const auto holder = std::make_unique<holding_element>();
+	holder->held = std::move(held_owned);
 	holder->bounds = core::recti(0, 0, 200, 200);
 	holder->moved = {10, 10};
 
 	ui::hit_test_context ctx{{50, 50}, core::recti(0, 0, 200, 400)};
 	const auto controller = holder->controller_from_location(host, {50, 50}, {}, ctx);
 	assert_equal(true, controller != nullptr, "what it holds answers");
-	controller->on_pointer_down({.loc = {50, 50}});
-	controller->on_pointer_up({.loc = {50, 50}});
+	controller->send_event(ui::pointer_down_event{{.loc = {50, 50}}});
+	controller->send_event(ui::pointer_up_event{{.loc = {50, 50}}});
 	assert_equal(1, held->invokes, "and is invoked");
 
 	assert_equal(true, holder->is_control_area({50, 50}, {}), "a press there is a control's");
@@ -1066,19 +1430,21 @@ static void should_hand_the_pointer_to_what_an_element_holds()
 static void should_resize_shared_element_tables()
 {
 	ui::test::fake_measure_context mc;
-	const auto table = std::make_shared<ui::table_element>();
+	const auto table = std::make_unique<ui::table_element>();
 	table->headings({{"A"}, {"B"}, {"C"}});
-	auto first = std::make_shared<flex_test_element>(core::sizei{50, 20});
-	auto second = std::make_shared<flex_test_element>(core::sizei{100, 20});
-	auto third = std::make_shared<flex_test_element>(core::sizei{100, 20});
-	table->add(first, second, third);
+	auto first_owned = std::make_unique<flex_test_element>(core::sizei{50, 20});
+	auto second_owned = std::make_unique<flex_test_element>(core::sizei{100, 20});
+	auto third_owned = std::make_unique<flex_test_element>(core::sizei{100, 20});
+	auto* const first = first_owned.get();
+	auto* const third = third_owned.get();
+	table->add(std::move(first_owned), std::move(second_owned), std::move(third_owned));
 	table->add("name", "value", "other");
 	table->layout(mc, {20, 30, 420, 120});
 	const auto widths = table->column_widths();
 	assert_equal(400, std::accumulate(widths.begin(), widths.end(), 0), "element table fills its allocated width");
 	const auto grip = table->divider_bounds(1);
 	assert_equal(true, table->heading_bounds().contains(grip.center()), "a column is resized from its heading");
-	const auto host = std::make_shared<detached_test_host>();
+	detached_test_host host;
 	const core::pointi offset{7, 11};
 	const auto point = grip.center() + offset;
 	ui::hit_test_context ctx(point, {0, 0, 500, 300});
@@ -1086,19 +1452,19 @@ static void should_resize_shared_element_tables()
 	assert_equal(true, controller != nullptr && controller->cursor() == platform::cursor::left_right,
 	             "element table exposes a resize controller");
 	assert_equal(true, controller->bounds() == grip.offset(offset), "divider bounds include the element offset once");
-	controller->on_pointer_down({.loc = point});
-	controller->on_pointer_move({.loc = {point.x + 40, point.y + 500}});
+	controller->send_event(ui::pointer_down_event{{.loc = point}});
+	controller->send_event(ui::pointer_move_event{{.loc = {point.x + 40, point.y + 500}}});
 	table->layout(mc, {20, 30, 420, 120});
 	assert_equal(widths[0], table->column_widths()[0], "earlier columns stay where they were");
 	assert_equal(widths[1] + 40, table->column_widths()[1],
 	             "element table follows a captured pointer outside its bounds");
 	assert_equal(widths[2] - 40, table->column_widths()[2], "last column makes the room");
-	auto replacement = std::make_shared<ui::table_element>();
+	auto replacement = std::make_unique<ui::table_element>();
 	const auto refill = [&]
 	{
-		replacement->add(std::make_shared<flex_test_element>(core::sizei{50, 20}),
-		                 std::make_shared<flex_test_element>(core::sizei{100, 20}),
-		                 std::make_shared<flex_test_element>(core::sizei{100, 20}));
+		replacement->add(std::make_unique<flex_test_element>(core::sizei{50, 20}),
+		                 std::make_unique<flex_test_element>(core::sizei{100, 20}),
+		                 std::make_unique<flex_test_element>(core::sizei{100, 20}));
 	};
 	replacement->restore_column_sizes(table->user_column_sizes());
 	replacement->measure(mc, 400);
@@ -1117,11 +1483,11 @@ static void should_resize_shared_element_tables()
 	replacement->reset_column_sizes();
 	replacement->layout(mc, {20, 30, 420, 120});
 	assert_equal(widths[1], replacement->column_widths()[1], "an explicit reset returns to content sizing");
-	assert_equal(true, controller->escape(), "element table cancels a drag");
-	controller->on_pointer_up({.loc = {point.x + 40, point.y}});
+	assert_equal(true, controller->send_event(ui::escape_event{}), "element table cancels a drag");
+	controller->send_event(ui::pointer_up_event{{.loc = {point.x + 40, point.y}}});
 	table->layout(mc, {20, 30, 420, 120});
 	assert_equal(widths[1], table->column_widths()[1], "cancelled release cannot change the size");
-	assert_equal(true, host->invalidations > 0, "table asks its host to lay out and repaint");
+	assert_equal(true, host.invalidations > 0, "table asks its host to lay out and repaint");
 	assert_equal(true, table->divider_bounds(2).is_empty(), "last column has no resize grip");
 	table->layout(mc, {0, 0, 1, 50});
 	assert_equal(1, std::accumulate(table->column_widths().begin(), table->column_widths().end(), 0),
@@ -1141,29 +1507,32 @@ static void should_keep_table_cells_in_the_element_tree()
 		}
 	};
 	ui::test::fake_measure_context mc;
-	const auto table = std::make_shared<ui::table_element>();
-	auto edit = ui::detail::make_edit({}, "editable", [](const std::string&) {});
+	const auto table = std::make_unique<ui::table_element>();
+	auto edit_owned = ui::detail::make_edit({}, "editable", [](const std::string&) {});
+	auto* const edit = edit_owned.get();
 	table->headings({{"Label"}, {"Edit"}, {"Drawn"}});
-	table->add("Name", edit, std::make_shared<painted_cell>());
+	table->add("Name", std::move(edit_owned), std::make_unique<painted_cell>());
 	table->layout(mc, {10, 20, 410, 100});
 	int found = 0;
-	table->visit_children([&](const ui::element_ptr& child)
+	table->visit_children([&](ui::element& child)
 	{
-		if (child == edit) ++found;
+		if (&child == edit) ++found;
 	});
 	assert_equal(1, found, "a table keeps its drawn controls discoverable for focus and keyboard input");
 	const auto grip = table->divider_bounds(1);
 	assert_equal(true, edit->bounds.right < grip.center().x, "resize grip does not overlap the editable cell");
 	edit->select(0, -1);
-	edit->on_text("changed");
+	edit->send_event(ui::text_event{"changed"});
 	assert_equal_strict("changed", edit->text(), "table layout does not take editing away from its cell");
 	ui::test::fake_draw_context dc({0, 0, 500, 200});
 	table->render(dc, {});
-	assert_equal(true, dc.drawn_text().find("child") != std::string::npos,
-	             "table renders the children its tree exposes");
-	assert_equal(true, dc.drawn_text().find("Label") != std::string::npos, "and the headings over them");
+	assert_equal(true, dc.drawn_text().contains("child"), "table renders the children its tree exposes");
+	assert_equal(true, dc.drawn_text().contains("Label"), "and the headings over them");
 	table->clear();
-	table->add(std::vector<ui::element_ptr>(10, std::make_shared<flex_test_element>(core::sizei{30, 20})));
+	std::vector<ui::element_ptr> ten;
+	ten.reserve(10);
+	for (auto i = 0; i < 10; ++i) ten.push_back(std::make_unique<flex_test_element>(core::sizei{30, 20}));
+	table->add(std::move(ten));
 	table->layout(mc, {0, 0, 300, 100});
 	assert_equal(10u, static_cast<unsigned>(table->column_widths().size()),
 	             "tables safely handle more columns than fixed flags");
@@ -1172,7 +1541,7 @@ static void should_keep_table_cells_in_the_element_tree()
 	table->add(icon_index{}, core::text_t{"Keys"}, core::text_t{"Description"});
 	table->add("Colour", core::rgba(1, 2, 3), "value", "extra");
 	int cells = 0;
-	table->visit_children([&](const ui::element_ptr&) { ++cells; });
+	table->visit_children([&](ui::element&) { ++cells; });
 	assert_equal(8, cells, "translated labels, strings, icon rows and coloured labels use the common table API");
 }
 
@@ -1182,20 +1551,32 @@ static void should_keep_table_cells_in_the_element_tree()
 static void should_sort_a_table_from_its_headings()
 {
 	ui::test::fake_measure_context mc;
-	const auto table = std::make_shared<ui::table_element>();
+	const auto table = std::make_unique<ui::table_element>();
 	table->headings({{"Name"}, {"Size", true, true, false}, {"Note", false, false}});
 	const auto name = [](const std::string_view text)
 	{
-		return std::make_shared<ui::text_element>(text);
+		return std::make_unique<ui::text_element>(text);
 	};
-	const auto b = name("b");
-	const auto a = name("a10");
-	const auto c = name("c");
-	const auto plain = name("plain");
-	table->add_row({b, name("2"), name("x")}, {"b", 2});
-	table->add_row({a, name("10"), name("y")}, {"a10", 10});
-	table->add_row({c, name(""), name("z")}, {"c"});
-	table->add(plain, name(""), name(""));
+	auto b_owned = name("b");
+	auto a_owned = name("a10");
+	auto c_owned = name("c");
+	auto plain_owned = name("plain");
+	auto* const b = b_owned.get();
+	auto* const a = a_owned.get();
+	auto* const c = c_owned.get();
+	auto* const plain = plain_owned.get();
+	const auto make_row = [](ui::element_ptr e0, ui::element_ptr e1, ui::element_ptr e2)
+	{
+		std::vector<ui::element_ptr> row;
+		row.push_back(std::move(e0));
+		row.push_back(std::move(e1));
+		row.push_back(std::move(e2));
+		return row;
+	};
+	table->add_row(make_row(std::move(b_owned), name("2"), name("x")), {"b", 2});
+	table->add_row(make_row(std::move(a_owned), name("10"), name("y")), {"a10", 10});
+	table->add_row(make_row(std::move(c_owned), name(""), name("z")), {"c"});
+	table->add(std::move(plain_owned), name(""), name(""));
 	auto changes = 0;
 	table->on_user_change = [&changes](const ui::table_element&)
 	{
@@ -1221,15 +1602,15 @@ static void should_sort_a_table_from_its_headings()
 	};
 	assert_equal(true, in_order(order(), {0, 1, 2, 3}), "rows start in the order they were added");
 
-	const auto host = std::make_shared<detached_test_host>();
+	detached_test_host host;
 	const auto click = [&](const int column, const core::pointi release)
 	{
 		const auto at = table->heading_cell_bounds(column).center();
 		ui::hit_test_context ctx(at, area);
 		const auto controller = table->controller_from_location(host, at, {}, ctx);
 		if (!controller) return false;
-		controller->on_pointer_down({.loc = at});
-		controller->on_pointer_up({.loc = release.x < 0 ? at : release});
+		controller->send_event(ui::pointer_down_event{{.loc = at}});
+		controller->send_event(ui::pointer_up_event{{.loc = release.x < 0 ? at : release}});
 		return controller->cursor() == platform::cursor::link;
 	};
 
@@ -1263,17 +1644,22 @@ static void should_sort_a_table_from_its_headings()
 	             "a fourth starts again from the column's own way");
 
 	table->clear();
-	table->add_row({b, name("2"), name("x")}, {"b", 2});
-	table->add_row({a, name("10"), name("y")}, {"a10", 10});
+	auto b2_owned = name("b");
+	auto a2_owned = name("a10");
+	auto* const b2 = b2_owned.get();
+	auto* const a2 = a2_owned.get();
+	table->add_row(make_row(std::move(b2_owned), name("2"), name("x")), {"b", 2});
+	table->add_row(make_row(std::move(a2_owned), name("10"), name("y")), {"a10", 10});
 	table->layout(mc, area);
-	assert_equal(true, a->bounds.top < b->bounds.top, "refreshed rows arrive in the order the user chose");
+	assert_equal(true, a2->bounds.top < b2->bounds.top, "refreshed rows arrive in the order the user chose");
 	table->sort(-1, true);
 	table->layout(mc, area);
-	assert_equal(true, b->bounds.top < a->bounds.top, "and no sort is the order they were added in");
+	assert_equal(true, b2->bounds.top < a2->bounds.top, "and no sort is the order they were added in");
 
-	const auto bare = std::make_shared<ui::table_element>();
-	const auto first = name("first");
-	bare->add(first, name("second"));
+	const auto bare = std::make_unique<ui::table_element>();
+	auto first_owned = name("first");
+	auto* const first = first_owned.get();
+	bare->add(std::move(first_owned), name("second"));
 	bare->layout(mc, area);
 	assert_equal(true, bare->heading_bounds().is_empty(), "a table without headings has no band");
 	assert_equal(true, bare->divider_bounds(0).is_empty(), "and no dividers on its first row");
@@ -1285,24 +1671,24 @@ static void should_sort_a_table_from_its_headings()
 static void should_widen_a_column_beside_a_filled_fixed_one()
 {
 	ui::test::fake_measure_context mc;
-	const auto table = std::make_shared<ui::table_element>();
+	const auto table = std::make_unique<ui::table_element>();
 	table->headings({{"#"}, {"Name"}, {"Notes", true}});
 	table->no_shrink_col[0] = true;
 	table->no_shrink_col[2] = true;
-	table->add(std::make_shared<flex_test_element>(core::sizei{20, 20}),
-	           std::make_shared<flex_test_element>(core::sizei{80, 20}),
-	           std::make_shared<flex_test_element>(core::sizei{40, 20}));
+	table->add(std::make_unique<flex_test_element>(core::sizei{20, 20}),
+	           std::make_unique<flex_test_element>(core::sizei{80, 20}),
+	           std::make_unique<flex_test_element>(core::sizei{40, 20}));
 	const core::recti area{0, 0, 400, 100};
 	table->layout(mc, area);
 	const auto widths = table->column_widths();
 	const auto grip = table->divider_bounds(1);
-	const auto host = std::make_shared<detached_test_host>();
+	detached_test_host host;
 	ui::hit_test_context ctx(grip.center(), area);
 	const auto controller = table->controller_from_location(host, grip.center(), {}, ctx);
 	assert_equal(true, controller != nullptr, "the name column's divider is reachable");
-	controller->on_pointer_down({.loc = grip.center()});
-	controller->on_pointer_move({.loc = {grip.center().x + 60, grip.center().y}});
-	controller->on_pointer_up({.loc = {grip.center().x + 60, grip.center().y}});
+	controller->send_event(ui::pointer_down_event{{.loc = grip.center()}});
+	controller->send_event(ui::pointer_move_event{{.loc = {grip.center().x + 60, grip.center().y}}});
+	controller->send_event(ui::pointer_up_event{{.loc = {grip.center().x + 60, grip.center().y}}});
 	table->layout(mc, area);
 	assert_equal(widths[1] + 60, table->column_widths()[1], "a column widens into the room the last one was given");
 	assert_equal(widths[2] - 60, table->column_widths()[2], "which the last column gives back");
@@ -1335,64 +1721,62 @@ static void should_keep_a_scrolled_table_alive_during_capture()
 {
 	ui::test::fake_measure_context mc;
 	mc.scroll_width = 16;
-	auto table = std::make_shared<ui::table_element>();
+	auto table = std::make_unique<ui::table_element>();
 	table->can_scroll = true;
 	for (int i = 0; i < 8; ++i)
-		table->add(std::make_shared<flex_test_element>(core::sizei{50, 20}),
-		           std::make_shared<flex_test_element>(core::sizei{50, 20}));
+		table->add(std::make_unique<flex_test_element>(core::sizei{50, 20}),
+		           std::make_unique<flex_test_element>(core::sizei{50, 20}));
 	table->layout(mc, {20, 30, 320, 90});
-	const auto host = std::make_shared<detached_test_host>();
+	detached_test_host host;
 	const core::pointi offset{40, 100};
 	const core::pointi point{352, 155};
 	ui::hit_test_context ctx(point, {0, 0, 500, 300});
 	auto controller = table->controller_from_location(host, point, offset, ctx);
-	const auto scroll = std::dynamic_pointer_cast<ui::scroll_controller>(controller);
+	auto* const scroll = dynamic_cast<ui::scroll_controller*>(controller.get());
 	assert_equal(true, scroll != nullptr, "a table exposes its shared scrollbar controller");
 	assert_equal(true, scroll->origin() == offset, "scroll capture uses the same origin as rendering");
-	assert_equal(false, scroll->target().moves_pixels, "an offset element never scrolls unrelated frame pixels");
-	assert_equal(true, scroll->target().scroll_child_controls, "scrolling relocates editable cells in the input tree");
-	controller->on_pointer_down({.loc = point});
-	controller->on_pointer_move({.loc = {point.x, point.y + 20}});
-	assert_equal(true, scroll->target().scroll_offset().y > 0, "thumb capture scrolls the table");
-	assert_equal(true, controller->escape(), "scroll capture can be cancelled");
-	assert_equal(0, scroll->target().scroll_offset().y, "cancel restores the table scroll");
-	std::weak_ptr<ui::table_element> lifetime = table;
-	table.reset();
-	assert_equal(false, lifetime.expired(), "a captured scrollbar keeps its table alive");
-	controller->on_pointer_up({.loc = point});
+	assert_equal(false, scroll->scrolled().moves_pixels, "an offset element never scrolls unrelated frame pixels");
+	assert_equal(true, scroll->scrolled().scroll_child_controls,
+	             "scrolling relocates editable cells in the input tree");
+	controller->send_event(ui::pointer_down_event{{.loc = point}});
+	controller->send_event(ui::pointer_move_event{{.loc = {point.x, point.y + 20}}});
+	assert_equal(true, scroll->scrolled().scroll_offset().y > 0, "thumb capture scrolls the table");
+	assert_equal(true, controller->send_event(ui::escape_event{}), "scroll capture can be cancelled");
+	assert_equal(0, scroll->scrolled().scroll_offset().y, "cancel restores the table scroll");
+	controller->send_event(ui::pointer_up_event{{.loc = point}});
 }
 
 static void should_measure_flex_children_only_as_needed()
 {
 	flex_test_measure_context mc;
 	std::vector<ui::element_ptr> children;
-	std::vector<std::shared_ptr<flex_test_element>> measured;
+	std::vector<flex_test_element*> measured;
 	for (auto i = 0; i < 1000; ++i)
 	{
-		auto child = std::make_shared<flex_test_element>(core::sizei{20, 16});
-		children.emplace_back(child);
-		measured.emplace_back(std::move(child));
+		auto child = std::make_unique<flex_test_element>(core::sizei{20, 16});
+		measured.emplace_back(child.get());
+		children.emplace_back(std::move(child));
 	}
 	const auto result = ui::calc_flex_layout(children, mc, {400, -1}, {});
 	auto calls = 0;
-	for (const auto& child : measured) calls += child->measure_calls;
+	for (const auto* const child : measured) calls += child->measure_calls;
 	std::printf("Width-sensitive flex: %d calls for %zu children\n", calls, children.size());
 	assert_equal(2000, calls, "width-sensitive children are measured at their resolved width");
 	assert_equal(400, result.extent.cx, "twenty children fill a line");
 	assert_equal(800, result.extent.cy, "fifty lines retain their complete height");
-	for (const auto& child : measured)
+	for (auto* const child : measured)
 	{
 		child->measure_calls = 0;
 		child->set_style_bit(ui::element_style::fixed_measure_height, true);
 	}
 	const auto fixed = ui::calc_flex_layout(children, mc, {400, -1}, {});
 	calls = 0;
-	for (const auto& child : measured) calls += child->measure_calls;
+	for (const auto* const child : measured) calls += child->measure_calls;
 	std::printf("Fixed-height flex: %d calls for %zu children\n", calls, children.size());
 	assert_equal(1000, calls, "fixed-height leaves need one virtual measurement, not two");
 	assert_equal(true, result.layout_bounds == fixed.layout_bounds, "avoiding remeasurement preserves every rectangle");
-	auto line = std::make_shared<ui::text_element>("single", render::text_style::single_line);
-	auto paragraph = std::make_shared<ui::text_element>("wrapped", render::text_style::multiline);
+	auto line = std::make_unique<ui::text_element>("single", render::text_style::single_line);
+	auto paragraph = std::make_unique<ui::text_element>("wrapped", render::text_style::multiline);
 	assert_equal(true, line->is_style_bit_set(ui::element_style::fixed_measure_height),
 	             "single-line text declares its stable height");
 	assert_equal(false, paragraph->is_style_bit_set(ui::element_style::fixed_measure_height),
@@ -1409,7 +1793,9 @@ static void should_keep_elements_and_layout_records_compact()
 	{
 		std::printf("UI sizes: element=%zu, container=%zu, item=%zu, layout=%zu\n", sizeof(ui::element),
 		            sizeof(ui::elements), sizeof(ui::flex_item_layout), sizeof(ui::flex_container_layout));
-		assert_equal(true, sizeof(ui::element) <= 88, "inactive elements do not carry a second background colour");
+		// The id that names an element for as long as the process runs takes a word of its own, and so does the
+		// lifetime what borrows or guards it checks.
+		assert_equal(true, sizeof(ui::element) <= 104, "inactive elements do not carry a second background colour");
 		assert_equal(true, sizeof(ui::elements) <= 128 + sizeof(std::vector<ui::element_ptr>),
 		             "containers keep compact layout data alongside the standard library's iterator bookkeeping");
 		assert_equal(true, sizeof(ui::panel_element) == sizeof(ui::elements),
@@ -1432,24 +1818,24 @@ static void should_keep_background_targets_with_active_animations()
 	// A frame of this length closes half the distance to a fade's target.
 	const auto half_way = std::log(2.0) / ui::alpha_fade_rate;
 	render::enable_animations(true);
-	auto item = std::make_shared<ui::element>();
-	const auto host = std::make_shared<detached_test_host>();
+	auto item = std::make_unique<ui::element>();
+	detached_test_host host;
 	item->background_color = core::color(0.2f, 0.3f, 0.4f, 0.5f);
 	auto expected = item->background_color;
 	auto target = core::color(ui::style::colors.important_background, 1.0f);
-	item->set_style_bit(ui::element_style::important, true, host, item);
+	item->set_style_bit(ui::element_style::important, true, host);
 	assert_equal(true, ui::is_animating(item.get()), "a changing background owns an active transition");
 	ui::step_animations(half_way);
 	expected += (target - expected) * 0.5f;
 	assert_equal(true, (item->background_color - expected).abs_sum() < core::color::color_epsilon,
 	             "the current colour follows its target");
-	item->set_style_bit(ui::element_style::important, false, host, item);
+	item->set_style_bit(ui::element_style::important, false, host);
 	target.a = 0;
 	ui::step_animations(half_way);
 	expected += (target - expected) * 0.5f;
 	assert_equal(true, (item->background_color - expected).abs_sum() < core::color::color_epsilon,
 	             "fading out retains the prior target's RGB");
-	item->set_style_bit(ui::element_style::has_tooltip, true, host, item);
+	item->set_style_bit(ui::element_style::has_tooltip, true, host);
 	ui::step_animations(half_way);
 	expected += (target - expected) * 0.5f;
 	assert_equal(true, (item->background_color - expected).abs_sum() < core::color::color_epsilon,
@@ -1458,7 +1844,7 @@ static void should_keep_background_targets_with_active_animations()
 	ui::step_animations(half_way);
 	assert_equal(true, item->background_color.a == 0, "an immediate style update also updates an active target");
 	render::enable_animations(false);
-	item->set_style_bit(ui::element_style::info, true, host, item);
+	item->set_style_bit(ui::element_style::info, true, host);
 	ui::step_animations(half_way);
 	assert_equal(true,
 	             (item->background_color - core::color(ui::style::colors.info_background, 1.0f)).abs_sum() <
@@ -1499,28 +1885,28 @@ static void should_step_each_animation_until_it_finishes()
 	assert_near(0.333, ui::animation_step(1.0 / 60.0), 1e-3, "a third of the way at 60Hz");
 }
 
-// A fade holds its element and view weakly: a dialog closed while one of its backgrounds fades goes at once, and the
-// fade ends, rather than keeping it until the fade has run - or, where nothing steps the animations, until exit.
+// A fade does not own its element or its view: destroying either stops the fade at once.
 static void should_let_an_element_and_its_view_go_while_its_background_fades()
 {
 	ui::stop_animations();
 	const core::scope_exit restore([] { ui::stop_animations(); });
 
-	auto item = std::make_shared<ui::element>();
-	auto host = std::make_shared<detached_test_host>();
-	const std::weak_ptr<ui::element> item_left = item;
-	const std::weak_ptr<detached_test_host> host_left = host;
-	const auto* const key = static_cast<const void*>(item.get());
+	ui::element kept;
+	{
+		detached_test_host dropped;
+		kept.set_style_bit(ui::element_style::important, true, dropped);
+		assert_equal(true, ui::is_animating(&kept), "a changing background fades");
+	}
+	assert_equal(false, ui::is_animating(&kept), "dropping the view it fades in stops the fade at once");
 
-	item->set_style_bit(ui::element_style::important, true, host, item);
-	assert_equal(true, ui::is_animating(key), "a changing background fades");
-
+	detached_test_host host;
+	auto item = std::make_unique<ui::element>();
+	const auto key = reinterpret_cast<uintptr_t>(item.get());
+	item->set_style_bit(ui::element_style::important, true, host);
+	assert_equal(true, ui::is_animating(reinterpret_cast<const void*>(key)), "an element fades in the view it is in");
 	item.reset();
-	host.reset();
-	assert_equal(true, item_left.expired(), "the fade does not keep its element");
-	assert_equal(true, host_left.expired(), "or its view");
-	ui::step_animations(1.0 / 60.0);
-	assert_equal(false, ui::is_animating(key), "and ends once they have gone");
+	assert_equal(false, ui::is_animating(reinterpret_cast<const void*>(key)),
+	             "destroying the element stops its fade at once");
 }
 
 void register_render_elements_tests(test_registry& tests)
@@ -1563,6 +1949,10 @@ void register_render_elements_tests(test_registry& tests)
 	          should_not_clip_a_controller_to_what_covers_it);
 	tests.add("Should keep a partly covered control clickable"s, should_keep_a_partly_covered_control_clickable);
 	tests.add("Should not invoke an escaped click"s, should_not_invoke_an_escaped_click);
+	tests.add("Should destroy a replaced pointer target after its controller"s,
+	          should_destroy_a_replaced_pointer_target_after_its_controller);
+	tests.add("Should let a gesture go before what it acts on"s, should_let_a_gesture_go_before_what_it_acts_on);
+	tests.add("Should walk children as a handler changes them"s, should_walk_children_as_a_handler_changes_them);
 	tests.add("Should separate hit test occlusion from exclusion"s, should_separate_occlusion_from_exclusion);
 	tests.add("Should hand the pointer to what an element holds"s, should_hand_the_pointer_to_what_an_element_holds);
 }

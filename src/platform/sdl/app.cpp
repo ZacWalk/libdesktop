@@ -9,7 +9,7 @@
 // platform::app and platform::window contracts; a UI frame is just a window_events implementation.
 
 #include "window_internal.h"
-#include "libdesktop/platform/linux.h"
+#include "libdesktop/platform/posix.h"
 #include "audio_internal.h"
 #include "../posix/system.h"
 #include "../agent.h"
@@ -37,7 +37,8 @@ namespace
 	constexpr uint32_t no_event = UINT32_MAX;
 
 	std::map<SDL_WindowID, platform::sdl_detail::sdl_window*> window_map;
-	std::shared_ptr<platform::app> active_app;
+	// The application run() is running, for as long as it runs.
+	platform::app* active_app = nullptr;
 	std::atomic_bool idle_pending = false;
 	std::atomic_bool running = false;
 	std::atomic_bool quit_requested = false;
@@ -51,21 +52,94 @@ namespace
 	bool frame_delay_chosen = false;
 	uint64_t frame_due = UINT64_MAX;
 	// The frames asked for, and when they are due: the display's next refresh after the first was asked for.
-	std::vector<std::function<void()>> frame_requests;
+	std::vector<core::move_only_function<void()>> frame_requests;
 	uint64_t frame_request_due = UINT64_MAX;
 	uint64_t lock_check_due = UINT64_MAX;
 	std::mutex ui_task_mutex;
-	std::unordered_set<char32_t> event_keys;
+	std::unordered_set<platform::key> event_keys;
 	thread_local bool handling_key_event = false;
 	std::condition_variable ui_task_ready;
-	std::deque<std::function<void()>> ui_tasks;
+	std::deque<core::move_only_function<void()>> ui_tasks;
 	std::atomic_bool ui_accepting = true;
-	std::vector<std::function<void()>> shutdown_hooks;
+	std::vector<core::move_only_function<void()>> shutdown_hooks;
 	constexpr uint32_t lock_check_period_ms = 1000;
 	constexpr int default_frame_delay_ms = 200;
 	// Whether the session was locked when the loop last asked, which it does each second: SDL hears nothing of the
 	// session's lock.
 	bool screen_was_locked = false;
+	// Finder "Open With" / Dock drops arriving with windowID == 0 before init() completes, or accumulated during a
+	// live windowless drop sequence until SDL_EVENT_DROP_COMPLETE.
+	std::vector<std::string> pending_app_drops;
+	std::vector<std::string> live_app_drops;
+	thread_local bool in_live_resize_watch = false;
+
+	void dispatch_app_open_files(std::vector<std::string> files)
+	{
+		if (files.empty()) return;
+
+		std::vector<core::file_path> paths;
+		paths.reserve(files.size());
+		for (const auto& file : files)
+		{
+			if (!file.empty()) paths.emplace_back(file);
+		}
+		if (active_app && !paths.empty() && active_app->open_files(paths)) return;
+
+		platform::sdl_detail::sdl_window* target = nullptr;
+		for (auto* const candidate : platform::sdl_detail::windows())
+		{
+			if (candidate->kind() == platform::window_kind::app)
+			{
+				target = candidate;
+				break;
+			}
+		}
+		if (!target) return;
+
+		SDL_Event begin{};
+		begin.type = SDL_EVENT_DROP_BEGIN;
+		begin.drop.windowID = target->id();
+		target->dispatch(begin);
+		for (const auto& file : files)
+		{
+			SDL_Event item{};
+			item.type = SDL_EVENT_DROP_FILE;
+			item.drop.windowID = target->id();
+			item.drop.data = file.c_str();
+			target->dispatch(item);
+		}
+		SDL_Event end{};
+		end.type = SDL_EVENT_DROP_COMPLETE;
+		end.drop.windowID = target->id();
+		target->dispatch(end);
+	}
+
+	// On macOS, dragging a window edge enters a modal AppKit tracking loop inside SDL_WaitEventTimeout/SDL_PollEvent
+	// so pump() does not return until the drag ends. Watching expose/resize events repaints smoothly during the drag.
+	bool SDLCALL live_resize_event_watch(void*, SDL_Event* const event)
+	{
+		if (!event || !running || in_live_resize_watch || !platform::is_ui_thread()) return true;
+		if (event->type != SDL_EVENT_WINDOW_EXPOSED && event->type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED &&
+		    event->type != SDL_EVENT_WINDOW_METAL_VIEW_RESIZED)
+			return true;
+
+		auto* const window = platform::sdl_detail::window_for(event->window.windowID);
+		if (!window || !window->is_visible() || window->is_hidden_from_desktop()) return true;
+
+		in_live_resize_watch = true;
+		const core::scope_exit reset_guard([] { in_live_resize_watch = false; });
+		const platform::dispatch_scope dispatching;
+		if (event->type != SDL_EVENT_WINDOW_EXPOSED) window->dispatch(*event);
+		else window->invalidate({});
+		window->update_now();
+		return true;
+	}
+
+	void deliver_pending_app_drops()
+	{
+		if (pending_app_drops.empty()) return;
+		dispatch_app_open_files(std::exchange(pending_app_drops, {}));
+	}
 
 	void apply_frame_delay(const int milliseconds)
 	{
@@ -139,14 +213,18 @@ namespace
 		}
 		while (queued-- > 0)
 		{
-			std::function<void()> task;
+			core::move_only_function<void()> task;
 			{
 				std::lock_guard lock(ui_task_mutex);
 				if (ui_tasks.empty()) return;
 				task = std::move(ui_tasks.front());
 				ui_tasks.pop_front();
 			}
-			if (task) task();
+			if (task)
+			{
+				const platform::dispatch_scope dispatching;
+				task();
+			}
 		}
 	}
 
@@ -172,8 +250,8 @@ namespace
 	{
 		if (frame_requests.empty() || frame_request_due > now) return;
 		frame_request_due = UINT64_MAX;
-		const auto requests = std::exchange(frame_requests, {});
-		for (const auto& frame : requests)
+		auto requests = std::exchange(frame_requests, {});
+		for (auto& frame : requests)
 			if (frame) frame();
 	}
 
@@ -226,13 +304,15 @@ namespace
 		case SDL_EVENT_KEY_DOWN:
 		{
 			const auto key = platform::sdl_detail::key_from_sdl(event.key.key);
-			if (key) filter->key_down(key, platform::sdl_detail::key_state_from_sdl(event.key.mod));
+			if (key != platform::key::none && filter->key_down)
+				filter->key_down(key, platform::sdl_detail::key_state_from_sdl(event.key.mod));
 			return true;
 		}
 		case SDL_EVENT_KEY_UP:
 		{
 			const auto key = platform::sdl_detail::key_from_sdl(event.key.key);
-			if (key) filter->key_up(key, platform::sdl_detail::key_state_from_sdl(event.key.mod));
+			if (key != platform::key::none && filter->key_up)
+				filter->key_up(key, platform::sdl_detail::key_state_from_sdl(event.key.mod));
 			return true;
 		}
 		case SDL_EVENT_TEXT_INPUT:
@@ -243,16 +323,16 @@ namespace
 			if (auto* const target = platform::sdl_detail::window_for(event.button.windowID))
 			{
 				const auto loc = target->event_location(event.button.x, event.button.y);
-				return filter->pointer_down(*target, target->client_to_screen(loc));
+				return filter->pointer_down && filter->pointer_down(*target, target->client_to_screen(loc));
 			}
 			// A click on a foreign window is outside the menu just as a click on an owned non-popup is.
-			filter->activation_lost();
+			if (filter->activation_lost) filter->activation_lost();
 			return true;
 		}
 		case SDL_EVENT_WINDOW_FOCUS_LOST:
 			// Focus moving between a menu and one of its popup windows is not activation loss.
 			// The old nested menu loop cancelled only when the application itself lost focus.
-			if (!SDL_GetKeyboardFocus()) filter->activation_lost();
+			if (!SDL_GetKeyboardFocus() && filter->activation_lost) filter->activation_lost();
 			return true;
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			// Popup-menu focus is consumed by the nested menu loop; it must not activate the
@@ -265,114 +345,122 @@ namespace
 			// cancellation, but still let the window update its visible state.
 			if (const auto* const target = platform::sdl_detail::window_for(event.window.windowID);
 			    target && target->kind() == platform::window_kind::popup)
-				filter->activation_lost();
+				if (filter->activation_lost) filter->activation_lost();
 			return false;
 		default: return false;
 		}
 	}
 
-	SDL_Keycode sdl_keycode_for(const char32_t key)
+	SDL_Keycode sdl_keycode_for(const platform::key code)
 	{
+		using enum platform::key;
 		// A letter's keycode is the one its key types unshifted, as SDL reports it in a key event.
-		if (key >= U'A' && key <= U'Z') return static_cast<SDL_Keycode>(SDLK_A + (key - U'A'));
-		if (key >= U'0' && key <= U'9') return static_cast<SDL_Keycode>(key);
-		if (key >= platform::keys::F1 && key <= platform::keys::F12)
-			return static_cast<SDL_Keycode>(SDLK_F1 + key - platform::keys::F1);
-		if (key >= platform::keys::NUMPAD0 && key <= platform::keys::NUMPAD9)
-			return static_cast<SDL_Keycode>(SDLK_KP_0 + key - platform::keys::NUMPAD0);
-		switch (key)
+		if (platform::is_letter(code))
+			return static_cast<SDL_Keycode>(SDLK_A + (std::to_underlying(code) - std::to_underlying(a)));
+		if (platform::is_digit(code))
+			return static_cast<SDL_Keycode>(SDLK_0 + (std::to_underlying(code) - std::to_underlying(d0)));
+		if (code >= f1 && code <= f12)
+			return static_cast<SDL_Keycode>(SDLK_F1 + (std::to_underlying(code) - std::to_underlying(f1)));
+		if (code >= f13 && code <= f24)
+			return static_cast<SDL_Keycode>(SDLK_F13 + (std::to_underlying(code) - std::to_underlying(f13)));
+		if (code == numpad0) return SDLK_KP_0;
+		if (code >= numpad1 && code <= numpad9)
+			return static_cast<SDL_Keycode>(SDLK_KP_1 + (std::to_underlying(code) - std::to_underlying(numpad1)));
+		switch (code)
 		{
-		case 0x08: return SDLK_BACKSPACE;
-		case 0x09: return SDLK_TAB;
-		case 0x0D: return SDLK_RETURN;
-		case 0x13: return SDLK_PAUSE;
-		case 0x14: return SDLK_CAPSLOCK;
-		case 0x1B: return SDLK_ESCAPE;
-		case 0x20: return SDLK_SPACE;
-		case 0x21: return SDLK_PAGEUP;
-		case 0x22: return SDLK_PAGEDOWN;
-		case 0x23: return SDLK_END;
-		case 0x24: return SDLK_HOME;
-		case 0x25: return SDLK_LEFT;
-		case 0x26: return SDLK_UP;
-		case 0x27: return SDLK_RIGHT;
-		case 0x28: return SDLK_DOWN;
-		case 0x2C: return SDLK_PRINTSCREEN;
-		case 0x2D: return SDLK_INSERT;
-		case 0x2E: return SDLK_DELETE;
-		case 0x5B: return SDLK_LGUI;
-		case 0x5C: return SDLK_RGUI;
-		case 0x5D: return SDLK_APPLICATION;
-		case 0x6A: return SDLK_KP_MULTIPLY;
-		case 0x6B: return SDLK_KP_PLUS;
-		case 0x6C: return SDLK_KP_COMMA;
-		case 0x6D: return SDLK_KP_MINUS;
-		case 0x6E: return SDLK_KP_PERIOD;
-		case 0x6F: return SDLK_KP_DIVIDE;
-		case 0x90: return SDLK_NUMLOCKCLEAR;
-		case 0x91: return SDLK_SCROLLLOCK;
-		case 0xA6: return SDLK_AC_BACK;
-		case 0xA7: return SDLK_AC_FORWARD;
-		case 0xA8: return SDLK_AC_REFRESH;
-		case 0xA9: return SDLK_AC_STOP;
-		case 0xAA: return SDLK_AC_SEARCH;
-		case 0xAB: return SDLK_AC_BOOKMARKS;
-		case 0xAC: return SDLK_AC_HOME;
-		case 0xAD: return SDLK_MUTE;
-		case 0xAE: return SDLK_VOLUMEDOWN;
-		case 0xAF: return SDLK_VOLUMEUP;
-		case 0xB0: return SDLK_MEDIA_NEXT_TRACK;
-		case 0xB1: return SDLK_MEDIA_PREVIOUS_TRACK;
-		case 0xB2: return SDLK_MEDIA_STOP;
-		case 0xB3: return SDLK_MEDIA_PLAY_PAUSE;
-		case 0xBA: return SDLK_SEMICOLON;
-		case 0xBB: return SDLK_EQUALS;
-		case 0xBC: return SDLK_COMMA;
-		case 0xBD: return SDLK_MINUS;
-		case 0xBE: return SDLK_PERIOD;
-		case 0xBF: return SDLK_SLASH;
-		case 0xC0: return SDLK_GRAVE;
-		case 0xDB: return SDLK_LEFTBRACKET;
-		case 0xDC: return SDLK_BACKSLASH;
-		case 0xDD: return SDLK_RIGHTBRACKET;
-		case 0xDE: return SDLK_APOSTROPHE;
-		case 0xE2: return SDLK_BACKSLASH;
-		default: break;
+		case backspace: return SDLK_BACKSPACE;
+		case tab: return SDLK_TAB;
+		case enter: return SDLK_RETURN;
+		case pause: return SDLK_PAUSE;
+		case caps_lock: return SDLK_CAPSLOCK;
+		case escape: return SDLK_ESCAPE;
+		case space: return SDLK_SPACE;
+		case page_up: return SDLK_PAGEUP;
+		case page_down: return SDLK_PAGEDOWN;
+		case end: return SDLK_END;
+		case home: return SDLK_HOME;
+		case left: return SDLK_LEFT;
+		case up: return SDLK_UP;
+		case right: return SDLK_RIGHT;
+		case down: return SDLK_DOWN;
+		case print_screen: return SDLK_PRINTSCREEN;
+		case insert: return SDLK_INSERT;
+		case del: return SDLK_DELETE;
+		case left_meta: return SDLK_LGUI;
+		case right_meta: return SDLK_RGUI;
+		case menu: return SDLK_APPLICATION;
+		case numpad_multiply: return SDLK_KP_MULTIPLY;
+		case numpad_add: return SDLK_KP_PLUS;
+		case numpad_separator: return SDLK_KP_COMMA;
+		case numpad_subtract: return SDLK_KP_MINUS;
+		case numpad_decimal: return SDLK_KP_PERIOD;
+		case numpad_divide: return SDLK_KP_DIVIDE;
+		case num_lock: return SDLK_NUMLOCKCLEAR;
+		case scroll_lock: return SDLK_SCROLLLOCK;
+		case browser_back: return SDLK_AC_BACK;
+		case browser_forward: return SDLK_AC_FORWARD;
+		case browser_refresh: return SDLK_AC_REFRESH;
+		case browser_stop: return SDLK_AC_STOP;
+		case browser_search: return SDLK_AC_SEARCH;
+		case browser_favorites: return SDLK_AC_BOOKMARKS;
+		case browser_home: return SDLK_AC_HOME;
+		case volume_mute: return SDLK_MUTE;
+		case volume_down: return SDLK_VOLUMEDOWN;
+		case volume_up: return SDLK_VOLUMEUP;
+		case media_next_track: return SDLK_MEDIA_NEXT_TRACK;
+		case media_prev_track: return SDLK_MEDIA_PREVIOUS_TRACK;
+		case media_stop: return SDLK_MEDIA_STOP;
+		case media_play_pause: return SDLK_MEDIA_PLAY_PAUSE;
+		case semicolon: return SDLK_SEMICOLON;
+		case equal: return SDLK_EQUALS;
+		case comma: return SDLK_COMMA;
+		case minus: return SDLK_MINUS;
+		case period: return SDLK_PERIOD;
+		case slash: return SDLK_SLASH;
+		case grave: return SDLK_GRAVE;
+		case left_bracket: return SDLK_LEFTBRACKET;
+		case backslash: return SDLK_BACKSLASH;
+		case right_bracket: return SDLK_RIGHTBRACKET;
+		case apostrophe: return SDLK_APOSTROPHE;
+		case oem_102: return SDLK_BACKSLASH;
+		case shift:
+		case left_shift: return SDLK_LSHIFT;
+		case right_shift: return SDLK_RSHIFT;
+		case control:
+		case left_control: return SDLK_LCTRL;
+		case right_control: return SDLK_RCTRL;
+		case alt:
+		case left_alt: return SDLK_LALT;
+		case right_alt: return SDLK_RALT;
+		default: return static_cast<SDL_Keycode>(std::to_underlying(code));
 		}
-		if (key == platform::keys::SHIFT) return SDLK_LSHIFT;
-		if (key == platform::keys::LSHIFT) return SDLK_LSHIFT;
-		if (key == platform::keys::RSHIFT) return SDLK_RSHIFT;
-		if (key == platform::keys::CONTROL) return SDLK_LCTRL;
-		if (key == platform::keys::LCONTROL) return SDLK_LCTRL;
-		if (key == platform::keys::RCONTROL) return SDLK_RCTRL;
-		if (key == platform::keys::ALT) return SDLK_LALT;
-		if (key == platform::keys::LALT) return SDLK_LALT;
-		if (key == platform::keys::RALT) return SDLK_RALT;
-		return static_cast<SDL_Keycode>(key);
 	}
 
 	void dispatch_event(const SDL_Event& event, platform::modal_filter* filter)
 	{
+		const platform::dispatch_scope dispatching;
 		const bool key_event = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
 		if (key_event)
 		{
 			const auto key = platform::sdl_detail::key_from_sdl(event.key.key);
 			const bool down = event.type == SDL_EVENT_KEY_DOWN;
-			const auto set_key = [down](const char32_t value)
+			const auto set_key = [down](const platform::key value)
 			{
 				if (down) event_keys.insert(value);
 				else event_keys.erase(value);
 			};
-			if (key) set_key(key);
+			if (key != platform::key::none) set_key(key);
 			switch (event.key.key)
 			{
 				// clang-format off
-			case SDLK_LSHIFT: set_key(platform::keys::LSHIFT); set_key(platform::keys::SHIFT); break;
-			case SDLK_RSHIFT: set_key(platform::keys::RSHIFT); set_key(platform::keys::SHIFT); break;
-			case SDLK_LCTRL: set_key(platform::keys::LCONTROL); set_key(platform::keys::CONTROL); break;
-			case SDLK_RCTRL: set_key(platform::keys::RCONTROL); set_key(platform::keys::CONTROL); break;
-			case SDLK_LALT: set_key(platform::keys::LALT); set_key(platform::keys::ALT); break;
-			case SDLK_RALT: set_key(platform::keys::RALT); set_key(platform::keys::ALT); break;
+			case SDLK_LSHIFT: set_key(platform::key::left_shift); set_key(platform::key::shift); break;
+			case SDLK_RSHIFT: set_key(platform::key::right_shift); set_key(platform::key::shift); break;
+			case SDLK_LCTRL: set_key(platform::key::left_control); set_key(platform::key::control); break;
+			case SDLK_RCTRL: set_key(platform::key::right_control); set_key(platform::key::control); break;
+			case SDLK_LALT: set_key(platform::key::left_alt); set_key(platform::key::alt); break;
+			case SDLK_RALT: set_key(platform::key::right_alt); set_key(platform::key::alt); break;
+			case SDLK_LGUI: set_key(platform::key::left_meta); break;
+			case SDLK_RGUI: set_key(platform::key::right_meta); break;
 			default: break;
 				// clang-format on
 			}
@@ -420,6 +508,7 @@ namespace
 			if (active_app) active_app->system_event(platform::os_event_type::options_changed);
 			break;
 		case SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED:
+			platform::sdl_detail::refresh_display_metrics();
 			if (active_app) active_app->system_event(platform::os_event_type::dpi_changed);
 			break;
 		case SDL_EVENT_DISPLAY_ORIENTATION:
@@ -429,6 +518,7 @@ namespace
 		case SDL_EVENT_DISPLAY_MOVED:
 		case SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED:
 		case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+			platform::sdl_detail::refresh_display_metrics();
 			if (active_app) active_app->system_event(platform::os_event_type::options_changed);
 			break;
 		case SDL_EVENT_AUDIO_DEVICE_ADDED:
@@ -439,7 +529,35 @@ namespace
 		case SDL_EVENT_DROP_FILE:
 		case SDL_EVENT_DROP_TEXT:
 		case SDL_EVENT_DROP_COMPLETE:
-			if (auto* const window = platform::sdl_detail::window_for(event.drop.windowID)) window->dispatch(event);
+			if (auto* const window = platform::sdl_detail::window_for(event.drop.windowID))
+			{
+				window->dispatch(event);
+			}
+			else if (event.drop.windowID == 0)
+			{
+				// On macOS, Finder "Open With" and Dock icon drops arrive with windowID == 0, sometimes even
+				// before init() finishes. Offer completed batches to app::open_files first, falling back to a drop
+				// on the app window if unhandled.
+				const bool has_app_window = std::ranges::any_of(platform::sdl_detail::windows(), [](const auto* w)
+				{ return w->kind() == platform::window_kind::app; });
+				if (!running && !has_app_window)
+				{
+					if (event.type == SDL_EVENT_DROP_FILE && event.drop.data)
+						pending_app_drops.emplace_back(event.drop.data);
+				}
+				else if (event.type == SDL_EVENT_DROP_BEGIN)
+				{
+					live_app_drops.clear();
+				}
+				else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data)
+				{
+					live_app_drops.emplace_back(event.drop.data);
+				}
+				else if (event.type == SDL_EVENT_DROP_COMPLETE)
+				{
+					dispatch_app_open_files(std::exchange(live_app_drops, {}));
+				}
+			}
 			break;
 		default:
 			if (auto* const window = platform::sdl_detail::window_for(event.window.windowID)) window->dispatch(event);
@@ -447,13 +565,14 @@ namespace
 		}
 	}
 
-	bool pump(const std::function<bool()>& done, const uint32_t timeout_ms, platform::modal_filter* filter)
+	bool pump(const core::function_ref<bool()> done, const uint32_t timeout_ms, platform::modal_filter* filter)
 	{
 		const auto start = SDL_GetTicks();
 		const auto deadline = timeout_ms == UINT32_MAX ? UINT64_MAX : start + timeout_ms;
 		while (!done())
 		{
 			if (quit_requested || platform::is_closing()) return false;
+			const platform::dispatch_scope dispatching;
 			paint_dirty_windows();
 
 			const auto now = SDL_GetTicks();
@@ -507,6 +626,7 @@ namespace
 	bool pump_pending_events()
 	{
 		if (!running) return false;
+		const platform::dispatch_scope dispatching;
 		handle_arrived_events();
 		if (quit_requested || platform::is_closing()) return false;
 		fire_window_timers(SDL_GetTicks());
@@ -542,13 +662,13 @@ namespace
 		const auto all = platform::sdl_detail::displays();
 		const auto* const chosen = platform::sdl_detail::display_at(requested, all);
 		if (!chosen) return {0, 0, 1920, 1080};
-		return platform::sdl_detail::physical_rect(work_area ? chosen->usable : chosen->bounds, chosen->scale);
+		return work_area ? chosen->physical_usable : chosen->physical_bounds;
 	}
 }
 
 namespace platform::sdl_detail
 {
-	SDL_Keycode sdl_key_for(const char32_t key)
+	SDL_Keycode sdl_key_for(const platform::key key)
 	{
 		return sdl_keycode_for(key);
 	}
@@ -613,22 +733,24 @@ namespace platform
 		return sdl_detail::key_state_from_sdl(SDL_GetModState());
 	}
 
-	bool is_key_down(const char32_t key)
+	bool is_key_down(const key k)
 	{
-		if (handling_key_event) return event_keys.contains(key);
-		return is_key_down_async(key);
+		if (handling_key_event) return event_keys.contains(k);
+		return is_key_down_async(k);
 	}
 
-	bool is_key_down_async(const char32_t key)
+	bool is_key_down_async(const key k)
 	{
 		const auto modifiers = SDL_GetModState();
-		if (key == keys::SHIFT) return (modifiers & SDL_KMOD_SHIFT) != 0;
-		if (key == keys::CONTROL) return (modifiers & SDL_KMOD_CTRL) != 0;
-		if (key == keys::ALT) return (modifiers & SDL_KMOD_ALT) != 0;
+		if (k == key::shift) return (modifiers & SDL_KMOD_SHIFT) != 0;
+		if (k == key::control) return (modifiers & SDL_KMOD_CTRL) != 0;
+		if (k == key::alt) return (modifiers & SDL_KMOD_ALT) != 0;
+		if (k == key::left_meta) return (modifiers & SDL_KMOD_LGUI) != 0;
+		if (k == key::right_meta) return (modifiers & SDL_KMOD_RGUI) != 0;
 		int count = 0;
 		const auto* const state = SDL_GetKeyboardState(&count);
 		SDL_Keymod ignored = SDL_KMOD_NONE;
-		const auto scan = SDL_GetScancodeFromKey(sdl_keycode_for(key), &ignored);
+		const auto scan = SDL_GetScancodeFromKey(sdl_keycode_for(k), &ignored);
 		return state && scan != SDL_SCANCODE_UNKNOWN && static_cast<int>(scan) < count && state[scan];
 	}
 
@@ -657,6 +779,7 @@ namespace platform
 		void pump_ui_wait()
 		{
 			if (!running || !active_app || quit_requested || platform::is_closing()) return;
+			const platform::dispatch_scope dispatching;
 			const auto idle_queued = idle_pending.load();
 			const auto arrived = handle_arrived_events();
 			if ((!arrived && !idle_queued) || quit_requested || platform::is_closing()) return;
@@ -689,7 +812,7 @@ namespace platform
 		apply_frame_delay(static_cast<int>(std::clamp<int64_t>(delay.count(), 0, INT32_MAX)));
 	}
 
-	bool request_frame(std::function<void()> frame)
+	bool request_frame(core::move_only_function<void()> frame)
 	{
 		if (!running || quit_requested || !frame) return false;
 		if (frame_requests.empty())
@@ -698,7 +821,7 @@ namespace platform
 		return true;
 	}
 
-	bool run_ui(std::function<void()> task)
+	bool run_ui(core::move_only_function<void()> task)
 	{
 		if (!task) return false;
 		{
@@ -717,6 +840,7 @@ namespace platform
 		// call synchronous so the application can release GPU resources before recovery continues.
 		if (is_ui_thread())
 		{
+			const dispatch_scope dispatching;
 			if (active_app) active_app->system_event(event);
 			return;
 		}
@@ -732,7 +856,7 @@ namespace platform
 		finished.wait();
 	}
 
-	void add_shutdown_hook(std::function<void()> hook)
+	void add_shutdown_hook(core::move_only_function<void()> hook)
 	{
 		if (hook) shutdown_hooks.push_back(std::move(hook));
 	}
@@ -779,7 +903,7 @@ namespace platform
 		}
 	}
 
-	bool run_modal_loop(const std::function<bool()>& done, modal_filter* filter,
+	bool run_modal_loop(const core::function_ref<bool()> done, modal_filter* filter,
 	                    const std::chrono::milliseconds timeout)
 	{
 		if (!running) return false;
@@ -798,9 +922,7 @@ namespace platform
 		for (const auto& display : platform::sdl_detail::displays())
 		{
 			const auto* const name = SDL_GetDisplayName(display.id);
-			monitor m{platform::sdl_detail::physical_rect(display.bounds, display.scale),
-			          platform::sdl_detail::physical_rect(display.usable, display.scale), display.id == primary, {},
-			          name ? name : ""};
+			monitor m{display.physical_bounds, display.physical_usable, display.id == primary, {}, name ? name : ""};
 			// SDL names no connector, so a screen is known from one run to the next by its name, and among screens of
 			// one name by where it comes in SDL's order, which follows the system's.
 			const auto same_name = std::ranges::count(result, m.name, &monitor::name);
@@ -811,17 +933,20 @@ namespace platform
 		return result;
 	}
 
-	core::surface_ptr capture_window_surface(const std::any& window_handle)
+	core::surface_ptr capture_window_surface(const native_window_handle window_handle)
 	{
-		const auto* const handle = std::any_cast<SDL_Window*>(&window_handle);
-		if (!handle || !*handle) return {};
-		const auto id = SDL_GetWindowID(*handle);
+		auto* const handle = window_handle.as<SDL_Window*>(native_window_kind::sdl);
+		if (!handle) return {};
+		const auto id = SDL_GetWindowID(handle);
 		if (auto* const window = sdl_detail::window_for(id))
 		{
 			window->update_now();
 			if (sdl_detail::window_for(id) != window) return {};
 		}
-		auto* const surface = SDL_GetWindowSurface(*handle);
+		// A window that has been claimed by SDL_GPU (Metal/Vulkan) refuses SDL_GetWindowSurface and returns null;
+		// software windows and bare offscreen test windows supply their surface here without forcing surface
+		// creation during sdl_window construction.
+		auto* const surface = SDL_GetWindowSurface(handle);
 		if (!surface || surface->w < 1 || surface->h < 1) return {};
 
 		auto result = std::make_shared<core::surface>();
@@ -841,16 +966,15 @@ namespace platform
 		return result;
 	}
 
-	int run(const std::shared_ptr<app>& application, const int argc, char** argv)
+	int run(app& application, const int argc, char** argv)
 	{
-		if (!application) return 1;
 		platform::detail::set_task_shutdown_bounded(true);
 		set_ui_thread();
 		start_log();
 		// Declared before the log closes, so it reports a fault in the run's last moments as well.
 		const crash_reporter crash_reports;
 		const core::scope_exit close_log_at_end([] { close_log(); });
-		const core::scope_exit final_exit([application]
+		const core::scope_exit final_exit([&application]
 		{
 			{
 				std::lock_guard lock(ui_task_mutex);
@@ -858,12 +982,12 @@ namespace platform
 				ui_tasks.clear();
 			}
 			ui_task_ready.notify_all();
-			application->final_exit();
-			const auto hooks = std::exchange(shutdown_hooks, {});
-			for (const auto& hook : hooks)
+			application.final_exit();
+			auto hooks = std::exchange(shutdown_hooks, {});
+			for (auto& hook : hooks)
 				if (hook) hook();
 		});
-		active_app = application;
+		active_app = &application;
 		detail::set_closing(false);
 		{
 			std::lock_guard lock(ui_task_mutex);
@@ -879,28 +1003,29 @@ namespace platform
 		frame_delay_chosen = false;
 		frame_due = UINT64_MAX;
 
-		if (!std::setlocale(LC_CTYPE, "C.UTF-8"))
+		// Linux provides "C.UTF-8"; macOS provides "UTF-8". Fall back to the environment's locale if neither exists.
+		if (!std::setlocale(LC_CTYPE, "C.UTF-8") && !std::setlocale(LC_CTYPE, "UTF-8") && !std::setlocale(LC_CTYPE, ""))
 		{
 			std::fprintf(stderr, "Cannot initialize the UTF-8 character locale required for filenames.\n");
-			active_app.reset();
+			active_app = nullptr;
 			return 1;
 		}
 
 		int result = 0;
 		try
 		{
-			if (!application->pre_init())
+			if (!application.pre_init())
 			{
-				active_app.reset();
+				active_app = nullptr;
 				return 0;
 			}
 
 			const auto command_line = command_line_of(argc, argv);
-			if (application->parse_command_line(command_line))
+			if (application.parse_command_line(command_line))
 			{
 				platform::detail::set_task_shutdown_bounded(false);
-				result = application->run_console_mode();
-				active_app.reset();
+				result = application.run_console_mode();
+				active_app = nullptr;
 				return result;
 			}
 
@@ -908,7 +1033,7 @@ namespace platform
 			std::unique_ptr<platform::detail::agent_session> agent;
 			const core::scope_exit end_agent([] { platform::detail::end_agent_session(); });
 
-			if (const auto server = application->agent_server())
+			if (const auto server = application.agent_server())
 			{
 				agent = platform::detail::start_agent_session(server);
 
@@ -916,7 +1041,7 @@ namespace platform
 				{
 					std::fprintf(stderr,
 					             "An agent session is served on stdin and stdout, and this process has neither\n");
-					active_app.reset();
+					active_app = nullptr;
 					return 1;
 				}
 			}
@@ -937,19 +1062,46 @@ namespace platform
 			{
 				SDL_Quit();
 				set_hints();
+#ifdef __APPLE__
+				SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+#else
 				SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+#endif
 				video = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
 			}
 
 			if (!video)
 			{
 				std::fprintf(stderr, "Cannot open a display: %s\n", SDL_GetError());
-				active_app.reset();
+				active_app = nullptr;
 				return 1;
 			}
 			platform::sdl_detail::begin_audio();
+			platform::sdl_detail::refresh_display_metrics();
+			pending_app_drops.clear();
+			live_app_drops.clear();
+			SDL_AddEventWatch(&live_resize_event_watch, nullptr);
+			platform::sys::install_dock_reopen_handler([]
+			{
+				for (auto* const window : platform::sdl_detail::windows())
+				{
+					if (window->kind() != platform::window_kind::app) continue;
+					if (window->is_minimized()) window->sys_command(platform::sys_command_type::restore);
+					window->show(true);
+					window->focus();
+					break;
+				}
+			});
 			const core::scope_exit quit_sdl([]
 			{
+				platform::sys::install_dock_reopen_handler({});
+				SDL_RemoveEventWatch(&live_resize_event_watch, nullptr);
+				pending_app_drops.clear();
+				live_app_drops.clear();
+				// Run shutdown hooks (including render::shutdown -> SDL_DestroyGPUDevice) while SDL is still active.
+				auto hooks = std::exchange(shutdown_hooks, {});
+				for (auto& hook : hooks)
+					if (hook) hook();
 				// Audio first: an output's stream is closed by its owner, and SDL's own quit must not free it
 				// under a thread that is still writing to it.
 				platform::sdl_detail::end_audio();
@@ -993,8 +1145,8 @@ namespace platform
 			}
 			running = true;
 			lock_check_due = SDL_GetTicks() + lock_check_period_ms;
-			application->load_settings(settings());
-			if (application->init(command_line))
+			application.load_settings(settings());
+			if (application.init(command_line))
 			{
 				// Creation is hidden so init can finish laying out the tree. The old loop shows every app
 				// window only after init, then paints it once before entering the event pump.
@@ -1007,9 +1159,10 @@ namespace platform
 				}
 				for (auto* const window : app_windows)
 					if (window->kind() == platform::window_kind::app) window->update_now();
+				deliver_pending_app_drops();
 				if (!frame_delay_chosen) apply_frame_delay(default_frame_delay_ms);
 				if (agent) agent->start_reading();
-				if (application->owns_loop()) result = application->main_loop();
+				if (application.owns_loop()) result = application.main_loop();
 				else
 				{
 					pump([] { return quit_requested.load(); }, UINT32_MAX, nullptr);
@@ -1025,7 +1178,7 @@ namespace platform
 				std::lock_guard lock(ui_task_mutex);
 				ui_accepting = false;
 			}
-			application->exit();
+			application.exit();
 			running = false;
 			watcher.stop();
 			shutdown_windows();
@@ -1052,7 +1205,7 @@ namespace platform
 			reset_events();
 		}
 
-		active_app.reset();
+		active_app = nullptr;
 		return result;
 	}
 }

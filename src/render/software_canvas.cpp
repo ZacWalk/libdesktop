@@ -16,6 +16,7 @@
 #include "raster.h"
 
 #include <cstring>
+#include <numbers>
 
 namespace
 {
@@ -79,7 +80,7 @@ namespace
 
 	// The farthest a pixel's sixteen samples lie from its centre, and the slack that keeps a decision made from the
 	// centre clear of the arithmetic's rounding.
-	constexpr double sample_reach = 0.375 * 1.4142135623730951;
+	constexpr double sample_reach = 0.375 * std::numbers::sqrt2;
 	constexpr double decision_margin = 1e-6;
 
 	constexpr int samples_per_axis = 4;
@@ -115,6 +116,16 @@ namespace
 		std::vector<float> filtered;
 		std::vector<uint32_t> pixels;
 		std::vector<uint16_t> alphas;
+
+		// Cached horizontal tap key: bands of the same scaled image share one column table.
+		int tap_r_left = 0;
+		int tap_width = 0;
+		int tap_dst_left = 0;
+		int tap_dst_w = 0;
+		int tap_src_left = 0;
+		int tap_src_w_rect = 0;
+		int tap_src_w = 0;
+		int tap_count_cached = 0;
 	};
 
 	blit_scratch& scratch()
@@ -602,37 +613,123 @@ bool render::software_canvas::stroke_reach(core::pointd a, core::pointd b, const
 
 namespace
 {
-	// How many of a pixel's sixteen samples lie within the radius of any of the segments: decided from the pixel's
-	// centre where that settles it, and sample by sample otherwise.
+	struct prepared_segment
+	{
+		double ax = 0.0;
+		double ay = 0.0;
+		double dx = 0.0;
+		double dy = 0.0;
+		double inv_len_sq = 0.0;
+		double len = 0.0;
+		double ux = 0.0;
+		double uy = 0.0;
+		double abs_nx = 0.0;
+		double abs_ny = 0.0;
+
+		static prepared_segment make(const core::pointd a, const core::pointd b) noexcept
+		{
+			prepared_segment s;
+			s.ax = a.X;
+			s.ay = a.Y;
+			s.dx = b.X - a.X;
+			s.dy = b.Y - a.Y;
+			const auto len_sq = s.dx * s.dx + s.dy * s.dy;
+			if (len_sq > 0.0)
+			{
+				s.inv_len_sq = 1.0 / len_sq;
+				s.len = std::sqrt(len_sq);
+				const auto inv_len = 1.0 / s.len;
+				s.ux = s.dx * inv_len;
+				s.uy = s.dy * inv_len;
+				s.abs_nx = std::abs(s.uy);
+				s.abs_ny = std::abs(s.ux);
+			}
+			return s;
+		}
+
+		double distance_sq(const double px, const double py) const noexcept
+		{
+			const auto vx = px - ax;
+			const auto vy = py - ay;
+			if (inv_len_sq <= 0.0) return vx * vx + vy * vy;
+			const auto t = std::clamp((vx * dx + vy * dy) * inv_len_sq, 0.0, 1.0);
+			const auto ex = vx - t * dx;
+			const auto ey = vy - t * dy;
+			return ex * ex + ey * ey;
+		}
+	};
+
+	// Exact area of {(u, v) in [-0.5, 0.5]^2 : nx*u + ny*v <= dist} for unit normal (nx, ny) with non-negative components.
+	double half_plane_coverage(const double dist, const double nx, const double ny) noexcept
+	{
+		const auto a = std::max(nx, ny);
+		const auto b = std::min(nx, ny);
+		const auto h = 0.5 * (a + b);
+		if (dist >= h) return 1.0;
+		if (dist <= -h) return 0.0;
+		if (b <= 1e-6) return std::clamp(dist / a + 0.5, 0.0, 1.0);
+
+		const auto t = dist + h;
+		if (t <= b) return 0.5 * t * t / (a * b);
+		if (t <= a) return (t - 0.5 * b) / a;
+		const auto rem = a + b - t;
+		return 1.0 - 0.5 * rem * rem / (a * b);
+	}
+
+	// Coverage in [0, 1] of a pixel by any of the prepared segments: analytic straight-body coverage for the common
+	// single-segment interior pixel, and 4x4 subpixel sampling for caps and joins.
 	template <typename Segments>
-	int stroke_coverage(const int x, const int y, const double radius, const Segments& segments)
+	float stroke_coverage(const int x, const int y, const double radius, const Segments& segments)
 	{
 		const auto cx = x + 0.5;
 		const auto cy = y + 0.5;
+
+		if (segments.size() == 1)
+		{
+			const auto& seg = segments[0];
+			if (seg.len > 0.0)
+			{
+				const auto vx = cx - seg.ax;
+				const auto vy = cy - seg.ay;
+				const auto proj = vx * seg.ux + vy * seg.uy;
+				// Strictly inside the straight body of the segment (every point of the pixel projects inside [0, len]).
+				if (proj >= 0.72 && proj <= seg.len - 0.72)
+				{
+					const auto perp = vx * (-seg.uy) + vy * seg.ux;
+					const auto reach = 0.5 * (seg.abs_nx + seg.abs_ny);
+					if (std::abs(perp) + reach <= radius) return 1.0f;
+					if (std::abs(perp) - reach >= radius) return 0.0f;
+					return static_cast<float>(half_plane_coverage(radius - perp, seg.abs_nx, seg.abs_ny) -
+					                          half_plane_coverage(-radius - perp, seg.abs_nx, seg.abs_ny));
+				}
+			}
+		}
+
 		auto all_out = true;
 
-		for (const auto& [a, b] : segments)
+		for (const auto& seg : segments)
 		{
-			const auto centre = std::sqrt(render::software_canvas::distance_to_segment_sq(cx, cy, a, b));
-			if (centre + sample_reach < radius - decision_margin) return sample_count;
+			const auto centre = std::sqrt(seg.distance_sq(cx, cy));
+			if (centre + sample_reach < radius - decision_margin) return 1.0f;
 			if (centre - sample_reach <= radius + decision_margin) all_out = false;
 		}
 
-		if (all_out) return 0;
+		if (all_out) return 0.0f;
 
 		const auto radius_sq = radius * radius;
 		auto covered = 0;
 
 		for (auto sy = 0; sy < samples_per_axis; ++sy)
 		{
+			const auto py = y + sample_offset(sy);
+
 			for (auto sx = 0; sx < samples_per_axis; ++sx)
 			{
 				const auto px = x + sample_offset(sx);
-				const auto py = y + sample_offset(sy);
 
-				for (const auto& [a, b] : segments)
+				for (const auto& seg : segments)
 				{
-					if (render::software_canvas::distance_to_segment_sq(px, py, a, b) <= radius_sq)
+					if (seg.distance_sq(px, py) <= radius_sq)
 					{
 						++covered;
 						break;
@@ -641,7 +738,7 @@ namespace
 			}
 		}
 
-		return covered;
+		return static_cast<float>(covered) / sample_count;
 	}
 
 	// A row of a stroke from left to right: whole pixels painted in runs, the rest blended by their coverage.
@@ -655,7 +752,7 @@ namespace
 		{
 			const auto covered = coverage(x);
 
-			if (covered == sample_count)
+			if (covered >= 1.0f)
 			{
 				if (run < 0) run = x;
 				continue;
@@ -667,9 +764,9 @@ namespace
 				run = -1;
 			}
 
-			if (covered > 0)
+			if (covered > 0.0f)
 			{
-				render::blend_over(canvas.pixel(x, y), c, static_cast<float>(covered) / sample_count, canvas._opaque);
+				render::blend_over(canvas.pixel(x, y), c, covered, canvas._opaque);
 			}
 		}
 
@@ -691,7 +788,7 @@ void render::software_canvas::draw_line(const core::pointd a, const core::pointd
 	if (r.is_empty()) return;
 
 	const span_painter whole(*this, c);
-	const std::array<std::pair<core::pointd, core::pointd>, 1> segment{{{a, b}}};
+	const std::array<prepared_segment, 1> segment{prepared_segment::make(a, b)};
 
 	for (auto y = r.top; y < r.bottom; ++y)
 	{
@@ -739,6 +836,7 @@ void render::software_canvas::draw_polyline(const std::span<const core::pointd> 
 		size_t index;
 		int top;
 		int bottom;
+		prepared_segment geom;
 	};
 
 	thread_local std::vector<segment> segments;
@@ -757,7 +855,8 @@ void render::software_canvas::draw_polyline(const std::span<const core::pointd> 
 		const auto bottom = std::ceil(std::max(a.Y, b.Y) + radius) + 2.0;
 		if (bottom <= r.top || top >= r.bottom) continue;
 		segments.push_back({i, static_cast<int>(std::max(top, static_cast<double>(r.top))),
-		                    static_cast<int>(std::min(bottom, static_cast<double>(r.bottom)))});
+		                    static_cast<int>(std::min(bottom, static_cast<double>(r.bottom))),
+		                    prepared_segment::make(a, b)});
 	}
 
 	std::ranges::sort(segments, {}, &segment::top);
@@ -766,14 +865,13 @@ void render::software_canvas::draw_polyline(const std::span<const core::pointd> 
 	// Per row: the segments that reach it with the pixels they reach, and the merged runs of those pixels.
 	struct reach
 	{
-		core::pointd a;
-		core::pointd b;
+		prepared_segment geom;
 		int left;
 		int right;
 	};
 	thread_local std::vector<reach> reaching;
 	thread_local std::vector<std::pair<int, int>> spans;
-	thread_local std::vector<std::pair<core::pointd, core::pointd>> near;
+	thread_local std::vector<prepared_segment> near;
 	size_t next = 0;
 
 	for (auto y = r.top; y < r.bottom; ++y)
@@ -792,7 +890,7 @@ void render::software_canvas::draw_polyline(const std::span<const core::pointd> 
 			left = std::max(left, r.left);
 			right = std::min(right, r.right);
 			if (left >= right) continue;
-			reaching.push_back({points[i - 1], points[i], left, right});
+			reaching.push_back({segments[s].geom, left, right});
 			spans.emplace_back(left, right);
 		}
 		if (spans.empty()) continue;
@@ -809,7 +907,7 @@ void render::software_canvas::draw_polyline(const std::span<const core::pointd> 
 				// Only a segment whose reach takes in this pixel can come within the radius of its samples.
 				near.clear();
 				for (const auto& candidate : reaching)
-					if (x >= candidate.left && x < candidate.right) near.emplace_back(candidate.a, candidate.b);
+					if (x >= candidate.left && x < candidate.right) near.push_back(candidate.geom);
 				return stroke_coverage(x, y, radius, near);
 			});
 		}
@@ -1033,14 +1131,27 @@ void render::software_canvas::blit_surface(const core::surface& src, const core:
 	auto& s = scratch();
 
 	// The destination -> source map is affine, so every row shares the same column footprint, each column's from its
-	// own position so a clipped blit samples what the whole one does.
-	s.col_offsets.resize(static_cast<size_t>(width) * taps);
-	s.col_weights.resize(static_cast<size_t>(width) * taps);
-	for (auto i = 0; i < width; ++i)
+	// own position so a clipped blit samples what the whole one does. Reuse the table across bands of the same image.
+	if (s.tap_r_left != r.left || s.tap_width != width || s.tap_dst_left != dst_rect.left ||
+	    s.tap_dst_w != dst_rect.width() || s.tap_src_left != src_rect.left || s.tap_src_w_rect != src_rect.width() ||
+	    s.tap_src_w != src_w || s.tap_count_cached != taps)
 	{
-		const auto sx = (r.left + i - dst_rect.left + 0.5) * scale_x + src_rect.left - 0.5;
-		build_taps(sx, src_w, 4, taps, s.col_offsets.data() + static_cast<size_t>(i) * taps,
-		           s.col_weights.data() + static_cast<size_t>(i) * taps);
+		s.col_offsets.resize(static_cast<size_t>(width) * taps);
+		s.col_weights.resize(static_cast<size_t>(width) * taps);
+		for (auto i = 0; i < width; ++i)
+		{
+			const auto sx = (r.left + i - dst_rect.left + 0.5) * scale_x + src_rect.left - 0.5;
+			build_taps(sx, src_w, 4, taps, s.col_offsets.data() + static_cast<size_t>(i) * taps,
+			           s.col_weights.data() + static_cast<size_t>(i) * taps);
+		}
+		s.tap_r_left = r.left;
+		s.tap_width = width;
+		s.tap_dst_left = dst_rect.left;
+		s.tap_dst_w = dst_rect.width();
+		s.tap_src_left = src_rect.left;
+		s.tap_src_w_rect = src_rect.width();
+		s.tap_src_w = src_w;
+		s.tap_count_cached = taps;
 	}
 
 	if (!opaque_write)

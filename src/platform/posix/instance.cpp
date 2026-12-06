@@ -172,8 +172,15 @@ namespace
 	// that has only finished writing is still waiting for its answer.
 	bool peer_closed(const int connection)
 	{
-		pollfd event{connection, 0, 0};
-		return ::poll(&event, 1, 0) > 0 && (event.revents & (POLLHUP | POLLERR)) != 0;
+		pollfd event{connection, POLLOUT, 0};
+		if (::poll(&event, 1, 0) > 0 && (event.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) return true;
+#ifdef __APPLE__
+		char zero = 0;
+		if (::send(connection, &zero, 0, platform::sys::send_flags() | MSG_DONTWAIT) < 0 &&
+		    (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN))
+			return true;
+#endif
+		return false;
 	}
 
 	int remaining_ms(const steady_clock::time_point deadline)
@@ -291,6 +298,7 @@ namespace
 			if (peer_closed(pending.connection))
 			{
 				pending.abandoned = true;
+				pending.done.raise();
 				return;
 			}
 			pending.started = true;
@@ -380,7 +388,7 @@ namespace
 		::send(connection, &answer, 1, platform::sys::send_flags() | MSG_DONTWAIT);
 	}
 
-	class request_receiver final : public platform::instance_receiver
+	class request_receiver final
 	{
 		// The claim is first, so it is the last to go: the name is free only once the socket has gone.
 		platform::instance_lock_ptr _claim;
@@ -469,7 +477,7 @@ namespace
 		{
 			pollfd events[] = {{pending.done.descriptor(), POLLIN, 0},
 			                   {_stop.descriptor(), POLLIN, 0},
-			                   {pending.connection, 0, 0}};
+			                   {pending.connection, POLLIN, 0}};
 			for (;;)
 			{
 				if (::poll(events, 3, -1) < 0)
@@ -486,17 +494,19 @@ namespace
 				}
 				if (events[2].revents != 0)
 				{
-					if (abandon(pending)) return;
+					if (peer_closed(pending.connection) && abandon(pending)) return;
 					events[2].fd = -1;
 				}
 			}
 
 			auto accepted = false;
+			auto abandoned = false;
 			{
 				std::lock_guard lock(pending.mutex);
 				accepted = pending.accepted;
+				abandoned = pending.abandoned;
 			}
-			reply(pending.connection, accepted);
+			if (!abandoned) reply(pending.connection, accepted);
 		}
 
 	public:
@@ -510,7 +520,7 @@ namespace
 		request_receiver(const request_receiver&) = delete;
 		request_receiver& operator=(const request_receiver&) = delete;
 
-		~request_receiver() override
+		~request_receiver()
 		{
 			// A request queued for the UI thread that runs after this finds no handler.
 			std::function<bool(std::vector<core::file_path>)> released;
@@ -792,6 +802,23 @@ bool platform::signal_existing_instance(const std::string_view name)
 	return delivered > 0;
 }
 
+struct platform::instance_receiver::impl
+{
+	request_receiver inner;
+
+	impl(platform::instance_lock_ptr claim, std::string path, const int listener, platform::sys::wake_event stop,
+	     std::shared_ptr<request_state> state) :
+		inner(std::move(claim), std::move(path), listener, std::move(stop), std::move(state))
+	{
+	}
+};
+
+platform::instance_receiver::instance_receiver(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::instance_receiver::~instance_receiver() = default;
+
 bool platform::can_receive_instance_requests()
 {
 	return true;
@@ -858,17 +885,17 @@ platform::instance_receiver_result platform::receive_instance_requests(
 
 	auto state = std::make_shared<request_state>();
 	state->handler = std::move(handler);
-	auto receiver = std::make_unique<request_receiver>(std::move(claim.lock), path, listener, std::move(stop),
-	                                                   std::move(state));
+	auto receiver = std::make_unique<instance_receiver::impl>(std::move(claim.lock), path, listener, std::move(stop),
+	                                                          std::move(state));
 	try
 	{
-		receiver->start();
+		receiver->inner.start();
 	}
 	catch (const std::system_error& error)
 	{
 		return {nullptr, false, std::format("Cannot start the instance receiver: {}", error.what())};
 	}
-	return {std::move(receiver), false, {}};
+	return {instance_receiver_ptr(new instance_receiver(std::move(receiver))), false, {}};
 }
 
 platform::instance_request_result platform::send_instance_request(const std::string_view name,

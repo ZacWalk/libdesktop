@@ -58,6 +58,12 @@ namespace
 		             "sx::language_from_extension(\".H\") == sx::language::cpp");
 		assert_equal(true, (sx::language_from_extension("rs") == sx::language::rust),
 		             "sx::language_from_extension(\"rs\") == sx::language::rust");
+		assert_equal(true, (sx::language_from_extension("cs") == sx::language::csharp),
+		             "sx::language_from_extension(\"cs\") == sx::language::csharp");
+		assert_equal(true, (sx::language_from_extension(".tsx") == sx::language::typescript),
+		             "sx::language_from_extension(\".tsx\") == sx::language::typescript");
+		assert_equal(true, (sx::language_from_extension("js") == sx::language::typescript),
+		             "sx::language_from_extension(\"js\") == sx::language::typescript");
 		assert_equal(true, (sx::language_from_extension("py") == sx::language::python),
 		             "sx::language_from_extension(\"py\") == sx::language::python");
 		assert_equal(true, (sx::language_from_extension("ps1") == sx::language::powershell),

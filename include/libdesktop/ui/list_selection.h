@@ -33,23 +33,24 @@ namespace ui
 	// one step for the arrows that run along it - Up and Down down a column, Left and Right along a row - a page for
 	// Page Up and Page Down, and either end for Home and End. From no entry (at -1) any of them starts at the first,
 	// End at the last. Answers -1 for any other key, and for an empty list.
-	[[nodiscard]] inline int step_list_cursor(const int at, const int count, const char32_t key, const int page,
+	[[nodiscard]] inline int step_list_cursor(const int at, const int count, const platform::key key, const int page,
 	                                          const bool horizontal)
 	{
 		if (count <= 0) return -1;
 
-		const auto back = horizontal ? platform::keys::LEFT : platform::keys::UP;
-		const auto on = horizontal ? platform::keys::RIGHT : platform::keys::DOWN;
+		const auto back = horizontal ? platform::key::left : platform::key::up;
+		const auto on = horizontal ? platform::key::right : platform::key::down;
 		const auto jump = std::max(1, page);
 		int to;
 
-		if (key == platform::keys::HOME) to = 0;
-		else if (key == platform::keys::END) to = count - 1;
-		else if (key != back && key != on && key != platform::keys::PRIOR && key != platform::keys::NEXT) return -1;
+		if (key == platform::key::home) to = 0;
+		else if (key == platform::key::end) to = count - 1;
+		else if (key != back && key != on && key != platform::key::page_up && key != platform::key::page_down)
+			return -1;
 		else if (at < 0) to = 0;
 		else if (key == back) to = at - 1;
 		else if (key == on) to = at + 1;
-		else if (key == platform::keys::PRIOR) to = at - jump;
+		else if (key == platform::key::page_up) to = at - jump;
 		else to = at + jump;
 
 		return std::clamp(to, 0, count - 1);

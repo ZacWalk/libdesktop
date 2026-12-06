@@ -15,7 +15,7 @@
 
 #include "libdesktop/platform.h"
 #include "libdesktop/core/mcp.h"
-#ifndef _WIN32
+#ifdef __linux__
 #include "platform/linux/x11_guard_check.h"
 #endif
 
@@ -31,7 +31,9 @@
 #ifndef _WIN32
 #include <csignal>
 #include <spawn.h>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -403,7 +405,9 @@ namespace
 			// A crash that is only reported, with no dump for a system that collects them to take.
 			const rlimit no_core{0, 0};
 			::setrlimit(RLIMIT_CORE, &no_core);
+#ifdef __linux__
 			::prctl(PR_SET_DUMPABLE, 0);
+#endif
 
 			platform::set_crash_report_text("Version: smoke 1");
 			core::log("crash smoke", "about to fault");
@@ -459,8 +463,7 @@ namespace
 			check(report && report->signal == SIGSEGV, "names the signal");
 			check(report && report->application == "libdesktop-platform-smoke", "and the application");
 			check(report && report->text == "Version: smoke 1", "carries the text the application set");
-			check(report && report->shareable.find("about to fault") != std::string::npos,
-			      "and the last line the log was given");
+			check(report && report->shareable.contains("about to fault"), "and the last line the log was given");
 			check(platform::remove_crash_report(reports.front()), "and is removed once handled");
 		}
 
@@ -562,13 +565,13 @@ namespace
 				if (read == 0) break;
 				splitter.feed(std::string_view(buffer.data(), read), [&](const std::string_view line)
 				{
-					std::lock_guard lock(mutex);
+					std::scoped_lock lock(mutex);
 					lines.emplace_back(line);
 					arrived.notify_all();
 				});
 			}
 
-			std::lock_guard lock(mutex);
+			std::scoped_lock lock(mutex);
 			ended = true;
 			arrived.notify_all();
 		});
@@ -655,7 +658,7 @@ namespace
 		platform::delete_items({marker}, {}, false);
 
 		{
-			std::lock_guard lock(mutex);
+			std::scoped_lock lock(mutex);
 
 			for (const auto& l : lines)
 			{
@@ -682,6 +685,13 @@ namespace
 		platform::write_stdout(std::format("Agent session: {} checks, {} failed\n", checks, failures));
 		return failures == 0 ? 0 : 1;
 	}
+
+	// The platform runs a check as it runs an application, which lives on the stack for the length of the run.
+	template <class App> int run_app(const int argc, char** argv)
+	{
+		App app;
+		return platform::run(app, argc, argv);
+	}
 }
 
 int main(const int argc, char** argv)
@@ -695,7 +705,7 @@ int main(const int argc, char** argv)
 	if (argc == 2 && std::strcmp(argv[1], "--serve-agent") == 0)
 	{
 		core::set_app_name("libdesktop-platform-smoke");
-		return platform::run(std::make_shared<agent_serve>(), argc, argv);
+		return run_app<agent_serve>(argc, argv);
 	}
 
 	if (argc == 2 && std::strcmp(argv[1], "--check-embedded") == 0)
@@ -709,28 +719,28 @@ int main(const int argc, char** argv)
 	if (argc == 2 && std::strcmp(argv[1], "--check-ui-pump") == 0)
 	{
 		core::set_app_name("libdesktop-platform-smoke");
-		return platform::run(std::make_shared<ui_pump_check>(), argc, argv);
+		return run_app<ui_pump_check>(argc, argv);
 	}
 
 	if (argc == 2 && std::strcmp(argv[1], "--check-busy-input") == 0)
 	{
 		core::set_app_name("libdesktop-platform-smoke");
-		return platform::run(std::make_shared<busy_input_check>(), argc, argv);
+		return run_app<busy_input_check>(argc, argv);
 	}
 
 	if (argc == 2 && std::strcmp(argv[1], "--check-ui-wait") == 0)
 	{
 		core::set_app_name("libdesktop-platform-smoke");
-		return platform::run(std::make_shared<ui_wait_check>(), argc, argv);
+		return run_app<ui_wait_check>(argc, argv);
 	}
 
 	if (argc == 2 && std::strcmp(argv[1], "--check-frames") == 0)
 	{
 		core::set_app_name("libdesktop-platform-smoke");
-		return platform::run(std::make_shared<frame_request_check>(), argc, argv);
+		return run_app<frame_request_check>(argc, argv);
 	}
 
-#ifndef _WIN32
+#ifdef __linux__
 	// Skipped, by the code CTest takes for that, where no X server answers.
 	if (argc == 2 && std::strcmp(argv[1], "--check-x11-guard") == 0)
 	{
@@ -744,21 +754,21 @@ int main(const int argc, char** argv)
 		}
 
 		core::set_app_name("libdesktop-platform-smoke");
-		return platform::run(check, argc, argv);
+		return platform::run(*check, argc, argv);
 	}
 #endif
 
 	if (argc == 2 && std::strcmp(argv[1], "--check-folder-watch") == 0)
 	{
 		core::set_app_name("libdesktop-platform-smoke");
-		return platform::run(std::make_shared<folder_watch_check>(), argc, argv);
+		return run_app<folder_watch_check>(argc, argv);
 	}
 
 #ifndef _WIN32
 	if (argc == 2 && std::strcmp(argv[1], "--check-audio") == 0)
 	{
 		core::set_app_name("libdesktop-platform-smoke");
-		return check_audio_after_run(platform::run(std::make_shared<audio_shutdown_check>(), argc, argv));
+		return check_audio_after_run(run_app<audio_shutdown_check>(argc, argv));
 	}
 
 	if (argc == 2 && std::strcmp(argv[1], "--check-crash") == 0)
@@ -770,7 +780,7 @@ int main(const int argc, char** argv)
 	if (argc == 2 && std::strcmp(argv[1], "--crash-in-run") == 0)
 	{
 		core::set_app_name("libdesktop-platform-smoke");
-		return platform::run(std::make_shared<crash_in_run>(), argc, argv);
+		return run_app<crash_in_run>(argc, argv);
 	}
 #endif
 

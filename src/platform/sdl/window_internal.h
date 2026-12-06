@@ -17,7 +17,7 @@ namespace platform::sdl_detail
 {
 	SDL_Surface* load_window_icon(std::span<const uint8_t> data);
 
-	class sdl_window final : public platform::window, public std::enable_shared_from_this<sdl_window>
+	class sdl_window final : public platform::window
 	{
 		struct timer
 		{
@@ -29,8 +29,9 @@ namespace platform::sdl_detail
 		SDL_Window* _sdl = nullptr;
 		SDL_WindowID _id = 0;
 		platform::window_kind _kind = platform::window_kind::popup;
-		std::weak_ptr<platform::window_events> _events;
-		platform::window* _parent = nullptr;
+		platform::window_events& _events;
+		// The window that owns this one, by its id: none once it has gone.
+		SDL_WindowID _parent = 0;
 		core::recti _bounds;
 		core::sizei _extent;
 		core::sizei _minimum_client;
@@ -76,6 +77,9 @@ namespace platform::sdl_detail
 		double _scale = 1.0;
 		double _resize_scale = 1.0;
 		float _density = 1.0f;
+		// Sub-detent remainder of trackpad pinch updates so slow macOS pinches do not round to zero.
+		double _pinch_pending = 0.0;
+		platform::titlebar_insets _titlebar_insets;
 
 		void update_metrics(bool tell_events);
 		void sync_geometry(bool tell_events);
@@ -97,7 +101,7 @@ namespace platform::sdl_detail
 		friend std::vector<sdl_window*> windows();
 
 	public:
-		sdl_window(const platform::window_options& options, std::weak_ptr<platform::window_events> events);
+		sdl_window(const platform::window_options& options, platform::window_events& events);
 		~sdl_window() override;
 
 		bool valid() const { return _sdl != nullptr; }
@@ -114,12 +118,9 @@ namespace platform::sdl_detail
 		SDL_HitTestResult hit_test(core::pointi p) const;
 		core::pointi event_location(float x, float y) const { return point_from_window(x, y); }
 		void shutdown_native();
-		void notify_created()
-		{
-			if (const auto events = _events.lock()) events->created(*this);
-		}
+		void notify_created() { _events.on_event(platform::window_created_event{this}); }
 
-		std::any native_handle() const override;
+		platform::native_window_handle native_handle() const override;
 		platform::window_kind kind() const override { return _kind; }
 		void destroy() override;
 		core::recti bounds() const override { return _bounds; }
@@ -156,12 +157,12 @@ namespace platform::sdl_detail
 		platform::window_placement placement() const override;
 		void sys_command(platform::sys_command_type command) override;
 		void full_screen(bool full) override;
+		platform::titlebar_insets native_titlebar_insets() const override { return _titlebar_insets; }
 		bool is_full_screen() const override { return _full_screen; }
 		void set_text_input(bool active, core::recti caret) override;
 		void save_placement(const platform::setting_file_ptr& store, std::string_view name) override;
-		// SDL draws a decorated window's title bar as the window manager does, and cannot be asked for a dark one.
-		void set_dark_caption(bool) override {}
-		bool post_key(char32_t key, bool down, bool repeat) override;
+		void set_dark_caption(bool dark) override;
+		bool post_key(platform::key k, bool down, bool repeat) override;
 		bool post_pointer(platform::pointer_action action, platform::pointer_button button, core::pointi loc) override;
 		bool post_focus(bool focused) override;
 	};
@@ -169,27 +170,37 @@ namespace platform::sdl_detail
 	// The event loop owns the SDL-ID map; window.cpp uses these hooks without depending on its
 	// application state or naming UI/render types.
 	platform::key_state key_state_from_sdl(SDL_Keymod mod);
-	char32_t key_from_sdl(SDL_Keycode key);
-	// The SDL keycode for a platform key code (keys:: values): key_from_sdl's inverse.
-	SDL_Keycode sdl_key_for(char32_t key);
+	platform::key key_from_sdl(SDL_Keycode key);
+	// The SDL keycode for a platform key code: key_from_sdl's inverse.
+	SDL_Keycode sdl_key_for(platform::key key);
 
 	void register_window(sdl_window* window);
 	void unregister_window(sdl_window* window);
 	sdl_window* window_for(SDL_WindowID id);
 	std::vector<sdl_window*> windows();
+	// Refreshes cached primary-display metrics on the UI thread so worker threads never call AppKit/Cocoa APIs.
+	void refresh_display_metrics();
 
-	// A display as SDL gives it - its bounds and usable area in SDL's coordinates, and its content scale - for the
-	// windows placed on one and for the event loop's work areas.
+	// A display as SDL gives it - its bounds and usable area in SDL's coordinates, its content scale, and its
+	// non-overlapping physical-pixel placement (matching Windows' Per-Monitor-V2 virtual desktop even when two
+	// displays carry different scales, such as a Retina display beside a 1x monitor).
 	struct display_geometry
 	{
 		SDL_DisplayID id = 0;
 		SDL_Rect bounds{};
 		SDL_Rect usable{};
 		float scale = 1.0f;
+		core::recti physical_bounds;
+		core::recti physical_usable;
 	};
 
 	std::vector<display_geometry> displays();
+	// Assigns non-overlapping physical_bounds and physical_usable to a list of SDL displays (pure geometry, testable
+	// without a display server).
+	void layout_physical_displays(std::vector<display_geometry>& all);
 	core::recti physical_rect(const SDL_Rect& rect, float scale);
+	core::pointi sdl_point_to_physical(float x, float y, const std::vector<display_geometry>& all);
+	core::pointi physical_point_to_sdl(core::pointi p, const std::vector<display_geometry>& all, float& scale_out);
 	// The display that a rectangle of physical pixels overlaps most, the first where it overlaps none; null where there
 	// are no displays.
 	const display_geometry* display_at(core::recti physical, const std::vector<display_geometry>& all);

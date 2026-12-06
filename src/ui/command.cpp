@@ -30,7 +30,7 @@ namespace
 
 	bool same_key(const platform::keyboard_accelerator_t& a, const platform::keyboard_accelerator_t& b)
 	{
-		return a.key != 0 && platform::keys::normalize_numpad(a.key) == platform::keys::normalize_numpad(b.key) &&
+		return a.key != platform::key::none && platform::normalize_numpad(a.key) == platform::normalize_numpad(b.key) &&
 		       a.key_state == b.key_state;
 	}
 
@@ -40,7 +40,7 @@ namespace
 		                           [&key](const platform::keyboard_accelerator_t& a) { return same_key(a, key); });
 	}
 
-	bool binds(const ui::command& command, const char32_t key, const platform::key_state keys)
+	bool binds(const ui::command& command, const platform::key key, const platform::key_state keys)
 	{
 		return std::ranges::any_of(command.accelerators, [key, keys](const platform::keyboard_accelerator_t& a)
 		{ return ui::accelerator_matches(a, key, keys); });
@@ -52,13 +52,14 @@ std::string ui::accelerator_text(const command& c)
 {
 	if (!c.accelerator_text.empty()) return c.accelerator_text;
 	if (c.accelerators.empty()) return {};
-	if (c.chord.key != 0) return format_chord(c.chord, c.accelerators.front());
+	if (c.chord.key != platform::key::none) return format_chord(c.chord, c.accelerators.front());
 	return platform::format_keyboard_accelerator(c.accelerators);
 }
 
 std::string ui::primary_accelerator_text(const command& c)
 {
-	if (!c.accelerator_text.empty() || c.chord.key != 0 || c.accelerators.size() < 2) return accelerator_text(c);
+	if (!c.accelerator_text.empty() || c.chord.key != platform::key::none || c.accelerators.size() < 2)
+		return accelerator_text(c);
 	return platform::format_keyboard_accelerator({c.accelerators.front()});
 }
 
@@ -77,7 +78,8 @@ ui::command_result ui::run_command(command_ptr c)
 	{
 		update_command(*c);
 		if (!c->enable)
-			return {command_outcome::not_run, c->disabled_reason.empty() ? "it is not offered here" : c->disabled_reason};
+			return {command_outcome::not_run,
+			        c->disabled_reason.empty() ? "it is not offered here" : c->disabled_reason};
 		if (!c->invoke) return {command_outcome::not_run, "it has no action"};
 
 		command_scope active;
@@ -154,13 +156,11 @@ ui::command_ptr ui::command_set::find(const std::string_view id) const
 	const auto added = std::ranges::find_if(_added, [id](const command_ptr& c) { return c->id == id; });
 	if (added != _added.end()) return *added;
 	return detail::walk_menu(_menus, std::monostate{}, [id](const command_ptr& c, auto&)
-	{
-		return c->id == id ? detail::menu_walk::found : detail::menu_walk::descend;
-	});
+	{ return c->id == id ? detail::menu_walk::found : detail::menu_walk::descend; });
 }
 
-bool ui::command_set::key(const char32_t key, const platform::key_state keys,
-                          const std::function<bool(const command&)>& may_run)
+bool ui::command_set::key(const platform::key key, const platform::key_state keys,
+                          const core::function_ref<bool(const command&)> may_run)
 {
 	const auto find_binding = [this, &may_run](const auto& matches, const bool reserves_chord) -> command_ptr
 	{
@@ -182,13 +182,11 @@ bool ui::command_set::key(const char32_t key, const platform::key_state keys,
 			return c->enable ? detail::menu_walk::descend : detail::menu_walk::prune;
 		});
 	};
-	const auto find_chord = [&find_binding](const platform::keyboard_accelerator_t& first,
-	                                       const platform::keyboard_accelerator_t* second)
+	const auto find_chord =
+		[&find_binding](const platform::keyboard_accelerator_t& first, const platform::keyboard_accelerator_t* second)
 	{
 		return find_binding([&](const command& c)
-		{
-			return same_key(c.chord, first) && (!second || binds(c, *second));
-		}, true);
+		{ return same_key(c.chord, first) && (!second || binds(c, *second)); }, true);
 	};
 
 	key_chords::bindings bound;
@@ -210,7 +208,7 @@ bool ui::command_set::key(const char32_t key, const platform::key_state keys,
 	const auto c = find_binding([key, keys](const command& candidate)
 	{
 		// A chord's second key alone is not the command's.
-		return candidate.chord.key == 0 && binds(candidate, key, keys);
+		return candidate.chord.key == platform::key::none && binds(candidate, key, keys);
 	}, false);
 	if (!c) return false;
 	run_command(c);

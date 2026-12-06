@@ -52,9 +52,10 @@ def main(argv=None):
                 missing = GENERIC_TOOLS - set(session.tools())
                 check(not missing, f"the generic tools are offered{f' (missing {sorted(missing)})' if missing else ''}")
 
+                session.call("ui_state", check=True)
+                session.call("wait_until_idle", {"timeout_s": 30}, timeout=options.timeout + 30)
                 controls = session.call("ui_controls", check=True)["structuredContent"].get("controls", [])
                 check(len(controls) > 0, f"the window, made out of sight, lists its controls ({len(controls)})")
-                session.call("wait_until_idle", {"timeout_s": 30}, timeout=options.timeout + 30)
                 commands = session.call("command_list", check=True)["structuredContent"].get("commands", [])
                 check(isinstance(commands, list), f"its commands are named ({len(commands)})")
 

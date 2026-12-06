@@ -10,6 +10,7 @@
 #pragma once
 
 #include "libdesktop/ui/views/view_base.h"
+#include "libdesktop/ui/views/view_context.h"
 #include "libdesktop/ui/views/view_theme.h"
 #include "libdesktop/ui/text/clipboard.h"
 #include "libdesktop/ui/text/table_layout.h"
@@ -23,8 +24,6 @@
 
 namespace ui
 {
-	class view_context;
-
 	// One column of a list with columns. Widths are shares rather than pixels so a
 	// resized control keeps the same proportions.
 	struct list_column
@@ -75,8 +74,9 @@ namespace ui
 	class list_view : public view_base
 	{
 	protected:
-		view_context* _context = nullptr;
-		text_clipboard* _clipboard = nullptr;
+		// The application's policy and the clipboard, which outlive the view
+		view_context& _context;
+		text_clipboard& _clipboard;
 
 		std::vector<list_item_ptr> _items;
 		list_item_ptr _selected_item;
@@ -88,6 +88,9 @@ namespace ui
 		mutable render::font_face _list_face = render::font_face::dialog;
 		mutable bool _list_face_valid = false;
 		int _header_height = 0;
+		int _prelude_height = 0;
+		bool _prelude_tracking = false;
+		bool _prelude_hover = false;
 		std::vector<list_column> _columns;
 		mutable table_layout::columns _column_layout;
 		table_layout::resize_gesture _column_drag;
@@ -123,6 +126,14 @@ namespace ui
 
 		// These hooks are application policy, not list mechanics.
 		virtual void draw_header(render::draw_context& dc, const core::recti& header_rect) const;
+		// Optional visual section placed above row 0 that scrolls off the top with the list.
+		[[nodiscard]] virtual int calc_prelude_height(int width) const;
+		virtual void draw_prelude(render::draw_context& dc, const core::recti& prelude_rect) const;
+		virtual bool on_prelude_pointer_down(core::pointi pt, const pointer_down_event& e);
+		virtual bool on_prelude_pointer_move(core::pointi pt, const pointer_move_event& e);
+		virtual bool on_prelude_pointer_up(core::pointi pt, const pointer_up_event& e);
+		virtual void on_prelude_pointer_leave();
+		virtual bool on_prelude_wheel(core::pointi pt, const wheel_event& e);
 		virtual void on_sort_changed(int column, bool ascending);
 		virtual void on_item_selected(const list_item_ptr& item, bool activated);
 		virtual void on_item_activated();
@@ -130,8 +141,10 @@ namespace ui
 		[[nodiscard]] virtual core::color32 item_text_color(const list_item& item) const;
 
 	public:
-		explicit list_view(const view_theme& theme, view_context* context = nullptr,
-		                   text_clipboard* clipboard = nullptr);
+		explicit list_view(const view_theme& theme, view_context& context = view_context::none(),
+		                   text_clipboard& clipboard = text_clipboard::system());
+		// The theme outlives the view, so a temporary one is refused.
+		template <class... Rest> explicit list_view(const view_theme&&, Rest&&...) = delete;
 		~list_view() override;
 
 		[[nodiscard]] list_item_ptr selected_item() const { return _selected_item; }
@@ -159,6 +172,7 @@ namespace ui
 
 		void navigate_next(bool forward, bool skip_groups = false, bool extend = false);
 		[[nodiscard]] int scroll_y() const { return _scroll_offset.y; }
+		[[nodiscard]] int prelude_height() const noexcept { return _prelude_height; }
 		[[nodiscard]] bool can_scroll() const;
 		void scroll_to(int offset);
 		void ensure_visible(const list_item_ptr& item);
@@ -172,23 +186,12 @@ namespace ui
 		void scroll_marks(std::vector<int>& centres) const override;
 
 		// The list is a control: layout and painting are called by the element tree,
-		// while these event methods are called by its input manager.
+		// while input and lifecycle events arrive through on_event.
 		core::sizei measure_content(render::measure_context& mc, int width_limit) const override;
-		void on_placed(render::measure_context& mc) override;
 		void paint(render::draw_context& dc, bool focused) const override;
-		void on_focus(bool focused, bool select_all) override;
-		bool on_key(char32_t key, platform::key_state keys) override;
-		bool on_text(std::string_view text) override;
-		void on_pointer_down(const platform::pointer_event& /*e*/) override;
-		void on_pointer_move(const platform::pointer_event& /*e*/) override;
-		void on_pointer_up(const platform::pointer_event& /*e*/) override;
-		void on_double_click(const platform::pointer_event& /*e*/) override;
-		void on_pointer_leave(const platform::pointer_event& /*e*/) override;
-		void on_capture_lost() override;
-		bool on_wheel(const platform::wheel_event& /*e*/) override;
+		bool on_event(const control_event& e) override;
 		std::vector<command_ptr> context_commands(core::pointi loc) override;
 		platform::cursor cursor_at(core::pointi loc) const override;
-		void scale_changed() override;
 
 		// Kept public for owners that rebuild rows outside the element tree.
 		void layout_list(render::measure_context& mc);

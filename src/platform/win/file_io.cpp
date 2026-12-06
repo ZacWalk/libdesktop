@@ -303,3 +303,220 @@ core::folder_path platform::current_directory()
 		result.resize(static_cast<size_t>(length) + 1);
 	}
 }
+
+void platform::read_files_async(const std::span<const core::file_path> paths,
+                                const core::function_ref<void(size_t index, async_file_read_result result)> on_complete,
+                                const core::cancel_token& token, const size_t max_in_flight,
+                                const uint64_t max_file_size)
+{
+	if (paths.empty() || !on_complete) return;
+
+	const HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+	if (!iocp)
+	{
+		for (size_t i = 0; i < paths.size(); ++i)
+		{
+			if (token.is_cancelled()) break;
+			on_complete(i, {paths[i], {}, failure(GetLastError())});
+		}
+		return;
+	}
+	const core::scope_exit close_iocp([iocp] { CloseHandle(iocp); });
+
+	struct read_slot
+	{
+		OVERLAPPED ov{};
+		HANDLE file = INVALID_HANDLE_VALUE;
+		size_t index = 0;
+		core::file_path path;
+		core::blob data;
+		uint64_t total_size = 0;
+		uint64_t offset = 0;
+		bool active = false;
+
+		void close()
+		{
+			if (file != INVALID_HANDLE_VALUE)
+			{
+				CloseHandle(file);
+				file = INVALID_HANDLE_VALUE;
+			}
+			active = false;
+		}
+
+		~read_slot() { close(); }
+	};
+
+	const auto slot_count = std::clamp<size_t>(max_in_flight, 1, 64);
+	std::vector<std::unique_ptr<read_slot>> slots;
+	slots.reserve(slot_count);
+	for (size_t i = 0; i < slot_count; ++i) slots.push_back(std::make_unique<read_slot>());
+
+	size_t next_index = 0;
+	size_t in_flight = 0;
+
+	const auto issue_chunk = [](read_slot& slot) -> DWORD
+	{
+		slot.ov = {};
+		slot.ov.Offset = static_cast<DWORD>(slot.offset & 0xFFFFFFFFull);
+		slot.ov.OffsetHigh = static_cast<DWORD>(slot.offset >> 32);
+		const auto remaining = slot.total_size - slot.offset;
+		const auto chunk = static_cast<DWORD>(std::min<uint64_t>(remaining, 16ull * 1024ull * 1024ull));
+		DWORD immediate = 0;
+		if (ReadFile(slot.file, slot.data.data() + slot.offset, chunk, &immediate, &slot.ov)) return ERROR_SUCCESS;
+		const auto err = GetLastError();
+		return err == ERROR_IO_PENDING ? ERROR_SUCCESS : err;
+	};
+
+	const auto fill_slots = [&]()
+	{
+		for (auto& slot_ptr : slots)
+		{
+			auto& slot = *slot_ptr;
+			while (!slot.active && next_index < paths.size() && !token.is_cancelled())
+			{
+				const auto idx = next_index++;
+				const auto path = paths[idx];
+				const auto native = to_file_system_path(path);
+				const HANDLE h = CreateFileW(native.c_str(), GENERIC_READ,
+				                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+				                             OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+				if (h == INVALID_HANDLE_VALUE)
+				{
+					on_complete(idx, {path, {}, failure(GetLastError())});
+					continue;
+				}
+
+				LARGE_INTEGER size_li{};
+				if (!GetFileSizeEx(h, &size_li) || size_li.QuadPart < 0)
+				{
+					const auto err = GetLastError();
+					CloseHandle(h);
+					on_complete(idx, {path, {}, failure(err)});
+					continue;
+				}
+
+				const auto file_bytes = static_cast<uint64_t>(size_li.QuadPart);
+				if (file_bytes == 0)
+				{
+					CloseHandle(h);
+					on_complete(idx, {path, {}, {file_op_result_code::ok}});
+					continue;
+				}
+				if (file_bytes > max_file_size)
+				{
+					CloseHandle(h);
+					file_op_result err{file_op_result_code::failed};
+					err.error_message = "file exceeds maximum read size";
+					on_complete(idx, {path, {}, std::move(err)});
+					continue;
+				}
+
+				if (!CreateIoCompletionPort(h, iocp, reinterpret_cast<ULONG_PTR>(&slot), 0))
+				{
+					const auto err = GetLastError();
+					CloseHandle(h);
+					on_complete(idx, {path, {}, failure(err)});
+					continue;
+				}
+
+				slot.file = h;
+				slot.index = idx;
+				slot.path = path;
+				slot.total_size = file_bytes;
+				slot.offset = 0;
+				slot.data = core::blob(static_cast<size_t>(file_bytes));
+				slot.active = true;
+
+				const auto start_err = issue_chunk(slot);
+				if (start_err != ERROR_SUCCESS)
+				{
+					slot.close();
+					slot.data.clear();
+					on_complete(idx, {path, {}, failure(start_err)});
+					continue;
+				}
+				++in_flight;
+			}
+		}
+	};
+
+	fill_slots();
+	bool cancel_issued = false;
+
+	while (in_flight > 0)
+	{
+		if (token.is_cancelled() && !cancel_issued)
+		{
+			cancel_issued = true;
+			for (auto& slot_ptr : slots)
+			{
+				if (slot_ptr->active && slot_ptr->file != INVALID_HANDLE_VALUE)
+					CancelIoEx(slot_ptr->file, &slot_ptr->ov);
+			}
+		}
+
+		DWORD transferred = 0;
+		ULONG_PTR key = 0;
+		OVERLAPPED* ov = nullptr;
+		const BOOL ok = GetQueuedCompletionStatus(iocp, &transferred, &key, &ov, 50);
+
+		if (!ov)
+		{
+			if (!ok && GetLastError() == WAIT_TIMEOUT) continue;
+			break;
+		}
+
+		auto* const slot = reinterpret_cast<read_slot*>(key);
+		if (!slot) continue;
+
+		if (ok && transferred > 0 && !token.is_cancelled())
+		{
+			slot->offset += transferred;
+			if (slot->offset < slot->total_size)
+			{
+				const auto next_err = issue_chunk(*slot);
+				if (next_err == ERROR_SUCCESS) continue;
+				const auto idx = slot->index;
+				const auto path = slot->path;
+				slot->close();
+				slot->data.clear();
+				--in_flight;
+				on_complete(idx, {path, {}, failure(next_err)});
+				fill_slots();
+				continue;
+			}
+
+			const auto idx = slot->index;
+			const auto path = slot->path;
+			auto blob = std::move(slot->data);
+			slot->close();
+			--in_flight;
+			on_complete(idx, {path, std::move(blob), {file_op_result_code::ok}});
+		}
+		else
+		{
+			const auto err = ok ? ERROR_HANDLE_EOF : GetLastError();
+			const auto idx = slot->index;
+			const auto path = slot->path;
+			slot->close();
+			slot->data.clear();
+			--in_flight;
+
+			if (token.is_cancelled() || err == ERROR_OPERATION_ABORTED)
+			{
+				on_complete(idx, {path, {}, {file_op_result_code::cancelled}});
+			}
+			else if (err == ERROR_HANDLE_EOF)
+			{
+				on_complete(idx, {path, {}, {file_op_result_code::ok}});
+			}
+			else
+			{
+				on_complete(idx, {path, {}, failure(err)});
+			}
+		}
+
+		fill_slots();
+	}
+}

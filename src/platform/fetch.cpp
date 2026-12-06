@@ -54,7 +54,7 @@ namespace
 	bool is_token(const std::string_view text)
 	{
 		return !text.empty() && std::ranges::all_of(text, [](const char c)
-		{ return is_alphanumeric(c) || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos; });
+		{ return is_alphanumeric(c) || std::string_view("!#$%&'*+-.^_`|~").contains(c); });
 	}
 
 	int hex_value(const char c)

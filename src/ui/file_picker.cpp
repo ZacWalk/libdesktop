@@ -70,22 +70,9 @@ namespace ui
 			show_as_focused();
 		}
 
-		void on_focus(const bool focused, const bool select_all) override
-		{
-			list_view::on_focus(focused, select_all);
-			_held = focused;
-			show_as_focused();
-		}
-
 		void paint(render::draw_context& dc, const bool focused) const override
 		{
 			list_view::paint(dc, focused || _following);
-		}
-
-		void scale_changed() override
-		{
-			list_view::scale_changed();
-			fit_extent();
 		}
 
 		// Shows the rows from first to last selected, or none.
@@ -131,82 +118,102 @@ namespace ui
 
 		int row_count() const { return static_cast<int>(_items.size()); }
 
-		void on_placed(render::measure_context& mc) override
+		bool on_event(const control_event& event) override
 		{
-			list_view::on_placed(mc);
-			// The header is as tall as the face now measured.
-			layout_list(mc);
-			fit_extent();
-		}
-
-		bool on_key(const char32_t key, const platform::key_state keys) override
-		{
-			if (keys.alt)
+			return ui::dispatch_or(event, [this](const control_event& e) { return list_view::on_event(e); },
+			                       [this](const focus_event& e)
 			{
-				if (key != platform::keys::UP) return false;
-				if (on_up) on_up();
+				list_view::on_event(e);
+				_held = e.focused;
+				show_as_focused();
+			},
+			                       [this](const scale_changed_event& e)
+			{
+				list_view::on_event(e);
+				fit_extent();
+			},
+			                       [this](const placed_event& e)
+			{
+				list_view::on_event(e);
+				// The header is as tall as the face now measured.
+				layout_list(e.mc());
+				fit_extent();
+			},
+			                       [this](const key_event& e) -> bool
+			{
+#ifdef __APPLE__
+				if (e.keys.meta && !e.keys.control && !e.keys.alt && e.key == platform::key::up)
+				{
+					if (on_up) on_up();
+					return true;
+				}
+#else
+				if (e.keys.alt)
+				{
+					if (e.key != platform::key::up) return false;
+					if (on_up) on_up();
+					return true;
+				}
+#endif
+
+				if (e.keys.primary() && !e.keys.alt)
+				{
+					if (e.key != platform::key::a || !_ranges || _items.empty()) return list_view::on_event(e);
+					set_selected(row_count() - 1);
+					_anchor_index = 0;
+					invalidate();
+					if (on_selected) on_selected(false);
+					return true;
+				}
+
+				if (e.key == platform::key::backspace)
+				{
+					if (on_up) on_up();
+					return true;
+				}
+
+				// A dialog's Escape is its own, unless the list is holding a column's drag.
+				if (e.key == platform::key::escape) return _column_drag.active() ? list_view::on_event(e) : false;
+
+				if (e.key == platform::key::down || e.key == platform::key::up)
+				{
+					navigate_next(e.key == platform::key::down, false, _ranges && e.keys.shift);
+					return true;
+				}
+
+				if (e.key == platform::key::home || e.key == platform::key::end || e.key == platform::key::page_up ||
+				    e.key == platform::key::page_down)
+				{
+					move_to(step_list_cursor(selected_index(), row_count(), e.key, page_rows(), false), e.keys.shift);
+					return true;
+				}
+
+				return list_view::on_event(e);
+			},
+			                       [this](const text_event& e) -> bool
+			{
+				if (!traits.typing || !on_typed) return false;
+				on_typed(e.text);
 				return true;
-			}
-
-			if (keys.control)
+			},
+			                       [this](const pointer_down_event& e)
 			{
-				if (key != U'A' || !_ranges || _items.empty()) return list_view::on_key(key, keys);
-				set_selected(row_count() - 1);
-				_anchor_index = 0;
-				invalidate();
-				if (on_selected) on_selected(false);
-				return true;
-			}
-
-			if (key == platform::keys::BACK)
+				auto press = e;
+				if (!_ranges) press.keys.shift = false;
+				list_view::on_event(press);
+			}, [this](const double_click_event& e)
 			{
-				if (on_up) on_up();
-				return true;
-			}
+				if (e.loc.y < _header_height || column_divider_at(e.loc) >= 0)
+				{
+					list_view::on_event(double_click_event{{.loc = e.loc, .keys = e.keys}});
+					return;
+				}
 
-			// A dialog's Escape is its own, unless the list is holding a column's drag.
-			if (key == platform::keys::ESCAPE) return _column_drag.active() ? list_view::on_key(key, keys) : false;
-
-			if (key == platform::keys::DOWN || key == platform::keys::UP)
-			{
-				navigate_next(key == platform::keys::DOWN, false, _ranges && keys.shift);
-				return true;
-			}
-
-			if (key == platform::keys::HOME || key == platform::keys::END || key == platform::keys::PRIOR ||
-			    key == platform::keys::NEXT)
-			{
-				move_to(step_list_cursor(selected_index(), row_count(), key, page_rows(), false), keys.shift);
-				return true;
-			}
-
-			return list_view::on_key(key, keys);
-		}
-
-		bool on_text(const std::string_view text) override
-		{
-			if (!traits.typing || !on_typed) return false;
-			on_typed(text);
-			return true;
-		}
-
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			auto press = e;
-			if (!_ranges) press.keys.shift = false;
-			list_view::on_pointer_down(press);
-		}
-
-		void on_double_click(const platform::pointer_event& e) override
-		{
-			if (e.loc.y < _header_height || column_divider_at(e.loc) >= 0)
-			{
-				list_view::on_double_click({.loc = e.loc, .keys = e.keys});
-				return;
-			}
-
-			on_pointer_down({.loc = e.loc, .keys = e.keys});
-			if (selection_from_point({e.loc.x, e.loc.y + _scroll_offset.y}) && on_activated) on_activated();
+				auto press = pointer_down_event{{.loc = e.loc, .keys = e.keys}};
+				if (!_ranges) press.keys.shift = false;
+				list_view::on_event(press);
+				if (selection_from_point({e.loc.x, e.loc.y + _scroll_offset.y}) && on_activated) on_activated();
+			});
 		}
 
 		std::vector<command_ptr> context_commands(core::pointi /*loc*/) override { return {}; }
@@ -271,7 +278,7 @@ namespace ui
 // The question asked before a file is replaced
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-bool ui::ask_to_replace(const frame_ptr& parent, const std::string& name)
+bool ui::ask_to_replace(ui::frame& parent, const std::string& name)
 {
 	constexpr int keep = 1;
 	constexpr int replace = 2;
@@ -294,7 +301,7 @@ bool ui::ask_to_replace(const frame_ptr& parent, const std::string& name)
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 ui::file_picker::file_picker(picker_options options, std::string title, picker_services services) :
-	_services(std::move(services)), _model(std::make_shared<picker_model>(std::move(options), _services.io)),
+	_services(std::move(services)), _model(std::make_unique<picker_model>(std::move(options), _services.io)),
 	_title(std::move(title))
 {
 	if (!_services.confirm_replace) _services.confirm_replace = ask_to_replace;
@@ -312,10 +319,9 @@ ui::file_picker::~file_picker()
 	}
 }
 
-void ui::file_picker::attach(const dialog_frame_ptr& frame)
+void ui::file_picker::attached()
 {
-	_frame = frame;
-	_frame->title(_title);
+	frame().title(_title);
 	build();
 
 	_model->changed = [this]
@@ -333,14 +339,12 @@ void ui::file_picker::build()
 {
 	const auto& text = platform::text();
 	const auto kind = _model->kind();
-	const auto weak = std::weak_ptr(shared_from_this());
-
-	// What a control does is the picker's, which it may no longer be by the time one is told.
-	const auto act = [weak](void (file_picker::*action)())
+	// What a control does is the picker's, which owns the control and so outlives what it calls.
+	const auto act = [this](void (file_picker::*action)())
 	{
-		return [weak, action]
+		return [this, action]
 		{
-			if (const auto self = weak.lock()) ((*self).*action)();
+			(this->*action)();
 		};
 	};
 
@@ -348,155 +352,150 @@ void ui::file_picker::build()
 	_root->flex_container.padding = {18, 16};
 	_root->flex_container.gap = {0, 10};
 
-	_heading = std::make_shared<text_element>(_title, render::font_face::title, render::text_style::single_line,
-	                                          element_options{});
-	_root->add(_heading);
+	{
+		auto heading = std::make_unique<text_element>(_title, render::font_face::title, render::text_style::single_line,
+		                                              element_options{});
+		_heading = heading.get();
+		_root->add(std::move(heading));
+	}
 
 	// The path, which can be typed or pasted into, and the way up.
 	edit_styles path_styles;
 	path_styles.select_all_on_focus = true;
 	path_styles.file_system_auto_complete = true;
-	path_styles.capture_key_down = [weak](const char32_t key, const platform::key_state keys)
+	path_styles.capture_key_down = [this](const platform::key key, const platform::key_state keys)
 	{
-		const auto self = weak.lock();
-		return self && self->path_key(key, keys);
+		return path_key(key, keys);
 	};
-	_path = detail::make_edit(path_styles, {}, {});
-	_path->flex = flex_item::grow | flex_item::shrink;
-	_path->flex.basis = 0;
-	_path->flex.min_size = {160, edit_height};
+	auto path = detail::make_edit(path_styles, {}, {});
+	path->flex = flex_item::grow | flex_item::shrink;
+	path->flex.basis = 0;
+	path->flex.min_size = {160, edit_height};
+	_path = path.get();
 
-	_up = push_button(text.picker_button_up.sv(), act(&file_picker::go_up));
-	_up->room = {16, 0};
-	_up->flex.shrink = 0;
+	auto up = push_button(text.picker_button_up.sv(), act(&file_picker::go_up));
+	up->room = {16, 0};
+	up->flex.shrink = 0;
+	_up = up.get();
 
-	const auto path_row = make_container(flex_direction::row);
+	auto path_row = make_container(flex_direction::row);
 	path_row->flex_container.gap = {8, 0};
-	path_row->add(_path);
-	path_row->add(_up);
-	_root->add(path_row);
+	path_row->add(std::move(path));
+	path_row->add(std::move(up));
+	_root->add(std::move(path_row));
 
 	// The places beside what the folder holds.
-	_places = std::make_shared<picker_list>(_theme, false, false);
-	_places->flex = flex_item::stretch;
-	_places->flex.basis = places_width;
-	_places->flex.min_size = {places_width, 120};
-	_places->on_selected = [weak](const bool activated)
+	auto places = std::make_unique<picker_list>(_theme, false, false);
+	places->flex = flex_item::stretch;
+	places->flex.basis = places_width;
+	places->flex.min_size = {places_width, 120};
+	places->on_selected = [this](const bool activated)
 	{
-		const auto self = weak.lock();
-		if (!self || !activated) return;
-		self->activate_place();
+		if (activated) activate_place();
 	};
-	_places->on_activated = [weak]
+	places->on_activated = [this]
 	{
-		if (const auto self = weak.lock()) self->activate_place();
+		activate_place();
 	};
-	_places->on_up = act(&file_picker::go_up);
+	places->on_up = act(&file_picker::go_up);
+	_places = places.get();
 
 	edit_styles filter_styles;
 	filter_styles.cue = std::string(text.picker_filter_cue.sv());
-	filter_styles.capture_key_down = [weak](const char32_t key, const platform::key_state keys)
+	filter_styles.capture_key_down = [this](const platform::key key, const platform::key_state keys)
 	{
-		const auto self = weak.lock();
-		return self && self->filter_key(key, keys);
+		return filter_key(key, keys);
 	};
-	_filter = detail::make_edit(filter_styles, {}, [weak](const std::string& typed)
-	{
-		if (const auto self = weak.lock()) self->_model->set_filter_text(typed);
-	});
-	_filter->flex = flex_item::stretch;
-	_filter->flex.basis = edit_height;
-	_filter->flex.shrink = 0;
+	auto filter = detail::make_edit(filter_styles, {},
+	                                [this](const std::string& typed) { _model->set_filter_text(typed); });
+	filter->flex = flex_item::stretch;
+	filter->flex.basis = edit_height;
+	filter->flex.shrink = 0;
+	_filter = filter.get();
 
-	_files = std::make_shared<picker_list>(_theme, _model->allows_multiple(), true);
-	_files->flex = flex_item::grow | flex_item::shrink | flex_item::stretch;
-	_files->flex.basis = 0;
-	_files->flex.min_size = {240, 120};
-	_files->set_columns({{std::string(text.picker_column_name.sv()), 6, false, true},
-	                     {std::string(text.picker_column_size.sv()), 2, true, false},
-	                     {std::string(text.picker_column_modified.sv()), 4, false, false}});
-	_files->set_sort(0, true);
-	_files->on_selected = [weak](const bool /*activated*/)
+	auto files = std::make_unique<picker_list>(_theme, _model->allows_multiple(), true);
+	files->flex = flex_item::grow | flex_item::shrink | flex_item::stretch;
+	files->flex.basis = 0;
+	files->flex.min_size = {240, 120};
+	files->set_columns({{std::string(text.picker_column_name.sv()), 6, false, true},
+	                    {std::string(text.picker_column_size.sv()), 2, true, false},
+	                    {std::string(text.picker_column_modified.sv()), 4, false, false}});
+	files->set_sort(0, true);
+	files->on_selected = [this](const bool /*activated*/)
 	{
-		const auto self = weak.lock();
-		if (!self) return;
-		self->_model->select_rows(self->_files->selected_range().first, self->_files->selected_range().second);
+		_model->select_rows(_files->selected_range().first, _files->selected_range().second);
 	};
-	_files->on_activated = act(&file_picker::activate);
-	_files->on_up = act(&file_picker::go_up);
-	_files->on_sorted = [weak](const int column, const bool ascending)
+	files->on_activated = act(&file_picker::activate);
+	files->on_up = act(&file_picker::go_up);
+	files->on_sorted = [this](const int column, const bool ascending)
 	{
-		if (const auto self = weak.lock()) self->_model->sort(column, ascending);
+		_model->sort(column, ascending);
 	};
-	_files->on_typed = [weak](const std::string_view typed)
+	files->on_typed = [this](const std::string_view typed)
 	{
-		if (const auto self = weak.lock()) self->typed_in_list(typed);
+		typed_in_list(typed);
 	};
+	_files = files.get();
 
-	_status = std::make_shared<text_element>(std::string{}, render::font_face::dialog, render::text_style::single_line,
-	                                         element_options{});
-	_status->foreground_color(style::tone_text(style::tone::muted));
+	auto status = std::make_unique<text_element>(std::string{}, render::font_face::dialog,
+	                                             render::text_style::single_line, element_options{});
+	status->foreground_color(style::tone_text(style::tone::muted));
+	_status = status.get();
 
-	const auto rows = make_container(flex_direction::column);
+	auto rows = make_container(flex_direction::column);
 	rows->flex = flex_item::grow | flex_item::shrink | flex_item::stretch;
 	rows->flex.basis = 0;
 	rows->flex_container.gap = {0, 8};
-	rows->add(_filter);
-	rows->add(_files);
+	rows->add(std::move(filter));
+	rows->add(std::move(files));
 
-	const auto body = make_container(flex_direction::row);
+	auto body = make_container(flex_direction::row);
 	body->flex = flex_item::grow | flex_item::shrink | flex_item::stretch;
 	body->flex.basis = 0;
 	body->flex.min_size = {0, 200};
 	body->flex_container.gap = {12, 0};
-	body->add(_places);
-	body->add(rows);
-	_root->add(body);
-	_root->add(_status);
+	body->add(std::move(places));
+	body->add(std::move(rows));
+	_root->add(std::move(body));
+	_root->add(std::move(status));
 
 	// A save is named.
 	edit_styles name_styles;
-	_name = detail::make_edit(name_styles, _model->name(), [weak](const std::string& typed)
-	{
-		if (const auto self = weak.lock()) self->_model->set_name(typed);
-	});
-	_name->flex = flex_item::grow | flex_item::shrink;
-	_name->flex.basis = 0;
-	_name->flex.min_size = {160, edit_height};
+	auto name = detail::make_edit(name_styles, _model->name(),
+	                              [this](const std::string& typed) { _model->set_name(typed); });
+	name->flex = flex_item::grow | flex_item::shrink;
+	name->flex.basis = 0;
+	name->flex.min_size = {160, edit_height};
+	_name = name.get();
 
-	auto name_label = std::make_shared<text_element>(std::string(text.picker_name_label.sv()),
+	auto name_label = std::make_unique<text_element>(std::string(text.picker_name_label.sv()),
 	                                                 render::font_face::dialog, render::text_style::single_line,
 	                                                 element_options{});
 	name_label->flex.shrink = 0;
 
-	const auto name_row = make_container(flex_direction::row, flex_align::center);
+	auto name_row = make_container(flex_direction::row, flex_align::center);
 	name_row->flex_container.gap = {8, 0};
-	name_row->add(name_label);
-	name_row->add(_name);
+	name_row->add(std::move(name_label));
+	name_row->add(std::move(name));
 	name_row->is_visible(kind == picker_kind::save_file);
-	_root->add(name_row);
+	_root->add(std::move(name_row));
 
-	_root->add(std::make_shared<divider_element>());
+	_root->add(std::make_unique<divider_element>());
 
 	// The type, and the answers.
-	_type = push_button(std::string_view{}, act(&file_picker::show_filter_menu));
-	_type->room = {16, 0};
-	_type->flex.shrink = 1;
-	_type->is_visible(kind != picker_kind::folder);
+	auto type = push_button(std::string_view{}, act(&file_picker::show_filter_menu));
+	type->room = {16, 0};
+	type->flex.shrink = 1;
+	type->is_visible(kind != picker_kind::folder);
+	_type = type.get();
 
-	const auto cancel = push_button(text.picker_button_cancel.sv(), [weak]
-	{
-		if (const auto self = weak.lock()) self->close(false);
-	});
+	auto cancel = push_button(text.picker_button_cancel.sv(), [this] { close(false); });
 	const auto commit_label = kind == picker_kind::folder      ? text.picker_button_select.sv()
 	                          : kind == picker_kind::save_file ? text.picker_button_save.sv()
 	                                                           : text.picker_button_open.sv();
-	const auto commit = push_button(commit_label, [weak]
-	{
-		if (const auto self = weak.lock()) self->_model->commit();
-	}, button_role::primary);
+	auto commit = push_button(commit_label, [this] { _model->commit(); }, button_role::primary);
 
-	for (const auto& b : {cancel, commit})
+	for (auto* const b : {cancel.get(), commit.get()})
 	{
 		b->room = {28, 0};
 		b->flex.shrink = 0;
@@ -505,12 +504,12 @@ void ui::file_picker::build()
 	// Pushes the answers to the right of the type.
 	cancel->flex.main_start_auto = true;
 
-	const auto footer = make_container(flex_direction::row, flex_align::center);
+	auto footer = make_container(flex_direction::row, flex_align::center);
 	footer->flex_container.gap = {8, 0};
-	footer->add(_type);
-	footer->add(cancel);
-	footer->add(commit);
-	_root->add(footer);
+	footer->add(std::move(type));
+	footer->add(std::move(cancel));
+	footer->add(std::move(commit));
+	_root->add(std::move(footer));
 }
 
 void ui::file_picker::focus_initial()
@@ -576,10 +575,9 @@ void ui::file_picker::refresh()
 		_type->enable(filters.size() > 1);
 	}
 
-	if (_frame)
 	{
-		if (relayout) _frame->layout();
-		_frame->invalidate();
+		if (relayout) frame().layout();
+		frame().invalidate();
 	}
 }
 
@@ -681,7 +679,7 @@ void ui::file_picker::on_outcome(const picker_outcome result)
 	{
 	case picker_outcome::chosen: close(true); return;
 	case picker_outcome::confirm_overwrite:
-		if (_services.confirm_replace(_frame, _model->pending_name())) _model->accept_overwrite();
+		if (_services.confirm_replace(frame(), _model->pending_name())) _model->accept_overwrite();
 		return;
 	case picker_outcome::nothing_chosen:
 		_notice = std::string(_model->kind() == picker_kind::save_file ? text.picker_type_name.sv()
@@ -691,13 +689,13 @@ void ui::file_picker::on_outcome(const picker_outcome result)
 	}
 
 	refresh_status();
-	if (_frame) _frame->invalidate();
+	frame().invalidate();
 }
 
 void ui::file_picker::close(const bool accept)
 {
 	_accepted = accept;
-	if (_frame) _frame->close(!accept);
+	frame().close(!accept);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -731,10 +729,7 @@ void ui::file_picker::typed_in_list(const std::string_view typed)
 
 void ui::file_picker::show_filter_menu()
 {
-	if (!_frame) return;
-
 	std::vector<command_ptr> commands;
-	const auto weak = std::weak_ptr(shared_from_this());
 	const auto& filters = _model->filters();
 
 	for (size_t i = 0; i < filters.size(); ++i)
@@ -743,23 +738,20 @@ void ui::file_picker::show_filter_menu()
 		choice->text = escape_mnemonic(filters[i].text);
 		choice->checkable = true;
 		choice->checked = i == _model->filter_index();
-		choice->invoke = [weak, i]
-		{
-			if (const auto self = weak.lock()) self->_model->select_filter(i);
-		};
+		// A choice made once the picker has gone, its menu outliving it, is dropped.
+		choice->invoke = guard([this, i] { _model->select_filter(i); });
 		commands.push_back(std::move(choice));
 	}
 
-	_frame->track_menu(_type->window_bounds(), commands);
+	frame().track_menu(_type->window_bounds(), commands);
 }
 
-bool ui::file_picker::filter_key(const char32_t key, const platform::key_state keys)
+bool ui::file_picker::filter_key(const platform::key key, const platform::key_state keys)
 {
-	if (keys.alt) return false;
-	if (keys.control) return false;
+	if (keys.has_command_modifier()) return false;
 
-	if (key == platform::keys::DOWN || key == platform::keys::UP || key == platform::keys::NEXT ||
-	    key == platform::keys::PRIOR)
+	if (key == platform::key::down || key == platform::key::up || key == platform::key::page_down ||
+	    key == platform::key::page_up)
 	{
 		const auto count = static_cast<int>(_model->shown_count());
 		const auto at = _model->selection().second;
@@ -768,7 +760,7 @@ bool ui::file_picker::filter_key(const char32_t key, const platform::key_state k
 		return true;
 	}
 
-	if (key == platform::keys::RETURN)
+	if (key == platform::key::enter)
 	{
 		// With a row to act on, Enter acts on it; with none, it is the dialog's own.
 		if (_model->selection().first < 0) return false;
@@ -777,7 +769,7 @@ bool ui::file_picker::filter_key(const char32_t key, const platform::key_state k
 	}
 
 	// With nothing to delete, Backspace leaves the folder.
-	if (key == platform::keys::BACK && _filter->text().empty())
+	if (key == platform::key::backspace && _filter->text().empty())
 	{
 		_model->up();
 		return true;
@@ -786,9 +778,9 @@ bool ui::file_picker::filter_key(const char32_t key, const platform::key_state k
 	return false;
 }
 
-bool ui::file_picker::path_key(const char32_t key, const platform::key_state keys)
+bool ui::file_picker::path_key(const platform::key key, const platform::key_state keys)
 {
-	if (key == platform::keys::RETURN && !keys.control && !keys.alt)
+	if (key == platform::key::enter && !keys.has_command_modifier())
 	{
 		// A suggestion chosen is accepted before the path is gone to.
 		if (_path->claims_key(key, keys)) return false;
@@ -799,50 +791,64 @@ bool ui::file_picker::path_key(const char32_t key, const platform::key_state key
 	return false;
 }
 
-bool ui::file_picker::key_down(const char32_t key, const platform::key_state keys)
-{
-	if (keys.alt && key == platform::keys::UP && !keys.control)
-	{
-		_model->up();
-		return true;
-	}
-
-	if (keys.alt || keys.control)
-	{
-		// Ctrl+L, as a browser has it: to the path.
-		if (keys.control && !keys.alt && key == U'L')
-		{
-			_path->focus();
-			_path->select_all();
-			return true;
-		}
-
-		return false;
-	}
-
-	if (key == platform::keys::BACK)
-	{
-		_model->up();
-		return true;
-	}
-
-	// Reads the folder again.
-	if (key == platform::keys::F5 && !_model->folder().is_empty())
-	{
-		_model->navigate(_model->folder());
-		return true;
-	}
-
-	return false;
-}
-
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // The frame's host
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-void ui::file_picker::focus_changed(const bool /*has_focus*/, const control_ptr& /*child*/)
+bool ui::file_picker::on_event(const frame_event& event)
 {
-	if (_files && _filter) _files->follow_keyboard(_filter->has_focus());
+	return ui::dispatch(event,
+	                    [this](const key_event& e) -> bool
+	{
+	// Alt+Up on Windows/Linux, Cmd+Up on macOS (Finder convention) goes to the parent folder.
+#ifdef __APPLE__
+		const auto go_up = e.keys.meta && e.key == platform::key::up && !e.keys.control && !e.keys.alt;
+#else
+		const auto go_up = e.keys.alt && e.key == platform::key::up && !e.keys.control && !e.keys.meta;
+#endif
+		if (go_up)
+		{
+			_model->up();
+			return true;
+		}
+
+		if (e.keys.has_command_modifier())
+		{
+			// Ctrl+L (Cmd+L on macOS), as a browser has it: to the path.
+			if (e.keys.primary() && !e.keys.alt && e.key == platform::key::l)
+			{
+				_path->focus();
+				_path->select_all();
+				return true;
+			}
+
+			return false;
+		}
+
+		if (e.key == platform::key::backspace)
+		{
+			_model->up();
+			return true;
+		}
+
+		// Reads the folder again.
+		if (e.key == platform::key::f5 && !_model->folder().is_empty())
+		{
+			_model->navigate(_model->folder());
+			return true;
+		}
+
+		return false;
+	},
+	                    // The files' selection shows as active while the filter box, which moves it, has the keyboard.
+	                    [this](const focus_changed_event&)
+	{
+		if (_files && _filter) _files->follow_keyboard(_filter->has_focus());
+	}, [this](const destroy_event&)
+	{
+		_model->changed = {};
+		_model->outcome = {};
+	});
 }
 
 void ui::file_picker::on_window_layout(render::measure_context& mc, const core::sizei extent, const bool minimized)
@@ -856,29 +862,22 @@ void ui::file_picker::on_window_paint(render::draw_context& dc)
 	if (_root) _root->render(dc, {});
 }
 
-void ui::file_picker::on_window_destroy()
-{
-	_model->changed = {};
-	_model->outcome = {};
-	_frame.reset();
-}
-
 // The dialog has no caption, so its title is the ground it is moved by.
 bool ui::file_picker::is_caption_area(const core::pointi loc) const
 {
 	return _heading && loc.y < _heading->bounds.bottom + _heading->porch().cy;
 }
 
-void ui::file_picker::visit_elements(const std::function<void(const element_ptr&, core::pointi)>& visit)
+void ui::file_picker::visit_elements(core::function_ref<void(element&, core::pointi)> visit)
 {
-	if (_root) visit(_root, {});
+	if (_root) visit(*_root, {});
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // The entry points
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-bool ui::pick_folder(const frame_ptr& parent, core::folder_path& path, const std::string_view title,
+bool ui::pick_folder(ui::frame& parent, core::folder_path& path, const std::string_view title,
                      const picker_services& services)
 {
 	picker_options options;
@@ -887,14 +886,14 @@ bool ui::pick_folder(const frame_ptr& parent, core::folder_path& path, const std
 	options.home = platform::known_path(platform::known_folder::home);
 
 	const auto heading = title.empty() ? std::string(platform::text().select_folder.sv()) : std::string(title);
-	const auto picker = std::make_shared<file_picker>(std::move(options), heading, services);
+	file_picker picker(std::move(options), heading, services);
 	if (!show_dialog(parent, picker, picker_size)) return false;
 
-	path = picker->model().chosen_folder();
+	path = picker.model().chosen_folder();
 	return true;
 }
 
-bool ui::pick_open_paths(const frame_ptr& parent, std::vector<core::file_path>& paths,
+bool ui::pick_open_paths(ui::frame& parent, std::vector<core::file_path>& paths,
                          const std::vector<platform::file_dialog_filter>& filters, const bool allow_multiple,
                          const std::string_view title, const picker_services& services)
 {
@@ -909,14 +908,14 @@ bool ui::pick_open_paths(const frame_ptr& parent, std::vector<core::file_path>& 
 	const auto heading = title.empty()
 	                         ? std::string((allow_multiple ? text.picker_open_files : text.picker_open_file).sv())
 	                         : std::string(title);
-	const auto picker = std::make_shared<file_picker>(std::move(options), heading, services);
+	file_picker picker(std::move(options), heading, services);
 	if (!show_dialog(parent, picker, picker_size)) return false;
 
-	paths = picker->model().chosen_files();
+	paths = picker.model().chosen_files();
 	return !paths.empty();
 }
 
-bool ui::pick_save_path(const frame_ptr& parent, core::file_path& path,
+bool ui::pick_save_path(ui::frame& parent, core::file_path& path,
                         const std::vector<platform::file_dialog_filter>& filters, const std::string_view title,
                         const picker_services& services)
 {
@@ -928,18 +927,18 @@ bool ui::pick_save_path(const frame_ptr& parent, core::file_path& path,
 	options.name = std::string(path.name().sv());
 
 	const auto heading = title.empty() ? std::string(platform::text().picker_save_file.sv()) : std::string(title);
-	const auto picker = std::make_shared<file_picker>(std::move(options), heading, services);
+	file_picker picker(std::move(options), heading, services);
 	if (!show_dialog(parent, picker, picker_size)) return false;
 
-	if (picker->model().chosen_files().empty()) return false;
-	path = picker->model().chosen_files().front();
+	if (picker.model().chosen_files().empty()) return false;
+	path = picker.model().chosen_files().front();
 	return true;
 }
 
-void ui::install_file_pickers(std::function<frame_ptr(platform::window* owner)> parent_of)
+void ui::install_file_pickers(std::function<ui::frame*(platform::window* owner)> parent_of)
 {
 	// A window can be made on the UI thread alone, which is where the dialog is shown.
-	const auto parent = [parent_of = std::move(parent_of)](platform::window* owner) -> frame_ptr
+	const auto parent = [parent_of = std::move(parent_of)](platform::window* owner) -> ui::frame*
 	{
 		if (!platform::is_ui_thread())
 		{
@@ -954,23 +953,23 @@ void ui::install_file_pickers(std::function<frame_ptr(platform::window* owner)> 
 
 	pickers.browse_for_folder = [parent](platform::window* owner, core::folder_path& path, const std::string_view title)
 	{
-		const auto over = parent(owner);
-		return over && pick_folder(over, path, title);
+		auto* const over = parent(owner);
+		return over && pick_folder(*over, path, title);
 	};
 
 	pickers.open_paths = [parent](platform::window* owner, std::vector<core::file_path>& paths,
 	                              const std::vector<platform::file_dialog_filter>& filters, const bool allow_multiple,
 	                              const std::string_view title)
 	{
-		const auto over = parent(owner);
-		return over && pick_open_paths(over, paths, filters, allow_multiple, title);
+		auto* const over = parent(owner);
+		return over && pick_open_paths(*over, paths, filters, allow_multiple, title);
 	};
 
 	pickers.save_path = [parent](platform::window* owner, core::file_path& path,
 	                             const std::vector<platform::file_dialog_filter>& filters, const std::string_view title)
 	{
-		const auto over = parent(owner);
-		return over && pick_save_path(over, path, filters, title);
+		auto* const over = parent(owner);
+		return over && pick_save_path(*over, path, filters, title);
 	};
 
 	platform::set_file_pickers(std::move(pickers));

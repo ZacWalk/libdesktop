@@ -128,7 +128,7 @@ namespace
 		}
 
 		// The one in front has the pointer, so they are asked from the front.
-		ui::controller_ptr controller_from_location(const ui::element_host_ptr& host, const core::pointi loc,
+		ui::controller_ptr controller_from_location(ui::element_host& host, const core::pointi loc,
 		                                            const core::pointi element_offset,
 		                                            ui::hit_test_context& ctx) override
 		{
@@ -153,13 +153,19 @@ namespace
 
 	// Content scrolled up and down within the room it is given: by the wheel, and by the bar it shows down its right
 	// while the content is taller than that room.
-	class scroll_element final : public ui::element, public std::enable_shared_from_this<scroll_element>
+	class scroll_element final : public ui::element
 	{
 		ui::element_ptr _content;
 		ui::scroller _scroller;
-		// Told of a scroll, so it draws again and finds the controls scrolled where they now are; known once the
-		// region has been pointed at or sent an event.
-		std::weak_ptr<ui::element_host> _host;
+		// The frame whose host is told of a scroll, so it draws again and finds the controls scrolled where they now
+		// are: known once the region has been pointed at or sent an event.
+		ui::frame_id _frame = 0;
+
+		[[nodiscard]] ui::element_host* drawn_by() const
+		{
+			auto* const f = ui::find_frame(_frame);
+			return f && f->listener() ? f->listener()->as_element_host() : nullptr;
+		}
 
 	public:
 		explicit scroll_element(ui::element_ptr content) :
@@ -226,16 +232,45 @@ namespace
 			}
 		}
 
-		void visit_children(const std::function<void(const ui::element_ptr&)>& visit) const override
+		void visit_children(core::function_ref<void(ui::element&)> visit) const override
 		{
-			if (_content) visit(_content);
+			if (_content) visit(*_content);
 		}
 
 		core::pointi children_offset() const override { return -_scroller.scroll_offset(); }
+		bool clips_children() const override { return true; }
+
+		bool reveal_rect(const core::recti target) override
+		{
+			if (!_scroller.can_scroll() || target.is_empty() || bounds.is_empty()) return false;
+
+			const auto before = _scroller.scroll_offset();
+			auto y = before.y;
+			const auto visible_top = target.top - y;
+			const auto visible_bottom = target.bottom - y;
+
+			if (visible_bottom > bounds.bottom) y = target.bottom - bounds.bottom;
+			if (visible_top < bounds.top) y = target.top - bounds.top;
+
+			const auto most = std::max(0, _scroller.scroll_extent().cy - _scroller.client_bounds().height());
+			y = std::clamp(y, 0, most);
+			if (y == before.y) return false;
+
+			if (auto* const host = drawn_by())
+			{
+				_scroller.scroll_offset(*host, before.x, y);
+			}
+			else
+			{
+				_scroller.scroll_offset({before.x, y});
+			}
+
+			return _scroller.scroll_offset() != before;
+		}
 
 		void dispatch_event(const ui::element_event& event) override
 		{
-			if (event.host) _host = event.host;
+			if (event.host) _frame = event.host->frame().id();
 			if (_content) _content->dispatch_event(event);
 		}
 
@@ -263,9 +298,9 @@ namespace
 			if (!_scroller.can_scroll() || !bounds.offset(element_offset).contains(loc)) return false;
 
 			const auto before = _scroller.scroll_offset();
-			if (const auto host = _host.lock())
+			if (auto* const host = drawn_by())
 			{
-				_scroller.scroll_offset(host, before.x, before.y - delta);
+				_scroller.scroll_offset(*host, before.x, before.y - delta);
 			}
 			else
 			{
@@ -278,17 +313,16 @@ namespace
 			return _scroller.scroll_offset() != before;
 		}
 
-		ui::controller_ptr controller_from_location(const ui::element_host_ptr& host, const core::pointi loc,
+		ui::controller_ptr controller_from_location(ui::element_host& host, const core::pointi loc,
 		                                            const core::pointi element_offset,
 		                                            ui::hit_test_context& ctx) override
 		{
-			_host = host;
+			_frame = host.frame().id();
 			if (!bounds.offset(element_offset).contains(loc)) return nullptr;
 
 			const auto bar = _scroller.scroll_bounds().offset(element_offset);
 			if (_scroller.can_scroll() && ctx.occluded(bar))
-				return std::make_shared<ui::scroll_controller>(host, _scroller, bar, element_offset,
-				                                               shared_from_this());
+				return std::make_unique<ui::scroll_controller>(host, _scroller, bar, element_offset);
 
 			ctx.confine(bounds.offset(element_offset));
 			return element::controller_from_location(host, loc, element_offset, ctx);
@@ -298,7 +332,7 @@ namespace
 
 ui::elements_ptr ui::detail::make_flex(const flex_direction direction, const flex_options& options)
 {
-	auto result = std::make_shared<elements>();
+	auto result = std::make_unique<elements>();
 	result->padding(0);
 	result->margin(0);
 
@@ -317,64 +351,64 @@ ui::elements_ptr ui::detail::make_flex(const flex_direction direction, const fle
 
 ui::elements_ptr ui::detail::make_stack(const flex_align align)
 {
-	return std::make_shared<stack_element>(align);
+	return std::make_unique<stack_element>(align);
 }
 
 ui::element_ptr ui::spacer()
 {
-	return std::make_shared<spacer_element>(0);
+	return std::make_unique<spacer_element>(0);
 }
 
 ui::element_ptr ui::spacer(const int length)
 {
-	return std::make_shared<spacer_element>(std::max(1, length));
+	return std::make_unique<spacer_element>(std::max(1, length));
 }
 
 ui::element_ptr ui::divider()
 {
-	return std::make_shared<divider_element>();
+	return std::make_unique<divider_element>();
 }
 
 ui::element_ptr ui::vertical_divider()
 {
-	return std::make_shared<vertical_rule>();
+	return std::make_unique<vertical_rule>();
 }
 
 ui::element_ptr ui::scroll(element_ptr content)
 {
-	return std::make_shared<scroll_element>(std::move(content));
+	return std::make_unique<scroll_element>(std::move(content));
 }
 
 namespace
 {
-	std::shared_ptr<ui::text_element> make_text(const std::string_view words, const render::font_face font,
+	std::unique_ptr<ui::text_element> make_text(const std::string_view words, const render::font_face font,
 	                                            const render::text_style style)
 	{
-		auto result = std::make_shared<ui::text_element>(words, font, style, ui::element_options{});
+		auto result = std::make_unique<ui::text_element>(words, font, style, ui::element_options{});
 		// The line it is in spaces it, by its gap.
 		result->padding(0);
 		return result;
 	}
 }
 
-std::shared_ptr<ui::text_element> ui::label(const std::string_view words)
+std::unique_ptr<ui::text_element> ui::label(const std::string_view words)
 {
 	return make_text(words, render::font_face::dialog, render::text_style::single_line);
 }
 
-std::shared_ptr<ui::text_element> ui::heading(const std::string_view words)
+std::unique_ptr<ui::text_element> ui::heading(const std::string_view words)
 {
 	return make_text(words, render::font_face::title, render::text_style::single_line);
 }
 
-std::shared_ptr<ui::text_element> ui::text(const std::string_view words)
+std::unique_ptr<ui::text_element> ui::text(const std::string_view words)
 {
 	return make_text(words, render::font_face::dialog, render::text_style::multiline);
 }
 
-std::shared_ptr<ui::link_element> ui::link(const std::string_view words, std::function<void()> on_click)
+std::unique_ptr<ui::link_element> ui::link(const std::string_view words, core::move_only_function<void()> on_click)
 {
-	auto result = std::make_shared<link_element>(words, std::move(on_click), render::font_face::dialog,
+	auto result = std::make_unique<link_element>(words, std::move(on_click), render::font_face::dialog,
 	                                             render::text_style::single_line);
 	result->padding(0);
 	return result;
@@ -387,55 +421,59 @@ ui::element_ptr ui::icon(const icon_index glyph)
 	return result;
 }
 
-ui::button_ptr ui::push_button(const std::string_view words, std::function<void()> on_click, const button_role role)
+ui::button_ptr ui::push_button(const std::string_view words, core::move_only_function<void()> on_click,
+                               const button_role role)
 {
 	return push_button(icon_index{}, words, std::move(on_click), role);
 }
 
-ui::button_ptr ui::push_button(const icon_index glyph, const std::string_view words, std::function<void()> on_click,
-                               const button_role role)
+ui::button_ptr ui::push_button(const icon_index glyph, const std::string_view words,
+                               core::move_only_function<void()> on_click, const button_role role)
 {
 	return detail::make_button(glyph, words, {}, std::move(on_click), role == button_role::primary);
 }
 
 ui::button_ptr ui::command_link(const icon_index glyph, const std::string_view title, const std::string_view details,
-                                std::function<void()> on_click)
+                                core::move_only_function<void()> on_click)
 {
 	return detail::make_button(glyph, title, details, std::move(on_click), false);
 }
 
-ui::button_ptr ui::checkbox(const std::string_view words, const bool checked, std::function<void(bool)> on_change)
+ui::button_ptr ui::checkbox(const std::string_view words, const bool checked,
+                            core::move_only_function<void(bool)> on_change)
 {
 	return detail::make_check_button(checked, words, false, std::move(on_change), radio_group_default);
 }
 
-ui::button_ptr ui::radio_button(const std::string_view words, const bool checked, std::function<void(bool)> on_change,
-                                const int group)
+ui::button_ptr ui::radio_button(const std::string_view words, const bool checked,
+                                core::move_only_function<void(bool)> on_change, const int group)
 {
 	return detail::make_check_button(checked, words, true, std::move(on_change), group);
 }
 
 ui::elements_ptr ui::radio_group(const std::vector<std::string>& options, const int selected,
-                                 const std::function<void(int)>& on_change, const flex_direction direction)
+                                 core::move_only_function<void(int)> on_change, const flex_direction direction)
 {
 	const auto group = next_radio_group();
 	// Down a column each button is as wide as its label, so the one with the keyboard is lit no wider.
 	auto result = detail::make_flex(direction, {.align = direction == flex_direction::column ? flex_align::start
 	                                                                                         : flex_align::center});
+	const auto shared = on_change ? std::make_shared<core::move_only_function<void(int)>>(std::move(on_change))
+	                              : std::shared_ptr<core::move_only_function<void(int)>>{};
 
 	for (size_t i = 0; i < options.size(); ++i)
 	{
 		const auto index = static_cast<int>(i);
-		result->add(radio_button(options[i], index == selected, [on_change, index](const bool checked)
+		result->add(radio_button(options[i], index == selected, [shared, index](const bool checked)
 		{
-			if (checked && on_change) on_change(index);
+			if (checked && shared && *shared) (*shared)(index);
 		}, group));
 	}
 
 	return result;
 }
 
-ui::edit_ptr ui::text_input(const std::string_view words, std::function<void(const std::string&)> on_change,
+ui::edit_ptr ui::text_input(const std::string_view words, core::move_only_function<void(const std::string&)> on_change,
                             const edit_styles& styles)
 {
 	auto result = detail::make_edit(styles, words, std::move(on_change));
@@ -445,7 +483,7 @@ ui::edit_ptr ui::text_input(const std::string_view words, std::function<void(con
 	return result;
 }
 
-ui::edit_ptr ui::text_area(const std::string_view words, std::function<void(const std::string&)> on_change,
+ui::edit_ptr ui::text_area(const std::string_view words, core::move_only_function<void(const std::string&)> on_change,
                            edit_styles styles)
 {
 	styles.multi_line = true;
@@ -457,7 +495,7 @@ ui::edit_ptr ui::text_area(const std::string_view words, std::function<void(cons
 }
 
 ui::slider_control_ptr ui::slider(const int value, const int min, const int max,
-                                  std::function<void(int value, bool tracking)> on_change)
+                                  core::move_only_function<void(int value, bool tracking)> on_change)
 {
 	auto result = detail::make_slider(min, max, std::move(on_change));
 	result->value(value);
@@ -467,19 +505,20 @@ ui::slider_control_ptr ui::slider(const int value, const int min, const int max,
 	return result;
 }
 
-ui::date_time_control_ptr ui::date_input(const core::date_t value, std::function<void(core::date_t)> on_change,
+ui::date_time_control_ptr ui::date_input(const core::date_t value,
+                                         core::move_only_function<void(core::date_t)> on_change,
                                          const bool include_time)
 {
 	return detail::make_date_time_control(value, std::move(on_change), include_time);
 }
 
-ui::tab_view_ptr ui::tabs(std::vector<tab_page> pages, tab_events events, const tab_styles styles)
+ui::tab_view_ptr ui::detail::make_tabs(std::vector<tab_page> pages, tab_events events, const tab_styles styles)
 {
 	return detail::make_tab_view(std::move(pages), 0, std::move(events), styles);
 }
 
 ui::dropdown_list_ptr ui::dropdown(std::vector<std::string> items, const int selected,
-                                   std::function<void(int)> on_change)
+                                   core::move_only_function<void(int)> on_change)
 {
 	return detail::make_dropdown_list(std::move(items), selected, std::move(on_change));
 }

@@ -16,6 +16,7 @@ namespace render::detail
 {
 	bool backend_startup(bool use_gpu);
 	void backend_shutdown();
+	bool backend_recover_gpu();
 	bool backend_downgrade();
 	bool backend_gpu_active();
 
@@ -29,6 +30,278 @@ namespace
 {
 	constexpr uint32_t hidden_standby_timer_id = 0xD1FF;
 	constexpr std::chrono::milliseconds hidden_standby_poll{250};
+
+	// Process-wide SDL_GPU device (Metal on macOS, Vulkan on Linux), created when render::startup(true) runs on a
+	// non-offscreen video driver and torn down on render::shutdown() or device-loss downgrade.
+	SDL_GPUDevice* gpu_device = nullptr;
+
+	bool is_offscreen_video_driver()
+	{
+		const auto* const driver = SDL_GetCurrentVideoDriver();
+		if (!driver) return true;
+		const std::string_view name(driver);
+		return name == "offscreen" || name == "dummy";
+	}
+
+	SDL_GPUDevice* create_gpu_device()
+	{
+		if (SDL_WasInit(SDL_INIT_VIDEO) == 0 || is_offscreen_video_driver()) return nullptr;
+		const auto formats = static_cast<SDL_GPUShaderFormat>(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL);
+		auto* const device = SDL_CreateGPUDevice(formats, false, nullptr);
+		if (!device) return nullptr;
+		if (!SDL_GPUTextureSupportsFormat(device, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, SDL_GPU_TEXTURETYPE_2D,
+		                                  SDL_GPU_TEXTUREUSAGE_SAMPLER))
+		{
+			SDL_DestroyGPUDevice(device);
+			return nullptr;
+		}
+		if (const auto* const name = SDL_GetGPUDeviceDriver(device))
+			core::log("render::sdl", std::format("SDL_GPU active ({})", name));
+		return device;
+	}
+
+	// Presents through an SDL_GPU Metal/Vulkan swapchain. The CPU rasterizer draws into a retained BGRA buffer, only
+	// the frame's damaged region is uploaded via a cycled transfer buffer into a persistent GPU texture, and
+	// SDL_BlitGPUTexture presents it onto the swapchain (no external shader compiler needed at build time). Keeping
+	// the BGRA buffer also lets capture() return window pixels even though SDL_GetWindowSurface is null on
+	// GPU-claimed windows.
+	class sdl_gpu_present_target final : public render::software_present_target
+	{
+		SDL_GPUDevice* _device = nullptr;
+		SDL_Window* _window = nullptr;
+		bool _claimed = false;
+		std::vector<uint8_t> _pixels;
+		core::sizei _extent;
+		SDL_GPUTexture* _texture = nullptr;
+		SDL_GPUTransferBuffer* _transfer = nullptr;
+		uint32_t _transfer_bytes = 0;
+		core::recti _dirty;
+		bool _full_upload = true;
+
+		void release_gpu_resources()
+		{
+			if (_device && gpu_device == _device && _texture)
+			{
+				SDL_ReleaseGPUTexture(_device, _texture);
+			}
+			_texture = nullptr;
+			if (_device && gpu_device == _device && _transfer)
+			{
+				SDL_ReleaseGPUTransferBuffer(_device, _transfer);
+			}
+			_transfer = nullptr;
+			_transfer_bytes = 0;
+		}
+
+		bool ensure_gpu_resources(const core::sizei extent)
+		{
+			if (!_device || !_claimed || extent.cx < 1 || extent.cy < 1) return false;
+
+			if (!_texture || _extent != extent)
+			{
+				release_gpu_resources();
+
+				SDL_GPUTextureCreateInfo tex_info{};
+				tex_info.type = SDL_GPU_TEXTURETYPE_2D;
+				tex_info.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+				tex_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+				tex_info.width = static_cast<Uint32>(extent.cx);
+				tex_info.height = static_cast<Uint32>(extent.cy);
+				tex_info.layer_count_or_depth = 1;
+				tex_info.num_levels = 1;
+				tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+				_texture = SDL_CreateGPUTexture(_device, &tex_info);
+				if (!_texture) return false;
+
+				const auto bytes = static_cast<uint32_t>(static_cast<size_t>(extent.cx) * extent.cy * 4u);
+				SDL_GPUTransferBufferCreateInfo tb_info{};
+				tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+				tb_info.size = bytes;
+
+				_transfer = SDL_CreateGPUTransferBuffer(_device, &tb_info);
+				if (!_transfer)
+				{
+					release_gpu_resources();
+					return false;
+				}
+				_transfer_bytes = bytes;
+				_full_upload = true;
+			}
+			return true;
+		}
+
+	public:
+		sdl_gpu_present_target(SDL_GPUDevice* device, SDL_Window* window) : _device(device), _window(window)
+		{
+			if (_device && _window && SDL_ClaimWindowForGPUDevice(_device, _window))
+			{
+				_claimed = true;
+				SDL_SetGPUSwapchainParameters(_device, _window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+				                              SDL_GPU_PRESENTMODE_VSYNC);
+			}
+		}
+
+		~sdl_gpu_present_target() override
+		{
+			release_gpu_resources();
+			if (_claimed && _device && gpu_device == _device && _window)
+				SDL_ReleaseWindowFromGPUDevice(_device, _window);
+		}
+
+		[[nodiscard]] bool claimed() const noexcept { return _claimed; }
+
+		bool is_layered() const override { return false; }
+
+		render::software_buffer acquire_buffer(const core::sizei extent) override
+		{
+			if (extent.cx < 1 || extent.cy < 1)
+			{
+				release_buffer();
+				return {};
+			}
+
+			auto fresh = false;
+			if (_extent != extent || !_texture || !_transfer)
+			{
+				if (!ensure_gpu_resources(extent))
+				{
+					release_buffer();
+					return {};
+				}
+				_pixels.assign(static_cast<size_t>(extent.cx) * extent.cy * 4u, 0);
+				_extent = extent;
+				_full_upload = true;
+				fresh = true;
+			}
+
+			return {_pixels.data(), _extent, _extent.cx * 4, fresh};
+		}
+
+		void release_buffer() override
+		{
+			release_gpu_resources();
+			_pixels.clear();
+			_pixels.shrink_to_fit();
+			_extent = {};
+			_dirty = {};
+			_full_upload = true;
+		}
+
+		bool begin_present() override
+		{
+			return _claimed && _device && _window && _texture && _transfer && !_pixels.empty();
+		}
+
+		void present(const core::recti region) override
+		{
+			const auto clipped = region.intersection(core::recti(0, 0, _extent.cx, _extent.cy));
+			if (clipped.is_empty()) return;
+			if (_dirty.is_empty())
+			{
+				_dirty = clipped;
+			}
+			else
+			{
+				_dirty.left = std::min(_dirty.left, clipped.left);
+				_dirty.top = std::min(_dirty.top, clipped.top);
+				_dirty.right = std::max(_dirty.right, clipped.right);
+				_dirty.bottom = std::max(_dirty.bottom, clipped.bottom);
+			}
+		}
+
+		void end_present(int) override
+		{
+			if (!_claimed || !_device || !_window || !_texture || !_transfer || _extent.cx < 1 || _extent.cy < 1)
+				return;
+
+			const auto upload_rect = _full_upload ? core::recti{0, 0, _extent.cx, _extent.cy} : _dirty;
+
+			auto* const cmd = SDL_AcquireGPUCommandBuffer(_device);
+			if (!cmd) return;
+
+			SDL_GPUTexture* swapchain = nullptr;
+			Uint32 sw = 0;
+			Uint32 sh = 0;
+			if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, _window, &swapchain, &sw, &sh) || !swapchain || sw == 0 ||
+			    sh == 0)
+			{
+				SDL_SubmitGPUCommandBuffer(cmd);
+				return;
+			}
+
+			if (!upload_rect.is_empty())
+			{
+				const auto upload_w = static_cast<uint32_t>(upload_rect.width());
+				const auto upload_h = static_cast<uint32_t>(upload_rect.height());
+				const auto row_bytes = static_cast<size_t>(upload_w) * 4u;
+				const auto total_bytes = row_bytes * upload_h;
+
+				if (total_bytes <= _transfer_bytes)
+				{
+					if (auto* const mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(_device, _transfer, true)))
+					{
+						const auto src_stride = static_cast<size_t>(_extent.cx) * 4u;
+						for (int y = 0; y < upload_rect.height(); ++y)
+						{
+							const auto* const src = _pixels.data() +
+							                        static_cast<size_t>(upload_rect.top + y) * src_stride +
+							                        static_cast<size_t>(upload_rect.left) * 4u;
+							std::memcpy(mapped + static_cast<size_t>(y) * row_bytes, src, row_bytes);
+						}
+						SDL_UnmapGPUTransferBuffer(_device, _transfer);
+
+						if (auto* const copy = SDL_BeginGPUCopyPass(cmd))
+						{
+							SDL_GPUTextureTransferInfo src_info{};
+							src_info.transfer_buffer = _transfer;
+							src_info.offset = 0;
+							src_info.pixels_per_row = upload_w;
+							src_info.rows_per_layer = upload_h;
+
+							SDL_GPUTextureRegion dst_region{};
+							dst_region.texture = _texture;
+							dst_region.x = static_cast<Uint32>(upload_rect.left);
+							dst_region.y = static_cast<Uint32>(upload_rect.top);
+							dst_region.w = upload_w;
+							dst_region.h = upload_h;
+							dst_region.d = 1;
+
+							SDL_UploadToGPUTexture(copy, &src_info, &dst_region, false);
+							SDL_EndGPUCopyPass(copy);
+							_dirty = {};
+							_full_upload = false;
+						}
+					}
+				}
+			}
+
+			SDL_GPUBlitInfo blit{};
+			blit.source.texture = _texture;
+			blit.source.w = static_cast<Uint32>(_extent.cx);
+			blit.source.h = static_cast<Uint32>(_extent.cy);
+			blit.destination.texture = swapchain;
+			blit.destination.w = sw;
+			blit.destination.h = sh;
+			blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+			blit.flip_mode = SDL_FLIP_NONE;
+			blit.filter = (sw == static_cast<Uint32>(_extent.cx) && sh == static_cast<Uint32>(_extent.cy))
+			                  ? SDL_GPU_FILTER_NEAREST
+			                  : SDL_GPU_FILTER_LINEAR;
+			blit.cycle = false;
+			SDL_BlitGPUTexture(cmd, &blit);
+			SDL_SubmitGPUCommandBuffer(cmd);
+		}
+
+		[[nodiscard]] core::surface_ptr capture() const
+		{
+			if (_pixels.empty() || _extent.cx < 1 || _extent.cy < 1) return {};
+			auto result = std::make_shared<core::surface>();
+			const auto stride = static_cast<std::ptrdiff_t>(_extent.cx) * 4;
+			result->assign({_pixels.data(), stride, _extent.cx, _extent.cy, core::pixel_format::bgrx8});
+			return result;
+		}
+	};
 
 	// Presents through SDL's window surface. Where that is BGRA in memory and needs no locking, the context
 	// rasterises straight into it and a present is only the update call. Otherwise - a layered window, another
@@ -65,6 +338,9 @@ namespace
 		void convert(const core::recti region) const
 		{
 			const auto stride = _extent.cx * 4;
+			std::vector<uint8_t> premul_row;
+			const auto layered_non_bgra = _layered && !is_bgra(*_surface);
+			if (layered_non_bgra) premul_row.resize(static_cast<size_t>(region.width()) * 4);
 
 			for (auto y = region.top; y < region.bottom; ++y)
 			{
@@ -76,15 +352,21 @@ namespace
 
 				if (_layered)
 				{
+					auto* const out = layered_non_bgra ? premul_row.data() : dst;
 					for (auto x = 0; x < region.width(); ++x)
 					{
 						const auto* const source = src + x * 4;
-						auto* const destination = dst + x * 4;
+						auto* const destination = out + x * 4;
 						const auto alpha = source[3];
 						destination[0] = static_cast<uint8_t>(source[0] * alpha / 255);
 						destination[1] = static_cast<uint8_t>(source[1] * alpha / 255);
 						destination[2] = static_cast<uint8_t>(source[2] * alpha / 255);
 						destination[3] = alpha;
+					}
+					if (layered_non_bgra)
+					{
+						SDL_ConvertPixels(region.width(), 1, SDL_PIXELFORMAT_ARGB8888, premul_row.data(),
+						                  region.width() * 4, _surface->format, dst, _surface->pitch);
 					}
 				}
 				else if (is_bgra(*_surface))
@@ -193,12 +475,13 @@ namespace
 
 namespace render
 {
-	class sdl_window_device final : public window_device
+	struct window_device::impl final
 	{
 		platform::window& _window;
 		double _scale = 1.0;
 		device_options _options;
 		SDL_Window* _sdl = nullptr;
+		std::shared_ptr<sdl_gpu_present_target> _gpu_target;
 		software_present_target_ptr _target;
 		draw_context_device_ptr _context;
 		core::sizei _extent;
@@ -221,7 +504,26 @@ namespace render
 
 		void create_context()
 		{
-			_target = std::make_shared<sdl_present_target>(_sdl, _options.layered);
+			_gpu_target.reset();
+			_target.reset();
+			if (_options.gpu && !_options.layered && gpu_device && _sdl)
+			{
+				auto gpu = std::make_shared<sdl_gpu_present_target>(gpu_device, _sdl);
+				if (gpu->claimed())
+				{
+					_gpu_target = gpu;
+					_target = std::move(gpu);
+				}
+			}
+
+			if (!_target)
+			{
+				// Request the SDL software window surface only on the CPU path so SDL_GPU-claimed windows never touch
+				// SDL_GetWindowSurface.
+				if (_sdl) SDL_GetWindowSurface(_sdl);
+				_target = std::make_shared<sdl_present_target>(_sdl, _options.layered);
+			}
+
 			_context = render::create_software_draw_context(render::create_text_engine(font_size_for_window()), _target,
 			                                                font_size_for_window());
 			update_metrics();
@@ -266,6 +568,7 @@ namespace render
 				_context->destroy();
 				_context.reset();
 			}
+			_gpu_target.reset();
 			_target.reset();
 		}
 
@@ -277,9 +580,10 @@ namespace render
 		}
 
 	public:
-		sdl_window_device(platform::window& window, const device_options& options) :
+		impl(platform::window& window, const device_options& options) :
 			_window(window), _scale(window.scale()), _options(options),
-			_sdl(std::any_cast<SDL_Window*>(window.native_handle())), _extent(window.client_extent())
+			_sdl(window.native_handle().as<SDL_Window*>(platform::native_window_kind::sdl)),
+			_extent(window.client_extent())
 		{
 			detail::register_window_device(this, [this] { prepare_device_loss(); }, [this] { rebuild_device(); },
 			                               [this] { update_font_and_metrics(); }, [this] { _window.invalidate(); });
@@ -287,14 +591,14 @@ namespace render
 			if (_context && !_extent.is_empty()) _context->resize(_extent);
 		}
 
-		~sdl_window_device() override
+		~impl()
 		{
 			if (_hidden_standby) _window.stop_timer(hidden_standby_timer_id);
 			detail::unregister_window_device(this);
 			prepare_device_loss();
 		}
 
-		void paint(const core::recti damage, const std::function<void(draw_context_device&)>& draw) override
+		void paint(const core::recti damage, const core::function_ref<void(draw_context_device&)> draw)
 		{
 			detail::perf_tick();
 
@@ -311,24 +615,24 @@ namespace render
 			core::bump(render::ui_perf.paints);
 			core::perf_timer timer(render::ui_perf.paint_us, &render::ui_perf.paint_max_us,
 			                       &render::ui_perf.paint_latency);
-			auto context = _context;
-			context->begin_draw(_extent, font_size_for_window(), actual_damage);
-			context->time_now = core::now();
+			auto& context = *_context;
+			context.begin_draw(_extent, font_size_for_window(), actual_damage);
+			context.time_now = core::now();
 
 			{
 				core::perf_timer build(render::ui_perf.scene_build_us, &render::ui_perf.scene_build_max_us,
 				                       &render::ui_perf.scene_build_latency);
-				if (draw) draw(*context);
+				if (draw) draw(context);
 			}
 
 			{
 				core::perf_timer backend(render::ui_perf.backend_render_us, &render::ui_perf.backend_render_max_us,
 				                         &render::ui_perf.backend_render_latency);
-				context->render();
+				context.render();
 			}
 		}
 
-		void redraw(const core::recti changed) override
+		void redraw(const core::recti changed)
 		{
 			detail::perf_tick();
 			core::bump(render::ui_perf.redraws);
@@ -343,7 +647,7 @@ namespace render
 			_context->render();
 		}
 
-		void resize(const core::sizei client, const bool minimized) override
+		void resize(const core::sizei client, const bool minimized)
 		{
 			if (_extent == client) return;
 			_extent = client;
@@ -351,59 +655,117 @@ namespace render
 			_window.invalidate();
 		}
 
-		void scale_changed(const double scale) override
+		void scale_changed(const double scale)
 		{
 			_scale = scale;
 			update_font_and_metrics();
 			_window.invalidate();
 		}
 
-		bool timer(const uint32_t id) override
+		bool timer(const uint32_t id)
 		{
 			if (id != hidden_standby_timer_id) return false;
 			if (can_be_seen()) end_hidden_standby();
 			return true;
 		}
 
-		void set_layer_alpha(const int) override
+		void set_layer_alpha(const int)
 		{
 			// SDL's software surface keeps the bubble's per-pixel alpha, and no fade alpha is applied over it: this
 			// backend draws without animations.
 		}
 
-		draw_context_device& context() override
+		core::surface_ptr capture() const
+		{
+			if (_gpu_target) return _gpu_target->capture();
+			return platform::capture_window_surface(_window.native_handle());
+		}
+
+		draw_context_device& context()
 		{
 			core::assert_true(_context != nullptr);
 			return *_context;
 		}
 	};
+
+	window_device::window_device(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+	{
+	}
+	window_device::~window_device() = default;
+	void window_device::paint(const core::recti damage, const core::function_ref<void(draw_context_device&)> draw)
+	{
+		_impl->paint(damage, draw);
+	}
+	void window_device::redraw(const core::recti changed)
+	{
+		_impl->redraw(changed);
+	}
+	void window_device::resize(const core::sizei client, const bool minimized)
+	{
+		_impl->resize(client, minimized);
+	}
+	void window_device::scale_changed(const double scale)
+	{
+		_impl->scale_changed(scale);
+	}
+	bool window_device::timer(const uint32_t id)
+	{
+		return _impl->timer(id);
+	}
+	void window_device::set_layer_alpha(const int alpha)
+	{
+		_impl->set_layer_alpha(alpha);
+	}
+	core::surface_ptr window_device::capture() const
+	{
+		return _impl->capture();
+	}
+	draw_context_device& window_device::context()
+	{
+		return _impl->context();
+	}
 }
 
 namespace render::detail
 {
-	bool backend_startup(const bool)
+	bool backend_startup(const bool use_gpu)
 	{
-		// Every SDL window is presented by the CPU renderer, so per-frame fades are disabled.
-		render::enable_animations(false);
+		if (use_gpu && !gpu_device) gpu_device = create_gpu_device();
+		render::enable_animations(gpu_device != nullptr);
 		return true;
 	}
 
 	bool backend_gpu_active()
 	{
-		return false;
+		return gpu_device != nullptr;
 	}
 
 	void backend_shutdown()
 	{
+		if (gpu_device)
+		{
+			SDL_DestroyGPUDevice(gpu_device);
+			gpu_device = nullptr;
+		}
+	}
+
+	bool backend_recover_gpu()
+	{
+		backend_shutdown();
+		gpu_device = create_gpu_device();
+		render::enable_animations(gpu_device != nullptr);
+		return gpu_device != nullptr;
 	}
 
 	bool backend_downgrade()
 	{
-		return false;
+		backend_shutdown();
+		render::enable_animations(false);
+		return true;
 	}
 }
 
 render::window_device_ptr render::create_window_device(platform::window& window, const render::device_options& options)
 {
-	return std::make_shared<render::sdl_window_device>(window, options);
+	return window_device_ptr(new window_device(std::make_unique<window_device::impl>(window, options)));
 }

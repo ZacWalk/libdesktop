@@ -641,9 +641,19 @@ namespace
 		return result;
 	}
 
-	// Separable bilinear, scalar. It exists for the case area_downscale refuses - an enlargement, or
-	// one axis growing while the other shrinks - which swscale answers with an RGB->YUV->RGB round
-	// trip through its scalar full-chroma converter, so even a scalar direct pass is well ahead.
+}
+
+#if defined(LIBDESKTOP_PIXEL_AVX2_TU)
+namespace core
+{
+	void bilinear_row_bgra_avx2(uint8_t* dst_row, const uint8_t* row0, const uint8_t* row1, const int* first,
+	                            const uint16_t* wx, int wy, int src_w, int dst_w);
+}
+#endif
+
+namespace
+{
+	// Separable bilinear, AVX2-accelerated for packed 8-bit surfaces and scalar for wide/fallback.
 	bool bilinear_resize_impl(const core::const_surface_ptr& src, core::surface_ptr& dst, const core::sizei dst_extent)
 	{
 		if (!core::is_valid(src)) return false;
@@ -669,6 +679,9 @@ namespace
 
 		const auto* const src_pixels = src->pixels();
 		const auto src_stride = src->stride();
+#if defined(LIBDESKTOP_PIXEL_AVX2_TU)
+		const auto use_avx2 = !wide && core::has_avx2();
+#endif
 
 		for (auto y = 0; y < dst_extent.cy; ++y)
 		{
@@ -701,6 +714,15 @@ namespace
 
 				continue;
 			}
+
+#if defined(LIBDESKTOP_PIXEL_AVX2_TU)
+			if (use_avx2)
+			{
+				core::bilinear_row_bgra_avx2(dst_row, row0, row1, horizontal.first.data(), horizontal.weight.data(), wy,
+				                             src_extent.cx, dst_extent.cx);
+				continue;
+			}
+#endif
 
 			for (auto x = 0; x < dst_extent.cx; ++x)
 			{

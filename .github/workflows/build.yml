@@ -14,23 +14,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      # The vendored dd runtime locates Visual Studio, enters the MSVC
-      # environment and uses the CMake and Ninja that ship with it.
-      - name: Validate pinned dependency declarations
-        shell: pwsh
-        run: ./dd.ps1 dep install --non-interactive
-
-      - name: Check native toolchain
-        shell: pwsh
-        run: ./dd.ps1 doctor --non-interactive
-
       - name: Build and test Debug and Release
         shell: pwsh
-        run: ./dd.ps1 test --non-interactive
+        run: .\dd.ps1 test
 
   # On Linux all four libdesktop libraries and their suites build; Windows-only test files are skipped.
   # The same steps run on Arm's runner, whose legs alone add arm64 to their names.
@@ -41,19 +31,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config: [Debug, Release]
+        config: [debug, release]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       # Pango, fontconfig and FreeType set libdesktop-render's text; SDL3, built from the pin, drives
       # X11 and Wayland, and PulseAudio, ALSA and PipeWire, through the system libraries whose headers
-      # these are; the web client is the system's libcurl, JPEG decoding its libjpeg-turbo, and phones
-      # and cameras its libmtp.
+      # these are; the web client is the system's libcurl, and JPEG decoding its libjpeg-turbo.
       - name: Install Ninja and the platform's development packages
         run: |
           sudo apt-get update
@@ -61,13 +50,29 @@ jobs:
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libgles-dev libdrm-dev \
             libgbm-dev libdecor-0-dev libdbus-1-dev libudev-dev \
-            libpulse-dev libasound2-dev libpipewire-0.3-dev libcurl4-openssl-dev libjpeg-turbo8-dev libmtp-dev
+            libpulse-dev libasound2-dev libpipewire-0.3-dev libcurl4-openssl-dev libjpeg-turbo8-dev
 
-      - name: Configure
-        run: cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+      - name: Build and test
+        run: ./dd test-${{ matrix.config }}
 
-      - name: Build
-        run: cmake --build build/linux
+  # On macOS all four libdesktop libraries and their suites build over SDL3, POSIX, AppKit/CoreServices and CoreText.
+  macos:
+    name: macos (${{ matrix.config }}, arm64)
+    runs-on: macos-15
 
-      - name: Test
-        run: ctest --test-dir build/linux --output-on-failure
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [debug, release]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Build and test
+        run: ./dd test-${{ matrix.config }}

@@ -30,4 +30,10 @@ namespace core::sys
 
 	// Zeroes memory with writes the compiler cannot take away. Linux's explicit_bzero; macOS: memset_s.
 	void zero_memory(void* data, size_t size);
+
+#ifdef __APPLE__
+	// Copies the thread_local name last set by name_thread into name, NUL-terminated. Async-signal-safe for
+	// platform::sys::crash_thread_name on macOS, where pthread_getname_np is not.
+	void copy_thread_name(char (&name)[32]) noexcept;
+#endif
 }

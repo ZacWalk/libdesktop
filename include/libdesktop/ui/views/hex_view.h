@@ -19,8 +19,10 @@ namespace ui
 	class hex_view : public read_only_doc_view
 	{
 	public:
-		hex_view(view_host& host, const view_theme& theme, view_context* context = nullptr,
-		         text_clipboard* clipboard = nullptr);
+		hex_view(view_host& host, const view_theme& theme, view_context& context = view_context::none(),
+		         text_clipboard& clipboard = text_clipboard::system());
+		// The theme outlives the view, so a temporary one is refused.
+		template <class... Rest> hex_view(view_host&, const view_theme&&, Rest&&...) = delete;
 		~hex_view() override;
 
 		static constexpr int bytes_per_line = 16;
@@ -28,7 +30,7 @@ namespace ui
 		// Its columns scroll sideways when the view is narrower than them: by the scroll bar, a sideways wheel, or
 		// Shift with the wheel.
 		void recalc_horz_scrollbar() override;
-		bool on_wheel(const platform::wheel_event& e) override;
+		bool on_event(const control_event& e) override;
 
 	protected:
 		void draw_view(render::draw_context& draw) const override;

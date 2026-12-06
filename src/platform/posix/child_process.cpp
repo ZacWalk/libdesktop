@@ -71,7 +71,7 @@ namespace
 		for (const auto& entry : overrides)
 		{
 			const auto equal = entry.find('=');
-			if (equal == std::string::npos || equal == 0 || entry.find('\0') != std::string::npos) return {};
+			if (equal == std::string::npos || equal == 0 || entry.contains('\0')) return {};
 			values[entry.substr(0, equal)] = entry.substr(equal + 1);
 		}
 		std::vector<std::string> result;
@@ -128,8 +128,7 @@ namespace platform
 	{
 		if (name.empty()) return {};
 		const std::string value(name);
-		if (value.find('/') != std::string::npos)
-			return valid_executable(value) ? core::file_path(value) : core::file_path{};
+		if (value.contains('/')) return valid_executable(value) ? core::file_path(value) : core::file_path{};
 		const auto* const raw_path = std::getenv("PATH");
 		if (!raw_path || !*raw_path) return {};
 		std::string_view path(raw_path);
@@ -156,15 +155,14 @@ namespace platform
 
 	process_ptr process_spawn(const process_options& options)
 	{
-		if (options.exe.empty() || options.exe.find('\0') != std::string::npos ||
-		    options.cwd.find('\0') != std::string::npos ||
+		if (options.exe.empty() || options.exe.contains('\0') || options.cwd.contains('\0') ||
 		    std::any_of(options.args.begin(), options.args.end(),
-		                [](const auto& value) { return value.find('\0') != std::string::npos; }))
+		                [](const auto& value) { return value.contains('\0'); }))
 			return {};
 		auto executable = options.exe;
 		if (executable.find('/') == std::string::npos) executable = find_executable(executable).str();
 		if (executable.empty()) return {};
-		if (options.cwd.empty() == false && options.cwd.find('\0') != std::string::npos) return {};
+		if (options.cwd.empty() == false && options.cwd.contains('\0')) return {};
 
 		const auto environment = environment_values(options.env);
 		if (environment.empty() && environ && *environ && !options.env.empty()) return {};
@@ -210,7 +208,7 @@ namespace platform
 		     {input_pipe[0], input_pipe[1], output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]})
 			if (fd != STDIN_FILENO && fd != STDOUT_FILENO && fd != STDERR_FILENO)
 				actions_ok = actions_ok && posix_spawn_file_actions_addclose(&actions, fd) == 0;
-#ifdef __GLIBC__
+#if defined(__GLIBC__) || defined(__APPLE__)
 		if (actions_ok && !options.cwd.empty())
 			actions_ok = posix_spawn_file_actions_addchdir_np(&actions, options.cwd.c_str()) == 0;
 #else
@@ -241,6 +239,10 @@ namespace platform
 			flags |= POSIX_SPAWN_SETPGROUP;
 			posix_spawnattr_setpgroup(&attributes, 0);
 		}
+#endif
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+		// macOS closes every descriptor not explicitly dup2'd in file_actions, preventing pipe leaks.
+		flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
 		posix_spawnattr_setflags(&attributes, flags);
 		pid_t child = -1;
@@ -383,10 +385,71 @@ namespace platform
 	}
 }
 
-size_t platform::detail::read_child_output(const process_ptr& owner, const bool error_stream, char* const buffer,
-                                           const size_t bytes)
+void platform::detail::pump_child_output(
+	const process_ptr& owner, const core::function_ref<void(bool error_stream, std::string_view chunk)> on_chunk,
+	const std::atomic_bool& cancelled)
 {
-	return owner ? read_pipe(owner, error_stream ? owner->error : owner->output, buffer, bytes, true) : 0;
+	if (!owner) return;
+
+	bool out_eof = owner->output.fd < 0;
+	bool err_eof = owner->error.fd < 0;
+	std::array<char, 4096> buffer{};
+	bool child_exited = false;
+
+	while (!cancelled.load() && !owner->cancelled && (!out_eof || !err_eof))
+	{
+		pollfd fds[3]{};
+		int kinds[3]{};
+		nfds_t count = 0;
+
+		if (!out_eof)
+		{
+			fds[count] = {owner->output.fd, POLLIN, 0};
+			kinds[count] = 0;
+			++count;
+		}
+		if (!err_eof)
+		{
+			fds[count] = {owner->error.fd, POLLIN, 0};
+			kinds[count] = 1;
+			++count;
+		}
+		fds[count] = {owner->cancel.descriptor(), POLLIN, 0};
+		kinds[count] = 2;
+		++count;
+
+		const int timeout = child_exited ? 0 : 20;
+		const int ready = ::poll(fds, count, timeout);
+		if (ready < 0)
+		{
+			if (errno == EINTR) continue;
+			break;
+		}
+		if (ready == 0)
+		{
+			if (child_exited) break;
+			if (!process_alive(owner)) child_exited = true;
+			continue;
+		}
+
+		for (nfds_t i = 0; i < count; ++i)
+		{
+			if (!fds[i].revents) continue;
+			if (kinds[i] == 2) return;
+			const bool is_err = kinds[i] == 1;
+			const int fd = is_err ? owner->error.fd : owner->output.fd;
+			const auto n = ::read(fd, buffer.data(), buffer.size());
+			if (n > 0)
+			{
+				on_chunk(is_err, std::string_view(buffer.data(), static_cast<size_t>(n)));
+			}
+			else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
+			{
+				if (is_err) err_eof = true;
+				else out_eof = true;
+			}
+		}
+	}
 }
 
 int platform::detail::process_exit_code(const process_ptr& owner)

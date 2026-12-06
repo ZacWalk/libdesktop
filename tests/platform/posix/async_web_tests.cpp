@@ -321,7 +321,7 @@ namespace
 		const auto requests = server.requests();
 		assert_equal(true,
 		             std::ranges::none_of(requests, [](const loopback::recorded_request& r)
-		{ return r.request_line.find("/second") != std::string::npos; }),
+		{ return r.request_line.contains("/second"); }),
 		             "nor reaching the server");
 
 		// Cancelled from the caller's thread before anything has come back.
@@ -366,17 +366,19 @@ namespace
 
 		const auto own = std::make_shared<holder>();
 		const auto streamed = std::make_shared<recording>();
-		auto callbacks = record(streamed);
-		callbacks.on_data = [own, streamed, data = callbacks.on_data](const uint8_t* const bytes, const size_t size)
-		{
-			data(bytes, size);
-			std::unique_lock lock(own->mutex);
-			if (!own->is_set.wait_for(lock, patience, [&] { return own->request != nullptr; })) return;
-			own->request->cancel();
-			streamed->is_closed = true;
-		};
 
 		{
+			// Scoped so the moved-from std::function objects do not keep recording references alive on libc++ ABI v1.
+			auto callbacks = record(streamed);
+			callbacks.on_data = [own, streamed, data = callbacks.on_data](const uint8_t* const bytes, const size_t size)
+			{
+				data(bytes, size);
+				std::unique_lock lock(own->mutex);
+				if (!own->is_set.wait_for(lock, patience, [&] { return own->request != nullptr; })) return;
+				own->request->cancel();
+				streamed->is_closed = true;
+			};
+
 			auto made = session->get(url_of(server, "/stream"), std::move(callbacks));
 			std::lock_guard lock(own->mutex);
 			own->request = std::move(made);

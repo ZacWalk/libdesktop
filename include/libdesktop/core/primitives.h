@@ -50,9 +50,13 @@ namespace core
 	uint64_t from_date(const day_t& day);
 	class mutex final : public core::no_copy
 	{
-		// Opaque OS lock (a Win32 SRWLOCK). Zero is its documented initialised state, so the type
-		// is constant-initialised and needs neither a constructor nor a destructor.
+		// Opaque OS lock: on Windows a Win32 SRWLOCK (zero-initialised); on POSIX an atomic word
+		// with writer-fair waiting (no std::atomic_ref, so older Apple Clang / libc++ SDKs build cleanly).
+#ifdef _WIN32
 		mutable uintptr_t _cs = 0;
+#else
+		mutable std::atomic<uintptr_t> _cs{0};
+#endif
 
 	public:
 		_Acquires_exclusive_lock_(this) void ex_lock() const;
@@ -83,7 +87,7 @@ namespace core
 	public:
 		shared_lock(const mutex& rw) : _rw(rw) { lock(); }
 
-		~shared_lock() override { unlock(); }
+		~shared_lock() { unlock(); }
 
 		void unlock()
 		{
@@ -111,7 +115,7 @@ namespace core
 	public:
 		exclusive_lock(const mutex& rw) : _rw(rw) { _rw.ex_lock(); }
 
-		~exclusive_lock() override { _rw.ex_unlock(); }
+		~exclusive_lock() { _rw.ex_unlock(); }
 	};
 
 	// Never waits. Held by callers that cannot afford to block on a lock another thread may be
@@ -125,7 +129,7 @@ namespace core
 	public:
 		try_exclusive_lock(const mutex& rw) : _rw(rw), _locked(rw.try_ex_lock()) {}
 
-		~try_exclusive_lock() override
+		~try_exclusive_lock()
 		{
 			if (_locked) _rw.ex_unlock();
 		}
@@ -174,10 +178,5 @@ namespace core
 		constexpr static size_t reserve_size = sizeof(void*) == 8 ? 1024_z * 1024_z * 1024_z : 128_z * 1024_z * 1024_z;
 
 		void* alloc(size_t size);
-	};
-
-	template <typename T> class pool_allocator
-	{
-		memory_pool _pool;
 	};
 }

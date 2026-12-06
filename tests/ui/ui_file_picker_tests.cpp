@@ -164,9 +164,7 @@ namespace
 
 	platform::key_state with_control()
 	{
-		platform::key_state keys;
-		keys.control = true;
-		return keys;
+		return platform::key_state::primary_only();
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
@@ -703,16 +701,16 @@ namespace
 	// The dialog, in a frame that stands in for a window
 	///////////////////////////////////////////////////////////////////////////////////////////////
 
-	std::shared_ptr<ui::file_picker> picker_of(const test_dialog& frame)
+	ui::file_picker* picker_of(const test_dialog& frame)
 	{
-		return std::dynamic_pointer_cast<ui::file_picker>(frame.host.lock());
+		return dynamic_cast<ui::file_picker*>(&frame.host);
 	}
 
 	// The text the dialog shows, each piece followed by a bar.
-	std::string drawn_text(const std::shared_ptr<ui::file_picker>& picker)
+	std::string drawn_text(ui::file_picker& picker)
 	{
 		std::string result;
-		picker->visit_elements([&result](const ui::element_ptr& root, const core::pointi offset)
+		picker.visit_elements([&result](ui::element& root, const core::pointi offset)
 		{
 			ui::walk_tree(root, offset, false, [&result](ui::element& e, core::pointi, bool, bool)
 			{
@@ -722,16 +720,17 @@ namespace
 		return result;
 	}
 
-	bool says(const std::shared_ptr<ui::file_picker>& picker, const std::string_view text)
+	bool says(const std::unique_ptr<ui::file_picker>& picker, const std::string_view text)
 	{
-		return drawn_text(picker).find(text) != std::string::npos;
+		return drawn_text(*picker).contains(text);
 	}
 
 	// The dialog and its frame, with the folder read.
 	struct shown_picker
 	{
-		std::shared_ptr<ui::file_picker> picker;
-		std::shared_ptr<test_dialog> frame;
+		std::unique_ptr<ui::file_picker> picker;
+		// The dialog's window, which the dialog owns.
+		test_dialog* frame = nullptr;
 
 		shown_picker(const temp_tree& tree, const ui::picker_kind kind,
 		             std::vector<platform::file_dialog_filter> filters = {}, const bool multiple = false,
@@ -744,9 +743,10 @@ namespace
 			options.start = {tree.root()};
 			options.home = tree.root();
 			options.name = std::string(name);
-			picker = std::make_shared<ui::file_picker>(std::move(options), "Title", std::move(services));
-			frame = std::make_shared<test_dialog>(picker);
-			picker->attach(frame);
+			picker = std::make_unique<ui::file_picker>(std::move(options), "Title", std::move(services));
+			auto window = std::make_unique<test_dialog>(*picker);
+			frame = window.get();
+			picker->attach(std::move(window));
 			frame->position({});
 			picker->focus_initial();
 			settle(picker->model());
@@ -754,11 +754,8 @@ namespace
 
 		~shown_picker() { frame->controls.input->detach(); }
 
-		std::shared_ptr<ui::edit> edit(const size_t index) const { return controls_of<ui::edit>(picker).at(index); }
-		std::shared_ptr<ui::list_view> list(const size_t index) const
-		{
-			return controls_of<ui::list_view>(picker).at(index);
-		}
+		ui::edit* edit(const size_t index) const { return controls_of<ui::edit>(picker).at(index); }
+		ui::list_view* list(const size_t index) const { return controls_of<ui::list_view>(picker).at(index); }
 		core::pointi row(const size_t shown_index) const { return picker->row_bounds(shown_index).center(); }
 	};
 
@@ -857,16 +854,16 @@ namespace
 		assert_equal(true, !shown.picker->row_bounds(0).is_empty() && shown.picker->row_bounds(2).is_empty(),
 		             "two rows are shown");
 
-		frame.key(platform::keys::DOWN);
+		frame.key(platform::key::down);
 		assert_equal(1, model.selection().first, "Down moves the choice through the rows from the box");
-		frame.key(platform::keys::DOWN);
+		frame.key(platform::key::down);
 		assert_equal(1, model.selection().first, "and stops at the last");
-		frame.key(platform::keys::UP);
-		frame.key(platform::keys::UP);
+		frame.key(platform::key::up);
+		frame.key(platform::key::up);
 		assert_equal(0, model.selection().first, "Up moves it back, and stops at the first");
 
 		// Enter with a row chosen commits it.
-		frame.key(platform::keys::RETURN);
+		frame.key(platform::key::enter);
 		assert_equal(true, frame.closed && !frame.canceled, "Enter opens the file chosen");
 		assert_equal(true, shown.picker->accepted(), "which is the answer");
 		assert_equal(true, model.chosen_files().size() == 1 && model.chosen_files().front() == tree.file("photo.png"),
@@ -884,7 +881,7 @@ namespace
 		// Typing the start of a folder's name and pressing Enter opens it.
 		frame.type("alp");
 		assert_equal_strict("alpha", names_of(model), "the folder matches");
-		frame.key(platform::keys::RETURN);
+		frame.key(platform::key::enter);
 		settle(model);
 		assert_equal(true, model.folder() == tree.folder("alpha") && !frame.closed,
 		             "Enter opens a folder rather than the dialog");
@@ -892,15 +889,19 @@ namespace
 		assert_equal_strict("", shown.edit(1)->text(), "and the filter box is clear");
 
 		// With the box empty, Backspace has nothing to delete, so it leaves the folder.
-		frame.key(platform::keys::BACK);
+		frame.key(platform::key::backspace);
 		settle(model);
 		assert_equal(true, model.folder() == tree.root(), "Backspace in an empty box goes up");
 		assert_equal(0, model.selection().first, "and selects the folder it left");
 
-		// So does Alt+Up, wherever the keyboard is.
+		// So does Alt+Up (Cmd+Up on macOS), wherever the keyboard is.
 		model.navigate(tree.folder("beta"));
 		settle(model);
-		frame.key(platform::keys::UP, with_alt());
+#ifdef __APPLE__
+		frame.key(platform::key::up, with_control());
+#else
+		frame.key(platform::key::up, with_alt());
+#endif
 		settle(model);
 		assert_equal(true, model.folder() == tree.root(), "Alt+Up goes up");
 
@@ -909,7 +910,7 @@ namespace
 		settle(model);
 		assert_equal(true, model.folder() == tree.folder("beta"), "a double-click opens the folder under it");
 		shown.list(1)->focus();
-		frame.key(platform::keys::BACK);
+		frame.key(platform::key::backspace);
 		settle(model);
 		assert_equal(true, model.folder() == tree.root(), "Backspace in the list goes up");
 
@@ -928,34 +929,34 @@ namespace
 		const auto& model = shown.picker->model();
 
 		shown.list(1)->focus();
-		frame.key(platform::keys::DOWN);
+		frame.key(platform::key::down);
 		assert_equal(0, model.selection().first, "Down from nothing is the first row");
-		frame.key(platform::keys::END);
+		frame.key(platform::key::end);
 		assert_equal(6, model.selection().first, "End is the last");
-		frame.key(platform::keys::HOME);
+		frame.key(platform::key::home);
 		assert_equal(0, model.selection().first, "Home is the first");
-		frame.key(platform::keys::NEXT);
+		frame.key(platform::key::page_down);
 		assert_equal(true, model.selection().first > 0, "Page Down goes down a page");
-		frame.key(platform::keys::HOME);
+		frame.key(platform::key::home);
 
 		// Shift extends the run from where it began, and Ctrl+A takes every row.
-		frame.key(platform::keys::DOWN);
-		frame.key(platform::keys::DOWN, with_shift());
-		frame.key(platform::keys::DOWN, with_shift());
+		frame.key(platform::key::down);
+		frame.key(platform::key::down, with_shift());
+		frame.key(platform::key::down, with_shift());
 		assert_equal(1, model.selection().first, "a run is from where it began");
 		assert_equal(3, model.selection().second, "to where it reached");
 
-		frame.key(U'A', with_control());
+		frame.key(platform::key::a, with_control());
 		assert_equal(true, model.selection().first == 0 && model.selection().second == 6, "Ctrl+A selects every row");
-		frame.key(platform::keys::RETURN);
+		frame.key(platform::key::enter);
 		assert_equal(true, frame.closed, "Enter opens them");
 		assert_equal(4, static_cast<int>(model.chosen_files().size()), "the files among them");
 
 		// Where one is asked for, Shift selects no run.
 		const shown_picker single(tree, ui::picker_kind::open_files);
 		single.list(1)->focus();
-		single.frame->key(platform::keys::DOWN);
-		single.frame->key(platform::keys::DOWN, with_shift());
+		single.frame->key(platform::key::down);
+		single.frame->key(platform::key::down, with_shift());
 		assert_equal(true,
 		             single.picker->model().selection().first == 1 && single.picker->model().selection().second == 1,
 		             "one row is selected where one is wanted");
@@ -967,14 +968,14 @@ namespace
 		const temp_tree tree;
 		{
 			const shown_picker shown(tree, ui::picker_kind::open_files);
-			shown.frame->key(platform::keys::ESCAPE);
+			shown.frame->key(platform::key::escape);
 			assert_equal(true, shown.frame->closed && shown.frame->canceled, "Escape cancels");
 			assert_equal(false, shown.picker->accepted(), "with no answer");
 		}
 		{
 			const shown_picker shown(tree, ui::picker_kind::open_files);
 			shown.list(1)->focus();
-			shown.frame->key(platform::keys::ESCAPE);
+			shown.frame->key(platform::key::escape);
 			assert_equal(true, shown.frame->closed && shown.frame->canceled, "Escape cancels from the list too");
 		}
 		{
@@ -995,13 +996,13 @@ namespace
 		shown.edit(0)->focus();
 		frame.type(tree.text("alpha"));
 		assert_equal(true, model.folder() == tree.root(), "typing in the path goes nowhere");
-		frame.key(platform::keys::RETURN);
+		frame.key(platform::key::enter);
 		settle(model);
 		assert_equal(true, model.folder() == tree.folder("alpha") && !frame.closed, "Enter goes to the path typed");
 
 		shown.edit(0)->focus();
 		frame.type(tree.text("absent"));
-		frame.key(platform::keys::RETURN);
+		frame.key(platform::key::enter);
 		settle(model);
 		assert_equal(true, model.folder() == tree.folder("alpha"), "a path that is not there goes nowhere");
 		assert_equal(true, says(shown.picker, "was not found"), "and says so");
@@ -1009,8 +1010,8 @@ namespace
 		// The places are chosen from their list.
 		wait_for([&model] { return !model.places().empty(); }, "the places arrived");
 		shown.list(0)->focus();
-		frame.key(platform::keys::DOWN);
-		frame.key(platform::keys::RETURN);
+		frame.key(platform::key::down);
+		frame.key(platform::key::enter);
 		settle(model);
 		assert_equal(true, model.folder() == model.places().front().folder,
 		             "Enter goes to the place chosen in the list");
@@ -1032,7 +1033,7 @@ namespace
 		std::vector<std::string> asked;
 		auto agree = false;
 		ui::picker_services services;
-		services.confirm_replace = [&](const ui::frame_ptr&, const std::string& name)
+		services.confirm_replace = [&](ui::frame&, const std::string& name)
 		{
 			asked.push_back(name);
 			return agree;
@@ -1042,13 +1043,13 @@ namespace
 		auto& frame = *shown.frame;
 
 		// Enter in the name field presses the dialog's own button.
-		frame.key(platform::keys::RETURN);
+		frame.key(platform::key::enter);
 		assert_equal(1, static_cast<int>(asked.size()), "the name of a file that is there is asked about");
 		assert_equal_strict("photo.png", asked.front(), "it is the file asked about");
 		assert_equal(false, frame.closed, "and the dialog stays open while the answer is no");
 
 		agree = true;
-		frame.key(platform::keys::RETURN);
+		frame.key(platform::key::enter);
 		assert_equal(2, static_cast<int>(asked.size()), "it asks again");
 		assert_equal(true, frame.closed && !frame.canceled && shown.picker->accepted(),
 		             "and saves once the answer is yes");
@@ -1062,7 +1063,7 @@ namespace
 		const temp_tree tree;
 		auto asked = false;
 		ui::picker_services services;
-		services.confirm_replace = [&asked](const ui::frame_ptr&, const std::string&)
+		services.confirm_replace = [&asked](ui::frame&, const std::string&)
 		{
 			asked = true;
 			return false;
@@ -1070,11 +1071,11 @@ namespace
 		const shown_picker shown(tree, ui::picker_kind::save_file, {{"Pictures", "*.png"}}, false, "",
 		                         std::move(services));
 
-		shown.frame->key(platform::keys::RETURN);
+		shown.frame->key(platform::key::enter);
 		assert_equal(false, shown.frame->closed, "an empty name saves nothing");
 		assert_equal(true, says(shown.picker, platform::text().picker_type_name.sv()), "and says why");
 		shown.frame->type("fresh");
-		shown.frame->key(platform::keys::RETURN);
+		shown.frame->key(platform::key::enter);
 		assert_equal(true, shown.frame->closed && !shown.frame->canceled, "a name that is new is saved");
 		assert_equal(false, asked, "without asking");
 		assert_equal(true, shown.picker->model().chosen_files().front() == tree.file("fresh.png"),
@@ -1116,77 +1117,76 @@ namespace
 	void should_show_a_picker_over_a_frame_and_give_back_what_was_chosen()
 	{
 		const temp_tree tree;
-		const auto parent = std::make_shared<parent_frame>();
+		parent_frame parent;
 		const ui::picker_services services;
 
 		// Cancelled, it leaves what it was given as it was.
-		parent->script = [](test_dialog& frame)
+		parent.script = [](test_dialog& frame)
 		{
 			settle(picker_of(frame)->model());
-			frame.key(platform::keys::ESCAPE);
+			frame.key(platform::key::escape);
 		};
 		auto folder = tree.folder("beta");
 		assert_equal(false, ui::pick_folder(parent, folder, "Choose", services), "a cancelled picker answers false");
 		assert_equal(true, folder == tree.folder("beta"), "and leaves the folder as it was");
-		assert_equal_strict("Choose", parent->dialog->title(), "the title it was given is the window's");
-		assert_equal(0, parent->disabled, "the window under it is enabled again");
-		assert_equal(true, parent->dialog->destroyed, "and the dialog's window is gone");
+		assert_equal_strict("Choose", parent.dialog->title, "the title it was given is the window's");
+		assert_equal(0, parent.disabled, "the window under it is enabled again");
+		assert_equal(true, parent.dialog->destroyed, "and the dialog's window is gone");
 
 		// The title is the system's own where none is given.
-		parent->script = [](test_dialog& frame)
+		parent.script = [](test_dialog& frame)
 		{
-			frame.key(platform::keys::ESCAPE);
+			frame.key(platform::key::escape);
 		};
 		assert_equal(false, ui::pick_folder(parent, folder, {}, services), "cancelled again");
-		assert_equal_strict(std::string(platform::text().select_folder.sv()), parent->dialog->title(),
+		assert_equal_strict(std::string(platform::text().select_folder.sv()), parent.dialog->title,
 		                    "the folder picker's own title");
 		std::vector<core::file_path> none;
 		assert_equal(false, ui::pick_open_paths(parent, none, {}, true, {}, services), "an open is cancelled");
-		assert_equal_strict(std::string(platform::text().picker_open_files.sv()), parent->dialog->title(),
+		assert_equal_strict(std::string(platform::text().picker_open_files.sv()), parent.dialog->title,
 		                    "an open of several has its own");
 		assert_equal(0, static_cast<int>(none.size()), "and has chosen nothing");
 
 		// It starts in the folder it is given, and answers with the one chosen.
-		parent->script = [&tree](test_dialog& frame)
+		parent.script = [&tree](test_dialog& frame)
 		{
 			const auto picker = picker_of(frame);
 			settle(picker->model());
 			assert_equal(true, picker->model().folder() == tree.folder("beta"),
 			             "the picker starts where it was asked to");
-			frame.key(platform::keys::RETURN);
+			frame.key(platform::key::enter);
 		};
 		assert_equal(true, ui::pick_folder(parent, folder, "Choose", services), "a folder is chosen");
 		assert_equal(true, folder == tree.folder("beta"), "the folder it was in");
 
 		std::vector<core::file_path> files = {tree.file("photo.png")};
-		parent->script = [](test_dialog& frame)
+		parent.script = [](test_dialog& frame)
 		{
 			settle(picker_of(frame)->model());
 			frame.type("zebra");
-			frame.key(platform::keys::RETURN);
+			frame.key(platform::key::enter);
 		};
 		assert_equal(true, ui::pick_open_paths(parent, files, {}, false, "Open", services), "a file is opened");
 		assert_equal(true, files.size() == 1 && files.front() == tree.file("Zebra.PNG"), "the one typed for");
 
 		auto file = tree.file("photo.png");
-		parent->script = [](test_dialog& frame)
+		parent.script = [](test_dialog& frame)
 		{
 			const auto picker = picker_of(frame);
 			settle(picker->model());
 			assert_equal_strict("photo.png", picker->model().name(), "a save starts with the name it was given");
-			frame.key(platform::keys::ESCAPE);
+			frame.key(platform::key::escape);
 		};
 		assert_equal(false, ui::pick_save_path(parent, file, {{"Pictures", "*.png"}}, {}, services),
 		             "a save can be cancelled");
 		assert_equal(true, file == tree.file("photo.png"), "and leaves the path as it was");
-		assert_equal_strict(std::string(platform::text().picker_save_file.sv()), parent->dialog->title(),
+		assert_equal_strict(std::string(platform::text().picker_save_file.sv()), parent.dialog->title,
 		                    "the save's own title");
 
 		// A dialog that cannot be made is one the user did not agree to.
-		parent->refuse = true;
+		parent.refuse = true;
 		assert_equal(false, ui::pick_folder(parent, folder, "Choose", services), "no dialog is no answer");
-		assert_equal(0, parent->disabled, "and the window is left enabled");
-		assert_equal(false, ui::pick_folder(nullptr, folder, "Choose", services), "nor is no window to show it over");
+		assert_equal(0, parent.disabled, "and the window is left enabled");
 		ui::remember_picker_folder(ui::picker_kind::folder, {});
 		ui::remember_picker_folder(ui::picker_kind::open_files, {});
 		ui::remember_picker_folder(ui::picker_kind::save_file, {});
@@ -1197,19 +1197,19 @@ namespace
 	void should_answer_the_platform_s_prompts_with_the_drawn_pickers()
 	{
 		const temp_tree tree;
-		const auto parent = std::make_shared<parent_frame>();
+		parent_frame parent;
 		platform::window* named = nullptr;
-		ui::install_file_pickers([&](platform::window* owner) -> ui::frame_ptr
+		ui::install_file_pickers([&](platform::window* owner) -> ui::frame*
 		{
 			named = owner;
-			return parent;
+			return &parent;
 		});
 		const core::scope_exit remove([] { platform::set_file_pickers({}); });
 
-		parent->script = [](test_dialog& frame)
+		parent.script = [](test_dialog& frame)
 		{
 			settle(picker_of(frame)->model());
-			frame.key(platform::keys::RETURN);
+			frame.key(platform::key::enter);
 		};
 
 		auto folder = tree.folder("alpha");
@@ -1220,10 +1220,10 @@ namespace
 		auto* const owner = reinterpret_cast<platform::window*>(&placeholder);
 		assert_equal(true, platform::browse_for_folder(owner, folder, "Here"), "and over the window a prompt names");
 		assert_equal(true, named == owner, "which the drawn picker is told of");
-		assert_equal_strict("Here", parent->dialog->title(), "and the title");
+		assert_equal_strict("Here", parent.dialog->title, "and the title");
 
 		// With no window to show it over, the prompt is not available.
-		ui::install_file_pickers([](platform::window*) -> ui::frame_ptr { return nullptr; });
+		ui::install_file_pickers([](platform::window*) -> ui::frame* { return nullptr; });
 		assert_equal(false, platform::browse_for_folder(folder),
 		             "a prompt with no window to show it over is unavailable");
 		ui::remember_picker_folder(ui::picker_kind::folder, {});

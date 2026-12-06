@@ -12,11 +12,13 @@
 #include "libdesktop/render.h"
 
 #include "libdesktop/platform/win32.h"
-#include "libdesktop/render/win32.h"
+#include "internal.h"
 #include "libdesktop/core/geometry.h"
 #include "../polygon.h"
 
 #include <versionhelpers.h>
+
+#include <numbers>
 
 using namespace std::literals;
 
@@ -32,6 +34,8 @@ extern const unsigned char libdesktop_shader_polygon_ps[];
 extern const std::size_t libdesktop_shader_polygon_ps_size;
 extern const unsigned char libdesktop_shader_rgb_bicubic_ps[];
 extern const std::size_t libdesktop_shader_rgb_bicubic_ps_size;
+extern const unsigned char libdesktop_shader_rgb_plain_ps[];
+extern const std::size_t libdesktop_shader_rgb_plain_ps_size;
 extern const unsigned char libdesktop_shader_rgb_ps[];
 extern const std::size_t libdesktop_shader_rgb_ps_size;
 extern const unsigned char libdesktop_shader_solid_ps[];
@@ -235,17 +239,23 @@ bool factories::init(const bool use_gpu)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 
+	const auto first_init = !dwrite;
+	HRESULT hr = S_OK;
+
 	// DirectWrite is the only hard requirement here: every backend, the CPU software one included,
 	// rasterises text through it, so there is no rendering path left if it is missing. DXGI and WIC
 	// are not needed to put a window on screen, so each degrades on its own rather than stopping the
 	// app - the whole point of this function is that it either starts something or says why.
-	auto hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(dwrite),
-	                              std::bit_cast<IUnknown**>(dwrite.GetAddressOf()));
-
-	if (FAILED(hr))
+	if (!dwrite)
 	{
-		core::log(__FUNCTION__, std::format("Failed to create IDWriteFactory {:x}", static_cast<uint32_t>(hr)));
-		return false;
+		hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(dwrite),
+		                         std::bit_cast<IUnknown**>(dwrite.GetAddressOf()));
+
+		if (FAILED(hr))
+		{
+			core::log(__FUNCTION__, std::format("Failed to create IDWriteFactory {:x}", static_cast<uint32_t>(hr)));
+			return false;
+		}
 	}
 
 	{
@@ -276,6 +286,7 @@ bool factories::init(const bool use_gpu)
 		}
 	}
 
+	if (!wic)
 	{
 		const auto wic_hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
 		                                     __uuidof(IWICImagingFactory), std::bit_cast<void**>(wic.GetAddressOf()));
@@ -561,10 +572,33 @@ bool factories::init(const bool use_gpu)
 			publish_image_budgets(D3D_FEATURE_LEVEL_11_0, 0);
 		}
 
-		register_fonts();
+		if (first_init) register_fonts();
 	}
 
 	return SUCCEEDED(hr);
+}
+
+bool factories::recover_gpu()
+{
+	render::scope_rendering_func rf(__FUNCTION__);
+	core::assert_true(platform::is_ui_thread());
+
+	texture_pool.reset();
+	if (d3d_context)
+	{
+		d3d_context->ClearState();
+		d3d_context->Flush();
+	}
+
+	d3d_context.Reset();
+	d3d_device.Reset();
+	publish_render_device(nullptr);
+	dxgi_device.Reset();
+	dxgi.Reset();
+	d3d_feature_level = D3D_FEATURE_LEVEL_1_0_CORE;
+	software_mode = false;
+
+	return init(true) && !software_mode && d3d_device != nullptr;
 }
 
 void factories::downgrade_to_software()
@@ -633,14 +667,28 @@ void factories::destroy()
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+struct float2
+{
+	float x;
+	float y;
+};
+
+struct float4
+{
+	float x;
+	float y;
+	float z;
+	float w;
+};
+
 struct vertex_2d
 {
-	DirectX::XMFLOAT4 pos;
-	DirectX::XMFLOAT2 tex;
-	DirectX::XMFLOAT4 clr;
-	DirectX::XMFLOAT2 tex_size;
+	float4 pos;
+	float2 tex;
+	float4 clr;
+	float2 tex_size;
 	// A gradient's end colour, for the polygon shader; zero for everything else.
-	DirectX::XMFLOAT4 clr2;
+	float4 clr2;
 
 	vertex_2d() = default;
 
@@ -943,18 +991,90 @@ void d3d11_texture_pool::clear()
 	_bytes = 0;
 }
 
+// Shared A8_UNORM glyph atlas for a Direct3D draw context. All font faces (dialog, title, code, icons, ...)
+// pack into one texture so alternating text and icons in the same clip region merge into a single draw call.
+struct d3d11_glyph_atlas
+{
+	ComPtr<ID3D11Texture2D> texture;
+	uint32_t xy_tex = 0u;
+	core::pointi next_location;
+	// Height of the atlas row being filled: its tallest glyph so far.
+	int row_height = 0;
+	// Incremented each time the atlas texture is replaced or reset so per-face glyph coordinate caches drop
+	// stale coordinates pointing into a retired texture.
+	uint64_t generation = 0u;
+	texture_binding binding;
+	ID3D11Texture2D* binding_source = nullptr;
+
+	void reset()
+	{
+		texture.Reset();
+		binding = {};
+		binding_source = nullptr;
+		xy_tex = 0u;
+		next_location = {};
+		row_height = 0;
+		++generation;
+	}
+
+	void create_a8_texture(const factories_ptr& f, const int xy)
+	{
+		render::scope_rendering_func rf(__FUNCTION__);
+
+		if (f && f->d3d_device)
+		{
+			ComPtr<ID3D11Texture2D> t;
+
+			D3D11_TEXTURE2D_DESC desc = {};
+			desc.Width = xy;
+			desc.Height = xy;
+			desc.MipLevels = desc.ArraySize = 1;
+			desc.Format = DXGI_FORMAT_A8_UNORM;
+			desc.SampleDesc.Count = 1;
+			desc.SampleDesc.Quality = 0;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			desc.CPUAccessFlags = 0;
+			desc.MiscFlags = 0;
+
+			const auto hr = f->d3d_device->CreateTexture2D(&desc, nullptr, &t);
+
+			if (SUCCEEDED(hr))
+			{
+				texture = t;
+				xy_tex = xy;
+				next_location = {};
+				row_height = 0;
+				++generation;
+				core::bump(render::gpu_perf.textures_created);
+			}
+		}
+	}
+
+	const texture_binding& atlas_binding(const factories_ptr& f)
+	{
+		if (!binding || binding_source != texture.Get())
+		{
+			binding = make_texture_binding(f ? f->d3d_device.Get() : nullptr, texture.Get(), core::pixel_format::none);
+			binding_source = texture.Get();
+		}
+
+		return binding;
+	}
+};
+
 class d3d11_text_renderer final : core::no_copy, public IDWriteTextRenderer
 {
 	factories_ptr _f;
 	std::shared_ptr<d3d11_draw_context_impl> _canvas;
-	ComPtr<ID3D11Texture2D> _texture;
+	std::shared_ptr<d3d11_glyph_atlas> _atlas;
 	render::font_face _font_type = render::font_face::dialog;
 
-	uint32_t _xy_tex = 0u;
 	uint32_t _spacing = 0u;
 	uint32_t _line_height = 0u;
 	uint32_t _base_line_height = 0u;
 	int _base_font_size = 0;
+	uint64_t _atlas_generation = 0u;
 
 	struct coords
 	{
@@ -966,52 +1086,34 @@ class d3d11_text_renderer final : core::no_copy, public IDWriteTextRenderer
 	core::hash_map<uint64_t, coords> _coords;
 	glyph_face_keys _glyph_keys;
 	font_renderer_ptr _font;
-	core::pointi _next_location;
-	// Height of the atlas row being filled: its tallest glyph so far.
-	int _row_height = 0;
 
 	core::color _clr;
 	std::vector<render::text_highlight_t> _highlights;
 
 	coords find_glyph(uint16_t c, const DWRITE_GLYPH_RUN* glyph_run);
-	void create_a8_texture(int xy);
-
-	// Same self-validating rebuild as d3d11_texture::binding: the binding holds the atlas it was
-	// built from, so growing the atlas is detected rather than having to be signalled.
-	texture_binding _atlas_binding;
-	ID3D11Texture2D* _atlas_binding_source = nullptr;
-
-	const texture_binding& atlas_binding()
-	{
-		if (!_atlas_binding || _atlas_binding_source != _texture.Get())
-		{
-			_atlas_binding = make_texture_binding(_f ? _f->d3d_device.Get() : nullptr, _texture.Get(),
-			                                      core::pixel_format::bgrx8);
-			_atlas_binding_source = _texture.Get();
-		}
-
-		return _atlas_binding;
-	}
 
 	std::atomic<int> _ref_count = 0;
 
 public:
 	d3d11_text_renderer() = default;
-	~d3d11_text_renderer() override = default;
+	~d3d11_text_renderer() = default;
 
-	void reset(const std::shared_ptr<d3d11_draw_context_impl>& c, const factories_ptr& f, render::font_face font_type,
-	           int base_font_size, font_renderer_ptr fr);
+	void reset(const std::shared_ptr<d3d11_draw_context_impl>& c, const factories_ptr& f,
+	           std::shared_ptr<d3d11_glyph_atlas> atlas, render::font_face font_type, int base_font_size,
+	           font_renderer_ptr fr);
 	void reset();
 	bool ensure_font();
 
 	[[nodiscard]] font_renderer_ptr font() const { return _font; }
 
-	void draw_text(std::string_view text, core::recti bounds, render::text_style style, core::color c, core::color bg);
+	void draw_text(std::string_view text, core::recti bounds, render::text_style style, core::color c, core::color bg,
+	               int pad1);
 
-	void draw_text(std::string_view text, const std::vector<render::text_highlight_t>& highlights, core::recti bounds,
-	               render::text_style style, core::color clr, core::color bg);
+	void draw_text(std::string_view text, std::span<const render::text_highlight_t> highlights, core::recti bounds,
+	               render::text_style style, core::color clr, core::color bg, int pad1);
 
-	void draw_text(const std::shared_ptr<text_layout_impl>& text, core::recti bounds, core::color clr, core::color bg);
+	void draw_text(const std::shared_ptr<text_layout_impl>& text, core::recti bounds, core::color clr, core::color bg,
+	               int pad1);
 
 	core::sizei measure_text(const std::string_view text, const core::sizei avail, const render::text_style style) const
 	{
@@ -1118,7 +1220,7 @@ public:
 
 	void free_scaler() { _scaler.reset(); }
 
-	explicit d3d11_texture(const factories_ptr& f) : _f(f) {}
+	explicit d3d11_texture(const factories_ptr& f) : render::texture(render::resource_backend::d3d11), _f(f) {}
 
 	~d3d11_texture() override
 	{
@@ -1147,6 +1249,7 @@ public:
 		_binding_source = nullptr;
 		_binding_format = core::pixel_format::none;
 		_poolable = false;
+		_mipped = false;
 	}
 
 	// Drops the texture shared with a decode device of its own, which a picture decoded on the render device
@@ -1191,6 +1294,11 @@ public:
 	render::texture_update_result update(core::sizei dims, core::pixel_format format, core::orientation orientation,
 	                                     const uint8_t* pixels, size_t stride, size_t buffer_size) override;
 
+	bool is_mipped() const noexcept { return _mipped; }
+	// Upgrades a static 8-bit texture once on GPU to a full mipmap chain when drawn minified past 2x,
+	// replacing multi-tap shader minification with a single hardware trilinear sample.
+	bool ensure_mipped();
+
 	friend class av_video_frames;
 
 private:
@@ -1202,6 +1310,8 @@ private:
 	// The texture is the plain kind - one level, sampled only, exactly _dimensions in _format - that
 	// the pool can hand to another texture. Video bridge and mipped textures are made otherwise.
 	bool _poolable = false;
+	bool _mipped = false;
+	uint32_t _update_count = 0;
 };
 
 class d3d11_vertices;
@@ -1230,17 +1340,18 @@ struct scene_atom
 	// that has just resampled or reprojected the whole viewport.
 	std::shared_ptr<const render::panorama_params> pano;
 	core::recti clip_bounds;
+	core::recti bounds;
 	bool has_clip = false;
-	// Covers what is beneath it entirely: a YUV picture, which has no alpha, drawn at full opacity. Drawn
-	// with blending off, so the GPU does not read the target beneath a whole video frame, every frame.
+	// Covers what is beneath it entirely: a YUV or opaque RGB picture drawn at full opacity. Drawn
+	// with blending off, so the GPU does not read the target beneath a whole frame, every frame.
 	bool opaque = false;
 };
 
-df_assert_movable(scene_atom);
+core_assert_movable(scene_atom);
 
 using texture_d3d11_ptr = std::shared_ptr<d3d11_texture>;
 
-class d3d11_vertices final : public std::enable_shared_from_this<d3d11_vertices>, public render::vertices
+class d3d11_vertices final : public render::vertices
 {
 public:
 	std::shared_ptr<d3d11_draw_context_impl> _canvas;
@@ -1256,8 +1367,13 @@ public:
 	// Kept between updates so a rectangle update allocates nothing once it has reached its size.
 	std::vector<vertex_2d> _rect_vertices;
 	std::vector<WORD> _rect_indexes;
+	// Screen-pixel union of the uploaded geometry (empty when unbounded), used for partial-damage culling.
+	core::recti _bounds;
 
-	explicit d3d11_vertices(std::shared_ptr<d3d11_draw_context_impl> c) : _canvas(std::move(c)) {}
+	explicit d3d11_vertices(std::shared_ptr<d3d11_draw_context_impl> c) :
+		render::vertices(render::resource_backend::d3d11), _canvas(std::move(c))
+	{
+	}
 
 	void update_bars(std::span<const render::vertex_rect> bars) override;
 	void update_rects(std::span<const render::vertex_rect> rects) override;
@@ -1267,9 +1383,7 @@ private:
 	bool upload(const vertex_2d* vertices, uint32_t vertex_count, const WORD* indexes, uint32_t index_count);
 };
 
-class d3d11_draw_context_impl final :
-	public render::draw_context_device,
-	public std::enable_shared_from_this<d3d11_draw_context_impl>
+class d3d11_draw_context_impl final : public std::enable_shared_from_this<d3d11_draw_context_impl>
 {
 public:
 	core::recti _clip_bounds;
@@ -1284,6 +1398,7 @@ public:
 	ComPtr<ID3D11PixelShader> _pixel_shader_solid;
 	ComPtr<ID3D11InputLayout> _vertex_layout;
 	ComPtr<ID3D11PixelShader> _pixel_shader_rgb;
+	ComPtr<ID3D11PixelShader> _pixel_shader_rgb_plain;
 	ComPtr<ID3D11PixelShader> _pixel_shader_rgb_bicubic;
 	ComPtr<ID3D11PixelShader> _pixel_shader_font;
 	ComPtr<ID3D11PixelShader> _pixel_shader_circle;
@@ -1299,6 +1414,10 @@ public:
 	ComPtr<ID3D11Buffer> _pano_cbuffer;
 	ComPtr<ID3D11Buffer> _vertex_buffer;
 	ComPtr<ID3D11Buffer> _index_buffer;
+	ComPtr<ID3D11Buffer> _clear_vertex_buffer;
+	ComPtr<ID3D11Buffer> _clear_index_buffer;
+	std::array<core::recti, 2> _damage_rects{};
+	int _damage_count = 0;
 	// Bytes currently allocated in the dynamic buffers above; they are reused across frames and only
 	// reallocated when a frame needs more room.
 	uint32_t _vertex_buffer_capacity = 0;
@@ -1326,6 +1445,7 @@ public:
 	bool _is_valid = false;
 	int _base_font_size = 0;
 
+	std::shared_ptr<d3d11_glyph_atlas> _glyph_atlas = std::make_shared<d3d11_glyph_atlas>();
 	std::map<render::font_face, d3d11_text_renderer> _font;
 
 	std::vector<vertex_2d> _vertex_buffer_staging;
@@ -1336,12 +1456,47 @@ public:
 
 	d3d11_draw_context_impl() = default;
 
-	~d3d11_draw_context_impl() override { destroy(); }
+	~d3d11_draw_context_impl() { destroy(); }
 
 	void create(const factories_ptr& f, const ComPtr<IDXGISwapChain>& swap_chain, int base_font_size);
 
-	void resize(core::sizei extent) override;
-	void update_font_size(int base_font_size) override;
+	void resize(core::sizei extent);
+	void update_font_size(int base_font_size);
+	void reset_damage(core::recti region)
+	{
+		_damage_count = 0;
+		const auto clipped = region.is_empty() ? core::recti{} : region.intersection(core::recti(_client_extent));
+		if (!clipped.is_empty() && clipped != core::recti(_client_extent))
+		{
+			_damage_rects[0] = clipped;
+			_damage_count = 1;
+		}
+	}
+
+	void reset_damage_rects(const std::span<const core::recti> rects)
+	{
+		_damage_count = 0;
+		const core::recti client(_client_extent);
+		for (const auto& r : rects)
+		{
+			if (r.is_empty()) continue;
+			const auto clipped = r.intersection(client);
+			if (clipped.is_empty()) continue;
+			if (clipped == client)
+			{
+				_damage_count = 0;
+				return;
+			}
+			if (_damage_count < static_cast<int>(_damage_rects.size()))
+			{
+				_damage_rects[_damage_count++] = clipped;
+			}
+			else
+			{
+				_damage_rects[0] = _damage_rects[0].make_union(clipped);
+			}
+		}
+	}
 
 	void build_index_and_vertex_buffers();
 	void sample_video_memory();
@@ -1350,7 +1505,7 @@ public:
 	core::sizei measure_string(std::string_view text, core::sizei size_avail, render::font_face, render::text_style);
 	int line_height(render::font_face);
 
-	bool is_valid() const override { return _is_valid && _f->d3d_device && _f->d3d_context; }
+	bool is_valid() const { return _is_valid && _f->d3d_device && _f->d3d_context; }
 
 	core::sizei client_extent() const { return _client_extent; }
 
@@ -1368,53 +1523,53 @@ public:
 	void draw_texture(const texture_d3d11_ptr& t, core::recti dst, core::recti src, core::color c,
 	                  render::texture_sampler sampler, float radius);
 
-	void destroy() override;
-	void begin_draw(core::sizei client_extent, int base_font_size, core::recti damage = {}) override;
-	render::present_result render() override;
-	void release_back_buffer_references() override;
+	void destroy();
+	core::recti begin_draw(core::sizei client_extent, int base_font_size, core::recti damage = {});
+	void submit(const render::draw_list& list);
+	render::present_result render(const render::draw_list& list);
+	void release_back_buffer_references();
 
-	void clear(core::color c) override;
-	void draw_rounded_rect(core::recti bounds, core::color c, int radius) override;
-	void draw_polygon(std::span<const core::pointd> outline, const render::polygon_style& style) override;
+	void clear(core::color c);
+	void draw_rounded_rect(core::recti bounds, core::color c, int radius);
+	void draw_polygon(std::span<const core::pointd> outline, const render::polygon_style& style);
 	// Stages a polygon's mesh - its fill and its border - as the atoms that draw it.
 	void add_polygon_mesh(const render::polygon::mesh& mesh, const render::polygon_style& style);
-	void draw_rect(core::recti bounds, core::color c) override;
-	void draw_line(core::pointd a, core::pointd b, core::color c, double width = 1.0) override;
-	void draw_polyline(std::span<const core::pointd> points, core::color c, double width = 1.0) override;
-	void draw_ellipse(core::recti bounds, core::color c, double width = 1.0) override;
-	void fill_ellipse(core::recti bounds, core::color c) override;
+	void draw_rect(core::recti bounds, core::color c);
+	void draw_line(core::pointd a, core::pointd b, core::color c, double width = 1.0);
+	void draw_polyline(std::span<const core::pointd> points, core::color c, double width = 1.0);
+	void draw_ellipse(core::recti bounds, core::color c, double width = 1.0);
+	void fill_ellipse(core::recti bounds, core::color c);
 	void draw_text(std::string_view text, core::recti bounds, render::font_face font, render::text_style style,
-	               core::color c, core::color bg) override;
-	void draw_text(std::string_view text, const std::vector<render::text_highlight_t>& highlights, core::recti bounds,
-	               render::font_face font, render::text_style style, core::color clr, core::color bg) override;
-	void draw_text(const render::text_layout_ptr& tl, core::recti bounds, core::color clr, core::color bg) override;
-	void draw_border(core::recti inside, core::recti outside, core::color c_inside, core::color c_outside) override;
-	void draw_texture(const render::texture_ptr& t, core::recti dst, float alpha,
-	                  render::texture_sampler sampler) override;
+	               core::color c, core::color bg, int pad1);
+	void draw_text(std::string_view text, std::span<const render::text_highlight_t> highlights, core::recti bounds,
+	               render::font_face font, render::text_style style, core::color clr, core::color bg, int pad1);
+	void draw_text(const render::text_layout_ptr& tl, core::recti bounds, core::color clr, core::color bg, int pad1);
+	void draw_border(core::recti inside, core::recti outside, core::color c_inside, core::color c_outside);
+	void draw_texture(const render::texture_ptr& t, core::recti dst, float alpha, render::texture_sampler sampler);
 	void draw_texture(const render::texture_ptr& t, core::recti dst, core::recti src, float alpha,
-	                  render::texture_sampler sampler, float radius) override;
+	                  render::texture_sampler sampler, float radius);
 	void draw_texture(const render::texture_ptr& t, const core::quadd& dst, core::recti src, float alpha,
-	                  render::texture_sampler sampler) override;
+	                  render::texture_sampler sampler);
 	void draw_texture(const render::texture_ptr& t, const core::quadd& dst, core::recti src, float alpha,
-	                  render::texture_sampler sampler, const render::texture_transform& transform) override;
+	                  render::texture_sampler sampler, const render::texture_transform& transform);
 	bool draw_panorama(const render::texture_ptr& t, core::recti dst, const render::panorama_params& params,
-	                   float alpha) override;
-	void draw_vertices(const render::vertices_ptr& v) override;
+	                   float alpha);
+	void draw_vertices(const render::vertices_ptr& v);
 
-	render::texture_ptr create_texture() override;
-	render::vertices_ptr create_vertices() override;
+	render::texture_ptr create_texture();
+	render::vertices_ptr create_vertices();
 	font_renderer_ptr find_font(render::font_face font);
 	d3d11_text_renderer& text_renderer(render::font_face font);
-	render::text_layout_ptr create_text_layout(render::font_face font) override;
+	render::text_layout_ptr create_text_layout(render::font_face font);
 
 	core::sizei measure_text(std::string_view text, render::font_face font, render::text_style style, int width,
-	                         int height) override;
-	int text_line_height(render::font_face type) override;
-	int text_baseline(render::font_face type) override;
+	                         int height);
+	int text_line_height(render::font_face type);
+	int text_baseline(render::font_face type);
 
-	core::recti clip_bounds() const override;
-	void clip_bounds(core::recti) override;
-	void restore_clip() override;
+	core::recti clip_bounds() const;
+	void clip_bounds(core::recti);
+	void restore_clip();
 
 private:
 	friend class render_font_d3d11;
@@ -1450,6 +1605,7 @@ void d3d11_draw_context_impl::destroy()
 	_scene_atoms.clear();
 	_last_transform.reset();
 	_font.clear();
+	if (_glyph_atlas) _glyph_atlas->reset();
 	_vertex_buffer_staging.clear();
 	_index_buffer_staging.clear();
 
@@ -1460,6 +1616,7 @@ void d3d11_draw_context_impl::destroy()
 	_pixel_shader_solid.Reset();
 	_vertex_layout.Reset();
 	_pixel_shader_rgb.Reset();
+	_pixel_shader_rgb_plain.Reset();
 	_pixel_shader_rgb_bicubic.Reset();
 	_pixel_shader_font.Reset();
 	_pixel_shader_circle.Reset();
@@ -1469,11 +1626,14 @@ void d3d11_draw_context_impl::destroy()
 	_pixel_shader_yuv_hdr.Reset();
 	_pixel_shader_yuv_hdr_bicubic.Reset();
 	_pixel_shader_pano.Reset();
+	_pixel_shader_polygon.Reset();
 	_yuv_cbuffer.Reset();
 	_texture_transform_cbuffer.Reset();
 	_pano_cbuffer.Reset();
 	_vertex_buffer.Reset();
 	_index_buffer.Reset();
+	_clear_vertex_buffer.Reset();
+	_clear_index_buffer.Reset();
 	_vertex_buffer_capacity = 0;
 	_index_buffer_capacity = 0;
 	_blend_state.Reset();
@@ -1493,19 +1653,21 @@ void d3d11_draw_context_impl::update_font_size(const int base_font_size)
 	if (_base_font_size != base_font_size || _font.empty())
 	{
 		_base_font_size = base_font_size;
+		if (!_glyph_atlas) _glyph_atlas = std::make_shared<d3d11_glyph_atlas>();
+		_glyph_atlas->reset();
 
 		const auto c = shared_from_this();
-		_font[render::font_face::code].reset(c, _f, render::font_face::code, base_font_size,
+		_font[render::font_face::code].reset(c, _f, _glyph_atlas, render::font_face::code, base_font_size,
 		                                     _f->font_face(render::font_face::code, base_font_size));
-		_font[render::font_face::dialog].reset(c, _f, render::font_face::dialog, base_font_size,
+		_font[render::font_face::dialog].reset(c, _f, _glyph_atlas, render::font_face::dialog, base_font_size,
 		                                       _f->font_face(render::font_face::dialog, base_font_size));
-		_font[render::font_face::title].reset(c, _f, render::font_face::title, base_font_size,
+		_font[render::font_face::title].reset(c, _f, _glyph_atlas, render::font_face::title, base_font_size,
 		                                      _f->font_face(render::font_face::title, base_font_size));
-		_font[render::font_face::mega].reset(c, _f, render::font_face::mega, base_font_size,
+		_font[render::font_face::mega].reset(c, _f, _glyph_atlas, render::font_face::mega, base_font_size,
 		                                     _f->font_face(render::font_face::mega, base_font_size));
-		_font[render::font_face::icons].reset(c, _f, render::font_face::icons, base_font_size,
+		_font[render::font_face::icons].reset(c, _f, _glyph_atlas, render::font_face::icons, base_font_size,
 		                                      _f->font_face(render::font_face::icons, base_font_size));
-		_font[render::font_face::small_icons].reset(c, _f, render::font_face::small_icons, base_font_size,
+		_font[render::font_face::small_icons].reset(c, _f, _glyph_atlas, render::font_face::small_icons, base_font_size,
 		                                            _f->font_face(render::font_face::small_icons, base_font_size));
 	}
 }
@@ -1577,6 +1739,12 @@ void d3d11_draw_context_impl::create(const factories_ptr& f, const ComPtr<IDXGIS
 		{
 			const auto shader = embedded_shader{libdesktop_shader_rgb_ps, libdesktop_shader_rgb_ps_size};
 			hr = _f->d3d_device->CreatePixelShader(shader.data(), shader.size(), nullptr, &_pixel_shader_rgb);
+		}
+
+		if (SUCCEEDED(hr))
+		{
+			const auto shader = embedded_shader{libdesktop_shader_rgb_plain_ps, libdesktop_shader_rgb_plain_ps_size};
+			hr = _f->d3d_device->CreatePixelShader(shader.data(), shader.size(), nullptr, &_pixel_shader_rgb_plain);
 		}
 
 		if (SUCCEEDED(hr))
@@ -1811,6 +1979,35 @@ void d3d11_draw_context_impl::create(const factories_ptr& f, const ComPtr<IDXGIS
 			}
 		}
 
+		if (SUCCEEDED(hr))
+		{
+			const core::color bg(render::scene_clear_shade, render::scene_clear_shade, render::scene_clear_shade, 1.0f);
+			const vertex_2d clear_verts[] = {
+				vertex_2d(0.0f, 0.0f, bg),
+				vertex_2d(1.0f, 0.0f, bg),
+				vertex_2d(1.0f, 1.0f, bg),
+				vertex_2d(0.0f, 1.0f, bg),
+			};
+			const WORD clear_indices[] = {0, 1, 2, 3, 0, 2};
+
+			D3D11_BUFFER_DESC vbd = {};
+			vbd.ByteWidth = sizeof(clear_verts);
+			vbd.Usage = D3D11_USAGE_IMMUTABLE;
+			vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+			D3D11_SUBRESOURCE_DATA vsd = {clear_verts, 0, 0};
+			hr = _f->d3d_device->CreateBuffer(&vbd, &vsd, &_clear_vertex_buffer);
+
+			if (SUCCEEDED(hr))
+			{
+				D3D11_BUFFER_DESC ibd = {};
+				ibd.ByteWidth = sizeof(clear_indices);
+				ibd.Usage = D3D11_USAGE_IMMUTABLE;
+				ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+				D3D11_SUBRESOURCE_DATA isd = {clear_indices, 0, 0};
+				hr = _f->d3d_device->CreateBuffer(&ibd, &isd, &_clear_index_buffer);
+			}
+		}
+
 		update_font_size(base_font_size);
 	}
 
@@ -1842,8 +2039,8 @@ void d3d11_draw_context_impl::resize(const core::sizei extent)
 // The damage rect is ignored: FLIP_SEQUENTIAL rotates back buffers, so the untouched region of the
 // buffer we are about to draw into holds two-frames-ago content rather than the last frame.
 // Redrawing the whole client is what keeps that correct, and is cheap on the GPU.
-void d3d11_draw_context_impl::begin_draw(const core::sizei client_extent, int /*base_font_size*/,
-                                         core::recti /*damage*/)
+core::recti d3d11_draw_context_impl::begin_draw(const core::sizei client_extent, int /*base_font_size*/,
+                                                const core::recti damage)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	core::assert_true(platform::is_ui_thread());
@@ -1852,6 +2049,7 @@ void d3d11_draw_context_impl::begin_draw(const core::sizei client_extent, int /*
 	// draw calls for the frame and the staging buffers would otherwise grow without bound.
 	_client_extent = client_extent;
 	_clip_bounds.set(0, 0, _client_extent.cx, _client_extent.cy);
+	reset_damage(damage);
 	_clip_stack.clear();
 
 	_scene_atoms.clear();
@@ -1862,6 +2060,7 @@ void d3d11_draw_context_impl::begin_draw(const core::sizei client_extent, int /*
 	_vertex_buffer_staging.reserve(5000);
 	_index_buffer_staging.reserve(8000);
 	_scene_atoms.reserve(256);
+	return _clip_bounds;
 }
 
 // Uploads the staged geometry into the shared vertex and index buffers. They must be replaced
@@ -1976,6 +2175,7 @@ struct context_state final
 	ID3D11Buffer* yuv_cbuffer = nullptr;
 	ID3D11Buffer* texture_transform_cbuffer = nullptr;
 	ID3D11Buffer* pano_cbuffer = nullptr;
+	ID3D11PixelShader* rgb_plain_shader = nullptr;
 	// The state an HDR picture's cube is sampled through, at s1. Bound the first time an atom needs it.
 	ID3D11SamplerState* lut_sampler = nullptr;
 	bool lut_sampler_bound = false;
@@ -1995,11 +2195,27 @@ struct context_state final
 
 	ID3D11DeviceContext* context;
 	D3D11_RECT client_clip = {};
+	D3D11_RECT bound_scissor = {};
+	bool has_bound_scissor = false;
+	core::recti damage_clip;
+	bool has_damage_clip = false;
 	uint32_t draws = 0;
 
 	context_state(ID3D11DeviceContext* c, const core::sizei client_extent) : context(c)
 	{
 		client_clip = {0, 0, client_extent.cx, client_extent.cy};
+	}
+
+	void set_scissor(const D3D11_RECT& clip)
+	{
+		if (has_bound_scissor && bound_scissor.left == clip.left && bound_scissor.top == clip.top &&
+		    bound_scissor.right == clip.right && bound_scissor.bottom == clip.bottom)
+		{
+			return;
+		}
+		bound_scissor = clip;
+		has_bound_scissor = true;
+		context->RSSetScissorRects(1, &clip);
 	}
 
 	// clip_source lets a replayed vertices atom take the clip that was active when draw_vertices
@@ -2010,30 +2226,42 @@ struct context_state final
 		render::scope_rendering_func rf(__FUNCTION__);
 		const auto& clip_from = clip_source ? *clip_source : a;
 
+		if (has_damage_clip)
+		{
+			const auto base = clip_from.has_clip ? clip_from.clip_bounds
+			                                     : core::recti(0, 0, client_clip.right, client_clip.bottom);
+			const auto effective = base.intersection(damage_clip);
+			if (effective.is_empty()) return;
+			const D3D11_RECT clip = {effective.left, effective.top, effective.right, effective.bottom};
+			set_scissor(clip);
+		}
+		else if (clip_from.has_clip)
+		{
+			const D3D11_RECT clip = {clip_from.clip_bounds.left, clip_from.clip_bounds.top, clip_from.clip_bounds.right,
+			                         clip_from.clip_bounds.bottom};
+			set_scissor(clip);
+		}
+		else
+		{
+			set_scissor(client_clip);
+		}
+
 		if (auto* const wanted = a.opaque && blend_opaque ? blend_opaque : blend; wanted && wanted != bound_blend)
 		{
 			bound_blend = wanted;
 			context->OMSetBlendState(wanted, nullptr, 0xFFFFFFFF);
 		}
 
-		if (clip_from.has_clip)
-		{
-			const D3D11_RECT clip = {clip_from.clip_bounds.left, clip_from.clip_bounds.top, clip_from.clip_bounds.right,
-			                         clip_from.clip_bounds.bottom};
-			context->RSSetScissorRects(1, &clip);
-		}
-		else
-		{
-			context->RSSetScissorRects(1, &client_clip);
-		}
 		auto* const s = a.shader;
 		auto* const view = a.tex.id();
 		const auto tx_fmt = a.tex_format;
+		const auto needs_transform_cbuffer = tx_fmt != core::pixel_format::none && tx_fmt != core::pixel_format::nv12 &&
+		                                     tx_fmt != core::pixel_format::p010 && !a.pano && s != rgb_plain_shader;
 		auto* const required_cbuffer = a.pano ? pano_cbuffer
 		                               : tx_fmt == core::pixel_format::nv12 || tx_fmt == core::pixel_format::p010
 		                                   ? yuv_cbuffer
-		                               : tx_fmt != core::pixel_format::none ? texture_transform_cbuffer
-		                                                                    : nullptr;
+		                               : needs_transform_cbuffer ? texture_transform_cbuffer
+		                                                         : nullptr;
 		if (required_cbuffer != pixel_cbuffer)
 		{
 			pixel_cbuffer = required_cbuffer;
@@ -2105,8 +2333,7 @@ struct context_state final
 			uploaded_pano = a.pano.get();
 		}
 
-		if (tx_fmt != core::pixel_format::none && tx_fmt != core::pixel_format::nv12 &&
-		    tx_fmt != core::pixel_format::p010 && !a.pano && texture_transform_cbuffer &&
+		if (needs_transform_cbuffer && texture_transform_cbuffer &&
 		    (a.transform.get() != uploaded_transform || (!a.transform && !identity_transform_uploaded)))
 		{
 			struct alignas(16) shader_transform_params
@@ -2291,9 +2518,33 @@ HRESULT d3d11_draw_context_impl::draw_scene(const ComPtr<ID3D11DeviceContext>& c
 			context->OMSetBlendState(_blend_state.Get(), nullptr, 0xFFFFFFFF);
 		}
 
-		constexpr DirectX::XMVECTORF32 bg_color = {
-			{render::scene_clear_shade, render::scene_clear_shade, render::scene_clear_shade, 1.0f}};
-		context->ClearRenderTargetView(_back_buffer_rtv.Get(), bg_color);
+		const auto partial_damage = _damage_count > 0 && _clear_vertex_buffer && _clear_index_buffer &&
+		                            _pixel_shader_solid;
+
+		if (partial_damage)
+		{
+			if (_blend_state_opaque) context->OMSetBlendState(_blend_state_opaque.Get(), nullptr, 0xFFFFFFFF);
+			context->PSSetShader(_pixel_shader_solid.Get(), nullptr, 0);
+			UINT stride = vertex_stride;
+			UINT offset = 0;
+			ID3D11Buffer* clear_vb[] = {_clear_vertex_buffer.Get()};
+			context->IASetVertexBuffers(0, 1, clear_vb, &stride, &offset);
+			context->IASetIndexBuffer(_clear_index_buffer.Get(), DXGI_FORMAT_R16_UINT, 0);
+			for (int di = 0; di < _damage_count; ++di)
+			{
+				const auto& d = _damage_rects[di];
+				const D3D11_RECT clear_clip = {d.left, d.top, d.right, d.bottom};
+				context->RSSetScissorRects(1, &clear_clip);
+				context->DrawIndexed(6, 0, 0);
+			}
+			if (_blend_state) context->OMSetBlendState(_blend_state.Get(), nullptr, 0xFFFFFFFF);
+		}
+		else
+		{
+			constexpr float bg_color[4] = {render::scene_clear_shade, render::scene_clear_shade,
+			                               render::scene_clear_shade, 1.0f};
+			context->ClearRenderTargetView(_back_buffer_rtv.Get(), bg_color);
+		}
 
 		// Starts with every cached binding null, so the first atom that needs one sets it. That is
 		// what makes a per-frame ClearState unnecessary: this backend owns the context outright and
@@ -2302,33 +2553,59 @@ HRESULT d3d11_draw_context_impl::draw_scene(const ComPtr<ID3D11DeviceContext>& c
 		state.yuv_cbuffer = _yuv_cbuffer.Get();
 		state.texture_transform_cbuffer = _texture_transform_cbuffer.Get();
 		state.pano_cbuffer = _pano_cbuffer.Get();
+		state.rgb_plain_shader = _pixel_shader_rgb_plain.Get();
 		state.lut_sampler = _sampler_bilinear.Get();
 		state.blend = _blend_state.Get();
 		state.blend_opaque = _blend_state_opaque.Get();
 		state.bound_blend = _blend_state.Get();
-
-		for (const auto& a : _scene_atoms)
+		if (!partial_damage)
 		{
-			if (a.verts)
+			state.bound_scissor = client_clip;
+			state.has_bound_scissor = true;
+		}
+
+		const auto draw_pass = [&](const core::recti* const dirty)
+		{
+			state.has_damage_clip = dirty != nullptr;
+			if (dirty) state.damage_clip = *dirty;
+
+			for (const auto& a : _scene_atoms)
 			{
-				const auto& vb = a.verts->_vertex_buffer;
-				const auto& ib = a.verts->_index_buffer;
+				if (dirty && a.has_clip && !a.clip_bounds.intersects(*dirty)) continue;
 
-				if (!vb || !ib) continue;
-
-				for (const auto& aa : a.verts->_scene_atoms)
+				if (a.verts)
 				{
-					const auto ss = aa.sampler == render::texture_sampler::point ? _sampler_point : _sampler_bilinear;
-					state.draw_atom(aa, vb.Get(), ib.Get(), ss.Get(), &a);
+					const auto& vb = a.verts->_vertex_buffer;
+					const auto& ib = a.verts->_index_buffer;
+
+					if (!vb || !ib) continue;
+					if (dirty && !a.verts->_bounds.is_empty() && !a.verts->_bounds.intersects(*dirty)) continue;
+
+					for (const auto& aa : a.verts->_scene_atoms)
+					{
+						const auto ss = aa.sampler == render::texture_sampler::point ? _sampler_point
+						                                                             : _sampler_bilinear;
+						state.draw_atom(aa, vb.Get(), ib.Get(), ss.Get(), &a);
+					}
+				}
+				else if (_vertex_buffer && _index_buffer)
+				{
+					if (dirty && !a.bounds.is_empty() && !a.bounds.intersects(*dirty)) continue;
+					const auto ss = a.pano ? (a.pano->wraps ? _sampler_pano_wrap : _sampler_pano_clamp)
+					                : a.sampler == render::texture_sampler::point ? _sampler_point
+					                                                              : _sampler_bilinear;
+					state.draw_atom(a, _vertex_buffer.Get(), _index_buffer.Get(), ss.Get());
 				}
 			}
-			else if (_vertex_buffer && _index_buffer)
-			{
-				const auto ss = a.pano ? (a.pano->wraps ? _sampler_pano_wrap : _sampler_pano_clamp)
-				                : a.sampler == render::texture_sampler::point ? _sampler_point
-				                                                              : _sampler_bilinear;
-				state.draw_atom(a, _vertex_buffer.Get(), _index_buffer.Get(), ss.Get());
-			}
+		};
+
+		if (partial_damage)
+		{
+			for (int di = 0; di < _damage_count; ++di) draw_pass(&_damage_rects[di]);
+		}
+		else
+		{
+			draw_pass(nullptr);
 		}
 
 		core::bump(render::gpu_perf.draws, state.draws);
@@ -2359,7 +2636,72 @@ void d3d11_draw_context_impl::release_back_buffer_references()
 	_back_buffer_rtv.Reset();
 }
 
-render::present_result d3d11_draw_context_impl::render()
+void d3d11_draw_context_impl::submit(const render::draw_list& list)
+{
+	for (const auto& cmd : list.cmds)
+	{
+		switch (cmd.op)
+		{
+		case render::draw_op::clear: clear(cmd.p.shape.color); break;
+		case render::draw_op::fill_rect: draw_rect(cmd.p.shape.rect, cmd.p.shape.color); break;
+		case render::draw_op::rounded_rect:
+			draw_rounded_rect(cmd.p.shape.rect, cmd.p.shape.color, static_cast<int>(cmd.p.shape.extra));
+			break;
+		case render::draw_op::polygon:
+			draw_polygon(list.points_of(cmd.p.polygon.first, cmd.p.polygon.count),
+			             list.polygon_styles[cmd.p.polygon.style_index]);
+			break;
+		case render::draw_op::line: draw_line(cmd.p.line.a, cmd.p.line.b, cmd.p.line.color, cmd.p.line.width); break;
+		case render::draw_op::polyline:
+			draw_polyline(list.points_of(cmd.p.polyline.first, cmd.p.polyline.count), cmd.p.polyline.color,
+			              cmd.p.polyline.width);
+			break;
+		case render::draw_op::ellipse: draw_ellipse(cmd.p.shape.rect, cmd.p.shape.color, cmd.p.shape.extra); break;
+		case render::draw_op::fill_ellipse: fill_ellipse(cmd.p.shape.rect, cmd.p.shape.color); break;
+		case render::draw_op::text:
+			draw_text(list.text_of(cmd), cmd.p.text.bounds, cmd.font, static_cast<render::text_style>(cmd.aux),
+			          cmd.p.text.color, cmd.p.text.bg, cmd.pad1);
+			break;
+		case render::draw_op::text_highlights:
+			draw_text(list.text_of(cmd), list.highlights_of(cmd), cmd.p.text.bounds, cmd.font,
+			          static_cast<render::text_style>(cmd.aux), cmd.p.text.color, cmd.p.text.bg, cmd.pad1);
+			break;
+		case render::draw_op::text_layout:
+			draw_text(list.text_layouts[cmd.p.layout.layout_index], cmd.p.layout.bounds, cmd.p.layout.color,
+			          cmd.p.layout.bg, cmd.pad1);
+			break;
+		case render::draw_op::border:
+			draw_border(cmd.p.border.inside, cmd.p.border.outside, cmd.p.border.c_inside, cmd.p.border.c_outside);
+			break;
+		case render::draw_op::texture_rect:
+			draw_texture(list.textures[cmd.p.tex.tex_index], cmd.p.tex.dst, cmd.p.tex.alpha,
+			             static_cast<render::texture_sampler>(cmd.aux));
+			break;
+		case render::draw_op::texture_src:
+			draw_texture(list.textures[cmd.p.tex.tex_index], cmd.p.tex.dst, cmd.p.tex.src, cmd.p.tex.alpha,
+			             static_cast<render::texture_sampler>(cmd.aux), cmd.p.tex.radius);
+			break;
+		case render::draw_op::texture_quad:
+			draw_texture(list.textures[cmd.p.tex_quad.tex_index], list.quads[cmd.p.tex_quad.quad_index],
+			             cmd.p.tex_quad.src, cmd.p.tex_quad.alpha, static_cast<render::texture_sampler>(cmd.aux));
+			break;
+		case render::draw_op::texture_transform:
+			draw_texture(list.textures[cmd.p.tex_quad.tex_index], list.quads[cmd.p.tex_quad.quad_index],
+			             cmd.p.tex_quad.src, cmd.p.tex_quad.alpha, static_cast<render::texture_sampler>(cmd.aux),
+			             list.transforms[cmd.p.tex_quad.transform_index]);
+			break;
+		case render::draw_op::panorama:
+			draw_panorama(list.textures[cmd.p.tex.tex_index], cmd.p.tex.dst, list.panoramas[cmd.p.tex.extra_index],
+			              cmd.p.tex.alpha);
+			break;
+		case render::draw_op::vertices: draw_vertices(list.vertices[cmd.p.index]); break;
+		case render::draw_op::push_clip: clip_bounds(cmd.p.shape.rect); break;
+		case render::draw_op::pop_clip: restore_clip(); break;
+		}
+	}
+}
+
+render::present_result d3d11_draw_context_impl::render(const render::draw_list& list)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	core::assert_true(platform::is_ui_thread());
@@ -2368,6 +2710,8 @@ render::present_result d3d11_draw_context_impl::render()
 	{
 		return {};
 	}
+
+	if (!list.empty()) submit(list);
 
 	// Uploads anything staged since the last render. A redraw that only updated a texture
 	// stages nothing and re-draws the scene from the buffers built by the last paint.
@@ -2415,6 +2759,28 @@ void d3d11_draw_context_impl::add_scene_atom(const texture_binding& tex, const C
 	_vertex_buffer_staging.insert(_vertex_buffer_staging.end(), vertices, vertices + vertex_count);
 	_index_buffer_staging.insert(_index_buffer_staging.end(), indexes, indexes + index_count);
 
+	core::recti atom_bounds;
+	if (vertex_count > 0 && _client_extent.cx > 0 && _client_extent.cy > 0)
+	{
+		float min_x = vertices[0].pos.x;
+		float max_x = vertices[0].pos.x;
+		float min_y = vertices[0].pos.y;
+		float max_y = vertices[0].pos.y;
+		for (size_t i = 1; i < vertex_count; ++i)
+		{
+			min_x = std::min(min_x, vertices[i].pos.x);
+			max_x = std::max(max_x, vertices[i].pos.x);
+			min_y = std::min(min_y, vertices[i].pos.y);
+			max_y = std::max(max_y, vertices[i].pos.y);
+		}
+		const auto ex = static_cast<float>(_client_extent.cx);
+		const auto ey = static_cast<float>(_client_extent.cy);
+		atom_bounds = core::recti(static_cast<int>(std::floor(min_x * ex)) - 1,
+		                          static_cast<int>(std::floor(min_y * ey)) - 1,
+		                          static_cast<int>(std::ceil(max_x * ex)) + 1,
+		                          static_cast<int>(std::ceil(max_y * ey)) + 1);
+	}
+
 	if (combine_with_last_atom)
 	{
 		const auto vc = _scene_atoms.back().vertex_count;
@@ -2422,6 +2788,12 @@ void d3d11_draw_context_impl::add_scene_atom(const texture_binding& tex, const C
 		core::bump(render::gpu_perf.merged);
 		_scene_atoms.back().vertex_count += static_cast<uint32_t>(vertex_count);
 		_scene_atoms.back().index_count += static_cast<uint32_t>(index_count);
+		if (!atom_bounds.is_empty())
+		{
+			_scene_atoms.back().bounds = _scene_atoms.back().bounds.is_empty()
+			                                 ? atom_bounds
+			                                 : _scene_atoms.back().bounds.make_union(atom_bounds);
+		}
 
 		for (auto i = 0u; i < index_count; i++)
 		{
@@ -2444,6 +2816,7 @@ void d3d11_draw_context_impl::add_scene_atom(const texture_binding& tex, const C
 		sa.transform = std::move(transform);
 		sa.pano = std::move(pano);
 		sa.clip_bounds = _clip_bounds;
+		sa.bounds = atom_bounds;
 		sa.has_clip = !_clip_stack.empty();
 		sa.opaque = opaque;
 		_scene_atoms.emplace_back(std::move(sa));
@@ -2471,7 +2844,7 @@ bool d3d11_draw_context_impl::draw_panorama(const render::texture_ptr& t, const 
 	render::scope_rendering_func rf(__FUNCTION__);
 	core::assert_true(platform::is_ui_thread());
 
-	const auto tt = std::dynamic_pointer_cast<d3d11_texture>(t);
+	auto* const tt = render::resource_cast<d3d11_texture, render::resource_backend::d3d11>(t.get());
 
 	if (!tt || !_pixel_shader_pano || !_pano_cbuffer || !_sampler_pano_clamp || !_sampler_pano_wrap) return false;
 	if (tt->_f->d3d_device != _f->d3d_device) return false;
@@ -2504,10 +2877,11 @@ bool d3d11_draw_context_impl::draw_panorama(const render::texture_ptr& t, const 
 	return true;
 }
 
-// A YUV picture carries no alpha, so drawn at full opacity it covers whatever is beneath it.
+// A YUV or opaque RGB picture carries no alpha, so drawn at full opacity it covers whatever is beneath it.
 static bool covers_beneath(const core::pixel_format fmt, const float alpha)
 {
-	return alpha >= 1.0f && (fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010);
+	return alpha >= 1.0f && (fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010 ||
+	                         fmt == core::pixel_format::bgrx8 || fmt == core::pixel_format::rgbx16);
 }
 
 void d3d11_draw_context_impl::draw_texture(const texture_d3d11_ptr& t, const core::recti dst, const core::recti src,
@@ -2525,6 +2899,19 @@ void d3d11_draw_context_impl::draw_texture(const texture_d3d11_ptr& t, const cor
 	if (alpha >= 0.01f && t->_f->d3d_device == _f->d3d_device)
 	{
 		{
+			const auto tex_fmt = t->format();
+			const auto is_rgb = tex_fmt != core::pixel_format::none && tex_fmt != core::pixel_format::nv12 &&
+			                    tex_fmt != core::pixel_format::p010;
+			const auto is_bicubic = sampler == render::texture_sampler::bicubic;
+			const auto minified = dst.width() > 0 && dst.height() > 0 &&
+			                      (src.width() > dst.width() * 2 || src.height() > dst.height() * 2);
+
+			if (minified && !is_bicubic && sampler != render::texture_sampler::point &&
+			    (tex_fmt == core::pixel_format::bgra8 || tex_fmt == core::pixel_format::bgrx8))
+			{
+				t->ensure_mipped();
+			}
+
 			const auto ex = static_cast<float>(_client_extent.cx);
 			const auto ey = static_cast<float>(_client_extent.cy);
 			const auto dl = dst.left / ex;
@@ -2548,15 +2935,15 @@ void d3d11_draw_context_impl::draw_texture(const texture_d3d11_ptr& t, const cor
 				0, 1, 2, 3, 0, 2,
 			};
 
-			const auto tex_fmt = t->format();
 			const auto& binding = t->binding();
 
 			// A texture whose view could not be made has nothing to sample. Drawn anyway, its quad would
 			// show whatever the previous atom left bound.
 			if (!binding) return;
 
-			const auto shader = calc_shader(sampler == render::texture_sampler::bicubic, tex_fmt,
-			                                binding.tone_map != nullptr);
+			const auto use_plain = is_rgb && !is_bicubic && _pixel_shader_rgb_plain && (!minified || t->is_mipped());
+			const auto shader = use_plain ? _pixel_shader_rgb_plain.Get()
+			                              : calc_shader(is_bicubic, tex_fmt, binding.tone_map != nullptr);
 			add_scene_atom(binding, shader, tex_fmt, sampler, vertices, std::size(vertices), indexes,
 			               std::size(indexes), t->color_space(), t->chroma(), nullptr, nullptr,
 			               covers_beneath(tex_fmt, alpha));
@@ -2597,11 +2984,26 @@ void d3d11_draw_context_impl::draw_texture(const texture_d3d11_ptr& t, const cor
 			};
 
 			const auto tex_fmt = t->format();
+			const auto is_rgb = tex_fmt != core::pixel_format::none && tex_fmt != core::pixel_format::nv12 &&
+			                    tex_fmt != core::pixel_format::p010;
+			const auto is_bicubic = sampler == render::texture_sampler::bicubic;
+			const auto dst_w = dst[0].dist(dst[1]);
+			const auto dst_h = dst[0].dist(dst[3]);
+			const auto minified = dst_w > 0.0 && dst_h > 0.0 &&
+			                      (src.width() > dst_w * 2.0 || src.height() > dst_h * 2.0);
+
+			if (minified && !is_bicubic && sampler != render::texture_sampler::point &&
+			    (tex_fmt == core::pixel_format::bgra8 || tex_fmt == core::pixel_format::bgrx8))
+			{
+				t->ensure_mipped();
+			}
+
 			const auto& binding = t->binding();
 			if (!binding) return;
 
-			const auto shader = calc_shader(sampler == render::texture_sampler::bicubic, tex_fmt,
-			                                binding.tone_map != nullptr);
+			const auto use_plain = is_rgb && !is_bicubic && _pixel_shader_rgb_plain && (!minified || t->is_mipped());
+			const auto shader = use_plain ? _pixel_shader_rgb_plain.Get()
+			                              : calc_shader(is_bicubic, tex_fmt, binding.tone_map != nullptr);
 			add_scene_atom(binding, shader, tex_fmt, sampler, vertices, std::size(vertices), indexes,
 			               std::size(indexes), t->color_space(), t->chroma(), nullptr, nullptr,
 			               covers_beneath(tex_fmt, alpha));
@@ -2630,6 +3032,7 @@ void d3d11_vertices::update_bars(const std::span<const render::vertex_rect> bars
 	// The scene goes on drawing these buffers, so whatever the last update left must not survive one
 	// that cannot be built.
 	_scene_atoms.clear();
+	_bounds = {};
 
 	// The canvas is released by destroy(). The device is checked explicitly because the buffer builds below
 	// dereference it directly, and after a downgrade to software the canvas can still be present with no
@@ -2649,13 +3052,14 @@ void d3d11_vertices::update_bars(const std::span<const render::vertex_rect> bars
 		const auto& bar = bars[i];
 		if (bar.bounds.is_empty() || bar.fill.a < 0.01f) continue;
 
-		const auto b = bar.bounds;
+		const auto b = bar.bounds.offset(_origin);
 		const auto outer = b.inflate(shadow_reach);
+		_bounds = _bounds.is_empty() ? outer : _bounds.make_union(outer);
 		const int xs[] = {outer.left, b.left, b.right, outer.right};
 		const int ys[] = {outer.top, b.top, b.bottom, outer.bottom};
 		const auto cx = (b.left + b.right) / 2.0;
 		const auto cy = (b.top + b.bottom) / 2.0;
-		const DirectX::XMFLOAT2 half(b.width() / 2.0f, b.height() / 2.0f);
+		const float2 half{b.width() / 2.0f, b.height() / 2.0f};
 		const auto first = static_cast<WORD>(vertices.size());
 
 		for (const auto y : ys)
@@ -2708,6 +3112,7 @@ void d3d11_vertices::update_rects(const std::span<const render::vertex_rect> rec
 	// The scene goes on drawing these buffers, so whatever the last update left must not survive one
 	// that cannot be uploaded.
 	_scene_atoms.clear();
+	_bounds = {};
 
 	if (!_canvas || !_canvas->_f || !_canvas->_f->d3d_device || !_canvas->_f->d3d_context) return;
 
@@ -2722,7 +3127,10 @@ void d3d11_vertices::update_rects(const std::span<const render::vertex_rect> rec
 		if (_rect_vertices.size() >= max_rects * 4) break;
 		if (rect.bounds.is_empty() || rect.fill.a < 0.01f) continue;
 
-		const auto r = core::rectd(rect.bounds).scale(_canvas->_client_extent);
+		const auto b = rect.bounds.offset(_origin);
+		_bounds = _bounds.is_empty() ? b : _bounds.make_union(b);
+
+		const auto r = core::rectd(b).scale(_canvas->_client_extent);
 		const auto dl = static_cast<float>(r.X);
 		const auto dt = static_cast<float>(r.Y);
 		const auto dr = static_cast<float>(r.right());
@@ -2843,7 +3251,7 @@ public:
 		_picture->lock(_picture->lock_context);
 	}
 
-	~scoped_decode_lock() override { unlock(); }
+	~scoped_decode_lock() { unlock(); }
 
 	void unlock()
 	{
@@ -2885,7 +3293,7 @@ render::texture_update_result d3d11_texture::update(const render::video_frame_pt
 	_cs = info.color_space;
 	_chroma = info.chroma_siting;
 
-	if (info.texture)
+	if (info.has_d3d11_texture())
 	{
 		// https://stackoverflow.com/questions/56863430/how-to-copy-texture-from-context-to-another-context-inside-gpu
 		// https://github.com/videolan/vlc/blob/fd72480dfdb3eb30cddb7a06cef60d6b5c29828d/doc/libvlc/d3d11_player.cpp
@@ -3471,7 +3879,7 @@ render::texture_update_result d3d11_texture::update(const core::sizei dims, cons
 		p_source = &source_data;
 	}
 
-	if (!_texture || _format != fmt || dims != _dimensions)
+	if (!_texture || _format != fmt || dims != _dimensions || _mipped)
 	{
 		// The texture of the old shape is of no more use here, but may be to another texture.
 		release_texture();
@@ -3539,12 +3947,66 @@ render::texture_update_result d3d11_texture::update(const core::sizei dims, cons
 		result = SUCCEEDED(hr) ? render::texture_update_result::tex_updated : render::texture_update_result::failed;
 	}
 
-	if (result != render::texture_update_result::failed && _orientation != orientation)
+	if (result != render::texture_update_result::failed)
 	{
-		_orientation = orientation;
+		++_update_count;
+		if (_orientation != orientation) _orientation = orientation;
 	}
 
 	return result;
+}
+
+bool d3d11_texture::ensure_mipped()
+{
+	if (_mipped) return true;
+	if (_update_count != 1 || !_texture || _dimensions.cx < 4 || _dimensions.cy < 4) return false;
+	if (_format != core::pixel_format::bgra8 && _format != core::pixel_format::bgrx8) return false;
+
+	auto* const device = _f ? _f->d3d_device.Get() : nullptr;
+	auto* const context = _f ? _f->d3d_context.Get() : nullptr;
+	if (!device || !context) return false;
+
+	// CopySubresourceRegion requires source and destination formats in the same DXGI format family;
+	// B8G8R8X8_UNORM and B8G8R8A8_UNORM are not compatible, so keep the texture's exact format and
+	// verify the device supports render-target mip autogen for it.
+	const auto dxgi_fmt = to_format(_format);
+	UINT support = 0;
+	constexpr UINT needed = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
+	                        D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
+	if (FAILED(device->CheckFormatSupport(dxgi_fmt, &support)) || (support & needed) != needed) return false;
+
+	D3D11_TEXTURE2D_DESC desc = {};
+	desc.Width = static_cast<UINT>(_dimensions.cx);
+	desc.Height = static_cast<UINT>(_dimensions.cy);
+	desc.MipLevels = 0;
+	desc.ArraySize = 1;
+	desc.Format = dxgi_fmt;
+	desc.SampleDesc.Count = 1;
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+	desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+
+	ComPtr<ID3D11Texture2D> mipped;
+	if (FAILED(try_create_tex(device, desc, nullptr, &mipped)) || !mipped) return false;
+
+	context->CopySubresourceRegion(mipped.Get(), 0, 0, 0, 0, _texture.Get(), 0, nullptr);
+
+	auto next_binding = make_texture_binding(device, mipped.Get(), _format);
+	if (!next_binding) return false;
+
+	context->GenerateMips(next_binding.id());
+
+	// Return the original single-mip texture to the pool before swapping in the mipped copy.
+	release_texture();
+	_texture = std::move(mipped);
+	_binding = std::move(next_binding);
+	_binding.tone_map = _tone_map_view;
+	_binding_source = _texture.Get();
+	_binding_format = _format;
+	_poolable = false;
+	_mipped = true;
+	core::bump(render::gpu_perf.textures_created);
+	return true;
 }
 
 void d3d11_texture::tone_map(const core::tone_map_lut_ptr& lut)
@@ -3692,71 +4154,41 @@ render::texture_update_result d3d11_texture::update_mipped(const core::const_sur
 	}
 
 	context->GenerateMips(b.id());
+	_mipped = true;
+	++_update_count;
 
 	return render::texture_update_result::tex_created;
 }
 
-void d3d11_text_renderer::create_a8_texture(const int xy)
-{
-	render::scope_rendering_func rf(__FUNCTION__);
-
-	if (_f->d3d_device)
-	{
-		ComPtr<ID3D11Texture2D> t;
-
-		D3D11_TEXTURE2D_DESC desc = {};
-		desc.Width = xy;
-		desc.Height = xy;
-		desc.MipLevels = desc.ArraySize = 1;
-		desc.Format = DXGI_FORMAT_A8_UNORM;
-		desc.SampleDesc.Count = 1;
-		desc.SampleDesc.Quality = 0;
-		desc.Usage = D3D11_USAGE_DEFAULT;
-		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		desc.CPUAccessFlags = 0;
-		desc.MiscFlags = 0;
-
-		const auto hr = _f->d3d_device->CreateTexture2D(&desc, nullptr, &t);
-
-		if (SUCCEEDED(hr))
-		{
-			_texture = t;
-			_xy_tex = xy;
-			_next_location.x = 0;
-			_next_location.y = 0;
-			_row_height = 0;
-			core::bump(render::gpu_perf.textures_created);
-		}
-	}
-}
-
-// Cap the glyph atlas so a pathological font size cannot grow it without bound.
+// Cap the shared glyph atlas so a pathological font size cannot grow it without bound. Starting at 512x512
+// (256 KB in A8_UNORM) holds the common ASCII + icon glyphs for all six faces without an immediate grow.
 constexpr uint32_t max_atlas_xy = 4096u;
-constexpr uint32_t initial_atlas_xy = 256u;
+constexpr uint32_t initial_atlas_xy = 512u;
 
 d3d11_text_renderer::coords d3d11_text_renderer::find_glyph(const uint16_t c, const DWRITE_GLYPH_RUN* glyph_run)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	coords result = {0, 0, 0, 0, 0};
 
-	if (!ensure_font())
+	if (!ensure_font() || !glyph_run || !_atlas)
 	{
 		return result;
 	}
 
-	if (!glyph_run)
+	if (!_atlas->texture)
+	{
+		_atlas->create_a8_texture(_f, initial_atlas_xy);
+	}
+
+	if (!_atlas->texture)
 	{
 		return result;
 	}
 
-	if (!_texture)
+	if (_atlas_generation != _atlas->generation)
 	{
-		create_a8_texture(initial_atlas_xy);
-	}
-
-	if (!_texture)
-	{
-		return result;
+		_coords.clear();
+		_atlas_generation = _atlas->generation;
 	}
 
 	const auto key = _glyph_keys.key(glyph_run->fontFace, glyph_run->fontEmSize, c);
@@ -3787,44 +4219,46 @@ d3d11_text_renderer::coords d3d11_text_renderer::find_glyph(const uint16_t c, co
 			// A row is as tall as the tallest glyph placed in it. The font's line height is no bound:
 			// a fallback face can draw taller than the face that asked for it, and a row stepped down
 			// by line height wrote the next glyphs over the bottom of that one.
-			if (_next_location.x + cx > static_cast<int>(_xy_tex))
+			if (_atlas->next_location.x + cx > static_cast<int>(_atlas->xy_tex))
 			{
-				_next_location.x = 0;
-				_next_location.y += _row_height;
-				_row_height = 0;
+				_atlas->next_location.x = 0;
+				_atlas->next_location.y += _atlas->row_height;
+				_atlas->row_height = 0;
 			}
 
 			// Out of room: start again in a larger atlas or, at the cap, a fresh one of the same size.
 			// Either way the cached glyphs are rasterised again as they are next drawn. Refusing them
 			// instead left every glyph not yet seen undrawn for the rest of the session. Vertices
 			// already staged keep the atlas they were measured against alive through their binding.
-			if (cx > static_cast<int>(_xy_tex) || _next_location.y + cy > static_cast<int>(_xy_tex))
+			if (cx > static_cast<int>(_atlas->xy_tex) ||
+			    _atlas->next_location.y + cy > static_cast<int>(_atlas->xy_tex))
 			{
-				auto size = _xy_tex;
+				auto size = _atlas->xy_tex;
 
 				do
 				{
 					size = std::min(size * 2u, max_atlas_xy);
 				} while (size < max_atlas_xy && (cx > static_cast<int>(size) || cy > static_cast<int>(size)));
 
-				if (size == _xy_tex)
+				if (size == _atlas->xy_tex)
 				{
 					core::log(__FUNCTION__, "Font texture atlas full - starting a fresh one");
 				}
 
 				_coords.clear();
-				_texture = nullptr;
-				create_a8_texture(size);
+				_atlas->texture.Reset();
+				_atlas->create_a8_texture(_f, size);
+				_atlas_generation = _atlas->generation;
 			}
 
-			if (!_texture || _next_location.x + cx > static_cast<int>(_xy_tex) ||
-			    _next_location.y + cy > static_cast<int>(_xy_tex))
+			if (!_atlas->texture || _atlas->next_location.x + cx > static_cast<int>(_atlas->xy_tex) ||
+			    _atlas->next_location.y + cy > static_cast<int>(_atlas->xy_tex))
 			{
 				return result;
 			}
 
-			const auto x = static_cast<uint32_t>(_next_location.x);
-			const auto y = static_cast<uint32_t>(_next_location.y);
+			const auto x = static_cast<uint32_t>(_atlas->next_location.x);
+			const auto y = static_cast<uint32_t>(_atlas->next_location.y);
 
 			D3D11_BOX box = {};
 			box.left = x;
@@ -3834,15 +4268,16 @@ d3d11_text_renderer::coords d3d11_text_renderer::find_glyph(const uint16_t c, co
 			box.bottom = y + alpha_pixels.cy;
 			box.back = 1;
 
-			_f->d3d_context->UpdateSubresource(_texture.Get(), 0, &box, alpha_pixels.pixels.data(), alpha_pixels.cx, 0);
+			_f->d3d_context->UpdateSubresource(_atlas->texture.Get(), 0, &box, alpha_pixels.pixels.data(),
+			                                   alpha_pixels.cx, 0);
 
 			const coords glyph_bounds = {
 				x, y, x + cx, y + cy, alpha_pixels.x,
 			};
 
 			_coords[key] = result = glyph_bounds;
-			_next_location.x += cx;
-			_row_height = std::max(_row_height, cy);
+			_atlas->next_location.x += cx;
+			_atlas->row_height = std::max(_atlas->row_height, cy);
 		}
 		else
 		{
@@ -3854,23 +4289,30 @@ d3d11_text_renderer::coords d3d11_text_renderer::find_glyph(const uint16_t c, co
 }
 
 void d3d11_text_renderer::draw_text(const std::shared_ptr<text_layout_impl>& text, const core::recti bounds,
-                                    const core::color clr, const core::color bg)
+                                    const core::color clr, const core::color bg, const int pad1)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	_clr = clr;
 	render::clear_text_highlights(_highlights);
 	if (!text || !text->_renderer || !ensure_font()) return;
-	font_renderer::draw(_canvas.get(), this, text->_layout.Get(), bounds, clr, bg);
+	const auto draw_bg = [this, pad1](const core::recti r, const core::color col)
+	{
+		_canvas->draw_rounded_rect(r, col, pad1);
+	};
+	font_renderer::draw(draw_bg, this, text->_layout.Get(), bounds, clr, bg);
 }
 
 void d3d11_text_renderer::reset(const std::shared_ptr<d3d11_draw_context_impl>& c, const factories_ptr& f,
-                                const render::font_face font_type, const int base_font_size, font_renderer_ptr fr)
+                                std::shared_ptr<d3d11_glyph_atlas> atlas, const render::font_face font_type,
+                                const int base_font_size, font_renderer_ptr fr)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	reset();
 
 	_f = f;
 	_canvas = c;
+	_atlas = std::move(atlas);
+	_atlas_generation = _atlas ? _atlas->generation : 0u;
 	_font_type = font_type;
 	_base_font_size = base_font_size;
 	_font = std::move(fr);
@@ -3902,19 +4344,17 @@ void d3d11_text_renderer::reset()
 	_coords.clear();
 	_glyph_keys.clear();
 	_chars_to_glyphs.clear();
-	_texture.Reset();
+	_atlas.reset();
+	_atlas_generation = 0u;
 	render::clear_text_highlights(_highlights);
 	_spacing = 0;
-	_xy_tex = 0;
 	_line_height = 0;
 	_base_line_height = 0;
-	_next_location.x = 0;
-	_next_location.y = 0;
-	_row_height = 0;
 }
 
 void d3d11_text_renderer::draw_text(const std::string_view text, const core::recti bounds,
-                                    const render::text_style style, const core::color c, const core::color bg)
+                                    const render::text_style style, const core::color c, const core::color bg,
+                                    const int pad1)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	_clr = c;
@@ -3922,13 +4362,18 @@ void d3d11_text_renderer::draw_text(const std::string_view text, const core::rec
 
 	if (ensure_font())
 	{
-		_font->draw(_canvas.get(), this, text, bounds, style, c, bg);
+		const auto draw_bg = [this, pad1](const core::recti r, const core::color col)
+		{
+			_canvas->draw_rounded_rect(r, col, pad1);
+		};
+		_font->draw(draw_bg, this, text, bounds, style, c, bg);
 	}
 }
 
 void d3d11_text_renderer::draw_text(const std::string_view text,
-                                    const std::vector<render::text_highlight_t>& highlights, const core::recti bounds,
-                                    const render::text_style style, const core::color clr, const core::color bg)
+                                    const std::span<const render::text_highlight_t> highlights,
+                                    const core::recti bounds, const render::text_style style, const core::color clr,
+                                    const core::color bg, const int pad1)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	_clr = clr;
@@ -3938,7 +4383,11 @@ void d3d11_text_renderer::draw_text(const std::string_view text,
 
 	if (ensure_font())
 	{
-		_font->draw(_canvas.get(), this, converted.text, bounds, style, clr, bg, _highlights);
+		const auto draw_bg = [this, pad1](const core::recti r, const core::color col)
+		{
+			_canvas->draw_rounded_rect(r, col, pad1);
+		};
+		_font->draw(draw_bg, this, converted.text, bounds, style, clr, bg, _highlights);
 	}
 }
 
@@ -3974,7 +4423,7 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 	render::scope_rendering_func rf(__FUNCTION__);
 	core::assert_true(platform::is_ui_thread());
 
-	if (glyphRun && _canvas)
+	if (glyphRun && _canvas && _atlas)
 	{
 		const auto client_extent = _canvas->client_extent();
 		const auto text_position = glyphRunDescription ? glyphRunDescription->textPosition : 0u;
@@ -3988,7 +4437,7 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 		const core::pointd screen_scale(client_extent.cx, client_extent.cy);
 		// find_glyph can grow the atlas, which replaces the texture and invalidates the scale used for
 		// every vertex staged so far, so this is tracked and flushed before the change is observed.
-		auto tex_scale = core::pointd(_xy_tex, _xy_tex);
+		auto tex_scale = core::pointd(_atlas->xy_tex, _atlas->xy_tex);
 
 		// ~136KB of the UI thread's 1MB stack (vertex_2d is 64 bytes). Safe while this stays a leaf
 		// call; move to a member buffer if a deeper call chain ever lands underneath it.
@@ -4006,10 +4455,10 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 		const auto is_left_to_right = (glyphRun->bidiLevel & 0x01) == 0;
 
 		const auto len = glyphRun->glyphCount;
-		auto t = _texture;
+		auto t = _atlas->texture;
 		// Held by value for the same reason as tex_scale: growing the atlas replaces both, and the
 		// vertices staged so far belong to the atlas they were measured against.
-		auto tb = atlas_binding();
+		auto tb = _atlas->atlas_binding(_f);
 
 		for (auto i = 0u; i < len; ++i)
 		{
@@ -4017,20 +4466,22 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 			const auto ax = glyphRun->glyphAdvances[i];
 			const auto coord = find_glyph(c, glyphRun);
 
-			if (t != _texture)
+			if (t != _atlas->texture)
 			{
 				if (tb && index_count > 0)
 				{
-					_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::bgrx8,
+					// font_ps reads only the A8 atlas with no constant buffer; pixel_format::none avoids
+					// binding/uploading texture_transform_cbuffer on text draws.
+					_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::none,
 					                        render::texture_sampler::point, vertices, vertex_count, indexes,
 					                        index_count);
 				}
 
 				vertex_count = 0;
 				index_count = 0;
-				t = _texture;
-				tb = atlas_binding();
-				tex_scale = core::pointd(_xy_tex, _xy_tex);
+				t = _atlas->texture;
+				tb = _atlas->atlas_binding(_f);
+				tex_scale = core::pointd(_atlas->xy_tex, _atlas->xy_tex);
 			}
 
 			auto sx = tx;
@@ -4093,7 +4544,7 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 				{
 					if (tb)
 					{
-						_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::bgrx8,
+						_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::none,
 						                        render::texture_sampler::point, vertices, vertex_count, indexes,
 						                        index_count);
 					}
@@ -4110,7 +4561,7 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 		// run may contribute no geometry, and folding the flush into that case discarded it.
 		if (tb && index_count > 0)
 		{
-			_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::bgrx8,
+			_canvas->add_scene_atom(tb, _canvas->_pixel_shader_font, core::pixel_format::none,
 			                        render::texture_sampler::point, vertices, vertex_count, indexes, index_count);
 		}
 	}
@@ -4124,44 +4575,45 @@ HRESULT d3d11_text_renderer::DrawGlyphRun(void* /*clientDrawingContext*/, const 
 
 void d3d11_draw_context_impl::draw_text(const std::string_view textA, const core::recti bounds,
                                         const render::font_face font, const render::text_style style,
-                                        const core::color clr, const core::color bg)
+                                        const core::color clr, const core::color bg, const int pad1)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	core::assert_true(platform::is_ui_thread());
 
 	if (clr.a >= 0.01f && _clip_bounds.intersects(bounds))
 	{
-		text_renderer(font).draw_text(textA, bounds, style, clr, bg);
+		text_renderer(font).draw_text(textA, bounds, style, clr, bg, pad1);
 	}
 }
 
 void d3d11_draw_context_impl::draw_text(const std::string_view text,
-                                        const std::vector<render::text_highlight_t>& highlights,
+                                        const std::span<const render::text_highlight_t> highlights,
                                         const core::recti bounds, const render::font_face font,
-                                        const render::text_style style, const core::color clr, const core::color bg)
+                                        const render::text_style style, const core::color clr, const core::color bg,
+                                        const int pad1)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	core::assert_true(platform::is_ui_thread());
 
 	if (_clip_bounds.intersects(bounds))
 	{
-		text_renderer(font).draw_text(text, highlights, bounds, style, clr, bg);
+		text_renderer(font).draw_text(text, highlights, bounds, style, clr, bg, pad1);
 	}
 }
 
 void d3d11_draw_context_impl::draw_text(const render::text_layout_ptr& tl, const core::recti bounds,
-                                        const core::color clr, const core::color bg)
+                                        const core::color clr, const core::color bg, const int pad1)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
 	core::assert_true(platform::is_ui_thread());
 
 	if (_clip_bounds.intersects(bounds))
 	{
-		const auto t = std::dynamic_pointer_cast<text_layout_impl>(tl);
+		const auto t = render::resource_cast<text_layout_impl, render::resource_backend::dwrite>(tl);
 
 		if (t)
 		{
-			text_renderer(t->_font).draw_text(t, bounds, clr, bg);
+			text_renderer(t->_font).draw_text(t, bounds, clr, bg, pad1);
 		}
 	}
 }
@@ -4334,25 +4786,32 @@ static core::color d3d_alpha(const core::color c, const float factor)
 static vertex_2d polygon_vertex(const render::polygon::mesh::vertex& v, const render::paint& paint,
                                 const core::sizei extent)
 {
-	vertex_2d result(d3d_normalised_point(v.position, extent), d3d_alpha(paint.color, v.coverage));
-	if (paint.kind == render::paint_kind::solid) return result;
-
-	const auto end = d3d_alpha(paint.end_color, v.coverage);
-	result.clr2 = {end.r, end.g, end.b, end.a};
-
-	if (paint.kind == render::paint_kind::radial && paint.radius > 1e-6)
+	return paint.visit([&](const render::solid_paint& s)
+	{ return vertex_2d(d3d_normalised_point(v.position, extent), d3d_alpha(s.color, v.coverage)); },
+	                   [&](const render::linear_gradient& g)
 	{
-		const auto from_centre = (v.position - paint.start) / paint.radius;
-		result.tex = {static_cast<float>(from_centre.X), static_cast<float>(from_centre.Y)};
-		result.tex_size.x = 1.0f;
-	}
-	else
-	{
-		// Linear, or a gradient with no length, which is its end colour throughout.
+		vertex_2d result(d3d_normalised_point(v.position, extent), d3d_alpha(g.start_color, v.coverage));
+		const auto end = d3d_alpha(g.end_color, v.coverage);
+		result.clr2 = {end.r, end.g, end.b, end.a};
 		result.tex = {static_cast<float>(paint.position(v.position)), 0.0f};
-	}
-
-	return result;
+		return result;
+	}, [&](const render::radial_gradient& g)
+	{
+		vertex_2d result(d3d_normalised_point(v.position, extent), d3d_alpha(g.centre_color, v.coverage));
+		const auto end = d3d_alpha(g.edge_color, v.coverage);
+		result.clr2 = {end.r, end.g, end.b, end.a};
+		if (g.radius > 1e-6)
+		{
+			const auto from_centre = (v.position - g.centre) / g.radius;
+			result.tex = {static_cast<float>(from_centre.X), static_cast<float>(from_centre.Y)};
+			result.tex_size.x = 1.0f;
+		}
+		else
+		{
+			result.tex = {1.0f, 0.0f};
+		}
+		return result;
+	});
 }
 
 // Hands one part of a polygon's mesh - its vertices from first_vertex to last_vertex and the triangles over
@@ -4420,8 +4879,7 @@ void d3d11_draw_context_impl::add_polygon_mesh(const render::polygon::mesh& mesh
 		};
 	};
 
-	const auto& fill_shader = style.fill.kind == render::paint_kind::solid ? _pixel_shader_solid
-	                                                                       : _pixel_shader_polygon;
+	const auto& fill_shader = style.fill.is_solid() ? _pixel_shader_solid : _pixel_shader_polygon;
 	polygon_runs(mesh, 0, mesh.border_vertex, 0, mesh.border_index, style.fill, _client_extent, stage(fill_shader));
 	polygon_runs(mesh, mesh.border_vertex, mesh.vertices.size(), mesh.border_index, mesh.indices.size(), style.border,
 	             _client_extent, stage(_pixel_shader_solid));
@@ -4435,6 +4893,7 @@ void d3d11_vertices::update_polygons(const std::span<const render::vertex_polygo
 	// The scene goes on drawing these buffers, so whatever the last update left must not survive one
 	// that cannot be uploaded.
 	_scene_atoms.clear();
+	_bounds = {};
 
 	if (!_canvas || !_canvas->_f || !_canvas->_f->d3d_device || !_canvas->_f->d3d_context) return;
 
@@ -4469,16 +4928,35 @@ void d3d11_vertices::update_polygons(const std::span<const render::vertex_polygo
 
 	thread_local render::polygon::mesh mesh;
 	const auto extent = _canvas->_client_extent;
+	const auto shifted = _origin.x != 0 || _origin.y != 0;
+	std::vector<core::pointd> moved_outline;
 
 	for (const auto& polygon : polygons)
 	{
-		render::polygon::build_mesh(polygon.outline, polygon.style, mesh);
-		auto* const fill_shader = polygon.style.fill.kind == render::paint_kind::solid
-		                              ? _canvas->_pixel_shader_solid.Get()
-		                              : _canvas->_pixel_shader_polygon.Get();
-		polygon_runs(mesh, 0, mesh.border_vertex, 0, mesh.border_index, polygon.style.fill, extent, stage(fill_shader));
-		polygon_runs(mesh, mesh.border_vertex, mesh.vertices.size(), mesh.border_index, mesh.indices.size(),
-		             polygon.style.border, extent, stage(_canvas->_pixel_shader_solid.Get()));
+		if (shifted)
+		{
+			moved_outline.clear();
+			moved_outline.reserve(polygon.outline.size());
+			for (const auto pt : polygon.outline) moved_outline.emplace_back(pt.offset(_origin.x, _origin.y));
+			auto style = polygon.style;
+			style.fill = style.fill.offset(_origin.x, _origin.y);
+			render::polygon::build_mesh(moved_outline, style, mesh);
+			auto* const fill_shader = style.fill.is_solid() ? _canvas->_pixel_shader_solid.Get()
+			                                                : _canvas->_pixel_shader_polygon.Get();
+			polygon_runs(mesh, 0, mesh.border_vertex, 0, mesh.border_index, style.fill, extent, stage(fill_shader));
+			polygon_runs(mesh, mesh.border_vertex, mesh.vertices.size(), mesh.border_index, mesh.indices.size(),
+			             style.border, extent, stage(_canvas->_pixel_shader_solid.Get()));
+		}
+		else
+		{
+			render::polygon::build_mesh(polygon.outline, polygon.style, mesh);
+			auto* const fill_shader = polygon.style.fill.is_solid() ? _canvas->_pixel_shader_solid.Get()
+			                                                        : _canvas->_pixel_shader_polygon.Get();
+			polygon_runs(mesh, 0, mesh.border_vertex, 0, mesh.border_index, polygon.style.fill, extent,
+			             stage(fill_shader));
+			polygon_runs(mesh, mesh.border_vertex, mesh.vertices.size(), mesh.border_index, mesh.indices.size(),
+			             polygon.style.border, extent, stage(_canvas->_pixel_shader_solid.Get()));
+		}
 	}
 
 	if (_rect_vertices.empty() || !upload(_rect_vertices.data(), static_cast<uint32_t>(_rect_vertices.size()),
@@ -4566,7 +5044,7 @@ static void append_d3d_ellipse_ring(std::vector<vertex_2d>& vertices, const core
 	constexpr int segments = 64;
 	for (auto i = 0; i < segments; ++i)
 	{
-		constexpr auto pi = 3.14159265358979323846;
+		constexpr auto pi = std::numbers::pi;
 		const auto angle = 2.0 * pi * i / segments;
 		vertices.emplace_back(d3d_normalised_point({center.X + std::cos(angle) * rx, center.Y + std::sin(angle) * ry},
 		                                           extent),
@@ -4671,7 +5149,7 @@ void d3d11_draw_context_impl::draw_texture(const render::texture_ptr& t, const c
 void d3d11_draw_context_impl::draw_texture(const render::texture_ptr& t, const core::quadd& dst, const core::recti src,
                                            const float alpha, const render::texture_sampler sampler)
 {
-	const auto tt = std::dynamic_pointer_cast<d3d11_texture>(t);
+	const auto tt = render::resource_cast<d3d11_texture, render::resource_backend::d3d11>(t);
 	draw_texture(tt, dst, src, core::color::from_a(alpha), sampler);
 }
 
@@ -4679,7 +5157,7 @@ void d3d11_draw_context_impl::draw_texture(const render::texture_ptr& t, const c
                                            const float alpha, const render::texture_sampler sampler,
                                            const render::texture_transform& transform)
 {
-	const auto tt = std::dynamic_pointer_cast<d3d11_texture>(t);
+	auto* const tt = render::resource_cast<d3d11_texture, render::resource_backend::d3d11>(t.get());
 	if (!tt || alpha < 0.01f) return;
 
 	auto d = dst.scale(_client_extent);
@@ -4712,14 +5190,14 @@ void d3d11_draw_context_impl::draw_texture(const render::texture_ptr& t, const c
 void d3d11_draw_context_impl::draw_texture(const render::texture_ptr& t, const core::recti dst, const core::recti src,
                                            const float alpha, const render::texture_sampler sampler, const float radius)
 {
-	const auto tt = std::dynamic_pointer_cast<d3d11_texture>(t);
+	const auto tt = render::resource_cast<d3d11_texture, render::resource_backend::d3d11>(t);
 	draw_texture(tt, dst, src, core::color::from_a(alpha), sampler, radius);
 }
 
 void d3d11_draw_context_impl::draw_vertices(const render::vertices_ptr& v)
 {
 	render::scope_rendering_func rf(__FUNCTION__);
-	const auto vv = std::dynamic_pointer_cast<d3d11_vertices>(v);
+	const auto vv = render::resource_cast<d3d11_vertices, render::resource_backend::d3d11>(v);
 
 	if (vv && vv->_vertex_buffer && vv->_canvas)
 	{
@@ -4787,7 +5265,9 @@ d3d11_text_renderer& d3d11_draw_context_impl::text_renderer(const render::font_f
 	auto& renderer = _font[font];
 	if (should_retry_font_renderer(renderer.font()))
 	{
-		renderer.reset(shared_from_this(), _f, font, _base_font_size, _f->font_face(font, _base_font_size));
+		if (!_glyph_atlas) _glyph_atlas = std::make_shared<d3d11_glyph_atlas>();
+		renderer.reset(shared_from_this(), _f, _glyph_atlas, font, _base_font_size,
+		               _f->font_face(font, _base_font_size));
 	}
 	return renderer;
 }
@@ -4815,10 +5295,12 @@ render::draw_context_device_ptr d3d11_create_context(const factories_ptr& f, con
 
 	auto result = std::make_shared<d3d11_draw_context_impl>();
 	result->create(f, swap_chain, base_font_size);
-	return result->is_valid() ? result : nullptr;
+	return result->is_valid() ? render::make_draw_context_device(std::move(result), true) : nullptr;
 }
 
-core::surface_ptr render::test_draw_d3d11(const core::sizei extent, const std::function<void(draw_context&)>& draw)
+core::surface_ptr render::test_redraw_d3d11(const core::sizei extent,
+                                            const core::function_ref<void(draw_context&)> draw,
+                                            const core::function_ref<void(draw_context_device&)> redraw)
 {
 	if (extent.cx < 1 || extent.cy < 1) return {};
 
@@ -4846,17 +5328,23 @@ core::surface_ptr render::test_draw_d3d11(const core::sizei extent, const std::f
 	ComPtr<ID3D11Texture2D> target;
 	if (FAILED(f->d3d_device->CreateTexture2D(&desc, nullptr, &target))) return {};
 
-	const auto context = std::make_shared<d3d11_draw_context_impl>();
-	context->create(f, nullptr, render::default_font_size);
-	if (!context->is_valid() ||
-	    FAILED(f->d3d_device->CreateRenderTargetView(target.Get(), nullptr, &context->_back_buffer_rtv)))
+	const auto impl = std::make_shared<d3d11_draw_context_impl>();
+	impl->create(f, nullptr, render::default_font_size);
+	if (!impl->is_valid() ||
+	    FAILED(f->d3d_device->CreateRenderTargetView(target.Get(), nullptr, &impl->_back_buffer_rtv)))
 	{
 		return {};
 	}
 
+	const auto context = render::make_draw_context_device(impl, true);
 	context->begin_draw(extent, render::default_font_size, {});
 	draw(*context);
-	const auto presented = context->render();
+	auto presented = context->render();
+	if (!presented.failed && redraw)
+	{
+		redraw(*context);
+		presented = context->render();
+	}
 	context->destroy();
 	if (presented.failed) return {};
 
@@ -4888,4 +5376,9 @@ core::surface_ptr render::test_draw_d3d11(const core::sizei extent, const std::f
 
 	f->d3d_context->Unmap(staging.Get(), 0);
 	return result;
+}
+
+core::surface_ptr render::test_draw_d3d11(const core::sizei extent, const core::function_ref<void(draw_context&)> draw)
+{
+	return test_redraw_d3d11(extent, draw, {});
 }

@@ -12,10 +12,12 @@
 #pragma once
 
 #include "libdesktop/core.h"
+#include "libdesktop/platform/accessibility.h"
 #include "libdesktop/platform/app.h"
 #include "libdesktop/platform/clipboard.h"
 #include "libdesktop/platform/input.h"
 #include "libdesktop/platform/settings.h"
+#include "libdesktop/platform/threads.h"
 
 namespace platform
 {
@@ -103,6 +105,17 @@ namespace platform
 		key_state keys{};
 	};
 
+	// Insets reserved for OS-drawn native caption controls inside a window with drawn_caption enabled (e.g., macOS
+	// full-size content view traffic lights). When native_buttons is true, custom title bars reserve these insets
+	// instead of drawing duplicate caption buttons.
+	struct titlebar_insets
+	{
+		int left = 0;
+		int right = 0;
+		int height = 0;
+		bool native_buttons = false;
+	};
+
 	struct window_placement
 	{
 		core::recti bounds;
@@ -113,41 +126,329 @@ namespace platform
 	std::string_view placement_setting_name();
 	std::optional<window_placement> read_placement(const setting_file_ptr& store, std::string_view name);
 
-	struct window_options
+	struct app_window_spec
 	{
-		window_kind kind = window_kind::popup;
-		// The owner of a dialog or popup, or the parent of a child; null for the application's window.
-		class window* parent = nullptr;
-		// Screen coordinates, or the parent's client coordinates for a child.
-		core::recti bounds;
-		// Initial client size in physical client pixels when bounds is empty.
-		core::sizei client_size;
-		bool visible = false;
-		// A real window that paints without appearing or taking focus.
-		bool offscreen = false;
 		bool maximized = false;
-		// An owned popup menu; each platform preserves its native menu focus behaviour.
-		bool menu = false;
+		// The application's window draws its own caption; hit_test says where it is.
+		bool drawn_caption = false;
+		bool resizable = true;
+		bool can_focus = true;
+		bool accepts_drops = false;
 		// Additional UI scale (for example the large-text preference) used by the resize grab band.
 		double resize_scale = 1.0;
+		// Minimum client size in physical client pixels, matching client_extent().
+		core::sizei minimum_client{};
+	};
+
+	struct dialog_window_spec
+	{
+		bool resizable = false;
+		bool can_focus = true;
+		bool layered = false;
+		bool drawn_caption = false;
+		double resize_scale = 1.0;
+		core::sizei minimum_client{};
+	};
+
+	struct popup_window_spec
+	{
+		// An owned popup menu; each platform preserves its native menu focus behaviour.
+		bool menu = false;
 		// Whether an ordinary popup may activate and take the keyboard; menu popups use native menu behaviour.
 		bool can_focus = true;
 		// A popup drawn with per-pixel alpha that the pointer passes through: a bubble.
 		bool layered = false;
 		bool accepts_drops = false;
-		// The application's window draws its own caption; hit_test says where it is.
-		bool drawn_caption = false;
-		bool resizable = true;
+	};
+
+	struct child_window_spec
+	{
+		bool can_focus = true;
+		bool layered = false;
 		// Draws nothing itself: the platform fills it with background where its children leave it
 		// uncovered, and it is never sent paint.
 		bool container = false;
+		bool accepts_drops = false;
+	};
+
+	struct presentation_window_spec
+	{
+		bool accepts_drops = false;
+	};
+
+	using window_spec = std::variant<app_window_spec, dialog_window_spec, popup_window_spec, child_window_spec,
+	                                 presentation_window_spec>;
+
+	struct window_options
+	{
+		window_spec spec{popup_window_spec{}};
+		// The owner of a dialog or popup, or the parent of a child; null for the application's window.
+		class window* parent = nullptr;
+		// Screen coordinates, or the parent's client coordinates for a child.
+		core::recti bounds{};
+		// Initial client size in physical client pixels when bounds is empty.
+		core::sizei client_size{};
+		bool visible = false;
+		// A real window that paints without appearing or taking focus.
+		bool offscreen = false;
 		core::color32 background = 0;
-		// Minimum client size in physical client pixels, matching client_extent().
-		core::sizei minimum_client;
-		std::string title;
+		std::string title{};
+
+		[[nodiscard]] constexpr window_kind kind() const noexcept
+		{
+			return std::visit(core::overloaded{
+								  [](const app_window_spec&) { return window_kind::app; },
+								  [](const dialog_window_spec&) { return window_kind::dialog; },
+								  [](const popup_window_spec&) { return window_kind::popup; },
+								  [](const child_window_spec&) { return window_kind::child; },
+								  [](const presentation_window_spec&) { return window_kind::presentation; },
+							  },
+			                  spec);
+		}
+		[[nodiscard]] constexpr bool drawn_caption() const noexcept
+		{
+			return std::visit(core::overloaded{
+								  [](const app_window_spec& s) { return s.drawn_caption; },
+								  [](const dialog_window_spec& s) { return s.drawn_caption; },
+								  [](const auto&) { return false; },
+							  },
+			                  spec);
+		}
+		[[nodiscard]] constexpr bool resizable() const noexcept
+		{
+			return std::visit(core::overloaded{
+								  [](const app_window_spec& s) { return s.resizable; },
+								  [](const dialog_window_spec& s) { return s.resizable; },
+								  [](const auto&) { return false; },
+							  },
+			                  spec);
+		}
+		[[nodiscard]] constexpr bool maximized() const noexcept
+		{
+			const auto* s = std::get_if<app_window_spec>(&spec);
+			return s && s->maximized;
+		}
+		[[nodiscard]] constexpr bool menu() const noexcept
+		{
+			const auto* s = std::get_if<popup_window_spec>(&spec);
+			return s && s->menu;
+		}
+		[[nodiscard]] constexpr bool can_focus() const noexcept
+		{
+			return std::visit(core::overloaded{
+								  [](const presentation_window_spec&) { return false; },
+								  [](const auto& s) { return s.can_focus; },
+							  },
+			                  spec);
+		}
+		[[nodiscard]] constexpr bool layered() const noexcept
+		{
+			return std::visit(core::overloaded{
+								  [](const dialog_window_spec& s) { return s.layered; },
+								  [](const popup_window_spec& s) { return s.layered; },
+								  [](const child_window_spec& s) { return s.layered; },
+								  [](const auto&) { return false; },
+							  },
+			                  spec);
+		}
+		[[nodiscard]] constexpr bool accepts_drops() const noexcept
+		{
+			return std::visit(core::overloaded{
+								  [](const dialog_window_spec&) { return false; },
+								  [](const auto& s) { return s.accepts_drops; },
+							  },
+			                  spec);
+		}
+		[[nodiscard]] constexpr bool container() const noexcept
+		{
+			const auto* s = std::get_if<child_window_spec>(&spec);
+			return s && s->container;
+		}
+		[[nodiscard]] constexpr double resize_scale() const noexcept
+		{
+			return std::visit(core::overloaded{
+								  [](const app_window_spec& s) { return s.resize_scale; },
+								  [](const dialog_window_spec& s) { return s.resize_scale; },
+								  [](const auto&) { return 1.0; },
+							  },
+			                  spec);
+		}
+		[[nodiscard]] constexpr core::sizei minimum_client() const noexcept
+		{
+			return std::visit(core::overloaded{
+								  [](const app_window_spec& s) { return s.minimum_client; },
+								  [](const dialog_window_spec& s) { return s.minimum_client; },
+								  [](const auto&) { return core::sizei{}; },
+							  },
+			                  spec);
+		}
 	};
 
 	class window;
+
+	// Typed window events delivered on the UI thread, in client pixels unless named otherwise.
+	struct window_created_event
+	{
+		window* target = nullptr;
+		window& win() const noexcept { return *target; }
+	};
+	struct window_destroyed_event
+	{
+	};
+	struct window_size_event
+	{
+		core::sizei client{};
+		bool minimized = false;
+	};
+	struct window_paint_event
+	{
+		// Empty damage is the whole client area.
+		core::recti damage{};
+	};
+	struct window_scale_event
+	{
+		double scale = 1.0;
+	};
+	struct window_pointer_event
+	{
+		pointer_action action = pointer_action::move;
+		pointer_button button = pointer_button::left;
+		core::pointi loc{};
+		key_state keys{};
+	};
+	struct window_wheel_event
+	{
+		core::pointi loc{};
+		int delta = 0;
+		wheel_axis axis = wheel_axis::vertical;
+		key_state keys{};
+	};
+	enum class gesture_phase : uint8_t
+	{
+		begin,
+		update,
+		end,
+	};
+	struct pinch_gesture
+	{
+		core::pointi loc{};
+		int delta = 0;
+		bool begins = false;
+	};
+	struct pan_gesture
+	{
+		gesture_phase phase = gesture_phase::update;
+		core::pointi start{};
+		core::pointi current{};
+	};
+	struct double_tap_gesture
+	{
+		core::pointi loc{};
+	};
+	struct gesture_event
+	{
+		std::variant<pinch_gesture, pan_gesture, double_tap_gesture> detail{};
+	};
+	struct window_key_down_event
+	{
+		platform::key key = platform::key::none;
+		key_state keys{};
+		bool system = false;
+	};
+	struct window_key_up_event
+	{
+		platform::key key = platform::key::none;
+		key_state keys{};
+		bool system = false;
+	};
+	struct window_text_event
+	{
+		std::string_view utf8{};
+	};
+	struct window_text_editing_event
+	{
+		std::string_view utf8{};
+		int start = 0;
+		int length = 0;
+	};
+	struct window_focus_event
+	{
+		bool has_focus = false;
+	};
+	struct window_activated_event
+	{
+		bool active = false;
+	};
+	struct window_close_event
+	{
+	};
+	struct window_context_menu_event
+	{
+		core::pointi screen{};
+		bool from_keyboard = false;
+	};
+	struct window_cancel_mode_event
+	{
+	};
+	struct window_timer_event
+	{
+		uint32_t id = 0;
+	};
+	struct window_caption_button_event
+	{
+		caption_button_action action = caption_button_action::leave;
+		core::pointi loc{};
+	};
+	struct window_drag_leave_event
+	{
+	};
+	struct window_system_event
+	{
+		os_event_type event = os_event_type::options_changed;
+	};
+
+	using window_event = std::variant<
+		window_created_event, window_destroyed_event, window_size_event, window_paint_event, window_scale_event,
+		window_pointer_event, window_wheel_event, gesture_event, window_key_down_event, window_key_up_event,
+		window_text_event, window_text_editing_event, window_focus_event, window_activated_event, window_close_event,
+		window_context_menu_event, window_cancel_mode_event, window_timer_event, window_caption_button_event,
+		window_drag_leave_event, window_system_event>;
+
+	static_assert(std::is_nothrow_move_constructible_v<window_event>);
+
+	namespace detail
+	{
+		template <class Handler, class Variant> struct window_handler_matches : std::false_type
+		{
+		};
+		template <class Handler, class... Events>
+		struct window_handler_matches<Handler, std::variant<Events...>> :
+			std::bool_constant<(std::invocable<Handler&, const Events&> || ...)>
+		{
+		};
+	}
+
+	// Dispatches a window_event to typed handlers. Void handlers count as handled; unmatched alternatives return false.
+	template <class... Handlers> bool dispatch_window_event(const window_event& event, Handlers&&... handlers)
+	{
+		static_assert((detail::window_handler_matches<std::decay_t<Handlers>, window_event>::value && ...),
+		              "Every handler in platform::dispatch_window_event must match a window_event alternative");
+
+		auto visitor = core::overloaded{std::forward<Handlers>(handlers)...,
+		                                [](const auto&) noexcept -> bool { return false; }};
+		return std::visit([&visitor](const auto& ev) -> bool
+		{
+			if constexpr (std::is_void_v<decltype(visitor(ev))>)
+			{
+				visitor(ev);
+				return true;
+			}
+			else
+			{
+				return visitor(ev);
+			}
+		}, event);
+	}
 
 	// What a native window reports, on the UI thread, in client pixels unless named otherwise.
 	class window_events
@@ -155,54 +456,14 @@ namespace platform
 	public:
 		virtual ~window_events() = default;
 
-		virtual void created(window& /*w*/) {}
-		virtual void destroyed() {}
-
-		virtual void size_changed(core::sizei /*client*/, bool /*minimized*/) {}
-		// Empty damage is the whole client area.
-		virtual void paint(core::recti /*damage*/) {}
-		virtual void scale_changed(double /*scale*/) {}
-
-		virtual void pointer_move(core::pointi /*loc*/, key_state /*keys*/) {}
-		virtual void pointer_leave() {}
-		virtual void pointer_down(pointer_button /*button*/, core::pointi /*loc*/, key_state /*keys*/) {}
-		virtual void pointer_up(pointer_button /*button*/, core::pointi /*loc*/, key_state /*keys*/) {}
-		virtual void double_click(pointer_button /*button*/, core::pointi /*loc*/, key_state /*keys*/) {}
-		// True when handled; delta is in the platform's wheel units, 120 to a detent.
-		virtual bool wheel(core::pointi /*loc*/, int /*delta*/, wheel_axis /*axis*/, key_state /*keys*/)
-		{
-			return false;
-		}
-		virtual bool pinch(core::pointi /*loc*/, int /*delta*/, bool /*begins*/) { return false; }
-		virtual void pan_start(core::pointi /*loc*/) {}
-		virtual void pan(core::pointi /*start*/, core::pointi /*current*/) {}
-		virtual void pan_end(core::pointi /*start*/, core::pointi /*end*/) {}
-		virtual bool touch_double_tap(core::pointi /*loc*/) { return false; }
-
-		// Keys carry the platform's key codes (keys:: values). System keys - Alt and F10 combinations -
-		// get the platform's default handling only when this answers false.
-		virtual bool key_down(char32_t /*key*/, key_state /*keys*/, bool /*system*/) { return false; }
-		virtual bool key_up(char32_t /*key*/, key_state /*keys*/, bool /*system*/) { return false; }
-		// Typed text, already assembled from surrogate pairs and the input method.
-		virtual void text(std::string_view /*utf8*/) {}
-
-		virtual void focus_changed(bool /*has_focus*/) {}
-		virtual void activated(bool /*active*/) {}
-		// Closing is the handler's decision: it calls window::destroy when it agrees.
-		virtual void close_requested() {}
-		virtual void context_menu(core::pointi /*screen*/, bool /*from_keyboard*/) {}
-		// The pointer capture was taken away.
-		virtual void cancel_mode() {}
-		virtual void timer(uint32_t /*id*/) {}
+		// All window notifications arrive through one typed variant event. Returns true when handled (meaningful for
+		// wheel, pinch, touch_double_tap, key_down and key_up).
+		virtual bool on_event(const window_event& /*e*/) { return false; }
 
 		virtual hit_region hit_test(core::pointi /*loc*/) { return hit_region::client; }
-		virtual void caption_button(caption_button_action /*action*/, core::pointi /*loc*/) {}
 
 		// A drag over the window, as many times as it moves, and the drop of it; only a window made with accepts_drops
-		// hears either. data lists what is dragged, and the keys decide whether the application copies or moves it. On
-		// Linux SDL names the files only when they are dropped: drag_over is given data that offers none, and drag_drop
-		// the files, once, where the drop was. SDL takes every drag as a copy and cannot be told what the window would
-		// do, so on Linux the effect answered goes unreported.
+		// hears either.
 		virtual drop_effect drag_over(const clipboard_data& /*data*/, key_state /*keys*/, core::pointi /*loc*/)
 		{
 			return drop_effect::none;
@@ -212,21 +473,33 @@ namespace platform
 		{
 			return drop_effect::none;
 		}
-
-		// A drag that leaves the window, or ends with nothing the window took.
-		virtual void drag_leave() {}
-
-		// The application's window only: power, session, theme, display and device changes.
-		virtual void system_event(os_event_type /*e*/) {}
 	};
 
-	class window
+	// Identifies the concrete window backend so backend helpers downcast via a 1-byte tag instead of RTTI.
+	enum class window_backend : uint8_t
 	{
-	public:
-		virtual ~window() = default;
+		custom,
+		win32,
+		sdl,
+		headless,
+	};
 
-		// The native window - an HWND or an SDL_Window* - for an application's own backend.
-		virtual std::any native_handle() const = 0;
+	// A native window, belonging to what reports its events, which outlives it. Destroyed in the middle of one of its
+	// own events, it stays until the event has returned (deferred_deletion).
+	class window : public deferred_deletion<window>
+	{
+	protected:
+		window_backend _backend = window_backend::custom;
+
+		explicit window(const window_backend backend = window_backend::custom) noexcept : _backend(backend) {}
+
+	public:
+		~window() override = default;
+
+		[[nodiscard]] window_backend backend() const noexcept { return _backend; }
+
+		// The native window - an HWND, an SDL_Window*, or an NSWindow* - carried without std::any or RTTI.
+		virtual native_window_handle native_handle() const = 0;
 		virtual window_kind kind() const = 0;
 		virtual window* root() { return this; }
 		virtual void destroy() = 0;
@@ -278,6 +551,9 @@ namespace platform
 		virtual void full_screen(bool full) = 0;
 		// Whether this window's toolbar maximize command may be reported as its native caption button.
 		virtual bool presents_caption_button() const { return false; }
+		// Safe area insets occupied by native OS window caption buttons inside a drawn_caption window (macOS traffic
+		// lights when using full-size content view).
+		virtual titlebar_insets native_titlebar_insets() const { return {}; }
 		virtual bool is_full_screen() const = 0;
 
 		// Where the input method places its window, while a control takes typing.
@@ -292,15 +568,18 @@ namespace platform
 		// only Windows makes text from a posted key, as it does from a real one the application declines. loc is in
 		// client pixels, and focus is the keyboard arriving or leaving, which activates nothing. False where the
 		// system will not queue it.
-		virtual bool post_key(char32_t key, bool down, bool repeat) = 0;
+		virtual bool post_key(key k, bool down, bool repeat) = 0;
 		virtual bool post_pointer(pointer_action action, pointer_button button, core::pointi loc) = 0;
 		virtual bool post_focus(bool focused) = 0;
+
+		// Attaches or detaches the semantic accessibility provider that native assistive technologies query.
+		virtual void set_accessibility_provider(accessibility_provider* /*provider*/) {}
 		// The application's window and dialogs remember where they were: read_placement gives the saved
 		// placement back for the bounds a window is made at.
 		virtual void save_placement(const setting_file_ptr& store, std::string_view name) = 0;
 	};
 
-	using window_ptr = std::shared_ptr<window>;
+	using window_ptr = std::unique_ptr<window>;
 
 	struct window_move
 	{
@@ -313,7 +592,8 @@ namespace platform
 	void defer_window_moves(std::span<const window_move> moves);
 
 	// Null when the system refuses one - desktop heap exhaustion, or a session that is ending.
-	window_ptr create_window(const window_options& options, std::weak_ptr<window_events> events);
+	// events hears the window's events and outlives it: the window is its to keep.
+	window_ptr create_window(const window_options& options, window_events& events);
 
 	// The work area of the monitor that bounds, in screen coordinates, falls on most.
 	core::recti monitor_work_area(core::recti bounds);

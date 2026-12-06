@@ -17,12 +17,19 @@
 
 #include <algorithm>
 #include <cassert>
+#include <limits>
 
 namespace ui
 {
+	static int clamped_utf8_size(const std::string_view text)
+	{
+		return static_cast<int>(std::min<size_t>(text.size(), static_cast<size_t>(std::numeric_limits<int>::max())));
+	}
+
 	static int utf8_prev(const std::string_view text, int pos)
 	{
-		pos = std::clamp(pos, 0, static_cast<int>(text.size()));
+		const auto len = clamped_utf8_size(text);
+		pos = std::clamp(pos, 0, len);
 		if (pos == 0) return 0;
 		--pos;
 		while (pos > 0 && core::is_utf8_continuation(text[static_cast<size_t>(pos)])) --pos;
@@ -31,10 +38,11 @@ namespace ui
 
 	static int utf8_next(const std::string_view text, int pos)
 	{
-		pos = std::clamp(pos, 0, static_cast<int>(text.size()));
-		if (pos >= static_cast<int>(text.size())) return static_cast<int>(text.size());
+		const auto len = clamped_utf8_size(text);
+		pos = std::clamp(pos, 0, len);
+		if (pos >= len) return len;
 		++pos;
-		while (pos < static_cast<int>(text.size()) && core::is_utf8_continuation(text[static_cast<size_t>(pos)])) ++pos;
+		while (pos < len && core::is_utf8_continuation(text[static_cast<size_t>(pos)])) ++pos;
 		return pos;
 	}
 

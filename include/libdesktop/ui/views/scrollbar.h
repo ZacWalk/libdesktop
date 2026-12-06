@@ -116,8 +116,8 @@ namespace ui
 
 		[[nodiscard]] bool hit_test(core::pointi point, core::recti client) const noexcept
 		{
-			if (!can_scroll() || point.x < client.left || point.x >= client.right ||
-			    point.y < client.top || point.y >= client.bottom)
+			if (!can_scroll() || point.x < client.left || point.x >= client.right || point.y < client.top ||
+			    point.y >= client.bottom)
 				return false;
 			return orient == orientation::vertical ? point.x >= client.right - hit_margin()
 			                                       : point.y >= client.bottom - hit_margin();
@@ -136,5 +136,59 @@ namespace ui
 
 		void draw(render::draw_context& dc, core::recti client, const view_theme& theme) const;
 		void draw(render::draw_context& dc, core::recti client) const;
+	};
+
+	// Composable, non-virtual two-axis scrollable viewport (horizontal + vertical scrollbars, clamping, wheel/trackpad
+	// routing, and pointer drag) so new views can compose scrolling directly without inheriting a deep view hierarchy.
+	struct scroll_viewport
+	{
+		scrollbar hscroll{scrollbar::orientation::horizontal};
+		scrollbar vscroll{scrollbar::orientation::vertical};
+		core::sizei view_extent{};
+		core::sizei content_extent{};
+		core::pointi offset{};
+
+		[[nodiscard]] core::recti client_rect() const noexcept { return {0, 0, view_extent.cx, view_extent.cy}; }
+		[[nodiscard]] int max_scroll_x() const noexcept { return std::max(0, content_extent.cx - view_extent.cx); }
+		[[nodiscard]] int max_scroll_y() const noexcept { return std::max(0, content_extent.cy - view_extent.cy); }
+
+		void set_dpi_scale(const double scale) noexcept
+		{
+			hscroll.set_dpi_scale(scale);
+			vscroll.set_dpi_scale(scale);
+		}
+
+		void clamp() noexcept
+		{
+			offset.x = std::clamp(offset.x, 0, max_scroll_x());
+			offset.y = std::clamp(offset.y, 0, max_scroll_y());
+			hscroll.update(content_extent.cx, view_extent.cx, offset.x);
+			vscroll.update(content_extent.cy, view_extent.cy, offset.y);
+		}
+
+		bool scroll_to(const core::pointi target) noexcept
+		{
+			const auto before = offset;
+			offset = target;
+			clamp();
+			return offset != before;
+		}
+
+		bool handle_wheel(const platform::wheel_event& e) noexcept
+		{
+			if (e.delta == 0) return false;
+			const auto before = offset;
+			if (e.axis == platform::wheel_axis::horizontal || e.keys.shift) offset.x += e.delta;
+			else offset.y -= e.delta;
+			clamp();
+			return offset != before;
+		}
+
+		void draw_scrollbars(render::draw_context& dc, const view_theme& theme) const
+		{
+			const auto client = client_rect();
+			vscroll.draw(dc, client, theme);
+			hscroll.draw(dc, client, theme);
+		}
 	};
 }

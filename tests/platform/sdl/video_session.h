@@ -23,7 +23,12 @@ public:
 	video_session()
 	{
 		// Fails, as it should, where the environment names a driver: that one wins.
+		// SDL's offscreen driver uses EGL/OpenGL which macOS lacks; dummy provides pure CPU surfaces there.
+#ifdef __APPLE__
+		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+#else
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+#endif
 		_started = SDL_InitSubSystem(SDL_INIT_VIDEO);
 		if (_started) _driver = SDL_GetCurrentVideoDriver();
 		else _error = SDL_GetError();

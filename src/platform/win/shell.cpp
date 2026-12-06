@@ -56,18 +56,18 @@ namespace
 	bool valid_instance_name(const std::string_view name, const size_t max_length)
 	{
 		if (name.empty() || name.size() > max_length) return false;
-		return std::all_of(name.begin(), name.end(), [](const char c)
+		return std::ranges::all_of(name, [](const char c)
 		{
 			return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
 			       c == '-';
 		});
 	}
 
-	struct win_instance_lock final : platform::instance_lock
+	struct win_instance_lock final
 	{
 		HANDLE handle = nullptr;
 
-		~win_instance_lock() override
+		~win_instance_lock()
 		{
 			if (handle) CloseHandle(handle);
 		}
@@ -119,17 +119,17 @@ namespace
 	bool valid_instance_file(const core::file_path& file)
 	{
 		const auto text = file.str();
-		return core::is_path(text) && !file.name().is_empty() && text.find('\0') == std::string::npos;
+		return core::is_path(text) && !file.name().is_empty() && !text.contains('\0');
 	}
 
-	class win_instance_receiver final : public platform::instance_receiver
+	class win_instance_receiver final
 	{
 	public:
 		platform::instance_lock_ptr lock;
 		HWND window = nullptr;
 		std::function<bool(std::vector<core::file_path>)> handler;
 
-		~win_instance_receiver() override
+		~win_instance_receiver()
 		{
 			if (window) DestroyWindow(window);
 		}
@@ -205,7 +205,7 @@ namespace
 
 		std::function<void()> callback;
 		{
-			std::lock_guard lock(instance_signal_mutex);
+			std::scoped_lock lock(instance_signal_mutex);
 			const auto found = instance_signals.find(message);
 			if (found != instance_signals.end()) callback = found->second;
 		}
@@ -237,7 +237,7 @@ namespace
 		return instance_signal_window_handle != nullptr;
 	}
 
-	class win_tray_service final : public platform::tray_service
+	class win_tray_service final
 	{
 		static constexpr UINT callback_message = WM_APP + 0x34;
 
@@ -451,7 +451,7 @@ namespace
 			set_icon(image);
 		}
 
-		~win_tray_service() override
+		~win_tray_service()
 		{
 			if (_window && _visible)
 			{
@@ -462,10 +462,10 @@ namespace
 			if (_window) DestroyWindow(_window);
 		}
 
-		bool available() const override { return _window != nullptr && _icon != nullptr; }
-		std::string diagnostics() const override { return _diagnostics; }
+		bool available() const { return _window != nullptr && _icon != nullptr; }
+		std::string diagnostics() const { return _diagnostics; }
 
-		bool set_icon(const platform::tray_icon_image image) override
+		bool set_icon(const platform::tray_icon_image image)
 		{
 			const auto icon = make_icon(image);
 			if (!icon) return false;
@@ -478,7 +478,7 @@ namespace
 			return false;
 		}
 
-		bool set_tooltip(const std::string_view text) override
+		bool set_tooltip(const std::string_view text)
 		{
 			_tooltip = core::utf8_to_utf16(text);
 			constexpr size_t max_tooltip_chars = 127;
@@ -490,14 +490,14 @@ namespace
 			return false;
 		}
 
-		bool show() override
+		bool show()
 		{
 			if (_visible) return true;
 			if (!_window || !_icon) return false;
 			return publish();
 		}
 
-		bool hide() override
+		bool hide()
 		{
 			if (!_visible) return true;
 			auto data = notification();
@@ -511,7 +511,7 @@ namespace
 		}
 
 		bool show_balloon(const std::string_view title, const std::string_view text,
-		                  const platform::tray_balloon_kind kind) override
+		                  const platform::tray_balloon_kind kind)
 		{
 			if (!_visible) return false;
 			auto data = notification();
@@ -612,7 +612,7 @@ namespace
 			auto* target = reinterpret_cast<wchar_t*>(reinterpret_cast<uint8_t*>(drop) + sizeof(DROPFILES));
 			for (const auto& path : _paths)
 			{
-				std::copy(path.begin(), path.end(), target);
+				std::ranges::copy(path, target);
 				target += path.size() + 1;
 			}
 			GlobalUnlock(memory);
@@ -743,7 +743,7 @@ namespace
 		HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
 	};
 
-	class win_spell_checker final : public platform::spell_checker
+	class win_spell_checker final
 	{
 		ISpellChecker* _checker = nullptr;
 		std::string _diagnostics;
@@ -831,13 +831,13 @@ namespace
 
 	public:
 		explicit win_spell_checker(const std::string_view language) { initialize(language); }
-		~win_spell_checker() override
+		~win_spell_checker()
 		{
 			if (_checker) _checker->Release();
 		}
-		bool available() const override { return _checker != nullptr; }
-		std::string diagnostics() const override { return _diagnostics; }
-		bool check_word(const std::string_view word) override
+		bool available() const { return _checker != nullptr; }
+		std::string diagnostics() const { return _diagnostics; }
+		bool check_word(const std::string_view word)
 		{
 			if (!_checker) return true;
 			const auto wide = core::utf8_to_utf16(word);
@@ -850,7 +850,7 @@ namespace
 			errors->Release();
 			return valid;
 		}
-		std::vector<std::string> suggest(const std::string_view word) override
+		std::vector<std::string> suggest(const std::string_view word)
 		{
 			std::vector<std::string> result;
 			if (!_checker) return result;
@@ -870,7 +870,7 @@ namespace
 			suggestions->Release();
 			return result;
 		}
-		void add_word(const std::string_view word) override
+		void add_word(const std::string_view word)
 		{
 			if (!_checker) return;
 			const auto wide = core::utf8_to_utf16(word);
@@ -884,11 +884,106 @@ namespace
 	};
 }
 
+struct platform::tray_service::impl
+{
+	win_tray_service inner;
+	impl(const platform::tray_icon_image image, const std::string_view tooltip, platform::tray_callbacks callbacks) :
+		inner(image, tooltip, std::move(callbacks))
+	{
+	}
+};
+
+struct platform::instance_lock::impl
+{
+	win_instance_lock inner;
+};
+
+struct platform::instance_receiver::impl
+{
+	win_instance_receiver inner;
+};
+
+struct platform::spell_checker::impl
+{
+	win_spell_checker inner;
+	explicit impl(const std::string_view language) : inner(language) {}
+};
+
+platform::tray_service::tray_service(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+platform::tray_service::~tray_service() = default;
+bool platform::tray_service::available() const
+{
+	return _impl->inner.available();
+}
+std::string platform::tray_service::diagnostics() const
+{
+	return _impl->inner.diagnostics();
+}
+bool platform::tray_service::set_icon(const tray_icon_image image)
+{
+	return _impl->inner.set_icon(image);
+}
+bool platform::tray_service::set_tooltip(const std::string_view text)
+{
+	return _impl->inner.set_tooltip(text);
+}
+bool platform::tray_service::show()
+{
+	return _impl->inner.show();
+}
+bool platform::tray_service::hide()
+{
+	return _impl->inner.hide();
+}
+bool platform::tray_service::show_balloon(const std::string_view title, const std::string_view text,
+                                          const tray_balloon_kind kind)
+{
+	return _impl->inner.show_balloon(title, text, kind);
+}
+
+platform::instance_lock::instance_lock(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+platform::instance_lock::~instance_lock() = default;
+
+platform::instance_receiver::instance_receiver(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+platform::instance_receiver::~instance_receiver() = default;
+
+platform::spell_checker::spell_checker(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+platform::spell_checker::~spell_checker() = default;
+bool platform::spell_checker::available() const
+{
+	return _impl->inner.available();
+}
+std::string platform::spell_checker::diagnostics() const
+{
+	return _impl->inner.diagnostics();
+}
+bool platform::spell_checker::check_word(const std::string_view word)
+{
+	return _impl->inner.check_word(word);
+}
+std::vector<std::string> platform::spell_checker::suggest(const std::string_view word)
+{
+	return _impl->inner.suggest(word);
+}
+void platform::spell_checker::add_word(const std::string_view word)
+{
+	_impl->inner.add_word(word);
+}
+
 platform::tray_service_ptr platform::create_tray_service(const platform::tray_icon_image image,
                                                          const std::string_view tooltip,
                                                          platform::tray_callbacks callbacks)
 {
-	auto result = std::make_shared<win_tray_service>(image, tooltip, std::move(callbacks));
+	auto result = tray_service_ptr(
+		new tray_service(std::make_unique<tray_service::impl>(image, tooltip, std::move(callbacks))));
 	result->show();
 	return result;
 }
@@ -907,34 +1002,34 @@ platform::instance_lock_result platform::try_lock_instance(const std::string_vie
 	const auto qualified_name = instance_user_name(name, L"Global\\pf.instance.", detail);
 	if (qualified_name.empty()) return {nullptr, false, std::move(detail)};
 
-	auto lock = std::make_unique<win_instance_lock>();
+	auto lock = std::make_unique<instance_lock::impl>();
 	SetLastError(ERROR_SUCCESS);
-	lock->handle = CreateMutexW(nullptr, FALSE, qualified_name.c_str());
+	lock->inner.handle = CreateMutexW(nullptr, FALSE, qualified_name.c_str());
 	const auto error = GetLastError();
-	if (!lock->handle) return lock_error("CreateMutex", error);
+	if (!lock->inner.handle) return lock_error("CreateMutex", error);
 	if (error == ERROR_ALREADY_EXISTS) return {nullptr, true, {}};
-	return {std::move(lock), false, {}};
+	return {instance_lock_ptr(new instance_lock(std::move(lock))), false, {}};
 }
 
 platform::instance_lock_result platform::try_lock_named_instance(const std::string_view name)
 {
-	if (name.empty() || name.size() > 256 || name.find('\0') != std::string_view::npos)
+	if (name.empty() || name.size() > 256 || name.contains('\0'))
 		return lock_error("Named instance lock validation", ERROR_INVALID_NAME);
 
-	auto lock = std::make_unique<win_instance_lock>();
+	auto lock = std::make_unique<instance_lock::impl>();
 	SetLastError(ERROR_SUCCESS);
-	lock->handle = CreateMutexW(nullptr, FALSE, core::utf8_to_utf16(name).c_str());
+	lock->inner.handle = CreateMutexW(nullptr, FALSE, core::utf8_to_utf16(name).c_str());
 	const auto error = GetLastError();
-	if (!lock->handle) return lock_error("CreateMutex", error);
+	if (!lock->inner.handle) return lock_error("CreateMutex", error);
 	if (error == ERROR_ALREADY_EXISTS) return {nullptr, true, {}};
-	return {std::move(lock), false, {}};
+	return {instance_lock_ptr(new instance_lock(std::move(lock))), false, {}};
 }
 
 bool platform::register_instance_signal(const std::string_view name, std::function<void()> callback)
 {
 	const auto message = instance_signal_message(name);
 	if (!message || !callback || !ensure_instance_signal_window()) return false;
-	std::lock_guard lock(instance_signal_mutex);
+	std::scoped_lock lock(instance_signal_mutex);
 	instance_signals[message] = std::move(callback);
 	return true;
 }
@@ -962,19 +1057,19 @@ platform::instance_receiver_result platform::receive_instance_requests(
 	auto locked = try_lock_named_instance(core::utf16_to_utf8(qualified));
 	if (!locked.lock) return {nullptr, locked.already_running, std::move(locked.error)};
 
-	auto receiver = std::make_unique<win_instance_receiver>();
-	receiver->lock = std::move(locked.lock);
-	receiver->handler = std::move(handler);
+	auto receiver = std::make_unique<instance_receiver::impl>();
+	receiver->inner.lock = std::move(locked.lock);
+	receiver->inner.handler = std::move(handler);
 	WNDCLASSW klass{};
 	klass.lpfnWndProc = win_instance_receiver::window_proc;
 	klass.hInstance = GetModuleHandleW(nullptr);
 	klass.lpszClassName = instance_request_class;
 	if (!RegisterClassW(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
 		return {nullptr, false, windows_error("RegisterClass(instance)")};
-	receiver->window = CreateWindowExW(WS_EX_TOOLWINDOW, instance_request_class, qualified.c_str(), WS_POPUP, 0, 0, 0,
-	                                   0, nullptr, nullptr, klass.hInstance, receiver.get());
-	if (!receiver->window) return {nullptr, false, windows_error("CreateWindow(instance)")};
-	return {std::move(receiver), false, {}};
+	receiver->inner.window = CreateWindowExW(WS_EX_TOOLWINDOW, instance_request_class, qualified.c_str(), WS_POPUP, 0,
+	                                         0, 0, 0, nullptr, nullptr, klass.hInstance, &receiver->inner);
+	if (!receiver->inner.window) return {nullptr, false, windows_error("CreateWindow(instance)")};
+	return {instance_receiver_ptr(new instance_receiver(std::move(receiver))), false, {}};
 }
 
 platform::instance_request_result platform::send_instance_request(const std::string_view name,
@@ -1053,7 +1148,7 @@ bool platform::begin_file_drag(platform::window*, const std::span<const core::fi
 
 std::shared_ptr<platform::spell_checker> platform::create_spell_checker(const std::string_view language)
 {
-	auto result = std::make_shared<win_spell_checker>(language);
-	if (!result->available()) return {};
-	return result;
+	auto state = std::make_unique<spell_checker::impl>(language);
+	if (!state->inner.available()) return {};
+	return std::shared_ptr<spell_checker>(new spell_checker(std::move(state)));
 }

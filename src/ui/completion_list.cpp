@@ -10,6 +10,7 @@
 
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/completion_box.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/text/table_layout.h"
 
 namespace ui
@@ -314,8 +315,7 @@ namespace ui
 			draw_matched(item.description, item.description_spans, dim, x + used + pad, right);
 	}
 
-	completion_popup::completion_popup(completion_list_ptr list, events e) :
-		_list(std::move(list)), _events(std::move(e))
+	completion_popup::completion_popup(completion_list& list, events e) : _list(list), _events(std::move(e))
 	{
 	}
 
@@ -330,7 +330,7 @@ namespace ui
 		const auto box = anchor.frame_bounds();
 		const auto width = std::max(box.width(), core::round(min_width * mc.scale_factor));
 		const auto left = box.center().x - width / 2;
-		return {left, box.bottom, left + width, box.bottom + _list->height(mc)};
+		return {left, box.bottom, left + width, box.bottom + _list.height(mc)};
 	}
 
 	core::recti completion_popup::place(const control& anchor, const int min_width) const
@@ -361,8 +361,8 @@ namespace ui
 		if (!host) return;
 
 		if (!_frame)
-			_frame = host->create_popup(weak_from_this(), {style::colors.menu_background, style::colors.menu_text,
-			                                               style::colors.view_selected_background});
+			_frame = host->create_popup(*this, {style::colors.menu_background, style::colors.menu_text,
+			                                    style::colors.view_selected_background});
 		if (!_frame) return;
 
 		const auto r = place(anchor, min_width);
@@ -391,7 +391,7 @@ namespace ui
 	{
 		if (_frame && _visible) _frame->show(false);
 		_visible = false;
-		_list->hover(-1);
+		_list.hover(-1);
 	}
 
 	void completion_popup::invalidate() const
@@ -402,35 +402,35 @@ namespace ui
 	void completion_popup::on_window_layout(render::measure_context& mc, const core::sizei extent,
 	                                        const bool is_minimized)
 	{
-		if (!is_minimized) _list->layout(mc, core::recti(extent));
+		if (!is_minimized) _list.layout(mc, core::recti(extent));
 	}
 
 	void completion_popup::on_window_paint(render::draw_context& dc)
 	{
-		_list->render(dc, {});
+		_list.render(dc, {});
 	}
 
-	void completion_popup::on_pointer_move(const platform::pointer_event& e)
+	bool completion_popup::on_event(const frame_event& event)
 	{
-		if (_list->hover(_list->row_at(e.loc))) invalidate();
-	}
-
-	void completion_popup::on_pointer_leave(const platform::pointer_event& /*e*/)
-	{
-		if (_list->hover(-1)) invalidate();
-	}
-
-	void completion_popup::on_pointer_down(const platform::pointer_event& e)
-	{
-		if (e.button != platform::pointer_button::left) return;
-		if (const auto row = _list->row_at(e.loc); row >= 0 && _events.chosen) _events.chosen(row);
-	}
-
-	bool completion_popup::on_wheel(const platform::wheel_event& e)
-	{
-		if (e.axis != platform::wheel_axis::vertical) return false;
-		const auto handled = _list->wheel(e.loc, {}, e.delta);
-		invalidate();
-		return handled;
+		return ui::dispatch(event,
+		                    [this](const pointer_move_event& e)
+		{
+			if (_list.hover(_list.row_at(e.loc))) invalidate();
+		},
+		                    [this](const pointer_leave_event&)
+		{
+			if (_list.hover(-1)) invalidate();
+		},
+		                    [this](const pointer_down_event& e)
+		{
+			if (e.button != platform::pointer_button::left) return;
+			if (const auto row = _list.row_at(e.loc); row >= 0 && _events.chosen) _events.chosen(row);
+		}, [this](const wheel_event& e) -> bool
+		{
+			if (e.axis != platform::wheel_axis::vertical) return false;
+			const auto handled = _list.wheel(e.loc, {}, e.delta);
+			invalidate();
+			return handled;
+		});
 	}
 }

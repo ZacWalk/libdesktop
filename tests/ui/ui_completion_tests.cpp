@@ -23,16 +23,16 @@ namespace
 	// Queues work the way a message loop would, so a test chooses when a worker's answer arrives
 	struct manual_executor
 	{
-		std::vector<std::function<void()>> background;
-		std::vector<std::function<void()>> foreground;
+		std::vector<core::move_only_function<void()>> background;
+		std::vector<core::move_only_function<void()>> foreground;
 
 		platform::executor executor()
 		{
-			return {[this](std::function<void()> task)
+			return {[this](core::move_only_function<void()> task)
 			{
 				background.push_back(std::move(task));
 				return true;
-			}, [this](std::function<void()> task)
+			}, [this](core::move_only_function<void()> task)
 			{
 				foreground.push_back(std::move(task));
 				return true;
@@ -216,20 +216,20 @@ namespace
 		executor.run();
 		assert_equal(2, static_cast<int>(box->list()->size()), "two answers");
 
-		box->key(platform::keys::DOWN, {});
+		box->key(platform::key::down, {});
 		assert_equal_strict("apricot", box->text(), "Down previews the next in the box");
 		assert_equal_strict("ap", box->session().typed_text(), "and keeps the draft");
-		box->key(platform::keys::ESCAPE, {});
+		box->key(platform::key::escape, {});
 		assert_equal_strict("ap", box->text(), "Escape puts the draft back");
 		assert_equal(true, box->active(), "and leaves the box open");
 
-		box->key(platform::keys::DOWN, {});
-		box->key(platform::keys::TAB, {});
+		box->key(platform::key::down, {});
+		box->key(platform::key::tab, {});
 		assert_equal_strict("apricot", box->session().typed_text(), "Tab accepts it into the draft");
 		executor.run();
 		assert_equal(1, static_cast<int>(box->list()->size()), "and asks again");
 
-		box->key(platform::keys::RETURN, {});
+		box->key(platform::key::enter, {});
 		assert_equal(false, box->active(), "Enter closes the box");
 		assert_equal(1, static_cast<int>(ended.size()), "and says so");
 		assert_equal(true, ended.front() == ui::completion_box::end_reason::committed, "as a choice");
@@ -246,15 +246,15 @@ namespace
 		platform::key_state control;
 		control.control = true;
 
-		assert_equal(false, box->claims_key(platform::keys::ESCAPE, {}), "no session, no claim");
+		assert_equal(false, box->claims_key(platform::key::escape, {}), "no session, no claim");
 		box->begin(provider, "", false);
-		for (const auto key : {platform::keys::ESCAPE, platform::keys::RETURN, platform::keys::UP, platform::keys::DOWN,
-		                       platform::keys::TAB})
+		for (const auto key :
+		     {platform::key::escape, platform::key::enter, platform::key::up, platform::key::down, platform::key::tab})
 			assert_equal(true, box->claims_key(key, {}), std::format("key {} is claimed", static_cast<int>(key)));
-		assert_equal(false, box->claims_key(U'P', control), "a shortcut is not");
-		assert_equal(false, box->key(U'P', control), "nor taken");
+		assert_equal(false, box->claims_key(platform::key::p, control), "a shortcut is not");
+		assert_equal(false, box->key(platform::key::p, control), "nor taken");
 		assert_equal(true, box->edit()->traits.forwards_unhandled_keys, "so the edit passes it on to the application");
-		assert_equal(true, box->edit()->claims_key(platform::keys::DOWN, {}), "the edit claims what the box does");
+		assert_equal(true, box->edit()->claims_key(platform::key::down, {}), "the edit claims what the box does");
 	}
 
 	// A box with a default provider needs no begin: the keyboard arriving, typing, and the keys that work results each
@@ -269,14 +269,14 @@ namespace
 		                                          executor.executor());
 		box->default_provider(provider);
 
-		assert_equal(true, box->claims_key(platform::keys::RETURN, {}) && box->claims_key(platform::keys::ESCAPE, {}),
+		assert_equal(true, box->claims_key(platform::key::enter, {}) && box->claims_key(platform::key::escape, {}),
 		             "with no session, Enter and Escape are the box's");
-		assert_equal(false, box->claims_key(platform::keys::TAB, {}), "but Tab moves on");
+		assert_equal(false, box->claims_key(platform::key::tab, {}), "but Tab moves on");
 
 		box->focus_changed(true);
 		executor.run();
 		assert_equal(true, box->active() && box->list()->size() == 2, "the keyboard arriving begins a session");
-		box->key(platform::keys::ESCAPE, {});
+		box->key(platform::key::escape, {});
 		assert_equal(false, box->active(), "which Escape ends");
 
 		box->edit()->text("apr");
@@ -285,12 +285,12 @@ namespace
 		assert_equal(true, box->active() && box->list()->size() == 1, "typing begins another");
 		box->cancel();
 
-		assert_equal(true, box->key(platform::keys::DOWN, {}) && box->active(), "Down begins one and asks");
+		assert_equal(true, box->key(platform::key::down, {}) && box->active(), "Down begins one and asks");
 		executor.run();
 		assert_equal(1, static_cast<int>(box->list()->size()), "for what the box says");
 		box->cancel();
 
-		box->key(platform::keys::RETURN, {});
+		box->key(platform::key::enter, {});
 		assert_equal(false, box->active(), "Enter with no session chooses at once");
 		assert_equal_strict("text:apr", provider->committed.back(), "what the box says");
 		assert_equal(true, ended.back() == ui::completion_box::end_reason::committed, "as a choice");
@@ -308,7 +308,7 @@ namespace
 		box->begin(provider, "", false);
 		box->typed("ap");
 		executor.run();
-		box->key(platform::keys::DOWN, {});
+		box->key(platform::key::down, {});
 		box->focus_changed(false);
 		assert_equal(true,
 		             !box->active() && ended.size() == 1 && ended.front() == ui::completion_box::end_reason::focus_lost,
@@ -328,7 +328,7 @@ namespace
 		manual_executor executor;
 		bool closed_first = false;
 		bool ran = false;
-		std::shared_ptr<ui::completion_box> box;
+		std::unique_ptr<ui::completion_box> box;
 
 		class action_provider final : public ui::completion_provider
 		{
@@ -367,7 +367,7 @@ namespace
 		manual_executor executor;
 		auto provider = std::make_shared<word_provider>(std::vector<std::string>{"apple", "apricot"});
 		const auto box = ui::completion_box::make({}, {}, executor.executor());
-		ui::test::fake_window window(box->edit(), {400, 30});
+		ui::test::fake_window window(*box->edit(), {400, 30});
 
 		constexpr uint32_t blank = 0xFF204060;
 		const auto picture = std::make_shared<core::surface>();
@@ -395,11 +395,11 @@ namespace
 	{
 		std::vector<size_t> pressed;
 		int edits = 0;
-		const auto crumbs = std::make_shared<ui::breadcrumbs>(
+		const auto crumbs = std::make_unique<ui::breadcrumbs>(
 			ui::breadcrumbs::events{[&](const size_t i, core::recti) { pressed.push_back(i); }, [&] { ++edits; }});
 		crumbs->crumbs({{"apps"}, {"web"}, {"src"}, {"app.cpp"}});
 
-		ui::test::fake_window window(crumbs, {400, 24});
+		ui::test::fake_window window(*crumbs, {400, 24});
 		assert_equal(0, static_cast<int>(crumbs->hidden()), "every part fits");
 		const auto second = crumbs->crumb_bounds(1);
 		assert_equal(false, second.is_empty(), "the second part is placed");
@@ -409,7 +409,7 @@ namespace
 		window.click({398, 12});
 		assert_equal(1, edits, "a press beside the parts asks to type");
 
-		ui::test::fake_window narrow(crumbs, {120, 24});
+		ui::test::fake_window narrow(*crumbs, {120, 24});
 		assert_equal(true, crumbs->hidden() > 0, "a narrow box hides the parts nearest the root");
 		assert_equal(false, crumbs->crumb_bounds(3).is_empty(), "never the last");
 		narrow.click(crumbs->overflow_bounds().center());
@@ -420,13 +420,13 @@ namespace
 
 		crumbs->hint("ctrl+P");
 		{
-			ui::test::fake_window wide(crumbs, {400, 24});
+			ui::test::fake_window wide(*crumbs, {400, 24});
 			assert_equal(false, crumbs->hint_bounds().is_empty(), "a wide box says which key opens it");
 		}
 		auto hint_gave_way_first = false;
 		for (auto width = 400; width >= 120; width -= 4)
 		{
-			ui::test::fake_window sized(crumbs, {width, 24});
+			ui::test::fake_window sized(*crumbs, {width, 24});
 			assert_equal(true, crumbs->hint_bounds().is_empty() || crumbs->hidden() == 0,
 			             "the hint never hides a part");
 			hint_gave_way_first |= crumbs->hint_bounds().is_empty() && crumbs->hidden() == 0;

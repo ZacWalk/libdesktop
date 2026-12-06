@@ -102,408 +102,11 @@ core::blob load_resource(const int id, const LPCWSTR lpType)
 }
 
 // Values here come from third-party shell property handlers, so an unexpected type or a null
-// string must yield an empty value rather than fault or assert.
-static std::string string_var(const PROPVARIANT& propVariant)
-{
-	std::wstring value;
-	if (VT_VECTOR & propVariant.vt)
-	{
-		LPWSTR* strings = nullptr;
-		ULONG numStrings = 0;
-		if (SUCCEEDED(PropVariantToStringVectorAlloc(propVariant, &strings, &numStrings)))
-		{
-			for (ULONG index = 0; index < numStrings; index++)
-			{
-				if (strings[index])
-				{
-					if (!value.empty())
-					{
-						value += L", ";
-					}
-					value += strings[index];
-					CoTaskMemFree(strings[index]);
-				}
-			}
-			CoTaskMemFree(strings);
-		}
-	}
-	else if (VT_LPWSTR == propVariant.vt && propVariant.pwszVal)
-	{
-		value = propVariant.pwszVal;
-	}
-
-	return core::utf16_to_utf8(value);
-}
-
-// Maximum thumbnail size
-static constexpr int max_thumbnail_bytes = 0x1000000;
-
-platform::get_cached_file_properties_response platform::read_shell_properties(const core::file_path path,
-                                                                              shell_properties& properties_out)
-{
-	auto result = get_cached_file_properties_response::fail;
-
-	ComPtr<IShellItem2> item;
-	HRESULT hr = SHCreateItemFromParsingName(to_shell_path(path).c_str(), nullptr /*bindContext*/, IID_PPV_ARGS(&item));
-
-	if (SUCCEEDED(hr))
-	{
-		constexpr GETPROPERTYSTOREFLAGS flags = GPS_DEFAULT;
-		ComPtr<IPropertyStore> propStore;
-		hr = item->GetPropertyStore(flags, IID_PPV_ARGS(&propStore));
-
-		if (SUCCEEDED(hr))
-		{
-			result = get_cached_file_properties_response::ok;
-			DWORD propCount = 0;
-			hr = propStore->GetCount(&propCount);
-
-			// GPS arrives as separate latitude/longitude values plus an N/S/E/W hemisphere ref;
-			// collect them here and combine into a coordinate after the loop.
-			bool has_gps_lat = false;
-			bool has_gps_lon = false;
-			double gps_lat = 0.0;
-			double gps_lon = 0.0;
-			std::wstring gps_lat_ref;
-			std::wstring gps_lon_ref;
-
-			if (SUCCEEDED(hr))
-			{
-				for (DWORD i = 0; i < propCount; i++)
-				{
-					PROPERTYKEY propKey = {0};
-					if (SUCCEEDED(propStore->GetAt(i, &propKey)))
-					{
-						PROPVARIANT propVar;
-						if (SUCCEEDED(propStore->GetValue(propKey, &propVar)))
-						{
-							if (PKEY_Music_AlbumArtist == propKey)
-							{
-								properties_out.album_artist = string_var(propVar);
-							}
-							else if (PKEY_Music_Artist == propKey)
-							{
-								properties_out.artist = string_var(propVar);
-							}
-							else if (PKEY_Title == propKey)
-							{
-								properties_out.title = string_var(propVar);
-							}
-							else if (PKEY_Music_Genre == propKey)
-							{
-								properties_out.genre = string_var(propVar);
-							}
-							else if (PKEY_Music_AlbumTitle == propKey)
-							{
-								properties_out.album = string_var(propVar);
-							}
-							else if (PKEY_Comment == propKey)
-							{
-								properties_out.comment = string_var(propVar);
-							}
-							else if (PKEY_Media_Year == propKey)
-							{
-								if (VT_UI4 == propVar.vt)
-								{
-									properties_out.year = propVar.ulVal;
-								}
-							}
-							else if (PKEY_Music_TrackNumber == propKey)
-							{
-								if (VT_UI4 == propVar.vt)
-								{
-									properties_out.track = propVar.ulVal;
-								}
-							}
-							else if (PKEY_Image_HorizontalSize == propKey)
-							{
-								if (VT_UI4 == propVar.vt)
-								{
-									properties_out.width = propVar.ulVal;
-								}
-							}
-							else if (PKEY_Image_VerticalSize == propKey)
-							{
-								if (VT_UI4 == propVar.vt)
-								{
-									properties_out.height = propVar.ulVal;
-								}
-							}
-							else if (PKEY_Photo_Orientation == propKey)
-							{
-								if (VT_UI2 == propVar.vt && propVar.uiVal >= 1 && propVar.uiVal <= 8)
-								{
-									properties_out.orientation = propVar.uiVal;
-								}
-							}
-							else if (PKEY_Photo_DateTaken == propKey)
-							{
-								// The shell's reading of DateTimeOriginal, delivered as a UTC FILETIME.
-								// It is all a cloud placeholder can offer without downloading the file.
-								if (VT_FILETIME == propVar.vt)
-								{
-									properties_out.date_taken = ft_to_ts(propVar.filetime);
-								}
-							}
-							else if (PKEY_Keywords == propKey)
-							{
-								// Tags/keywords. OneDrive does not expose System.Keywords on placeholders
-								// today, but read it for future support / other cloud providers, joined into
-								// one space-separated (quoted) tag string.
-								LPWSTR* strings = nullptr;
-								ULONG numStrings = 0;
-								if (SUCCEEDED(PropVariantToStringVectorAlloc(propVar, &strings, &numStrings)))
-								{
-									std::vector<std::string> keywords;
-									keywords.reserve(numStrings);
-
-									for (ULONG s = 0; s < numStrings; ++s)
-									{
-										keywords.emplace_back(core::utf16_to_utf8(strings[s]));
-										CoTaskMemFree(strings[s]);
-									}
-
-									CoTaskMemFree(strings);
-
-									properties_out.keywords = std::move(keywords);
-								}
-							}
-							else if (PKEY_GPS_LatitudeDecimal == propKey)
-							{
-								if (VT_R8 == propVar.vt)
-								{
-									gps_lat = propVar.dblVal;
-									has_gps_lat = true;
-								}
-							}
-							else if (PKEY_GPS_LongitudeDecimal == propKey)
-							{
-								if (VT_R8 == propVar.vt)
-								{
-									gps_lon = propVar.dblVal;
-									has_gps_lon = true;
-								}
-							}
-							else if (PKEY_GPS_LatitudeRef == propKey)
-							{
-								if (VT_LPWSTR == propVar.vt && propVar.pwszVal)
-								{
-									gps_lat_ref = propVar.pwszVal;
-								}
-							}
-							else if (PKEY_GPS_LongitudeRef == propKey)
-							{
-								if (VT_LPWSTR == propVar.vt && propVar.pwszVal)
-								{
-									gps_lon_ref = propVar.pwszVal;
-								}
-							}
-							else if (PKEY_ThumbnailStream == propKey || PKEY_Thumbnail == propKey)
-							{
-								if (VT_STREAM == propVar.vt)
-								{
-									IStream* stream = propVar.pStream;
-									if (nullptr != stream)
-									{
-										STATSTG stats = {};
-										if (SUCCEEDED(stream->Stat(&stats, STATFLAG_NONAME)))
-										{
-											const auto thumbnail_size = stats.cbSize.QuadPart;
-
-											if (thumbnail_size > 0 && thumbnail_size <= max_thumbnail_bytes)
-											{
-												core::blob blob;
-												blob.resize(static_cast<size_t>(thumbnail_size));
-												size_t total_read = 0;
-
-												// Read is allowed to return short without failing, so keep
-												// asking until it stops making progress.
-												while (total_read < blob.size())
-												{
-													ULONG bytes_read = 0;
-
-													if (FAILED(
-															stream->Read(blob.data() + total_read,
-													                     static_cast<ULONG>(blob.size() - total_read),
-													                     &bytes_read)) ||
-													    bytes_read == 0)
-													{
-														break;
-													}
-
-													total_read += bytes_read;
-												}
-
-												// Never decode bytes the stream did not supply.
-												if (total_read == blob.size())
-												{
-													properties_out.thumbnail = std::move(blob);
-												}
-											}
-										}
-									}
-								}
-							}
-							PropVariantClear(&propVar);
-						}
-					}
-				}
-			}
-
-			// Combine any GPS latitude/longitude read above into a coordinate. The N/S/E/W ref decides
-			// the hemisphere; if it is absent we fall back to the sign already on the decimal value.
-			if (has_gps_lat && has_gps_lon)
-			{
-				auto lat = std::abs(gps_lat);
-				auto lon = std::abs(gps_lon);
-				if (gps_lat_ref.empty()) lat = gps_lat;
-				else if (gps_lat_ref == L"S" || gps_lat_ref == L"s") lat = -lat;
-				if (gps_lon_ref.empty()) lon = gps_lon;
-				else if (gps_lon_ref == L"W" || gps_lon_ref == L"w") lon = -lon;
-				properties_out.latitude = lat;
-				properties_out.longitude = lon;
-			}
-		}
-	}
-
-	return result;
-}
-
-platform::get_cached_file_properties_response platform::get_shell_thumbnail(const core::file_path path,
-                                                                            const core::sizei requested_extent,
-                                                                            const bool allow_network,
-                                                                            bgra_pixels& thumbnail_out)
-{
-	// Fetch a thumbnail via IShellItemImageFactory -- the same mechanism Windows Explorer uses.
-	// For a OneDrive (Files On-Demand) placeholder this returns the cloud provider's thumbnail
-	// WITHOUT hydrating (downloading) the full file. Verified empirically that on-disk bytes stay 0.
-	// allow_network=false adds SIIGBF_INCACHEONLY (local thumbnail cache only, instant, never hits
-	// the network); with allow_network=true a cache miss may fetch the thumbnail from the cloud.
-	auto result = get_cached_file_properties_response::fail;
-
-	// SHCreateItemFromParsingName rejects the \\?\ prefix, so this is a shell path even when it is long.
-	const auto path_w = to_shell_path(path);
-
-	ComPtr<IShellItemImageFactory> factory;
-	auto hr = SHCreateItemFromParsingName(path_w.c_str(), nullptr, IID_PPV_ARGS(&factory));
-
-	if (FAILED(hr))
-	{
-		return result;
-	}
-
-	const auto extent = std::max({requested_extent.cx, requested_extent.cy, 32});
-	const SIZE size{extent, extent};
-
-	// NOTE: do NOT use SIIGBF_THUMBNAILONLY here. That flag only returns an already-cached
-	// thumbnail and fails (HR 0x8004B205) for a not-yet-cached cloud placeholder, so almost
-	// nothing would load. Letting the shell ask the cloud provider's thumbnail handler returns the
-	// real thumbnail and -- verified empirically on OneDrive -- does NOT hydrate the file.
-	// SIIGBF_INCACHEONLY (when the network is not allowed) keeps it to the instant local cache.
-	int flags = SIIGBF_RESIZETOFIT;
-	if (!allow_network) flags |= SIIGBF_INCACHEONLY;
-
-	HBITMAP hbitmap = nullptr;
-	hr = factory->GetImage(size, flags, &hbitmap);
-
-	const core::scope_exit free_bitmap([&hbitmap]
-	{
-		if (hbitmap) DeleteObject(hbitmap);
-	});
-
-	if (hr == WTS_E_EXTRACTIONPENDING || hr == E_PENDING)
-	{
-		// Not in the local cache yet (and either network not allowed, or the fetch is in flight).
-		return get_cached_file_properties_response::pending;
-	}
-
-	if (FAILED(hr) || hbitmap == nullptr)
-	{
-		return result;
-	}
-
-	// Convert the HBITMAP to 32bpp BGRA pixels via WIC; the caller makes its thumbnail from them.
-	ComPtr<IWICImagingFactory> wic;
-	hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
-
-	ComPtr<IWICBitmap> wic_bitmap;
-	if (SUCCEEDED(hr))
-	{
-		hr = wic->CreateBitmapFromHBITMAP(hbitmap, nullptr, WICBitmapUseAlpha, &wic_bitmap);
-	}
-
-	ComPtr<IWICFormatConverter> converter;
-	if (SUCCEEDED(hr))
-	{
-		hr = wic->CreateFormatConverter(&converter);
-	}
-
-	if (SUCCEEDED(hr))
-	{
-		hr = converter->Initialize(wic_bitmap.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr,
-		                           0.0f, WICBitmapPaletteTypeMedianCut);
-	}
-
-	uint32_t w = 0;
-	uint32_t h = 0;
-	if (SUCCEEDED(hr))
-	{
-		hr = converter->GetSize(&w, &h);
-	}
-
-	if (SUCCEEDED(hr) && w > 0 && h > 0)
-	{
-		bgra_pixels pixels;
-		pixels.width = w;
-		pixels.height = h;
-		const auto stride = static_cast<size_t>(w) * 4u;
-		pixels.pixels.resize(stride * h);
-
-		if (SUCCEEDED(converter->CopyPixels(nullptr, static_cast<uint32_t>(stride),
-		                                    static_cast<uint32_t>(pixels.pixels.size()), pixels.pixels.data())))
-		{
-			// Reject the shell's generic file-type icon (returned while OneDrive has not yet
-			// produced a cloud thumbnail). A real photo/video thumbnail is fully opaque; the generic
-			// icon is drawn on a transparent background. Measuring the fraction of fully transparent
-			// pixels cleanly separates them (empirically: thumbnail ~0.00, generic icon ~0.45). When
-			// it is only an icon we return 'pending' so the item keeps its own placeholder and can be
-			// retried later, once the cloud thumbnail becomes available.
-			const auto* const px = pixels.pixels.data();
-			size_t transparent = 0;
-			size_t sampled = 0;
-
-			for (uint32_t y = 0; y < h; y += 2)
-			{
-				const auto* const row = px + static_cast<size_t>(y) * stride;
-
-				for (uint32_t x = 0; x < w; x += 2)
-				{
-					if (row[static_cast<size_t>(x) * 4 + 3] == 0) ++transparent;
-					++sampled;
-				}
-			}
-
-			const auto transparent_fraction = sampled ? static_cast<double>(transparent) / sampled : 1.0;
-
-			if (transparent_fraction > 0.10)
-			{
-				return get_cached_file_properties_response::pending;
-			}
-
-			thumbnail_out = std::move(pixels);
-			result = get_cached_file_properties_response::ok;
-		}
-	}
-
-	return result;
-}
-
 bool platform::storage_probe::seek_free(const core::folder_path folder)
 {
 	if (!folder.is_qualified()) return false;
 	const auto path = platform::to_file_system_path(folder);
-	if (path.starts_with(L"\\\\?\\UNC\\") || (path.starts_with(L"\\\\") && !path.starts_with(L"\\\\?\\")))
-		return false;
+	if (path.starts_with(L"\\\\?\\UNC\\") || (path.starts_with(L"\\\\") && !path.starts_with(L"\\\\?\\"))) return false;
 
 	wchar_t mount[MAX_PATH] = {};
 	wchar_t volume[MAX_PATH] = {};
@@ -517,8 +120,8 @@ bool platform::storage_probe::seek_free(const core::folder_path folder)
 		std::wstring device(volume);
 		if (!device.ends_with(L'\\')) return false;
 		device.pop_back();
-		const auto handle = CreateFileW(device.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-		                                OPEN_EXISTING, 0, nullptr);
+		const auto handle = CreateFileW(device.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+		                                0, nullptr);
 		if (handle == INVALID_HANDLE_VALUE) return false;
 		const core::scope_exit close([handle] { CloseHandle(handle); });
 
@@ -680,7 +283,7 @@ static number_format_snapshot read_number_format()
 
 static number_format_snapshot get_number_format()
 {
-	std::lock_guard lock(number_format_mutex);
+	std::scoped_lock lock(number_format_mutex);
 
 	if (number_format_invalid)
 	{
@@ -716,7 +319,7 @@ std::string platform::number_dec_sep()
 void platform::set_number_format_probe_snapshots(std::vector<number_format_probe_snapshot> snapshots,
                                                  const bool invalidate_during_refresh)
 {
-	std::lock_guard lock(number_format_mutex);
+	std::scoped_lock lock(number_format_mutex);
 	number_format_probe_snapshots = std::move(snapshots);
 	number_format_probe_invalidate_during_refresh = invalidate_during_refresh;
 	number_format_invalid = true;
@@ -724,7 +327,7 @@ void platform::set_number_format_probe_snapshots(std::vector<number_format_probe
 
 void platform::clear_number_format_probe_snapshots()
 {
-	std::lock_guard lock(number_format_mutex);
+	std::scoped_lock lock(number_format_mutex);
 	number_format_probe_snapshots.clear();
 	number_format_probe_invalidate_during_refresh = false;
 	number_format_invalid = true;
@@ -786,9 +389,9 @@ class file_impl final : public platform::file
 	}
 
 public:
-	file_impl(const HANDLE file) : _h(file) {}
+	file_impl(const HANDLE file) : platform::file(platform::file_backend::win32), _h(file) {}
 
-	explicit file_impl(os::file_ptr file) : _os(std::move(file)) {}
+	explicit file_impl(os::file_ptr file) : platform::file(platform::file_backend::win32), _os(std::move(file)) {}
 
 	~file_impl() override
 	{
@@ -1039,14 +642,18 @@ platform::file_ptr platform::open_file_lock(const core::file_path path, const fi
 platform::file_op_result platform::move_file(const platform::file_ptr& existing, const core::file_path destination,
                                              const bool fail_if_exists)
 {
-	const auto locked = std::dynamic_pointer_cast<file_impl>(existing);
+	auto* const locked = existing && existing->backend() == platform::file_backend::win32
+	                         ? static_cast<file_impl*>(existing.get())
+	                         : nullptr;
 	if (!locked) return {file_op_result_code::failed, "The file handle is not an identity-pinned Windows token.", {}};
 	return locked->rename_to(destination, fail_if_exists);
 }
 
 platform::file_op_result platform::delete_file(const platform::file_ptr& existing)
 {
-	const auto locked = std::dynamic_pointer_cast<file_impl>(existing);
+	auto* const locked = existing && existing->backend() == platform::file_backend::win32
+	                         ? static_cast<file_impl*>(existing.get())
+	                         : nullptr;
 	if (!locked) return {file_op_result_code::failed, "The file handle is not an identity-pinned Windows token.", {}};
 	return locked->remove();
 }
@@ -1054,7 +661,9 @@ platform::file_op_result platform::delete_file(const platform::file_ptr& existin
 platform::detail::held_file platform::detail::describe_held(const file_ptr& token)
 {
 	held_file result;
-	const auto* const file = dynamic_cast<const file_impl*>(token.get());
+	const auto* const file = token && token->backend() == platform::file_backend::win32
+	                             ? static_cast<const file_impl*>(token.get())
+	                             : nullptr;
 	const auto handle = file ? file->native_handle() : nullptr;
 	if (!handle || handle == INVALID_HANDLE_VALUE) return result;
 
@@ -1084,7 +693,7 @@ platform::file_ptr platform::make_file_from_handle(const HANDLE h)
 	return std::make_shared<file_impl>(h);
 }
 
-class mapped_file_impl final : public platform::mapped_file
+struct platform::mapped_file::impl
 {
 	static DWORD allocation_granularity()
 	{
@@ -1117,24 +726,23 @@ class mapped_file_impl final : public platform::mapped_file
 		}
 	}
 
-public:
-	mapped_file_impl(const HANDLE file, const HANDLE section, const uint64_t file_size) noexcept :
+	impl(const HANDLE file, const HANDLE section, const uint64_t file_size) noexcept :
 		_file(file), _section(section), _file_size(file_size)
 	{
 	}
 
-	~mapped_file_impl() override
+	~impl()
 	{
 		unmap_view();
 		if (_section) CloseHandle(_section);
 		if (_file != INVALID_HANDLE_VALUE) CloseHandle(_file);
 	}
 
-	uint64_t file_size() const override { return _file_size; }
+	uint64_t file_size() const { return _file_size; }
 
-	core::cspan data() const override { return _span; }
+	core::cspan data() const { return _span; }
 
-	core::cspan set_window(const uint64_t offset, const uint64_t len) override
+	core::cspan set_window(const uint64_t offset, const uint64_t len)
 	{
 		unmap_view();
 
@@ -1169,7 +777,7 @@ public:
 		return _span;
 	}
 
-	void release_working_set() override
+	void release_working_set()
 	{
 		// VirtualUnlock on pages that were never locked removes them from the working set and
 		// reports ERROR_NOT_LOCKED. That is the documented way to trim just this mapping rather
@@ -1177,6 +785,32 @@ public:
 		if (_view) VirtualUnlock(const_cast<uint8_t*>(_view), _view_size);
 	}
 };
+
+platform::mapped_file::mapped_file(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::mapped_file::~mapped_file() = default;
+
+uint64_t platform::mapped_file::file_size() const
+{
+	return _impl->file_size();
+}
+
+core::cspan platform::mapped_file::data() const
+{
+	return _impl->data();
+}
+
+core::cspan platform::mapped_file::set_window(const uint64_t offset, const uint64_t len)
+{
+	return _impl->set_window(offset, len);
+}
+
+void platform::mapped_file::release_working_set()
+{
+	_impl->release_working_set();
+}
 
 platform::mapped_file_ptr platform::map_file(const core::file_path path, const map_mode mode)
 {
@@ -1207,7 +841,8 @@ platform::mapped_file_ptr platform::map_file(const core::file_path path, const m
 		return {};
 	}
 
-	auto result = std::make_shared<mapped_file_impl>(file, section, static_cast<uint64_t>(li.QuadPart));
+	auto result = mapped_file_ptr(
+		new mapped_file(std::make_unique<mapped_file::impl>(file, section, static_cast<uint64_t>(li.QuadPart))));
 
 	if (mode == map_mode::whole_file && result->set_window(0, static_cast<uint64_t>(li.QuadPart)).empty())
 	{
@@ -2006,7 +1641,7 @@ platform::mail_result platform::send_mail(const std::string_view to, const std::
 			message_w.lpszNoteText = const_cast<LPWSTR>(text_w.c_str());
 
 			const auto result_code = mapi_send_mail_w(0, std::bit_cast<ULONG_PTR>(hwndParent), &message_w,
-			                                     MAPI_LOGON_UI | MAPI_DIALOG, 0);
+			                                          MAPI_LOGON_UI | MAPI_DIALOG, 0);
 			result = classify_mapi_result(result_code);
 		}
 		else if (mapi_send_mail)
@@ -2057,7 +1692,7 @@ platform::mail_result platform::send_mail(const std::string_view to, const std::
 			message_a.lpszNoteText = const_cast<LPSTR>(std::bit_cast<const char*>(text_s.c_str()));
 
 			const auto result_code = mapi_send_mail(0, std::bit_cast<ULONG_PTR>(hwndParent), &message_a,
-			                                   MAPI_LOGON_UI | MAPI_DIALOG, 0);
+			                                        MAPI_LOGON_UI | MAPI_DIALOG, 0);
 			result = classify_mapi_result(result_code);
 		}
 
@@ -2158,7 +1793,8 @@ std::optional<std::string> platform::environment_variable(const std::string_view
 	{
 		SetLastError(ERROR_SUCCESS);
 		const auto length = GetEnvironmentVariableW(wide.c_str(), value.data(), static_cast<DWORD>(value.size()));
-		if (length == 0) return GetLastError() == ERROR_ENVVAR_NOT_FOUND ? std::nullopt : std::optional<std::string>("");
+		if (length == 0)
+			return GetLastError() == ERROR_ENVVAR_NOT_FOUND ? std::nullopt : std::optional<std::string>("");
 		if (length < value.size())
 		{
 			value.resize(length);
@@ -2194,7 +1830,7 @@ bool platform::is_screen_locked()
 		const auto* const info = reinterpret_cast<const WTSINFOEXW*>(buffer);
 		// Windows 7 numbers the two states the other way round.
 		const auto lock_state = windows_release() == os_release::windows_7 ? WTS_SESSIONSTATE_UNLOCK
-		                                                                    : WTS_SESSIONSTATE_LOCK;
+		                                                                   : WTS_SESSIONSTATE_LOCK;
 		const auto locked = info->Level == 1 && info->Data.WTSInfoExLevel1.SessionFlags == lock_state;
 		WTSFreeMemory(buffer);
 		if (locked) return true;

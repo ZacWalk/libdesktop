@@ -20,6 +20,7 @@
 #include <format>
 #include <mutex>
 #include <string>
+#include <variant>
 #include <vector>
 
 #pragma comment(lib, "winhttp.lib")
@@ -33,12 +34,12 @@ namespace
 	}
 
 	// A data: URL, answered on a pool worker as a server would answer it, without the network.
-	class win_data_request final : public platform::async_http_request
+	class win_data_request final
 	{
 		std::atomic<bool> _cancelled = false;
 
 	public:
-		void cancel() override { _cancelled = true; }
+		void cancel() { _cancelled = true; }
 
 		void answer(const std::string& url, const platform::async_http_callbacks& callbacks) const
 		{
@@ -62,9 +63,7 @@ namespace
 		}
 	};
 
-	class win_async_request final :
-		public platform::async_http_request,
-		public std::enable_shared_from_this<win_async_request>
+	class win_async_request final : public std::enable_shared_from_this<win_async_request>
 	{
 		std::mutex _mutex;
 		HINTERNET _connect = nullptr;
@@ -95,7 +94,7 @@ namespace
 			platform::async_http_callbacks callbacks;
 			std::pair<HINTERNET, HINTERNET> handles;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 				_cancelled = true;
 				callbacks = std::move(_callbacks);
@@ -110,7 +109,7 @@ namespace
 			platform::async_http_callbacks callbacks;
 			std::pair<HINTERNET, HINTERNET> handles;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 				_cancelled = true;
 				callbacks = std::move(_callbacks);
@@ -125,7 +124,7 @@ namespace
 			HINTERNET request;
 			platform::async_http_callbacks callbacks;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 				request = _request;
 				callbacks = _callbacks;
@@ -149,7 +148,7 @@ namespace
 				}
 
 				callbacks.on_url(std::move(url));
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 			}
 
@@ -202,7 +201,7 @@ namespace
 		{
 			HINTERNET request;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 				request = _request;
 			}
@@ -219,7 +218,7 @@ namespace
 
 			HINTERNET request;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 				request = _request;
 				_read_buffer.assign(bytes, 0);
@@ -231,7 +230,7 @@ namespace
 		{
 			platform::async_http_callbacks callbacks;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 				callbacks = _callbacks;
 			}
@@ -273,7 +272,7 @@ namespace
 			{
 				std::shared_ptr<win_async_request> keep;
 				{
-					std::lock_guard lock(self->_mutex);
+					std::scoped_lock lock(self->_mutex);
 					keep = std::move(self->_self_keep_alive);
 				}
 				(void)keep;
@@ -287,7 +286,7 @@ namespace
 		{
 			HINTERNET request;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 				request = _request;
 			}
@@ -295,21 +294,21 @@ namespace
 		}
 
 	public:
-		~win_async_request() override
+		~win_async_request()
 		{
 			std::pair<HINTERNET, HINTERNET> handles;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				handles = take_handles_locked();
 			}
 			close_handles(handles);
 		}
 
-		void cancel() override
+		void cancel()
 		{
 			std::pair<HINTERNET, HINTERNET> handles;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				if (_cancelled) return;
 				_cancelled = true;
 				handles = take_handles_locked();
@@ -364,7 +363,7 @@ namespace
 			                         WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0);
 			bool cancelled;
 			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				cancelled = _cancelled;
 				if (!cancelled)
 				{
@@ -389,86 +388,132 @@ namespace
 		}
 	};
 
-	class win_async_session final : public platform::async_http_session
+	// End anonymous namespace before defining platform::async_http_request::impl and platform::async_http_session::impl.
+}
+
+struct platform::async_http_request::impl
+{
+	std::variant<std::shared_ptr<win_data_request>, std::shared_ptr<win_async_request>> inner;
+
+	void cancel()
 	{
-		HINTERNET _session = nullptr;
-		std::mutex _mutex;
-		std::vector<std::weak_ptr<platform::async_http_request>> _requests;
-
-	public:
-		explicit win_async_session(const std::wstring& user_agent)
+		std::visit([](auto& r)
 		{
-			_session = WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr,
-			                       WINHTTP_FLAG_ASYNC);
-			if (!_session) return;
-			WinHttpSetTimeouts(_session, 30000, 30000, 30000, 30000);
-			DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+			if (r) r->cancel();
+		}, inner);
+	}
+};
+
+struct platform::async_http_session::impl
+{
+	HINTERNET _session = nullptr;
+	std::mutex _mutex;
+	std::vector<std::weak_ptr<platform::async_http_request::impl>> _requests;
+
+	explicit impl(const std::wstring& user_agent)
+	{
+		_session = WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr,
+		                       WINHTTP_FLAG_ASYNC);
+		if (!_session) return;
+		WinHttpSetTimeouts(_session, 30000, 30000, 30000, 30000);
+		DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
 #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-			protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+		protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
 #endif
-			WinHttpSetOption(_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+		WinHttpSetOption(_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
 #if defined(WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL) && defined(WINHTTP_PROTOCOL_FLAG_HTTP2)
-			DWORD http_protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
-			WinHttpSetOption(_session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_protocols, sizeof(http_protocols));
+		DWORD http_protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
+		WinHttpSetOption(_session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_protocols, sizeof(http_protocols));
 #endif
-			DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
-			WinHttpSetOption(_session, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
-			DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-			WinHttpSetOption(_session, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
-		}
+		DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+		WinHttpSetOption(_session, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+		DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+		WinHttpSetOption(_session, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
+	}
 
-		~win_async_session() override
+	~impl()
+	{
+		stop();
+		if (_session) WinHttpCloseHandle(_session);
+	}
+
+	std::shared_ptr<platform::async_http_request::impl> get(const std::string_view url,
+	                                                        platform::async_http_callbacks callbacks)
+	{
+		if (is_data_url(url))
 		{
-			stop();
-			if (_session) WinHttpCloseHandle(_session);
-		}
-
-		platform::async_http_request_ptr get(const std::string_view url,
-		                                     platform::async_http_callbacks callbacks) override
-		{
-			if (is_data_url(url))
+			auto data_req = std::make_shared<win_data_request>();
+			auto req = std::make_shared<platform::async_http_request::impl>(
+				platform::async_http_request::impl{data_req});
 			{
-				auto request = std::make_shared<win_data_request>();
-				{
-					std::lock_guard lock(_mutex);
-					std::erase_if(_requests, [](const auto& known) { return known.expired(); });
-					_requests.emplace_back(request);
-				}
-				platform::run_async([request, url = std::string(url), callbacks = std::move(callbacks)]
-				{ request->answer(url, callbacks); });
-				return request;
-			}
-
-			if (!_session)
-			{
-				if (callbacks.on_error) callbacks.on_error("no session");
-				return nullptr;
-			}
-			auto request = std::make_shared<win_async_request>();
-			{
-				std::lock_guard lock(_mutex);
+				std::scoped_lock lock(_mutex);
 				std::erase_if(_requests, [](const auto& known) { return known.expired(); });
-				_requests.emplace_back(request);
+				_requests.emplace_back(req);
 			}
-			request->start(_session, url, std::move(callbacks));
-			return request;
+			platform::run_async([data_req, url = std::string(url), callbacks = std::move(callbacks)]
+			{ data_req->answer(url, callbacks); });
+			return req;
 		}
 
-		void stop() override
+		if (!_session)
 		{
-			std::vector<std::weak_ptr<platform::async_http_request>> requests;
-			{
-				std::lock_guard lock(_mutex);
-				requests.swap(_requests);
-			}
-			for (const auto& weak : requests)
-				if (const auto request = weak.lock()) request->cancel();
+			if (callbacks.on_error) callbacks.on_error("no session");
+			return nullptr;
 		}
-	};
+		auto net_req = std::make_shared<win_async_request>();
+		auto req = std::make_shared<platform::async_http_request::impl>(platform::async_http_request::impl{net_req});
+		{
+			std::scoped_lock lock(_mutex);
+			std::erase_if(_requests, [](const auto& known) { return known.expired(); });
+			_requests.emplace_back(req);
+		}
+		net_req->start(_session, url, std::move(callbacks));
+		return req;
+	}
+
+	void stop()
+	{
+		std::vector<std::weak_ptr<platform::async_http_request::impl>> requests;
+		{
+			std::scoped_lock lock(_mutex);
+			requests.swap(_requests);
+		}
+		for (const auto& weak : requests)
+			if (const auto request = weak.lock()) request->cancel();
+	}
+};
+
+platform::async_http_request::async_http_request(std::shared_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::async_http_request::~async_http_request() = default;
+
+void platform::async_http_request::cancel()
+{
+	if (_impl) _impl->cancel();
+}
+
+platform::async_http_session::async_http_session(std::unique_ptr<impl> state) noexcept : _impl(std::move(state))
+{
+}
+
+platform::async_http_session::~async_http_session() = default;
+
+platform::async_http_request_ptr platform::async_http_session::get(const std::string_view url,
+                                                                   async_http_callbacks callbacks)
+{
+	auto req = _impl ? _impl->get(url, std::move(callbacks)) : nullptr;
+	return req ? async_http_request_ptr(new async_http_request(std::move(req))) : nullptr;
+}
+
+void platform::async_http_session::stop()
+{
+	if (_impl) _impl->stop();
 }
 
 platform::async_http_session_ptr platform::create_async_http_session(const std::string_view user_agent)
 {
 	const auto agent = user_agent.empty() ? std::wstring(L"libdesktop/1.0") : core::utf8_to_utf16(user_agent);
-	return std::make_shared<win_async_session>(agent);
+	return async_http_session_ptr(new async_http_session(std::make_unique<async_http_session::impl>(agent)));
 }

@@ -405,57 +405,200 @@ namespace render
 
 	using placed_glyphs = std::vector<placed_glyph>;
 
-	class software_text_engine
+	using text_bg_fn = core::function_ref<void(core::recti, core::color)>;
+
+	namespace detail
+	{
+		struct text_engine_ops
+		{
+			void (*destroy)(void*) noexcept = nullptr;
+			void (*base_font_size)(void*, int) = nullptr;
+			core::sizei (*measure_text)(void*, std::string_view, render::font_face, render::text_style, int,
+			                            int) = nullptr;
+			int (*text_line_height)(void*, render::font_face) = nullptr;
+			int (*text_baseline)(void*, render::font_face) = nullptr;
+			text_layout_ptr (*create_text_layout)(void*, render::font_face) = nullptr;
+			void (*draw_text_plain)(void*, text_bg_fn, software_canvas&, std::string_view, core::recti,
+			                        render::font_face, render::text_style, core::color, core::color) = nullptr;
+			void (*draw_text_hi)(void*, text_bg_fn, software_canvas&, std::string_view,
+			                     std::span<const text_highlight_t>, core::recti, render::font_face, render::text_style,
+			                     core::color, core::color) = nullptr;
+			void (*draw_text_layout)(void*, text_bg_fn, software_canvas&, const text_layout_ptr&, core::recti,
+			                         core::color, core::color) = nullptr;
+			bool (*place_text_hi)(void*, text_bg_fn, std::string_view, std::span<const text_highlight_t>, core::recti,
+			                      render::font_face, render::text_style, core::color, core::color,
+			                      placed_glyphs&) = nullptr;
+			bool (*place_text_layout)(void*, text_bg_fn, const text_layout_ptr&, core::recti, core::color, core::color,
+			                          placed_glyphs&) = nullptr;
+			bool (*any_thread)(const void*) = nullptr;
+		};
+	}
+
+	// Non-virtual handle to a platform text engine (DirectWrite on Windows, Pango on Linux, CoreText on macOS) or
+	// test recorder, bound at compile time via make_software_text_engine.
+	class software_text_engine final
 	{
 	public:
-		virtual ~software_text_engine() = default;
+		software_text_engine(void* state, const detail::text_engine_ops* ops) noexcept : _state(state), _ops(ops) {}
+		~software_text_engine()
+		{
+			if (_state && _ops && _ops->destroy) _ops->destroy(_state);
+		}
+		software_text_engine(const software_text_engine&) = delete;
+		software_text_engine& operator=(const software_text_engine&) = delete;
 
 		// Named faces are sized relative to this, and a change drops whatever was made for the old size;
 		// custom descriptors carry their own pixel size.
-		virtual void base_font_size(int size) = 0;
+		void base_font_size(const int size) { _ops->base_font_size(_state, size); }
 
-		virtual core::sizei measure_text(std::string_view text, render::font_face font, render::text_style style,
-		                                 int cx, int cy) = 0;
-		virtual int text_line_height(render::font_face font) = 0;
-		// As measure_context::text_baseline: the face's ascent, with any line gap, in pixels.
-		virtual int text_baseline(render::font_face font) = 0;
-		virtual text_layout_ptr create_text_layout(render::font_face font) = 0;
-
-		// dc is the context the draw came through, for a background the engine paints with the
-		// context's own primitives; the glyphs go straight into canvas.
-		virtual void draw_text(draw_context& dc, software_canvas& canvas, std::string_view text, core::recti bounds,
-		                       render::font_face font, render::text_style style, core::color c, core::color bg) = 0;
-		virtual void draw_text(draw_context& dc, software_canvas& canvas, std::string_view text,
-		                       const std::vector<text_highlight_t>& highlights, core::recti bounds,
-		                       render::font_face font, render::text_style style, core::color c, core::color bg) = 0;
-		virtual void draw_text(draw_context& dc, software_canvas& canvas, const text_layout_ptr& layout,
-		                       core::recti bounds, core::color c, core::color bg) = 0;
-
-		// What draw_text would blend, laid out as the draw is recorded: the glyphs placed and coloured, appended to
-		// glyphs, and any box behind them painted through dc, so a frame's bands blend the glyphs on any thread with
-		// no call into the engine. False, having appended nothing, where the engine only draws through draw_text,
-		// which the context then calls as each band replays.
-		virtual bool place_text(draw_context& /*dc*/, std::string_view /*text*/,
-		                        const std::vector<text_highlight_t>& /*highlights*/, core::recti /*bounds*/,
-		                        render::font_face /*font*/, render::text_style /*style*/, core::color /*c*/,
-		                        core::color /*bg*/, placed_glyphs& /*glyphs*/)
+		core::sizei measure_text(const std::string_view text, const render::font_face font,
+		                         const render::text_style style, const int cx, const int cy)
 		{
-			return false;
+			return _ops->measure_text(_state, text, font, style, cx, cy);
+		}
+		int text_line_height(const render::font_face font) { return _ops->text_line_height(_state, font); }
+		// As measure_context::text_baseline: the face's ascent, with any line gap, in pixels.
+		int text_baseline(const render::font_face font) { return _ops->text_baseline(_state, font); }
+		text_layout_ptr create_text_layout(const render::font_face font)
+		{
+			return _ops->create_text_layout(_state, font);
 		}
 
-		virtual bool place_text(draw_context& /*dc*/, const text_layout_ptr& /*layout*/, core::recti /*bounds*/,
-		                        core::color /*c*/, core::color /*bg*/, placed_glyphs& /*glyphs*/)
+		// draw_bg paints a rounded background box behind the text when bg is visible; glyphs go straight into canvas.
+		void draw_text(const text_bg_fn draw_bg, software_canvas& canvas, const std::string_view text,
+		               const core::recti bounds, const render::font_face font, const render::text_style style,
+		               const core::color c, const core::color bg)
 		{
-			return false;
+			_ops->draw_text_plain(_state, draw_bg, canvas, text, bounds, font, style, c, bg);
+		}
+		void draw_text(const text_bg_fn draw_bg, software_canvas& canvas, const std::string_view text,
+		               const std::span<const text_highlight_t> highlights, const core::recti bounds,
+		               const render::font_face font, const render::text_style style, const core::color c,
+		               const core::color bg)
+		{
+			_ops->draw_text_hi(_state, draw_bg, canvas, text, highlights, bounds, font, style, c, bg);
+		}
+		void draw_text(const text_bg_fn draw_bg, software_canvas& canvas, const text_layout_ptr& layout,
+		               const core::recti bounds, const core::color c, const core::color bg)
+		{
+			_ops->draw_text_layout(_state, draw_bg, canvas, layout, bounds, c, bg);
+		}
+
+		// What draw_text would blend, laid out as the draw is submitted: the glyphs placed and coloured, appended to
+		// glyphs, and any box behind them emitted through draw_bg, so a frame's bands blend the glyphs on any thread
+		// with no call into the engine. False, having appended nothing, where the engine only draws through draw_text.
+		bool place_text(const text_bg_fn draw_bg, const std::string_view text,
+		                const std::span<const text_highlight_t> highlights, const core::recti bounds,
+		                const render::font_face font, const render::text_style style, const core::color c,
+		                const core::color bg, placed_glyphs& glyphs)
+		{
+			return _ops->place_text_hi
+			           ? _ops->place_text_hi(_state, draw_bg, text, highlights, bounds, font, style, c, bg, glyphs)
+			           : false;
+		}
+
+		bool place_text(const text_bg_fn draw_bg, const text_layout_ptr& layout, const core::recti bounds,
+		                const core::color c, const core::color bg, placed_glyphs& glyphs)
+		{
+			return _ops->place_text_layout ? _ops->place_text_layout(_state, draw_bg, layout, bounds, c, bg, glyphs)
+			                               : false;
 		}
 
 		// True when the engine may draw on threads other than the one that made it, one draw at a time - the
 		// context then replays a large frame's bands on several threads, a lock around each draw_text. False keeps
 		// every band on the thread rendering the frame wherever the scene draws text it could not place.
-		virtual bool any_thread() const { return false; }
+		bool any_thread() const { return _ops->any_thread ? _ops->any_thread(_state) : false; }
+
+	private:
+		void* _state = nullptr;
+		const detail::text_engine_ops* _ops = nullptr;
 	};
 
-	using software_text_engine_ptr = std::shared_ptr<software_text_engine>;
+	using software_text_engine_ptr = std::unique_ptr<software_text_engine>;
+
+	// Binds any concrete text-engine implementation into a non-virtual software_text_engine at compile time.
+	// Optional place_text and any_thread methods are detected via requires expressions.
+	template <class Engine, class... Args> software_text_engine_ptr make_software_text_engine(Args&&... args)
+	{
+		static constexpr detail::text_engine_ops ops = []() consteval
+		{
+			detail::text_engine_ops t{};
+			t.destroy = [](void* p) noexcept
+			{
+				delete static_cast<Engine*>(p);
+			};
+			t.base_font_size = [](void* p, int s)
+			{
+				static_cast<Engine*>(p)->base_font_size(s);
+			};
+			t.measure_text =
+				[](void* p, std::string_view text, render::font_face font, render::text_style style, int cx, int cy)
+			{
+				return static_cast<Engine*>(p)->measure_text(text, font, style, cx, cy);
+			};
+			t.text_line_height = [](void* p, render::font_face font)
+			{
+				return static_cast<Engine*>(p)->text_line_height(font);
+			};
+			t.text_baseline = [](void* p, render::font_face font)
+			{
+				return static_cast<Engine*>(p)->text_baseline(font);
+			};
+			t.create_text_layout = [](void* p, render::font_face font)
+			{
+				return static_cast<Engine*>(p)->create_text_layout(font);
+			};
+			t.draw_text_plain = [](void* p, text_bg_fn draw_bg, software_canvas& canvas, std::string_view text,
+			                       core::recti bounds, render::font_face font, render::text_style style, core::color c,
+			                       core::color bg)
+			{
+				static_cast<Engine*>(p)->draw_text(draw_bg, canvas, text, bounds, font, style, c, bg);
+			};
+			t.draw_text_hi = [](void* p, text_bg_fn draw_bg, software_canvas& canvas, std::string_view text,
+			                    std::span<const text_highlight_t> hi, core::recti bounds, render::font_face font,
+			                    render::text_style style, core::color c, core::color bg)
+			{
+				static_cast<Engine*>(p)->draw_text(draw_bg, canvas, text, hi, bounds, font, style, c, bg);
+			};
+			t.draw_text_layout = [](void* p, text_bg_fn draw_bg, software_canvas& canvas, const text_layout_ptr& layout,
+			                        core::recti bounds, core::color c, core::color bg)
+			{
+				static_cast<Engine*>(p)->draw_text(draw_bg, canvas, layout, bounds, c, bg);
+			};
+			if constexpr (requires(Engine& e, text_bg_fn draw_bg, std::string_view text,
+			                       std::span<const text_highlight_t> hi, core::recti bounds, render::font_face font,
+			                       render::text_style style, core::color c, core::color bg, placed_glyphs& glyphs) {
+							  e.place_text(draw_bg, text, hi, bounds, font, style, c, bg, glyphs);
+						  })
+			{
+				t.place_text_hi = [](void* p, text_bg_fn draw_bg, std::string_view text,
+				                     std::span<const text_highlight_t> hi, core::recti bounds, render::font_face font,
+				                     render::text_style style, core::color c, core::color bg, placed_glyphs& glyphs)
+				{
+					return static_cast<Engine*>(p)->place_text(draw_bg, text, hi, bounds, font, style, c, bg, glyphs);
+				};
+			}
+			if constexpr (requires(Engine& e, text_bg_fn draw_bg, const text_layout_ptr& layout, core::recti bounds,
+			                       core::color c, core::color bg,
+			                       placed_glyphs& glyphs) { e.place_text(draw_bg, layout, bounds, c, bg, glyphs); })
+			{
+				t.place_text_layout = [](void* p, text_bg_fn draw_bg, const text_layout_ptr& layout, core::recti bounds,
+				                         core::color c, core::color bg, placed_glyphs& glyphs)
+				{
+					return static_cast<Engine*>(p)->place_text(draw_bg, layout, bounds, c, bg, glyphs);
+				};
+			}
+			if constexpr (requires(const Engine& e) { e.any_thread(); })
+			{
+				t.any_thread = [](const void* p)
+				{
+					return static_cast<const Engine*>(p)->any_thread();
+				};
+			}
+			return t;
+		}();
+		return std::make_unique<software_text_engine>(new Engine(std::forward<Args>(args)...), &ops);
+	}
 
 	// The platform's own text engine at a base font size, standing alone: what the window layer gives
 	// each software context, and what a test measures text with. Null when there is no text stack.

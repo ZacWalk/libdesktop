@@ -15,9 +15,9 @@
 
 namespace ui
 {
-	std::shared_ptr<completion_box> completion_box::make(options o, events e, platform::executor executor)
+	std::unique_ptr<completion_box> completion_box::make(options o, events e, platform::executor executor)
 	{
-		std::shared_ptr<completion_box> result(new completion_box(std::move(o), std::move(e), std::move(executor)));
+		std::unique_ptr<completion_box> result(new completion_box(std::move(o), std::move(e), std::move(executor)));
 		result->create_controls();
 		return result;
 	}
@@ -30,46 +30,40 @@ namespace ui
 		list_options.auto_select_first = _options.auto_select_first;
 		list_options.font = _options.font;
 		list_options.no_results_message = _options.no_results_message;
-		_list = std::make_shared<completion_list>(std::move(list_options));
+		_list = std::make_unique<completion_list>(std::move(list_options));
 	}
 
 	completion_box::~completion_box()
 	{
-		// An answer on its way finds nothing to show
+		// An answer on its way finds nothing to show, and the edit going last tells a box with no session.
 		++*_latest;
+		_active = false;
+		_events = {};
 	}
 
 	void completion_box::create_controls()
 	{
-		const std::weak_ptr<completion_box> weak = shared_from_this();
-
+		// The edit and the popup are the box's own, so what they call back on is there while they are.
 		edit_styles styles;
 		styles.rounded_corners = true;
 		styles.select_all_on_focus = _options.select_all_on_focus;
 		styles.font = _options.font;
 		styles.cue = _options.cue;
-		styles.capture_key_down = [weak](const char32_t key, const platform::key_state keys)
+		styles.capture_key_down = [this](const platform::key key, const platform::key_state keys)
 		{
-			const auto self = weak.lock();
-			return self && self->key(key, keys);
+			return this->key(key, keys);
 		};
-		styles.claims_key = [weak](const char32_t key, const platform::key_state keys)
+		styles.claims_key = [this](const platform::key key, const platform::key_state keys)
 		{
-			const auto self = weak.lock();
-			return self && self->claims_key(key, keys);
+			return claims_key(key, keys);
 		};
 		// The box is where an application's address or search is typed, so its shortcuts still work there
 		styles.forwards_unhandled_keys = true;
 
-		_edit = detail::make_edit(styles, {}, [weak](const std::string& text)
-		{
-			if (const auto self = weak.lock()) self->typed(text);
-		});
+		_edit = detail::make_edit(styles, {}, [this](const std::string& text) { typed(text); });
 
-		_popup = std::make_shared<completion_popup>(_list, completion_popup::events{[weak](const int row)
-		{
-			if (const auto self = weak.lock()) self->choose(row);
-		}});
+		_popup = std::make_unique<completion_popup>(*_list,
+		                                            completion_popup::events{[this](const int row) { choose(row); }});
 	}
 
 	std::string completion_box::text() const
@@ -160,16 +154,16 @@ namespace ui
 
 		// The worker holds the job and the answer's way back, never the box. Work refused - the process is closing - leaves
 		// nothing to wait for.
-		const auto taken = _executor.background([weak = weak_from_this(), job = std::move(job), generation,
+		auto answer = _scope.guard([this, generation](completion_results results)
+		{ answered(generation, std::move(results)); });
+		const auto taken = _executor.background([answer = std::move(answer), job = std::move(job), generation,
 		                                         latest = _latest, foreground = _executor.foreground]() mutable
 		{
 			auto results = job();
 			if (latest->load(std::memory_order_relaxed) != generation) return;
 
-			foreground([weak, generation, results = std::move(results)]() mutable
-			{
-				if (const auto self = weak.lock()) self->answered(generation, std::move(results));
-			});
+			foreground([answer = std::move(answer), results = std::move(results)]() mutable
+			{ answer(std::move(results)); });
 		});
 		if (!taken) _list->busy(false);
 	}
@@ -303,45 +297,45 @@ namespace ui
 		if (_events.ended) _events.ended(reason);
 	}
 
-	bool completion_box::claims_key(const char32_t key, const platform::key_state keys) const
+	bool completion_box::claims_key(const platform::key key, const platform::key_state keys) const
 	{
-		if (keys.control || keys.alt) return false;
-		const auto works = key == platform::keys::ESCAPE || key == platform::keys::RETURN ||
-		                   key == platform::keys::UP || key == platform::keys::DOWN;
+		if (keys.has_command_modifier()) return false;
+		const auto works = key == platform::key::escape || key == platform::key::enter || key == platform::key::up ||
+		                   key == platform::key::down;
 		// Without a session, the box still answers Enter and Escape, and the arrows ask for its list
-		return _active ? works || key == platform::keys::TAB : works && _default;
+		return _active ? works || key == platform::key::tab : works && _default;
 	}
 
-	bool completion_box::key(const char32_t key, const platform::key_state keys)
+	bool completion_box::key(const platform::key key, const platform::key_state keys)
 	{
-		if (keys.control || keys.alt) return false;
+		if (keys.has_command_modifier()) return false;
 
 		// The keyboard came back with no session under way - the window was away - so one begins
 		if (!_active)
 		{
 			if (!_default || !claims_key(key, keys)) return false;
 			begin(_default, text(), false);
-			if (key == platform::keys::UP || key == platform::keys::DOWN) return true;
+			if (key == platform::key::up || key == platform::key::down) return true;
 		}
 
 		switch (key)
 		{
-		case platform::keys::DOWN:
-		case platform::keys::UP:
-			_list->step(key == platform::keys::DOWN ? 1 : -1, true);
+		case platform::key::down:
+		case platform::key::up:
+			_list->step(key == platform::key::down ? 1 : -1, true);
 			preview_selected();
 			return true;
-		case platform::keys::NEXT:
-		case platform::keys::PRIOR:
-			_list->page(key == platform::keys::NEXT ? 1 : -1);
+		case platform::key::page_down:
+		case platform::key::page_up:
+			_list->page(key == platform::key::page_down ? 1 : -1);
 			preview_selected();
 			return true;
-		case platform::keys::TAB:
+		case platform::key::tab:
 			// Tab stays in the box, whether or not there is something to accept
 			if (!keys.shift) accept();
 			return true;
-		case platform::keys::RETURN: commit(); return true;
-		case platform::keys::ESCAPE: escape(); return true;
+		case platform::key::enter: commit(); return true;
+		case platform::key::escape: escape(); return true;
 		default: return false;
 		}
 	}

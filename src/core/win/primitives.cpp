@@ -173,7 +173,7 @@ void core::set_thread_description(const std::string_view name)
 
 void core::debug_output(const std::string_view message)
 {
-	trace(std::string(message));
+	debug_output(std::string(message));
 }
 
 void core::debug_output(const std::string& message)

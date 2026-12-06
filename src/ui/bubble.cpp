@@ -11,8 +11,9 @@
 
 #include "libdesktop/ui.h"
 #include "libdesktop/render/software.h"
-#include "libdesktop/ui/controls.h"
+#include "libdesktop/ui/bubble.h"
 #include "libdesktop/ui/elements.h"
+#include "frame_internal.h"
 
 namespace
 {
@@ -21,12 +22,10 @@ namespace
 	constexpr int horz_padding = shadow_padding + 10;
 	constexpr int corner_radius = 8;
 
-	class drawn_bubble final :
-		public ui::bubble_frame,
-		public ui::frame_host,
-		public std::enable_shared_from_this<drawn_bubble>
+	class drawn_bubble final : public ui::frame_host, public ui::bubble_frame
 	{
-		std::weak_ptr<ui::bubble_host> _host;
+		// Either the frame that made it (by id, so the bubble can outlast it) or explicit test hooks.
+		std::variant<ui::frame_id, ui::bubble_ops> _source;
 		ui::frame_ptr _popup;
 		ui::element_ptr _content;
 		core::recti _bounds;
@@ -34,7 +33,8 @@ namespace
 		core::pointi _focus;
 
 	public:
-		explicit drawn_bubble(std::weak_ptr<ui::bubble_host> host) : _host(std::move(host)) {}
+		explicit drawn_bubble(const ui::frame_id owner) : _source(owner) {}
+		explicit drawn_bubble(ui::bubble_ops ops) : _source(std::move(ops)) {}
 
 		~drawn_bubble() override
 		{
@@ -44,18 +44,33 @@ namespace
 		drawn_bubble(const drawn_bubble&) = delete;
 		drawn_bubble& operator=(const drawn_bubble&) = delete;
 
-		void show(const ui::element_ptr& content, const core::recti anchor, const int x_focus, const int preferred_size,
+		void show(ui::element_ptr content, const core::recti anchor, const int x_focus, const int preferred_size,
 		          const bool horizontal) override
 		{
-			const auto host = _host.lock();
-			if (!host || !content) return;
-			if (!_popup) _popup = host->create_bubble_popup(weak_from_this());
-			if (!_popup) return;
+			if (!content) return;
 
-			auto* const mc = host->bubble_measure(_popup);
+			render::measure_context* mc = nullptr;
+			core::recti work;
+
+			if (const auto* const owner = std::get_if<ui::frame_id>(&_source))
+			{
+				auto* const host = ui::frame_detail::find(*owner);
+				if (!host) return;
+				if (!_popup) _popup = host->create_bubble_popup(*this);
+				if (!_popup) return;
+				mc = host->bubble_measure(*_popup);
+				work = host->bubble_work_area(anchor);
+			}
+			else
+			{
+				const auto& ops = std::get<ui::bubble_ops>(_source);
+				if (!_popup && ops.create_popup) _popup = ops.create_popup(*this);
+				if (!_popup) return;
+				if (ops.measure) mc = ops.measure(*_popup);
+				if (ops.work_area) work = ops.work_area(anchor);
+			}
+
 			if (!mc) return;
-
-			const auto work = host->bubble_work_area(anchor);
 			const core::sizei limit{work.width() - 2 * horz_padding, work.height() - 2 * vert_padding};
 			if (limit.cx <= 0 || limit.cy <= 0)
 			{
@@ -74,7 +89,7 @@ namespace
 			const auto placement = ui::place_bubble(extent, anchor, x_focus, horizontal, work);
 			_bounds = placement.bounds;
 			_focus = placement.focus;
-			_content = content;
+			_content = std::move(content);
 
 			_content_bounds = core::center_rect(extent, _bounds.extent());
 			_content->layout(*mc, _content_bounds);
@@ -210,7 +225,25 @@ ui::bubble_placement ui::place_bubble(const core::sizei content_extent, const co
 	return {core::recti(x, y, x + cx, y + cy).clamp(work), focus};
 }
 
-ui::bubble_window_ptr ui::create_drawn_bubble(const std::shared_ptr<bubble_host>& host)
+ui::bubble_window_ptr ui::create_drawn_bubble(const frame_id owner)
 {
-	return std::make_shared<drawn_bubble>(host);
+	return std::make_unique<drawn_bubble>(owner);
+}
+
+ui::bubble_window_ptr ui::create_drawn_bubble(bubble_ops ops)
+{
+	return std::make_unique<drawn_bubble>(std::move(ops));
+}
+
+ui::bubble_window_ptr ui::detail::make_null_bubble()
+{
+	class null_bubble final : public bubble_frame
+	{
+	public:
+		void show(element_ptr, core::recti, int, int, bool) override {}
+		void hide() override {}
+		bool is_visible() const override { return false; }
+	};
+
+	return std::make_unique<null_bubble>();
 }

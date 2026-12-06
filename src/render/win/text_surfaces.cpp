@@ -12,7 +12,7 @@
 #include "libdesktop/render.h"
 
 #include "libdesktop/platform/win32.h"
-#include "libdesktop/render/win32.h"
+#include "internal.h"
 #include <wincodec.h>
 #include <dwrite.h>
 

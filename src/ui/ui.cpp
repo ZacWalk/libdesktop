@@ -11,8 +11,8 @@
 
 #include "animation_internal.h"
 
-df_assert_pod(core::color);
-df_assert_movable(core::const_surface_ptr);
+core_assert_pod(core::color);
+core_assert_movable(core::const_surface_ptr);
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -144,6 +144,11 @@ std::function<bool()>* ui::detail::running_animation(const void* const owner)
 	auto& running = animations().running;
 	const auto found = running.find(owner);
 	return found == running.end() ? nullptr : &found->second.step;
+}
+
+void ui::detail::stop_animations_where(const core::function_ref<bool(std::function<bool()>& step)> pred)
+{
+	std::erase_if(animations().running, [&pred](auto& entry) { return entry.second.step && pred(entry.second.step); });
 }
 
 void ui::animate(const void* const owner, std::function<bool()> step)

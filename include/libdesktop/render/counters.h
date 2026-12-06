@@ -41,7 +41,7 @@ namespace render
 			rendering_func.store(f, std::memory_order_relaxed);
 		}
 
-		~scope_rendering_func() override { rendering_func.store(_prev, std::memory_order_relaxed); }
+		~scope_rendering_func() { rendering_func.store(_prev, std::memory_order_relaxed); }
 	};
 
 	// What painting and Direct3D cost this session: bumped by the window layer and the renderers, and read out as the

@@ -10,6 +10,7 @@
 
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/agent.h"
+#include "libdesktop/ui/test_support.h"
 #include "test.h"
 
 #include <stdexcept>
@@ -55,6 +56,12 @@ static void should_read_the_agent_mode_s_switches()
 	assert_equal(true, session.tool.empty(), "and no tool");
 	const auto options = session.options();
 	assert_equal(true, options.allow.write && options.allow.capture && !options.allow.dev, "its tiers");
+
+	ui::agent_command_line repeated;
+	repeated.parse("-mcp -mcp-allow:write -mcp-allow:capture");
+	const auto rep_opts = repeated.options();
+	assert_equal(true, rep_opts.allow.write && rep_opts.allow.capture && !rep_opts.allow.dev,
+	             "repeated -mcp-allow: flags combine rather than overwriting");
 
 	ui::agent_command_line once;
 	once.parse(R"(--tool:screenshot "path=C:\shots\a b.png" max_size=800)");
@@ -106,18 +113,19 @@ static void should_type_a_tool_call_s_arguments()
 // A key is named as ui_act and ui_input take it: modifiers in any order before a letter, a digit or a key's name.
 static void should_read_a_key_chord()
 {
-	char32_t key = 0;
+	auto key = platform::key::none;
 	platform::key_state keys;
 	assert_equal(true, ui::parse_key_chord("shift+Ctrl+a", key, keys), "a letter with modifiers");
-	assert_equal(true, key == U'A' && keys.control && keys.shift && !keys.alt, "is its key code, held keys and all");
+	assert_equal(true, key == platform::key::a && keys.control && keys.shift && !keys.alt,
+	             "is its key code, held keys and all");
 
 	keys = {};
-	assert_equal(true, ui::parse_key_chord("page-down", key, keys) && key == platform::keys::NEXT, "a key's name");
+	assert_equal(true, ui::parse_key_chord("page-down", key, keys) && key == platform::key::page_down, "a key's name");
 	keys = {};
-	assert_equal(true, ui::parse_key_chord("alt+F4", key, keys) && key == platform::keys::F4 && keys.alt,
+	assert_equal(true, ui::parse_key_chord("alt+F4", key, keys) && key == platform::key::f4 && keys.alt,
 	             "a function key, in any case");
 	keys = {};
-	assert_equal(true, ui::parse_key_chord("7", key, keys) && key == U'7', "a digit");
+	assert_equal(true, ui::parse_key_chord("7", key, keys) && key == platform::key::d7, "a digit");
 
 	assert_equal(false, ui::parse_key_chord("hyper+a", key, keys), "a modifier there is not");
 	assert_equal(false, ui::parse_key_chord("banana", key, keys), "a key there is not");
@@ -130,10 +138,11 @@ static void should_read_punctuation_and_the_keys_characters_need()
 {
 	const auto read = [](const std::string_view chord)
 	{
-		char32_t key = 0;
+		auto key = platform::key::none;
 		platform::key_state keys;
 		if (!ui::parse_key_chord(chord, key, keys)) return "none"s;
-		return std::format("{:x}{}{}", static_cast<uint32_t>(key), keys.shift ? "s" : "", keys.control ? "c" : "");
+		return std::format("{:x}{}{}", static_cast<uint32_t>(std::to_underlying(key)), keys.shift ? "s" : "",
+		                   keys.control ? "c" : "");
 	};
 
 	assert_equal("bc bc be bf ba de db dd dc c0 bd bb"s,
@@ -151,10 +160,10 @@ static void should_read_punctuation_and_the_keys_characters_need()
 
 	const auto typed = [](const char32_t c)
 	{
-		char32_t key = 0;
+		auto key = platform::key::none;
 		auto shift = false;
 		if (!ui::key_for_character(c, key, shift)) return "none"s;
-		return std::format("{:x}{}", static_cast<uint32_t>(key), shift ? "s" : "");
+		return std::format("{:x}{}", static_cast<uint32_t>(std::to_underlying(key)), shift ? "s" : "");
 	};
 	assert_equal("41 41s 37 37s bfs d 20 9 none"s,
 	             std::format("{} {} {} {} {} {} {} {} {}", typed(U'a'), typed(U'A'), typed(U'7'), typed(U'&'),
@@ -245,14 +254,14 @@ static void should_name_a_command_by_its_id()
 
 namespace
 {
-	// An application whose commands are its menus', and which has no window.
+	// An application whose commands are its menus', and which has no window unless a test gives it one.
 	class menu_app final : public ui::agent_app
 	{
 	public:
 		std::vector<ui::command_ptr> menus;
-		ui::window_frame_ptr window = ui::no_frame();
+		ui::window_frame_ptr window;
 
-		ui::window_frame_ptr agent_window() override { return window; }
+		ui::window_frame& agent_window() override { return window ? *window : ui::no_frame(); }
 		ui::frame_host* agent_window_host() override { return nullptr; }
 		std::vector<ui::agent_command> agent_commands() override { return ui::agent_commands_of(menus); }
 	};
@@ -313,22 +322,185 @@ static void should_report_a_failed_agent_command()
 	};
 
 	menu_app app;
-	app.window = std::make_shared<enabled_frame>();
+	app.window = std::make_unique<enabled_frame>();
 	app.menus = {std::make_shared<ui::command>(
 		ui::command{.id = "throws", .invoke = [] { throw std::runtime_error("command broke"); }})};
-	auto host = std::make_shared<ui::agent_host>(app, ui::agent_options{}, false);
+	ui::agent_host host(app, ui::agent_options{}, false);
 	std::string reply;
-	const auto server = host->server();
+	const auto server = host.server();
 	server->connect([&reply](const std::string_view message) { reply = message; },
 	                [](const std::function<void()>& task) { task(); });
 	server->receive(
 		R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"command_run","arguments":{"command":"throws"}}})");
 	platform::pump_ui_tasks();
-	host->tick();
-	assert_equal(true, reply.find("\"isError\":true") != std::string::npos, "the tool returns an error");
-	assert_equal(true, reply.find("command broke") != std::string::npos && reply.find("Ran throws") == std::string::npos,
+	host.tick();
+	assert_equal(true, reply.contains("\"isError\":true"), "the tool returns an error");
+	assert_equal(true, reply.contains("command broke") && !reply.contains("Ran throws"),
 	             "the tool reports the exception instead of success: " + reply);
 	server->close();
+}
+
+// Tearing down agent_host while ui_input is holding a key down cancels and completes the job, releases held keys,
+// leaves no strong reference cycle keeping the job or player alive, and drops queued UI tasks safely.
+static void should_cancel_in_progress_input_player_on_host_teardown()
+{
+	struct empty_host final : ui::frame_host
+	{
+		void on_window_layout(render::measure_context&, core::sizei, bool) override {}
+		void on_window_paint(render::draw_context&) override {}
+	};
+
+	struct key_recording_app final : ui::test::fake_app, ui::agent_app
+	{
+		empty_host view_host;
+		ui::window_frame_ptr window;
+		std::vector<platform::key> keys_down;
+		std::vector<platform::key> keys_up;
+
+		bool key_down(const platform::key key, platform::key_state) override
+		{
+			keys_down.push_back(key);
+			return true;
+		}
+
+		bool key_up(const platform::key key, platform::key_state) override
+		{
+			keys_up.push_back(key);
+			return true;
+		}
+
+		ui::window_frame& agent_window() override { return window ? *window : ui::no_frame(); }
+		ui::frame_host* agent_window_host() override { return &view_host; }
+	};
+
+	key_recording_app app;
+	app.window = ui::test::make_headless_window(app, app.view_host, {320, 240});
+
+	std::weak_ptr<ui::agent_job> weak_first;
+	std::weak_ptr<ui::agent_job> weak_queued;
+	{
+		ui::agent_options options;
+		options.allow.write = true;
+		ui::agent_host host(app, options, false);
+		const auto& server = host.server();
+		server->connect([](std::string_view) {}, [](const std::function<void()>& task) { task(); });
+
+		// First call holds 'A' for 60 s; pumping executes the key-down and parks on the 60 s wait.
+		server->receive(
+			R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_input","arguments":{"steps":"hold a 60"}}})");
+		platform::pump_ui_tasks();
+
+		assert_equal(1_z, app.keys_down.size(), "hold step pressed the key");
+		assert_equal(static_cast<uint32_t>(U'A'), static_cast<uint32_t>(app.keys_down.front()), "held key is A");
+		assert_equal(true, app.keys_up.empty(), "key stays held while step waits");
+
+		const auto running = host.jobs();
+		assert_equal(1_z, running.size(), "one active ui_input job");
+		assert_equal(false, running.front()->is_done(), "job is still running before teardown");
+		weak_first = running.front();
+
+		// Queue a second ui_input whose first UI task has not yet run when the host tears down.
+		server->receive(
+			R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_input","arguments":{"steps":"key b"}}})");
+		const auto all = host.jobs();
+		assert_equal(2_z, all.size(), "second ui_input job started");
+		weak_queued = all.back();
+	}
+
+	assert_equal(1_z, app.keys_up.size(), "teardown released the held key");
+	assert_equal(static_cast<uint32_t>(U'A'), static_cast<uint32_t>(app.keys_up.front()), "released key is A");
+	assert_equal(true, weak_first.expired(), "no reference cycle keeps the active input_player or job alive");
+	assert_equal(true, weak_queued.expired(), "queued input_player and job are also freed on teardown");
+
+	// Any UI tasks posted before teardown must be safely dropped once the host and player have gone.
+	platform::pump_ui_tasks();
+	assert_equal(1_z, app.keys_down.size(), "queued step did not run after teardown");
+	assert_equal(1_z, app.keys_up.size(), "no duplicate key release after teardown");
+}
+
+// Tearing down agent_host cancels and completes outstanding async jobs (including those whose on_cancel does not
+// complete synchronously) and drops pending when() conditions without firing them.
+static void should_cancel_active_jobs_and_conditions_on_host_teardown()
+{
+	menu_app app;
+	auto cancel_called = false;
+	auto when_fired = false;
+	ui::agent_job_ptr held_job;
+	std::weak_ptr<ui::agent_job> weak_held;
+	std::weak_ptr<ui::agent_job> weak_other;
+
+	{
+		ui::agent_host host(app, ui::agent_options{}, false);
+		held_job = host.start_job("custom_async");
+		held_job->on_cancel([&cancel_called] { cancel_called = true; });
+		weak_held = held_job;
+
+		const auto other = host.start_job("waiting_job");
+		weak_other = other;
+		host.when([] { return false; }, 0.0, 60.0, [&when_fired](bool) { when_fired = true; });
+	}
+
+	assert_equal(true, cancel_called, "teardown invokes each active job's cancel callback");
+	assert_equal(true, held_job->is_done(), "teardown completes jobs whose cancel callback did not complete them");
+	assert_equal(true, held_job->result().is_error, "cancelled job completes with an error result");
+	assert_equal(true, weak_other.expired(), "unreferenced cancelled jobs are released on teardown");
+	assert_equal(false, when_fired, "pending when() conditions are dropped rather than fired on teardown");
+
+	held_job.reset();
+	assert_equal(true, weak_held.expired(), "releasing caller reference frees the completed job");
+	platform::pump_ui_tasks();
+}
+
+static void should_reject_excessive_ui_input_step_counts()
+{
+	struct minimal_host final : ui::frame_host
+	{
+		void on_window_layout(render::measure_context&, core::sizei, bool) override {}
+		void on_window_paint(render::draw_context&) override {}
+	};
+
+	struct minimal_app final : ui::test::fake_app, ui::agent_app
+	{
+		minimal_host view_host;
+		ui::window_frame_ptr window;
+		ui::window_frame& agent_window() override { return window ? *window : ui::no_frame(); }
+		ui::frame_host* agent_window_host() override { return &view_host; }
+	};
+
+	minimal_app app;
+	app.window = ui::test::make_headless_window(app, app.view_host, {320, 240});
+
+	ui::agent_options options;
+	options.allow.write = true;
+	ui::agent_host host(app, options, false);
+	const auto& server = host.server();
+	std::string reply;
+	server->connect([&](const std::string_view message) { reply = message; },
+	                [](const std::function<void()>& task) { task(); });
+
+	std::string steps;
+	steps.reserve(4100 * 7);
+	for (int i = 0; i < 4097; ++i) steps += "settle\n";
+
+	core::json::writer req;
+	req.object()
+		.text("jsonrpc", "2.0")
+		.integer("id", 1)
+		.text("method", "tools/call")
+		.key("params")
+		.object()
+		.text("name", "ui_input")
+		.key("arguments")
+		.object()
+		.text("steps", steps)
+		.end_object()
+		.end_object()
+		.end_object();
+
+	server->receive(req.str());
+	platform::pump_ui_tasks();
+	assert_equal(true, reply.contains("Too many steps"), "excessive ui_input step count is refused");
+	assert_equal(true, host.jobs().empty(), "refused ui_input starts no job");
 }
 
 void register_ui_agent_tests(test_registry& tests)
@@ -344,4 +516,9 @@ void register_ui_agent_tests(test_registry& tests)
 	tests.add("Should name a command by its id", should_name_a_command_by_its_id);
 	tests.add("Should offer only the commands the menus show", should_offer_only_the_commands_the_menus_show);
 	tests.add("Should report a failed agent command", should_report_a_failed_agent_command);
+	tests.add("Should cancel in-progress input_player on host teardown",
+	          should_cancel_in_progress_input_player_on_host_teardown);
+	tests.add("Should cancel active jobs and conditions on host teardown",
+	          should_cancel_active_jobs_and_conditions_on_host_teardown);
+	tests.add("Should reject excessive ui_input step counts", should_reject_excessive_ui_input_step_counts);
 }

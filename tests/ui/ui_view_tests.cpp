@@ -72,9 +72,10 @@ namespace
 		const auto browser = ui::text_input("Browser");
 		const auto editor = ui::text_input("Document");
 		const auto output = ui::text_input("Output");
-		const auto inside = std::make_shared<ui::split_element>(editor, output, orientation::vertical, 0.7);
-		const auto outside = std::make_shared<ui::split_element>(browser, inside, orientation::vertical, 0.2);
-		ui::test::fake_window window(outside, {1200, 500});
+		const auto inside = std::make_unique<ui::split_element>(editor.get(), output.get(), orientation::vertical, 0.7);
+		const auto outside = std::make_unique<ui::split_element>(browser.get(), inside.get(), orientation::vertical,
+		                                                         0.2);
+		ui::test::fake_window window(*outside, {1200, 500});
 		window.click(editor->bounds.center());
 
 		const auto drag = [&](const ui::split_element& split, const int delta)
@@ -98,7 +99,7 @@ namespace
 		assert_equal(old_editor - 100, editor->bounds.width(), "the inside split resizes the editor");
 		assert_equal(old_output + 100, output->bounds.width(), "the output pane gains the same width");
 		assert_equal(true, browser->bounds == browser_after, "the inside split does not move the browser split");
-		assert_equal(true, window.input->focused() == editor, "both grips leave keyboard focus in the editor");
+		assert_equal(true, window.input->focused() == editor.get(), "both grips leave keyboard focus in the editor");
 	}
 
 	struct edit_probe final : ui::edit_doc_view
@@ -130,12 +131,12 @@ namespace
 	{
 		using orientation = ui::split_element::orientation;
 		const ui::view_theme theme;
-		const auto list = std::make_shared<rows>(theme);
+		const auto list = std::make_unique<rows>(theme);
 		list->add(100);
 		const auto editor = ui::text_input("Document");
-		const auto split = std::make_shared<ui::split_element>(list, editor, orientation::vertical, 0.3);
+		const auto split = std::make_unique<ui::split_element>(list.get(), editor.get(), orientation::vertical, 0.3);
 		split->bar_scrolls_first(true);
-		ui::test::fake_window window(split, {800, 400});
+		ui::test::fake_window window(*split, {800, 400});
 
 		const auto bar = split->bar_rect(split->bounds);
 		assert_equal(window.measure_context.scroll_width, bar.width(), "the divider is a scrollbar wide");
@@ -180,15 +181,108 @@ namespace
 		assert_equal(true, window.input->cursor({fits.center().x, fits.bottom - 4}) == platform::cursor::left_right,
 		             "when the rows fit, even the lower half resizes");
 
-		split->children(ui::text_input("Search"), editor);
+		const auto search = ui::text_input("Search");
+		split->children(search.get(), editor.get());
 		assert_equal(0, list->scroll_column(), "a list that is no longer first draws its own scrollbar again");
+
+		// A pane its owner lets go of before the split, even the one carrying the column, is left out of the split.
+		auto transient = std::make_unique<rows>(theme);
+		transient->add(100);
+		split->children(transient.get(), editor.get());
+		window.layout();
+		assert_equal(true, transient->scroll_column() > 0, "the replacement pane receives the scroll column");
+		transient.reset();
+		assert_equal(true, split->first() == nullptr && split->second() == editor.get(),
+		             "a pane let go of first is left out of the split");
+		window.layout();
+		window.paint(draw);
+		auto walked = 0;
+		split->visit_children([&walked](ui::element&) { ++walked; });
+		assert_equal(2, walked, "which walks the other pane and its bar alone");
+	}
+
+	// A pane holding a list under a header of its own, as a sidebar holds its list under its tabs
+	struct under_header final : ui::element
+	{
+		ui::element& header;
+		ui::element& body;
+		int header_height;
+
+		under_header(ui::element& header_in, ui::element& body_in, const int height) :
+			ui::element(ui::element_options{}), header(header_in), body(body_in), header_height(height)
+		{
+		}
+
+		void layout(render::measure_context& mc, const core::recti bounds_in) override
+		{
+			bounds = bounds_in;
+			header.layout(mc, {bounds.left, bounds.top, bounds.right, bounds.top + header_height});
+			body.layout(mc, {bounds.left, bounds.top + header_height, bounds.right, bounds.bottom});
+		}
+
+		void render(render::draw_context& dc, const core::pointi offset) const override
+		{
+			header.render(dc, offset);
+			body.render(dc, offset);
+		}
+
+		void visit_children(core::function_ref<void(ui::element&)> visit) const override
+		{
+			visit(header);
+			visit(body);
+		}
+	};
+
+	// The divider beside a list under a header still runs the split's whole height: beside the header it resizes, as
+	// it does down to the list's track, and the track scrolls the list
+	void should_carry_a_nested_lists_scrollbar_in_the_divider()
+	{
+		using orientation = ui::split_element::orientation;
+		const ui::view_theme theme;
+		const auto tabs = ui::text_input("Tabs");
+		const auto list = std::make_unique<rows>(theme);
+		list->add(100);
+		under_header sidebar(*tabs, *list, 40);
+		const auto editor = ui::text_input("Document");
+		const auto split = std::make_unique<ui::split_element>(&sidebar, editor.get(), orientation::vertical, 0.3);
+		split->bar_scrolls_first(true);
+		ui::test::fake_window window(*split, {800, 400});
+		assert_equal(0, list->scroll_column(), "a first pane that is no view keeps the plain bar");
+
+		split->scrolled_view(list.get());
+		window.layout();
+		const auto bar = split->bar_rect(split->bounds);
+		assert_equal(true, bar.top == split->bounds.top && bar.bottom == split->bounds.bottom,
+		             "the divider runs beside the header and the list");
+		assert_equal(bar.width(), list->scroll_column(), "the list draws its scrollbar in the column");
+		assert_equal(bar.right, list->bounds.right, "the list reaches the column's edge");
+		assert_equal(bar.right, editor->bounds.left, "and the next pane starts after it");
+		assert_equal(list->bounds.top + list->scroll_column_track().top, split->resize_rect(split->bounds).bottom,
+		             "the handle reaches down to the list's track");
+
+		const core::pointi beside_header{bar.center().x, bar.top + 10};
+		const core::pointi lower{bar.center().x, bar.bottom - 4};
+		assert_equal(true, window.input->cursor(beside_header) == platform::cursor::left_right,
+		             "beside the header it resizes");
+		assert_equal(true, window.input->cursor(lower) == platform::cursor::up_down, "the track scrolls");
+		window.click(lower);
+		assert_equal(true, list->scroll_offset().y > 0, "a press low on the track scrolls the list there");
+
+		const auto width = sidebar.bounds.width();
+		window.input->pointer_down({.loc = beside_header});
+		window.input->pointer_move({.loc = beside_header + core::pointi{50, 0}});
+		window.input->pointer_up({.loc = beside_header + core::pointi{50, 0}});
+		assert_equal(width + 50, sidebar.bounds.width(), "dragging beside the header resizes the pane");
+
+		split->scrolled_view(nullptr);
+		assert_equal(0, list->scroll_column(), "a list no longer carried draws its own scrollbar again");
 	}
 
 	void should_map_document_characters_and_the_focus_line()
 	{
 		ui::test::recording_view_host host;
 		const ui::view_theme theme;
-		const auto view = std::make_shared<edit_probe>(host, theme);
+		const auto view = std::make_unique<edit_probe>(host, theme);
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		std::string text = "abc\n\t\xc3\xa9 x\n\nz";
 		for (auto i = 0; i < 36; ++i) text += "\ntail";
@@ -196,7 +290,7 @@ namespace
 		view->set_buffer(buffer, {});
 		view->set_word_wrap(false);
 		view->show_minimap(true);
-		ui::test::fake_window window(view, {460, 110});
+		ui::test::fake_window window(*view, {460, 110});
 		ui::test::recording_draw_context draw({0, 0, 460, 110});
 		window.paint(draw);
 
@@ -221,11 +315,14 @@ namespace
 		draw.fills.clear();
 		window.paint(draw);
 		assert_equal(updates, texture->updates, "moving the caret only changes the focus overlay");
-		assert_equal(true, std::ranges::any_of(draw.fills, [&](const auto& fill)
+		assert_equal(true,
+		             std::ranges::any_of(draw.fills,
+		                                 [&](const auto& fill)
 		{
 			return fill.rect.top == map.top + 13 && fill.rect.right == 460 &&
 			       fill.color == core::color(theme.focus_handle);
-		}), "a blue line shows the new caret row even when it is offscreen");
+		}),
+		             "a blue line shows the new caret row even when it is offscreen");
 
 		(*buffer)[1].update("x");
 		view->lines_changed(1, 1);
@@ -242,22 +339,22 @@ namespace
 	{
 		ui::test::recording_view_host host;
 		const ui::view_theme theme;
-		const auto view = std::make_shared<edit_probe>(host, theme);
+		const auto view = std::make_unique<edit_probe>(host, theme);
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		std::string text;
 		for (auto i = 0; i < 800; ++i) text += " more than one visual row in this narrow editor and map\n";
 		buffer->set_text(text);
 		view->set_buffer(buffer, {});
 		view->show_minimap(true);
-		ui::test::fake_window window(view, {240, 100});
+		ui::test::fake_window window(*view, {240, 100});
 		ui::test::recording_draw_context draw({0, 0, 240, 100});
 		window.paint(draw);
 		assert_equal(true, view->line_visual_rows(0) > 1, "the map reserves space before the document wraps");
 		assert_equal(true, draw.textures.size() == 1 && draw.textures.front().bounds.height() == 100,
 		             "a tall, wrapped document maps into the track's physical height");
 		window.click({230, 99});
-		assert_equal(view->vert_scrollbar().content_size - view->vert_scrollbar().page_size,
-		             view->scroll_offset().y, "its last track pixel reaches the end of the document");
+		assert_equal(view->vert_scrollbar().content_size - view->vert_scrollbar().page_size, view->scroll_offset().y,
+		             "its last track pixel reaches the end of the document");
 
 		buffer->set_text("one\ntwo\nthree\nfour");
 		view->set_buffer(buffer, {});
@@ -273,14 +370,14 @@ namespace
 	{
 		ui::test::recording_view_host host;
 		const ui::view_theme theme;
-		const auto view = std::make_shared<edit_probe>(host, theme);
+		const auto view = std::make_unique<edit_probe>(host, theme);
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		std::string text;
 		for (auto i = 0; i < 40; ++i) text += std::string(400, 'x') + "\n";
 		buffer->set_text(text);
 		view->set_buffer(buffer, {});
 		view->show_minimap(true);
-		ui::test::fake_window window(view, {1600, 200});
+		ui::test::fake_window window(*view, {1600, 200});
 		// The map's columns, as wide as the pane leaves it
 		const auto columns_at = [&](const int width)
 		{
@@ -306,13 +403,13 @@ namespace
 	{
 		ui::test::recording_view_host host;
 		const ui::view_theme theme;
-		auto view = std::make_shared<edit_probe>(host, theme);
+		auto view = std::make_unique<edit_probe>(host, theme);
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		buffer->set_text("int a = 1;\n// comment\nsome_words\n*/\nreturn;");
 		view->set_buffer(buffer, ui::syntax::for_language(ui::syntax::language::cpp));
 		view->set_word_wrap(false);
 		view->show_minimap(true);
-		ui::test::fake_window window(view, {460, 160});
+		ui::test::fake_window window(*view, {460, 160});
 		ui::test::recording_draw_context draw({0, 0, 460, 160});
 		window.paint(draw);
 		assert_equal(1_z, draw.textures.size(), "one minimap texture");
@@ -323,7 +420,10 @@ namespace
 			const auto& surface = *texture->surface;
 			return reinterpret_cast<const core::color32*>(surface.pixels() + y * surface.stride())[x];
 		};
-		const auto ink = [&](const ui::text_style style) { return ui::scroll_map::pixel_color(theme.map_color(style)); };
+		const auto ink = [&](const ui::text_style style)
+		{
+			return ui::scroll_map::pixel_color(theme.map_color(style));
+		};
 		assert_equal(ink(ui::text_style::code_keyword), pixel(0, 0), "the keyword uses the editor's keyword colour");
 		assert_equal(ink(ui::text_style::code_number), pixel(8, 0), "the number uses the editor's number colour");
 		assert_equal(ink(ui::text_style::code_comment), pixel(3, 1), "comments use the editor's comment colour");
@@ -334,7 +434,8 @@ namespace
 		window.paint(draw);
 		assert_equal(ink(ui::text_style::code_comment), pixel(0, 2),
 		             "changing the delimiter also recolours an untouched following line");
-		assert_equal(ink(ui::text_style::code_control), pixel(0, 4), "the close delimiter restores the original syntax");
+		assert_equal(ink(ui::text_style::code_control), pixel(0, 4),
+		             "the close delimiter restores the original syntax");
 	}
 
 	void should_copy_from_a_read_only_document()
@@ -342,7 +443,7 @@ namespace
 		ui::test::recording_view_host host;
 		const ui::view_theme theme;
 		ui::test::fake_clipboard clipboard;
-		ui::read_only_doc_view view(host, theme, nullptr, &clipboard);
+		ui::read_only_doc_view view(host, theme, ui::view_context::none(), clipboard);
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		buffer->set_text("first line\nsecond line");
 		view.set_buffer(buffer, {});
@@ -360,7 +461,7 @@ namespace
 		ui::test::recording_view_host host;
 		const ui::view_theme theme;
 		ui::test::fake_clipboard clipboard;
-		edit_probe view(host, theme, nullptr, &clipboard);
+		edit_probe view(host, theme, ui::view_context::none(), clipboard);
 		auto buffer = std::make_shared<ui::text_buffer>(host);
 		buffer->set_text("keep me");
 		view.set_buffer(buffer, {});
@@ -376,6 +477,113 @@ namespace
 		assert_equal_strict("", buffer->str(), "text after accepted cut", "editable document");
 		assert_equal_strict("keep me", clipboard.clipboard, "cut clipboard", "editable document");
 	}
+
+	void should_scroll_horizontally_on_trackpad_wheel()
+	{
+		ui::scroll_viewport vp;
+		vp.view_extent = {200, 100};
+		vp.content_extent = {800, 600};
+		vp.clamp();
+
+		assert_equal(true, vp.handle_wheel({.delta = 60, .axis = platform::wheel_axis::horizontal}),
+		             "scroll_viewport handles horizontal trackpad swipe");
+		assert_equal(60, vp.offset.x, "horizontal offset moved");
+		assert_equal(0, vp.offset.y, "vertical offset unchanged on horizontal swipe");
+
+		struct dummy_view final : ui::view_base
+		{
+			explicit dummy_view(const ui::view_theme& theme) : view_base(theme)
+			{
+				_view_extent = {200, 100};
+				_content_extent = {800, 600};
+				clamp_scroll_offset();
+			}
+		};
+
+		const ui::view_theme theme;
+		dummy_view view(theme);
+		assert_equal(true, view.send_event(ui::wheel_event{{.delta = 40, .axis = platform::wheel_axis::horizontal}}),
+		             "view_base handles horizontal wheel directly");
+		assert_equal(40, view.scroll_offset().x, "view_base scrolled horizontally");
+		assert_equal(0, view.scroll_offset().y, "view_base did not scroll vertically");
+	}
+
+	void should_scroll_three_lines_a_wheel_detent()
+	{
+		ui::test::recording_view_host host;
+		const ui::view_theme theme;
+		const auto view = std::make_unique<edit_probe>(host, theme);
+		auto buffer = std::make_shared<ui::text_buffer>(host);
+		std::string text = "first";
+		for (auto i = 0; i < 400; ++i) text += "\nline";
+		buffer->set_text(text);
+		view->set_buffer(buffer, {});
+		view->set_word_wrap(false);
+		ui::test::fake_window window(*view, {300, 200});
+		const auto line = view->font_extent().cy;
+
+		assert_equal(true, view->send_event(ui::wheel_event{{.delta = -120}}), "a detent down is handled");
+		assert_equal(3 * line, view->scroll_offset().y, "a detent scrolls three lines");
+		for (auto i = 0; i < 4; ++i) (void)view->send_event(ui::wheel_event{{.delta = -30}});
+		assert_equal(6 * line, view->scroll_offset().y, "a touchpad's quarter detents add up to a detent");
+		(void)view->send_event(ui::wheel_event{{.delta = 120}});
+		assert_equal(3 * line, view->scroll_offset().y, "a detent up scrolls back three lines");
+	}
+
+	void should_drag_split_scroll_control_without_losing_capture()
+	{
+		int split_pos = 200;
+		int committed = 0;
+		int scroll_y = 0;
+		int wheel_events = 0;
+		ui::split_scroll_control bar({
+			.read_position = [&] { return split_pos; },
+			.apply_position = [&](const int pos, bool) { split_pos = pos; },
+			.on_commit = [&] { ++committed; },
+			.apply_scroll = [&](const int y) { scroll_y = y; },
+			.on_wheel =
+				[&](const platform::wheel_event&)
+		{
+			++wheel_events;
+			return true;
+		},
+		});
+		ui::test::fake_window window(bar, {12, 200});
+		bar.bounds = {200, 0, 212, 200};
+		bar.sync_scroll({180, 1000}, {0, 0, 180, 200}, 0);
+
+		assert_equal(100, bar.handle_bounds().bottom, "upper half is the resize handle while scrollable");
+		assert_equal(100, bar.scroll_bar().scroll_bounds().top, "lower half is the scrollbar while scrollable");
+		assert_equal(true, bar.cursor_at({206, 40}) == platform::cursor::left_right, "resize cursor over upper half");
+		assert_equal(true, bar.cursor_at({206, 150}) == platform::cursor::up_down, "scroll cursor over lower half");
+
+		// Dragging splitter in upper half works across wide horizontal movement and commits on release.
+		window.input->pointer_down({.loc = {206, 40}, .button = platform::pointer_button::left});
+		assert_equal(true, bar.tracking_split(), "press on upper half starts splitter drag");
+		window.input->pointer_move({.loc = {310, 150}});
+		assert_equal(310, split_pos, "drag continues even when pointer moves far outside the bar");
+		window.input->pointer_up({.loc = {310, 150}, .button = platform::pointer_button::left});
+		assert_equal(false, bar.tracking_split(), "release ends splitter drag");
+		assert_equal(1, committed, "commit callback fires once on release");
+
+		// Capture loss cancels an active drag and restores the starting split position.
+		window.input->pointer_down({.loc = {206, 40}, .button = platform::pointer_button::left});
+		window.input->pointer_move({.loc = {260, 40}});
+		assert_equal(260, split_pos, "second drag updates split position");
+		window.input->cancel_capture();
+		assert_equal(false, bar.tracking_split(), "capture loss clears splitter drag");
+		assert_equal(310, split_pos, "capture loss restores starting split position");
+
+		// Lower half scrolls the adjacent pane, and wheel anywhere on the column forwards to the pane.
+		window.input->pointer_down({.loc = {206, 190}, .button = platform::pointer_button::left});
+		assert_equal(true, bar.tracking_scroll(), "press on lower half starts scroll drag");
+		assert_equal(true, scroll_y > 0, "pressing lower track jumps scroll offset");
+		window.input->pointer_up({.loc = {206, 190}, .button = platform::pointer_button::left});
+		assert_equal(false, bar.tracking_scroll(), "release ends scroll drag");
+		assert_equal(true, window.input->wheel({.loc = {206, 40}, .delta = -120}),
+		             "wheel over upper half forwards to the scrolled pane");
+		assert_equal(1, wheel_events, "wheel callback ran");
+	}
 }
 
 void register_ui_view_tests(test_registry& tests)
@@ -385,10 +593,16 @@ void register_ui_view_tests(test_registry& tests)
 	          should_drag_both_splitters_through_the_input_manager);
 	tests.add("Should keep scrollbar thumbs on track"s, should_keep_scrollbar_thumb_on_track);
 	tests.add("Should carry a list's scrollbar in the divider"s, should_carry_a_lists_scrollbar_in_the_divider);
+	tests.add("Should carry a nested list's scrollbar in the divider"s,
+	          should_carry_a_nested_lists_scrollbar_in_the_divider);
 	tests.add("Should map document characters and the focus line"s, should_map_document_characters_and_the_focus_line);
 	tests.add("Should bound the minimap to the available pixels"s, should_bound_the_minimap_to_the_available_pixels);
 	tests.add("Should fit the minimap to the text beside it"s, should_fit_the_minimap_to_the_text_beside_it);
 	tests.add("Should colour the minimap with document syntax"s, should_colour_the_minimap_with_document_syntax);
 	tests.add("Should copy from a read-only document"s, should_copy_from_a_read_only_document);
 	tests.add("Should preserve text when cut is refused"s, should_not_cut_when_the_clipboard_refuses);
+	tests.add("Should scroll horizontally on trackpad wheel"s, should_scroll_horizontally_on_trackpad_wheel);
+	tests.add("Should scroll three lines a wheel detent"s, should_scroll_three_lines_a_wheel_detent);
+	tests.add("Should drag split_scroll_control without losing capture"s,
+	          should_drag_split_scroll_control_without_losing_capture);
 }

@@ -15,6 +15,7 @@
 using namespace std::literals;
 #include "os.h"
 #include "../agent.h"
+#include "../process_internal.h"
 #include "../threads_internal.h"
 #include "primitives.h"
 #include "libdesktop/core/cpu_features.h"
@@ -70,9 +71,9 @@ static platform::file_op_result file_operation_result(const os::file_operation& 
 	return result;
 }
 
-df_assert_pod(platform::file_info);
-df_assert_pod(platform::folder_info);
-df_assert_move_only(platform::folder_contents);
+core_assert_pod(platform::file_info);
+core_assert_pod(platform::folder_info);
+core_assert_move_only(platform::folder_contents);
 
 struct clipboard_formats
 {
@@ -185,7 +186,7 @@ static HGLOBAL image_to_handle(const platform::clipboard_image& image)
 		throw std::bad_alloc();
 	}
 
-	memcpy_s(buffer_out, alloc_size, &bi, sizeof(bi));
+	std::memcpy(buffer_out, &bi, sizeof(bi));
 
 	{
 		auto* const pixels_out = buffer_out + sizeof(bi);
@@ -452,7 +453,7 @@ protected:
 
 public:
 	items_data_object() = default;
-	~items_data_object() override = default;
+	~items_data_object() = default;
 
 	void cache(platform::clipboard_image_ptr image);
 	void set_for_move(bool is_move);
@@ -589,7 +590,7 @@ class CEnumFORMATETCImpl final : public IEnumFORMATETC, core::no_copy
 public:
 	CEnumFORMATETCImpl(FORMATETCLIST ArrFE) : _formats(std::move(ArrFE)) {}
 
-	~CEnumFORMATETCImpl() override {}
+	~CEnumFORMATETCImpl() {}
 
 	STDMETHOD(QueryInterface)(_In_ REFIID iid, _Deref_out_ void** ppvObject) noexcept override
 	{
@@ -700,8 +701,13 @@ std::string platform::utf16_to_utf8(const std::wstring_view text)
 	                                     nullptr);
 	if (len <= 0) return {};
 
-	std::string result(len, '\0');
-	WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), len, nullptr, nullptr);
+	std::string result;
+	result.resize_and_overwrite(static_cast<size_t>(len), [&](char* const buf, const size_t cap) noexcept
+	{
+		const auto written = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), buf,
+		                                         static_cast<int>(cap), nullptr, nullptr);
+		return written > 0 ? static_cast<size_t>(written) : 0uz;
+	});
 	return core::utf8_cast2(result);
 }
 
@@ -713,9 +719,13 @@ std::wstring platform::utf8_to_utf16(const std::string_view text)
 	                                     static_cast<int>(text.size()), nullptr, 0);
 	if (len <= 0) return {};
 
-	std::wstring result(len, L'\0');
-	MultiByteToWideChar(CP_UTF8, 0, std::bit_cast<const char*>(text.data()), static_cast<int>(text.size()),
-	                    result.data(), len);
+	std::wstring result;
+	result.resize_and_overwrite(static_cast<size_t>(len), [&](wchar_t* const buf, const size_t cap) noexcept
+	{
+		const auto written = MultiByteToWideChar(CP_UTF8, 0, std::bit_cast<const char*>(text.data()),
+		                                         static_cast<int>(text.size()), buf, static_cast<int>(cap));
+		return written > 0 ? static_cast<size_t>(written) : 0uz;
+	});
 	return result;
 }
 
@@ -731,11 +741,15 @@ std::string platform::normalize_nfc(const std::string_view text)
 	const auto est = NormalizeString(NormalizationC, w.c_str(), static_cast<int>(w.size()), nullptr, 0);
 	if (est <= 0) return std::string(text); // error - leave text unchanged
 
-	std::wstring out(static_cast<size_t>(est), L'\0');
-	const auto len = NormalizeString(NormalizationC, w.c_str(), static_cast<int>(w.size()), out.data(), est);
-	if (len <= 0) return std::string(text);
+	std::wstring out;
+	out.resize_and_overwrite(static_cast<size_t>(est), [&](wchar_t* const buf, const size_t cap) noexcept
+	{
+		const auto len = NormalizeString(NormalizationC, w.c_str(), static_cast<int>(w.size()), buf,
+		                                 static_cast<int>(cap));
+		return len > 0 ? static_cast<size_t>(len) : 0uz;
+	});
+	if (out.empty()) return std::string(text);
 
-	out.resize(static_cast<size_t>(len));
 	return core::utf16_to_utf8(out);
 }
 
@@ -751,13 +765,15 @@ std::string platform::utf8_to_a(const std::string_view utf8)
 	// Measured and converted with the same explicit length: the view carries no terminator, so -1
 	// here would both over-read it and ask for a buffer one wider than the measurement allowed,
 	// which fails the conversion and answers a string of NULs for every ordinary path.
-	std::wstring wide(static_cast<size_t>(length), L'\0');
-	const auto converted = MultiByteToWideChar(CP_UTF8, 0, std::bit_cast<LPCSTR>(utf8.data()),
-	                                           static_cast<uint32_t>(utf8.size()), wide.data(), length);
+	std::wstring wide;
+	wide.resize_and_overwrite(static_cast<size_t>(length), [&](wchar_t* const buf, const size_t cap) noexcept
+	{
+		const auto converted = MultiByteToWideChar(CP_UTF8, 0, std::bit_cast<LPCSTR>(utf8.data()),
+		                                           static_cast<uint32_t>(utf8.size()), buf, static_cast<int>(cap));
+		return converted > 0 ? static_cast<size_t>(converted) : 0uz;
+	});
 
-	if (converted <= 0) return {};
-
-	wide.resize(static_cast<size_t>(converted));
+	if (wide.empty()) return {};
 
 	// Measured rather than estimated from the wide length. The process runs with a UTF-8 C locale
 	// (set at startup), where one UTF-16 unit can need three bytes, so a fixed multiple truncated
@@ -766,13 +782,14 @@ std::string platform::utf8_to_a(const std::string_view utf8)
 
 	if (wcstombs_s(&required, nullptr, 0, wide.c_str(), 0) != 0 || required == 0) return {};
 
-	std::string result(required, '\0');
-	size_t converted_chars = 0;
-
-	if (wcstombs_s(&converted_chars, result.data(), result.size(), wide.c_str(), _TRUNCATE) != 0) return {};
-
-	// converted_chars counts the terminator wcstombs_s wrote.
-	result.resize(converted_chars > 0 ? converted_chars - 1 : 0);
+	std::string result;
+	result.resize_and_overwrite(required, [&](char* const buf, const size_t cap) noexcept
+	{
+		size_t converted_chars = 0;
+		if (wcstombs_s(&converted_chars, buf, cap, wide.c_str(), _TRUNCATE) != 0) return 0uz;
+		// converted_chars counts the terminator wcstombs_s wrote.
+		return converted_chars > 0 ? converted_chars - 1 : 0uz;
+	});
 	return result;
 }
 
@@ -1223,7 +1240,7 @@ STDMETHODIMP items_data_object::GetData(FORMATETC* pformatetcIn, STGMEDIUM* pmed
 					p->fWide = 1;
 
 					auto* const fileData = std::bit_cast<wchar_t*>(std::bit_cast<uint8_t*>(p) + sizeof(DROPFILES));
-					memcpy_s(fileData, text_alloc_len, paths.data(), text_alloc_len);
+					std::memcpy(fileData, paths.data(), text_alloc_len);
 					GlobalUnlock(h);
 
 					pmedium->tymed = TYMED_HGLOBAL;
@@ -1387,8 +1404,8 @@ public:
 	core::surface_ptr image() const override
 	{
 		BITMAP info{};
-		if (!_medium.hBitmap || GetObjectW(_medium.hBitmap, sizeof(info), &info) != sizeof(info) ||
-		    info.bmWidth <= 0 || info.bmHeight == 0)
+		if (!_medium.hBitmap || GetObjectW(_medium.hBitmap, sizeof(info), &info) != sizeof(info) || info.bmWidth <= 0 ||
+		    info.bmHeight == 0)
 			return nullptr;
 
 		const auto width = info.bmWidth;
@@ -1591,13 +1608,13 @@ static std::string shell_error_string(const int e)
 	case 0x7E: return std::string(platform::text().error_fld_dest_is_file);
 	case 0x80: return std::string(platform::text().error_file_dest_is_fld);
 	case 0x81: return std::string(platform::text().error_filename_too_long);
-	case 0x82: return std::string(platform::text().error_dest_is_cd_rom);
-	case 0x83: return std::string(platform::text().error_dest_is_dvd);
-	case 0x84: return std::string(platform::text().error_dest_is_cd_record);
+	case 0x82:
+	case 0x83:
+	case 0x84:
+	case 0x86:
+	case 0x87:
+	case 0x88: return std::string(platform::text().error_read_only_media);
 	case 0x85: return std::string(platform::text().error_file_too_large);
-	case 0x86: return std::string(platform::text().error_src_is_cdrom);
-	case 0x87: return std::string(platform::text().error_src_is_dvd);
-	case 0x88: return std::string(platform::text().error_src_is_cd_record);
 	case 0xB7: return std::string(platform::text().error_max);
 	case 0x402: return std::string(platform::text().error_unknown);
 	case 0x10000: return std::string(platform::text().error_on_dest);
@@ -2039,9 +2056,7 @@ std::string platform::OS()
 		osvi.dwMajorVersion = 11;
 	}
 
-	char result[64];
-	sprintf_s(result, "%u.%u", osvi.dwMajorVersion, osvi.dwMinorVersion);
-	return core::utf8_cast2(result);
+	return std::format("{}.{}", osvi.dwMajorVersion, osvi.dwMinorVersion);
 }
 
 static platform::machine_arch to_machine_arch(const USHORT image_file_machine)
@@ -2425,7 +2440,7 @@ platform::file_op_result platform::replacement_flush_result(const bool flushed, 
 // Verified on Synology SMB3 (tmp/nas_rename_probe.py). Idempotent if already extended.
 static std::wstring to_extended(const std::wstring& p)
 {
-	if (p.rfind(LR"(\\?\)", 0) == 0)
+	if (p.starts_with(LR"(\\?\)"))
 	{
 		return p; // already extended
 	}
@@ -2854,7 +2869,8 @@ static std::wstring windows_dir_executable_path(const std::wstring_view name)
 
 // application_path may be empty only for a caller-supplied command line that names its own
 // executable; every in-app launch passes an absolute path.
-static bool run_command_line(const std::wstring& application_path, const std::wstring& command_line)
+static bool run_command_line(const std::wstring& application_path, const std::wstring& command_line,
+                             const DWORD creation_flags = 0, const std::wstring& working_folder = {})
 {
 	PROCESS_INFORMATION pi = {};
 	STARTUPINFO si = {};
@@ -2867,7 +2883,8 @@ static bool run_command_line(const std::wstring& application_path, const std::ws
 	mutable_command_line.push_back(0);
 
 	if (CreateProcess(application_path.empty() ? nullptr : application_path.c_str(), mutable_command_line.data(),
-	                  nullptr, nullptr, FALSE, CREATE_DEFAULT_ERROR_MODE, nullptr, nullptr, &si, &pi))
+	                  nullptr, nullptr, FALSE, CREATE_DEFAULT_ERROR_MODE | creation_flags, nullptr,
+	                  working_folder.empty() ? nullptr : working_folder.c_str(), &si, &pi))
 	{
 		CloseHandle(pi.hProcess);
 		CloseHandle(pi.hThread);
@@ -2876,6 +2893,25 @@ static bool run_command_line(const std::wstring& application_path, const std::ws
 
 	core::log(__FUNCTION__, platform::last_os_error());
 	return false;
+}
+
+// The program's own name first, as CreateProcess's command line has it, and each argument quoted for the parser
+// that splits it again; nothing where an argument holds a NUL, which no command line can carry.
+static std::optional<std::wstring> command_line_of(const core::file_path exe,
+                                                   const std::span<const std::string> arguments)
+{
+	auto command_line = platform::quote_command_arg(exe.str());
+	for (const auto& argument : arguments)
+	{
+		if (argument.contains('\0'))
+		{
+			core::log(__FUNCTION__, "An argument holds a NUL, which no program can be given");
+			return std::nullopt;
+		}
+		command_line += ' ';
+		command_line += platform::quote_command_arg(argument);
+	}
+	return core::utf8_to_utf16(command_line);
 }
 
 bool platform::run(const std::string_view cmd)
@@ -2890,19 +2926,19 @@ bool platform::run(const core::file_path exe, const std::string_view cmd)
 	return run_command_line(to_file_system_path(exe), core::utf8_to_utf16(cmd));
 }
 
-// The program's own name first, as CreateProcess's command line has it, and each argument quoted for the parser
-// that splits it again.
 bool platform::launch(const core::file_path exe, const std::span<const std::string> arguments)
 {
 	if (exe.is_empty() || detail::agent_skips_opening(exe.str())) return false;
-	auto command_line = quote_command_arg(exe.str());
-	for (const auto& argument : arguments)
-	{
-		if (argument.find('\0') != std::string::npos) return false;
-		command_line += ' ';
-		command_line += quote_command_arg(argument);
-	}
-	return run_command_line(to_file_system_path(exe), core::utf8_to_utf16(command_line));
+	const auto command_line = command_line_of(exe, arguments);
+	return command_line && run_command_line(to_file_system_path(exe), *command_line);
+}
+
+// A console program gets a console of its own rather than sharing one this process may have been given.
+bool platform::detail::start_terminal(const terminal_launch& launch)
+{
+	const auto command_line = command_line_of(launch.exe, launch.arguments);
+	return command_line && run_command_line(to_file_system_path(launch.exe), *command_line, CREATE_NEW_CONSOLE,
+	                                        to_shell_path(launch.working_dir));
 }
 
 static bool run_explorer(const std::wstring& path)
@@ -3024,7 +3060,6 @@ uint32_t platform::dialog_filter_index(const std::vector<file_dialog_filter>& fi
 	return os::file_dialog_filter_index(os_filters, path);
 }
 
-
 bool platform::prompt_for_open_paths(std::vector<core::file_path>& paths,
                                      const std::vector<file_dialog_filter>& filters, const bool allow_multiple)
 {
@@ -3051,65 +3086,6 @@ bool platform::prompt_for_save_path(core::file_path& path, const std::vector<fil
 	if (!result.accepted()) return false;
 	path = core::file_path(result.paths.front());
 	return true;
-}
-
-// autocrop
-// https://github.com/rajbot/autocrop
-
-// Scanning example
-// https://microsoft.visualstudio.com/OS/_git/os?path=%2Fprintscan%2Fui%2FDocCenter%2FScan%2Fmainfrmscan.cpp&version=GBofficial%2Frsmaster&_a=contents
-
-platform::scan_result platform::scan(const core::folder_path save_path)
-{
-	scan_result result;
-
-	LONG num_files = 0;
-	BSTR* file_paths = nullptr;
-	ComPtr<IWiaItem2> pItem;
-
-	// Create the device manager
-	ComPtr<IWiaDevMgr2> pWiaDevMgr2;
-	auto hr = CoCreateInstance(CLSID_WiaDevMgr2, nullptr, CLSCTX_LOCAL_SERVER,
-	                           IID_PPV_ARGS(pWiaDevMgr2.GetAddressOf()));
-
-	if (SUCCEEDED(hr))
-	{
-		// create a scan dialog and a select device UI
-		const bstr_t folder(to_shell_path(save_path).c_str());
-		const bstr_t name(L"scan");
-
-		hr = pWiaDevMgr2->GetImageDlg(0, nullptr, app_wnd(), folder, name, &num_files, &file_paths, &pItem);
-
-		if (SUCCEEDED(hr) && num_files > 0 && file_paths)
-		{
-			result.saved_file_path = to_file_path(file_paths[0]);
-			result.success = true;
-		}
-
-		if (SUCCEEDED(hr) && num_files && file_paths)
-		{
-			for (auto i = 0; i < num_files; i++)
-			{
-				SysFreeString(file_paths[i]);
-			}
-
-			CoTaskMemFree(file_paths);
-		}
-	}
-
-	if (FAILED(hr))
-	{
-		if (WIA_S_NO_DEVICE_AVAILABLE == hr)
-		{
-			result.error_message = platform::text().error_connect_scanner;
-		}
-		else
-		{
-			result.error_message = platform::text().error_scanner;
-		}
-	}
-
-	return result;
 }
 
 static bool invoke_assoc(const ComPtr<IAssocHandler>& handler, const std::vector<core::file_path>& files,
@@ -3229,16 +3205,16 @@ static std::wstring read_cert_name(const std::wstring& path)
 
 // CRYPT_E_SECURITY_SETTINGS
 
-static bool verify_package(const core::file_path path_in)
+static bool verify_package(const core::file_path path_in, const std::string_view expected_signer)
 {
-	constexpr std::string_view expected_signer = "Zachariah Walker";
+	if (expected_signer.empty()) return false;
 
 	const auto path = platform::to_file_system_path(path_in);
 	const auto cert_name = core::trim(core::utf16_to_utf8(read_cert_name(path)));
 
-	// Pin updates to the author. A suffix match keeps certificate renewals working when the subject
-	// carries a prefix such as "Open Source Developer Zachariah Walker", while a plain substring
-	// match would also accept an unrelated signer whose name merely contains the author's name.
+	// Pin updates to the caller's publisher. A suffix match keeps certificate renewals working when the subject
+	// carries a prefix such as "Open Source Developer <Name>", while a plain substring match would also accept an
+	// unrelated signer whose name merely contains the publisher's name.
 	const auto signer_matches = cert_name == expected_signer ||
 	                            core::ends(cert_name, std::string(" ").append(expected_signer));
 
@@ -3264,9 +3240,12 @@ static bool verify_package(const core::file_path path_in)
 }
 
 void platform::download_and_verify(const std::string_view host, const std::string_view file_name,
-                                   const std::function<void(core::file_path)>& complete)
+                                   const std::string_view expected_signer,
+                                   const core::function_ref<void(core::file_path)> complete)
 {
-	const auto download_path = known_path(known_folder::downloads).combine_file(file_name);
+	const auto updates_folder = known_path(known_folder::app_cache_data).combine("updates");
+	create_folder(updates_folder);
+	const auto download_path = updates_folder.combine_file(file_name);
 
 	web_request req;
 	req.path = file_name;
@@ -3275,18 +3254,20 @@ void platform::download_and_verify(const std::string_view host, const std::strin
 	const auto con = connect_to_host(host);
 	const auto response = send_request(con, req);
 
-	if (response.status_code == 200 && verify_package(download_path))
+	if (response.status_code == 200 && verify_package(download_path, expected_signer))
 	{
 		complete(download_path);
 	}
 	else
 	{
+		delete_file(download_path);
 		complete({});
 	}
 }
 
 platform::file_op_result platform::install(const core::file_path installer_path,
-                                           const core::folder_path destination_folder, const bool silent,
+                                           const core::folder_path destination_folder,
+                                           const std::string_view expected_signer, const bool silent,
                                            const bool run_app_after_install)
 {
 	auto command_line = L"\""s + to_shell_path(installer_path) + L"\""s;
@@ -3294,7 +3275,7 @@ platform::file_op_result platform::install(const core::file_path installer_path,
 	if (run_app_after_install) command_line += L" /RR";
 	command_line += L" /D="s + to_shell_path(destination_folder);
 
-	const auto is_verified = verify_package(installer_path);
+	const auto is_verified = verify_package(installer_path, expected_signer);
 	const auto success = is_verified && run_command_line(to_shell_path(installer_path), command_line);
 
 	file_op_result result;
@@ -3355,12 +3336,6 @@ core::file_path platform::temp_file(const std::string_view ext, const core::fold
 	return result;
 }
 
-// The shell sets the desktop background, shows the properties sheet, prints and drives a scanner on every Windows.
-bool platform::can_set_desktop_wallpaper()
-{
-	return true;
-}
-
 bool platform::can_show_file_properties()
 {
 	return true;
@@ -3371,30 +3346,6 @@ bool platform::can_print()
 	return true;
 }
 
-bool platform::can_scan()
-{
-	return true;
-}
-
-void platform::set_desktop_wallpaper(const core::file_path path)
-{
-	const auto path_w = to_shell_path(path);
-
-	// IDesktopWallpaper new windows 10 API
-	ComPtr<IActiveDesktop> sAD;
-	const auto hr = CoCreateInstance(CLSID_ActiveDesktop, nullptr, CLSCTX_ALL, IID_PPV_ARGS(sAD.GetAddressOf()));
-
-	if (SUCCEEDED(hr))
-	{
-		constexpr WALLPAPEROPT options = {sizeof(WALLPAPEROPT), WPSTYLE_CENTER};
-		sAD->SetWallpaper(path_w.c_str(), 0);
-		sAD->SetWallpaperOptions(&options, 0);
-		sAD->ApplyChanges(AD_APPLY_ALL);
-	}
-
-	SystemParametersInfo(SPI_SETDESKWALLPAPER, 0, (LPVOID)path_w.c_str(), SPIF_SENDCHANGE);
-}
-
 void platform::show_file_properties(const std::vector<core::file_path>& files,
                                     const std::vector<core::folder_path>& folders)
 {
@@ -3402,76 +3353,6 @@ void platform::show_file_properties(const std::vector<core::file_path>& files,
 	const ComPtr<items_data_object> p = new items_data_object();
 	p->cache(files, folders);
 	SHMultiFileProperties(p.Get(), 0);
-}
-
-HRESULT GetPIDLFromPath(const LPCWSTR pszPath, __out PIDLIST_ABSOLUTE* ppidl) noexcept
-{
-	return SHParseDisplayName(pszPath, nullptr, ppidl, 0, nullptr);
-}
-
-bool platform::has_burner()
-{
-	bool result = false;
-
-	ComPtr<ICDBurn> spBurn;
-	const auto hr = CoCreateInstance(CLSID_CDBurn, nullptr, CLSCTX_ALL, IID_PPV_ARGS(spBurn.GetAddressOf()));
-
-	if (SUCCEEDED(hr))
-	{
-		BOOL has_default_burner = FALSE;
-
-		if (SUCCEEDED(spBurn->HasRecordableDrive(&has_default_burner)))
-		{
-			result = has_default_burner != FALSE;
-		}
-	}
-
-	return result;
-}
-
-bool platform::burn_to_cd(const std::vector<core::file_path>& files, const std::vector<core::folder_path>& folders)
-{
-	if (detail::agent_skips("the disc burner")) return false;
-	bool result = false;
-
-	ComPtr<ICDBurn> spBurn;
-	const auto hr = CoCreateInstance(CLSID_CDBurn, nullptr, CLSCTX_ALL, IID_PPV_ARGS(spBurn.GetAddressOf()));
-
-	if (SUCCEEDED(hr))
-	{
-		WCHAR szDefaultBurnerPath[4];
-		if (SUCCEEDED(spBurn->GetRecorderDriveLetter(szDefaultBurnerPath, std::size(szDefaultBurnerPath))))
-		{
-			PIDLIST_ABSOLUTE pidlBurner = nullptr;
-
-			// Convert the path to a PIDL
-			if (SUCCEEDED(GetPIDLFromPath(szDefaultBurnerPath, &pidlBurner)))
-			{
-				// Get the IShellFolder for that PIDL
-				ComPtr<IShellFolder> spShellFolder;
-				if (SUCCEEDED(SHBindToObject(nullptr, pidlBurner, nullptr, IID_PPV_ARGS(&spShellFolder))))
-				{
-					// Get the IDropTarget for that IShellFolder
-					ComPtr<IDropTarget> spDropTarget;
-					if (SUCCEEDED(spShellFolder->CreateViewObject(app_wnd(), IID_PPV_ARGS(&spDropTarget))))
-					{
-						const ComPtr<items_data_object> data = new items_data_object();
-						data->cache(files, folders);
-
-						constexpr POINTL pt = {0};
-						DWORD dwEffect = DROPEFFECT_LINK | DROPEFFECT_MOVE | DROPEFFECT_COPY;
-
-						if (SUCCEEDED(spDropTarget->DragEnter(data.Get(), MK_LBUTTON, pt, &dwEffect)))
-						{
-							result = SUCCEEDED(spDropTarget->Drop(data.Get(), MK_LBUTTON, pt, &dwEffect));
-						}
-					}
-				}
-			}
-		}
-	}
-
-	return result;
 }
 
 void platform::print(const std::vector<core::file_path>& files, const std::vector<core::folder_path>& folders)
@@ -3571,7 +3452,8 @@ std::optional<std::string> platform::clipboard_text()
 	return std::move(result.text);
 }
 
-platform::drop_effect platform::perform_drag(const std::any& frame_handle, const std::vector<core::file_path>& files,
+platform::drop_effect platform::perform_drag(const native_window_handle frame_handle,
+                                             const std::vector<core::file_path>& files,
                                              const std::vector<core::folder_path>& folders)
 {
 	const ComPtr<items_drop_source> source = new items_drop_source();
@@ -3581,7 +3463,7 @@ platform::drop_effect platform::perform_drag(const std::any& frame_handle, const
 	DWORD result_effect = DROPEFFECT_NONE;
 	const auto hr = DoDragDrop(data.Get(), source.Get(), DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
 	                           &result_effect);
-	::PostMessage(std::any_cast<HWND>(frame_handle), WM_LBUTTONUP, 0, 0);
+	if (const auto hwnd = frame_handle.as<HWND>(native_window_kind::win32)) ::PostMessage(hwnd, WM_LBUTTONUP, 0, 0);
 	return DRAGDROP_S_DROP == hr ? to_drop_effect(result_effect) : drop_effect::none;
 }
 
@@ -3620,6 +3502,41 @@ platform::data_object_probe platform::probe_drag_data_object(const std::vector<c
 	const ComPtr<items_data_object> data = new items_data_object();
 	data->cache(files, folders);
 	return probe_drag_data_object_impl(data.Get());
+}
+
+static void probe_shell_id_list(items_data_object* const data, platform::data_object_probe& result)
+{
+	STGMEDIUM medium{};
+	FORMATETC fmt = clipboard_formats::DropShellItems;
+	if (data->GetData(&fmt, &medium) != S_OK || !medium.hGlobal) return;
+
+	if (auto* const pida = static_cast<LPIDA>(GlobalLock(medium.hGlobal)))
+	{
+		// The CIDA is a foreign buffer, so cidl and every offset are validated against the allocation.
+		const auto cb = GlobalSize(medium.hGlobal);
+		constexpr auto header = sizeof(UINT) * 2;
+		if (cb >= header && pida->cidl <= (cb - header) / sizeof(UINT))
+		{
+			result.shell_id_list_count = static_cast<int>(pida->cidl);
+			auto* const base = std::bit_cast<uint8_t*>(pida);
+			if (pida->aoffset[0] < cb)
+			{
+				auto* const folder = std::bit_cast<PCIDLIST_ABSOLUTE>(base + pida->aoffset[0]);
+				for (uint32_t i = 0; i < pida->cidl; ++i)
+				{
+					if (pida->aoffset[i + 1] >= cb) continue;
+					auto* const child = std::bit_cast<PCUIDLIST_RELATIVE>(base + pida->aoffset[i + 1]);
+					auto* const full = ILCombine(folder, child);
+					if (!full) continue;
+					wchar_t path[MAX_PATH * 4] = {};
+					if (SHGetPathFromIDListW(full, path)) result.shell_id_list_paths.emplace_back(path);
+					ILFree(full);
+				}
+			}
+		}
+		GlobalUnlock(medium.hGlobal);
+	}
+	ReleaseStgMedium(&medium);
 }
 
 static platform::data_object_probe probe_drag_data_object_impl(items_data_object* const data)
@@ -3718,52 +3635,7 @@ static platform::data_object_probe probe_drag_data_object_impl(items_data_object
 	}
 
 	// 4. CFSTR_SHELLIDLIST -> parse the CIDA and resolve each PIDL back to a path.
-	{
-		STGMEDIUM medium{};
-		FORMATETC fmt = clipboard_formats::DropShellItems;
-		if (data->GetData(&fmt, &medium) == S_OK && medium.hGlobal)
-		{
-			if (auto* const pida = static_cast<LPIDA>(GlobalLock(medium.hGlobal)))
-			{
-				// The CIDA is a foreign buffer, so cidl and every offset are validated against the allocation.
-				const auto cb = GlobalSize(medium.hGlobal);
-				constexpr auto header = sizeof(UINT) * 2;
-
-				if (cb >= header && pida->cidl <= (cb - header) / sizeof(UINT))
-				{
-					result.shell_id_list_count = static_cast<int>(pida->cidl);
-
-					auto* const base = std::bit_cast<uint8_t*>(pida);
-
-					if (pida->aoffset[0] < cb)
-					{
-						auto* const folder = std::bit_cast<PCIDLIST_ABSOLUTE>(base + pida->aoffset[0]);
-
-						for (uint32_t i = 0; i < pida->cidl; ++i)
-						{
-							if (pida->aoffset[i + 1] >= cb) continue;
-
-							auto* const child = std::bit_cast<PCUIDLIST_RELATIVE>(base + pida->aoffset[i + 1]);
-
-							if (auto* const full = ILCombine(folder, child))
-							{
-								wchar_t path[MAX_PATH * 4] = {};
-								if (SHGetPathFromIDListW(full, path))
-								{
-									result.shell_id_list_paths.emplace_back(path);
-								}
-								ILFree(full);
-							}
-						}
-					}
-				}
-
-				GlobalUnlock(medium.hGlobal);
-			}
-
-			ReleaseStgMedium(&medium);
-		}
-	}
+	probe_shell_id_list(data, result);
 
 	return result;
 }
@@ -3907,7 +3779,8 @@ static platform::file_op_result recycle_only(const std::vector<core::file_path>&
 		ComPtr<IShellItem> parent;
 		hr = next.item->GetParent(&parent);
 		if (SUCCEEDED(hr) && parent) hr = parent->BindToHandler(nullptr, BHID_Transfer, IID_PPV_ARGS(&next.source));
-		if (FAILED(hr) || !next.source) return failed(hr, std::format("{} cannot be recycled", core::utf16_to_utf8(path)));
+		if (FAILED(hr) || !next.source)
+			return failed(hr, std::format("{} cannot be recycled", core::utf16_to_utf8(path)));
 		pending.push_back(std::move(next));
 	}
 
@@ -3916,7 +3789,8 @@ static platform::file_op_result recycle_only(const std::vector<core::file_path>&
 		ComPtr<IShellItem> recycled;
 		const auto hr = pending[i].source->RecycleItem(pending[i].item.Get(), bin.Get(), TSF_NORMAL, &recycled);
 		if (FAILED(hr) || !recycled)
-			return failed(FAILED(hr) ? hr : E_FAIL, std::format("{} cannot be recycled", core::utf16_to_utf8(paths[i])));
+			return failed(FAILED(hr) ? hr : E_FAIL,
+			              std::format("{} cannot be recycled", core::utf16_to_utf8(paths[i])));
 	}
 	return {platform::file_op_result_code::ok};
 }
@@ -4500,100 +4374,4 @@ std::vector<platform::file_info> platform::select_files(const core::item_selecto
 	}
 
 	return results;
-}
-
-platform::file_op_result platform::write_shell_tags(const core::file_path path, const std::vector<std::string>& tags)
-{
-	const auto fail = [](const std::string_view step, const HRESULT hr)
-	{
-		return file_op_result{file_op_result_code::failed,
-		                      std::format("{} failed: {}", step, format_os_error(static_cast<DWORD>(hr)))};
-	};
-
-	ComPtr<IPropertyStore> propStore;
-	const auto w = to_shell_path(path);
-	HRESULT hr = SHGetPropertyStoreFromParsingName(w.c_str(), nullptr, GPS_READWRITE, IID_PPV_ARGS(&propStore));
-
-	if (FAILED(hr)) return fail("SHGetPropertyStoreFromParsingName"sv, hr);
-
-	PROPVARIANT propVar;
-	PropVariantInit(&propVar);
-
-	if (tags.empty())
-	{
-		propVar.vt = VT_EMPTY;
-	}
-	else
-	{
-		std::vector<std::wstring> wide_tags;
-		wide_tags.reserve(tags.size());
-		for (const auto& t : tags) wide_tags.emplace_back(core::utf8_to_utf16(t));
-
-		std::vector<PCWSTR> ptrs;
-		ptrs.reserve(wide_tags.size());
-		for (const auto& wt : wide_tags) ptrs.push_back(wt.c_str());
-
-		hr = InitPropVariantFromStringVector(ptrs.data(), static_cast<ULONG>(ptrs.size()), &propVar);
-
-		if (FAILED(hr)) return fail("InitPropVariantFromStringVector"sv, hr);
-	}
-
-	hr = propStore->SetValue(PKEY_Keywords, propVar);
-	PropVariantClear(&propVar);
-
-	if (FAILED(hr)) return fail("IPropertyStore::SetValue"sv, hr);
-
-	hr = propStore->Commit();
-
-	if (FAILED(hr)) return fail("IPropertyStore::Commit"sv, hr);
-
-	return {file_op_result_code::ok};
-}
-
-platform::metadata_result platform::read_shell_metadata(const core::file_path path)
-{
-	metadata_result result;
-
-	ComPtr<IPropertyStore> propStore;
-	const auto w = to_shell_path(path);
-	HRESULT hr = SHGetPropertyStoreFromParsingName(w.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(&propStore));
-
-	if (FAILED(hr)) return result;
-
-	PROPVARIANT propVar;
-	PropVariantInit(&propVar);
-
-	if (SUCCEEDED(propStore->GetValue(PKEY_Keywords, &propVar)))
-	{
-		if (propVar.vt == (VT_VECTOR | VT_LPWSTR))
-		{
-			for (ULONG i = 0; i < propVar.calpwstr.cElems; ++i)
-			{
-				result.tags.emplace_back(core::utf16_to_utf8(propVar.calpwstr.pElems[i]));
-			}
-		}
-		PropVariantClear(&propVar);
-	}
-
-	PropVariantInit(&propVar);
-	if (SUCCEEDED(propStore->GetValue(PKEY_Title, &propVar)))
-	{
-		if (propVar.vt == VT_LPWSTR && propVar.pwszVal)
-		{
-			result.title = core::utf16_to_utf8(propVar.pwszVal);
-		}
-		PropVariantClear(&propVar);
-	}
-
-	PropVariantInit(&propVar);
-	if (SUCCEEDED(propStore->GetValue(PKEY_Rating, &propVar)))
-	{
-		if (propVar.vt == VT_UI4)
-		{
-			result.rating = static_cast<int>(propVar.ulVal);
-		}
-		PropVariantClear(&propVar);
-	}
-
-	return result;
 }

@@ -83,7 +83,11 @@ namespace
 			return platform::drop_effect::copy;
 		}
 
-		void drag_leave() override { ++leaves; }
+		bool on_event(const platform::window_event& event) override
+		{
+			return platform::dispatch_window_event(event,
+			                                       [this](const platform::window_drag_leave_event&) { ++leaves; });
+		}
 
 		std::vector<over> overs;
 		std::vector<drop> drops;
@@ -98,13 +102,12 @@ namespace
 	class drop_window
 	{
 	public:
-		explicit drop_window(const bool accepts_drops) : _events(std::make_shared<recording_events>())
+		explicit drop_window(const bool accepts_drops)
 		{
 			platform::window_options options;
-			options.kind = platform::window_kind::app;
+			options.spec = platform::app_window_spec{.accepts_drops = accepts_drops};
 			options.offscreen = true;
 			options.client_size = {320, 200};
-			options.accepts_drops = accepts_drops;
 			_window = platform::create_window(options, _events);
 			_sdl = dynamic_cast<sdl_window*>(_window.get());
 		}
@@ -120,7 +123,7 @@ namespace
 		bool valid() const { return _sdl != nullptr; }
 		SDL_WindowID id() const { return _sdl ? _sdl->id() : 0; }
 		platform::window& window() const { return *_window; }
-		recording_events& events() const { return *_events; }
+		recording_events& events() const { return _events; }
 
 		// Where a point in the window's own units is, in pixels.
 		core::pointi pixels(const float x, const float y) const
@@ -130,7 +133,8 @@ namespace
 		}
 
 	private:
-		std::shared_ptr<recording_events> _events;
+		// Declared before the window, which tells it what it hears for as long as it lives.
+		mutable recording_events _events;
 		platform::window_ptr _window;
 		sdl_window* _sdl = nullptr;
 	};
@@ -375,7 +379,7 @@ namespace
 
 	void should_leave_dragging_out_of_the_application_unavailable()
 	{
-		assert_equal(true, platform::perform_drag(std::any{}, {}, {}) == platform::drop_effect::none,
+		assert_equal(true, platform::perform_drag({}, {}, {}) == platform::drop_effect::none,
 		             "a drag out of the application ends with nothing dropped");
 		assert_equal(false, platform::begin_file_drag(nullptr, {}), "and one that begins a file drag is refused");
 	}

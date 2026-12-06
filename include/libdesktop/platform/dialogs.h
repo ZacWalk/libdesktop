@@ -82,15 +82,6 @@ namespace platform
 	// one it began with.
 	void set_message_boxes(message_boxes boxes);
 
-	enum class modal_field_kind
-	{
-		text,
-		check_box,
-		choice,
-		search_list,
-		action
-	};
-
 	using modal_value = std::variant<std::string, bool, int64_t>;
 
 	struct modal_preview
@@ -100,23 +91,50 @@ namespace platform
 		std::vector<uint32_t> bgra_pixels;
 	};
 
-	struct modal_field
+	struct modal_text_field
 	{
-		uint32_t id = 0;
-		modal_field_kind kind = modal_field_kind::text;
-		std::string label;
-		modal_value value = std::string{};
-		std::vector<std::pair<std::string, int64_t>> choices;
-		std::function<void()> action;
-		// An action that fills the form in: given each field's value as it stands, it changes those it fills - a
-		// Browse button its folder's text - and the dialog shows what it changed. Run after action.
-		std::function<void(std::map<uint32_t, modal_value>& values)> fill;
-		bool enabled = true;
+		std::string value{};
 		// A text a folder path is typed into, which drops down the folders the path names as it is typed.
 		bool folder_completion = false;
 		// What of a text is selected when it first has the keyboard, as UTF-8 byte offsets from its start: all of it
 		// where unset. A rename selects the name and leaves its extension.
-		std::optional<std::pair<size_t, size_t>> selection;
+		std::optional<std::pair<size_t, size_t>> selection{};
+	};
+
+	struct modal_check_field
+	{
+		bool value = false;
+	};
+
+	struct modal_choice_field
+	{
+		int64_t value = 0;
+		std::vector<std::pair<std::string, int64_t>> choices{};
+	};
+
+	struct modal_search_list_field
+	{
+		int64_t value = 0;
+		std::vector<std::pair<std::string, int64_t>> choices{};
+	};
+
+	struct modal_action_field
+	{
+		std::function<void()> action{};
+		// An action that fills the form in: given each field's value as it stands, it changes those it fills - a
+		// Browse button its folder's text - and the dialog shows what it changed. Run after action.
+		std::function<void(std::map<uint32_t, modal_value>& values)> fill{};
+	};
+
+	using modal_field_spec = std::variant<modal_text_field, modal_check_field, modal_choice_field,
+	                                      modal_search_list_field, modal_action_field>;
+
+	struct modal_field
+	{
+		uint32_t id = 0;
+		std::string label{};
+		modal_field_spec spec{modal_text_field{}};
+		bool enabled = true;
 	};
 
 	struct modal_definition

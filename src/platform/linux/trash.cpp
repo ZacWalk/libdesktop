@@ -356,7 +356,7 @@ namespace platform::linux_detail
 		for (const auto c : path)
 		{
 			const auto is_plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-			                      unreserved_marks.find(c) != std::string_view::npos;
+			                      unreserved_marks.contains(c);
 
 			if (is_plain)
 			{

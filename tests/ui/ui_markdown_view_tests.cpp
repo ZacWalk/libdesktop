@@ -39,7 +39,7 @@ namespace
 		view.set_buffer(buffer, {});
 
 		ui::test::fake_measure_context measure;
-		view.on_placed(measure);
+		view.send_event(ui::placed_event{&measure});
 		return buffer;
 	}
 
@@ -110,8 +110,7 @@ namespace
 			for (auto y = 0; y < surface.dimensions().cy; ++y)
 			{
 				const auto* row = reinterpret_cast<const core::color32*>(surface.pixels() + y * surface.stride());
-				if (const auto* end = row + surface.dimensions().cx; std::find(row, end, color) != end)
-					return true;
+				if (const auto* end = row + surface.dimensions().cx; std::find(row, end, color) != end) return true;
 			}
 			return false;
 		};
@@ -120,8 +119,8 @@ namespace
 		assert_equal(true, color_present(ui::text_style::md_code), "fenced code has the preview's code ink");
 		const auto point = core::pointi(map.bounds.center().x, map.bounds.bottom - 1);
 		const auto caret = buffer->cursor_pos();
-		view.on_pointer_down({.loc = point});
-		view.on_pointer_up({.loc = point});
+		view.send_event(ui::pointer_down_event{{.loc = point}});
+		view.send_event(ui::pointer_up_event{{.loc = point}});
 		assert_equal(true, view.scroll_offset().y > 0 && buffer->cursor_pos() == caret,
 		             "clicking the preview's map scrolls without affecting its text");
 	}
@@ -136,8 +135,8 @@ namespace
 		ui::test::fake_draw_context draw{core::recti(0, 0, 480, 320)};
 		view.paint(draw, false);
 		const auto drawn = draw.drawn_text();
-		assert_equal(true, drawn.find("Title") != std::string::npos, "heading text is drawn");
-		assert_equal(true, drawn.find("item one") != std::string::npos, "list text is drawn");
+		assert_equal(true, drawn.contains("Title"), "heading text is drawn");
+		assert_equal(true, drawn.contains("item one"), "list text is drawn");
 
 		const auto marker_color = core::color(theme.style_color(ui::text_style::md_marker));
 		const auto heading_color = core::color(theme.style_color(ui::text_style::md_heading1));
@@ -145,7 +144,7 @@ namespace
 		bool saw_heading = false;
 		for (const auto& text : draw.texts)
 		{
-			if (text.text.find('#') != std::string::npos && text.color == marker_color) saw_marker = true;
+			if (text.text.contains('#') && text.color == marker_color) saw_marker = true;
 			if (text.color == heading_color) saw_heading = true;
 		}
 		assert_equal(true, saw_marker, "Markdown marker is visible");
@@ -153,7 +152,7 @@ namespace
 
 		bool saw_separator = false;
 		for (const auto& text : draw.texts)
-			if (text.text.find("---") != std::string::npos) saw_separator = true;
+			if (text.text.contains("---")) saw_separator = true;
 		assert_equal(true, saw_separator, "table separator is drawn");
 	}
 
@@ -177,27 +176,27 @@ namespace
 		view.set_link_handler([&](const std::string_view target) { followed = target; });
 		assert_equal(true, view.has_link_handler(), "link handler is installed");
 
-		view.on_pointer_down({.loc = link_point});
-		view.on_pointer_up({.loc = link_point});
+		view.send_event(ui::pointer_down_event{{.loc = link_point}});
+		view.send_event(ui::pointer_up_event{{.loc = link_point}});
 		assert_equal_strict("https://example.invalid/x", followed, "click invokes link handler");
 
 		followed.clear();
-		view.on_pointer_down({.loc = plain_point});
-		view.on_pointer_up({.loc = link_point});
+		view.send_event(ui::pointer_down_event{{.loc = plain_point}});
+		view.send_event(ui::pointer_up_event{{.loc = link_point}});
 		assert_equal_strict("", followed, "moved press is a drag");
 
 		followed.clear();
 		view.set_selection(ui::text_selection{});
-		view.on_pointer_down({.loc = plain_point});
-		view.on_pointer_move({.loc = link_point, .captured = true});
-		view.on_pointer_up({.loc = link_point});
+		view.send_event(ui::pointer_down_event{{.loc = plain_point}});
+		view.send_event(ui::pointer_move_event{{.loc = link_point, .captured = true}});
+		view.send_event(ui::pointer_up_event{{.loc = link_point}});
 		assert_equal(true, view.has_current_selection(), "drag selects text");
 		assert_equal_strict("", followed, "selection drag does not follow link");
 
 		followed.clear();
 		view.set_selection(ui::text_selection{});
-		view.on_pointer_down({.loc = {link_point.x, link_point.y + 5000}});
-		view.on_pointer_up({.loc = {link_point.x, link_point.y + 5000}});
+		view.send_event(ui::pointer_down_event{{.loc = {link_point.x, link_point.y + 5000}}});
+		view.send_event(ui::pointer_up_event{{.loc = {link_point.x, link_point.y + 5000}}});
 		assert_equal_strict("", followed, "empty space below has no link");
 		assert_equal_strict("", view.link_at({5000, link_point.y}), "empty space beside text has no link");
 	}
@@ -254,7 +253,7 @@ namespace
 		bool saw_selected_cell = false;
 		for (const auto& text : draw.texts)
 		{
-			if (text.text.find("ok") == std::string::npos) continue;
+			if (!text.text.contains("ok")) continue;
 			for (const auto& fill : draw.fills)
 			{
 				if (fill.color == selected_background && fill.rect.left <= text.clip.left &&
@@ -280,25 +279,25 @@ namespace
 		const auto x = view.left_pad() + (widths[0] + 3) * view.font_extent().cx;
 		const auto y = view.text_to_client({0, 0}).y + 2;
 		assert_equal(true, view.cursor_at({x, y}) == platform::cursor::left_right, "table divider cursor");
-		view.on_pointer_down({.loc = {x, y}});
-		view.on_pointer_move({.loc = {x + 24, y + 500}, .captured = true});
+		view.send_event(ui::pointer_down_event{{.loc = {x, y}}});
+		view.send_event(ui::pointer_move_event{{.loc = {x + 24, y + 500}, .captured = true}});
 		assert_equal(widths[0] + 3, view._tables.front().col_widths[0], "captured header resize changes cells");
 		assert_equal(false, buffer->has_selection(), "resizing is not text selection");
 		assert_equal_strict(source, buffer->str(), "resizing never edits Markdown source");
-		assert_equal(true, view.on_key(platform::keys::ESCAPE, {}), "Escape consumes the resize");
+		assert_equal(true, view.send_event(ui::key_event{platform::key::escape, {}}), "Escape consumes the resize");
 		assert_equal(widths[0], view._tables.front().col_widths[0], "Escape restores the table");
-		view.on_pointer_up({.loc = {x + 24, y}});
+		view.send_event(ui::pointer_up_event{{.loc = {x + 24, y}}});
 		assert_equal(widths[0], view._tables.front().col_widths[0], "release cannot restart cancelled drag");
-		view.on_pointer_down({.loc = {x, y}});
-		view.on_pointer_move({.loc = {x + 16, y}, .captured = true});
-		view.on_pointer_up({.loc = {x + 16, y}});
+		view.send_event(ui::pointer_down_event{{.loc = {x, y}}});
+		view.send_event(ui::pointer_move_event{{.loc = {x + 16, y}, .captured = true}});
+		view.send_event(ui::pointer_up_event{{.loc = {x + 16, y}}});
 		view.layout();
 		assert_equal(widths[0] + 2, view._tables.front().col_widths[0], "size survives document relayout");
-		view.on_double_click({.loc = {x + 16, y}});
+		view.send_event(ui::double_click_event{{.loc = {x + 16, y}}});
 		assert_equal(widths[0], view._tables.front().col_widths[0], "double click fits content");
-		view.on_pointer_down({.loc = {x, y}});
-		view.on_pointer_move({.loc = {x + 32, y}, .captured = true});
-		view.on_pointer_move({.loc = {x + 32, y}, .captured = false});
+		view.send_event(ui::pointer_down_event{{.loc = {x, y}}});
+		view.send_event(ui::pointer_move_event{{.loc = {x + 32, y}, .captured = true}});
+		view.send_event(ui::pointer_move_event{{.loc = {x + 32, y}, .captured = false}});
 		assert_equal(widths[0], view._tables.front().col_widths[0], "capture loss restores the width");
 	}
 
@@ -393,12 +392,12 @@ namespace
 		bool plain_run = false;
 		for (const auto& text : draw.texts)
 		{
-			if (text.text.find("asked") != std::string::npos)
+			if (text.text.contains("asked"))
 			{
 				quoted = true;
 				assert_equal(true, text.color == quote_color, "quote style reaches its text");
 			}
-			if (text.text.find("answered") != std::string::npos)
+			if (text.text.contains("answered"))
 			{
 				plain_run = true;
 				assert_equal(true, text.color == normal_color, "normal style remains normal");
@@ -412,17 +411,16 @@ namespace
 		ui::test::recording_view_host host;
 		const ui::view_theme theme;
 		ui::test::fake_clipboard clipboard;
-		markdown_probe view(host, theme, nullptr, &clipboard);
+		markdown_probe view(host, theme, ui::view_context::none(), clipboard);
 		const auto buffer = show_markdown(view, host, "first line\nsecond line");
 
-		platform::key_state control;
-		control.control = true;
-		assert_equal(true, view.on_key('A', control), "Ctrl+A selects Markdown source");
+		const auto control = platform::key_state::primary_only();
+		assert_equal(true, view.send_event(ui::key_event{platform::key::a, control}), "Ctrl+A selects Markdown source");
 		assert_equal(true, view.has_current_selection(), "keyboard selection");
-		assert_equal(true, view.on_key('C', control), "Ctrl+C is handled");
+		assert_equal(true, view.send_event(ui::key_event{platform::key::c, control}), "Ctrl+C is handled");
 		assert_equal_strict("first line\r\nsecond line", clipboard.clipboard, "keyboard copy");
 
-		assert_equal(true, view.on_key('X', control), "Ctrl+X is handled");
+		assert_equal(true, view.send_event(ui::key_event{platform::key::x, control}), "Ctrl+X is handled");
 		assert_equal_strict("first line\nsecond line", buffer->str(), "read-only keyboard cut preserves source");
 	}
 

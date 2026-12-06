@@ -10,6 +10,7 @@
 
 #include "window_internal.h"
 #include "clipboard_internal.h"
+#include "../posix/system.h"
 #include "../threads_internal.h"
 #include "../window_metrics.h"
 
@@ -40,6 +41,7 @@ namespace
 		result.alt = (mod & SDL_KMOD_ALT) != 0;
 		// SDL reports AltGr - a layout's third level - apart from Alt; what it types arrives as text.
 		result.alt_graph = (mod & SDL_KMOD_MODE) != 0;
+		result.meta = (mod & SDL_KMOD_GUI) != 0;
 		return result;
 	}
 
@@ -47,79 +49,87 @@ namespace
 	bool is_offscreen_driver()
 	{
 		const auto* const driver = SDL_GetCurrentVideoDriver();
-		return driver && std::string_view(driver) == "offscreen";
+		return driver && (std::string_view(driver) == "offscreen" || std::string_view(driver) == "dummy");
 	}
 
-	char32_t to_key(const SDL_Keycode key)
+	platform::key to_key(const SDL_Keycode key)
 	{
-		if (key >= SDLK_A && key <= SDLK_Z) return U'A' + static_cast<char32_t>(key - SDLK_A);
-		if (key >= SDLK_0 && key <= SDLK_9) return U'0' + static_cast<char32_t>(key - SDLK_0);
-		if (key >= SDLK_F1 && key <= SDLK_F12) return 0x70 + static_cast<char32_t>(key - SDLK_F1);
-		if (key >= SDLK_F13 && key <= SDLK_F24) return 0x7C + static_cast<char32_t>(key - SDLK_F13);
-		if (key >= SDLK_KP_1 && key <= SDLK_KP_9) return 0x61 + static_cast<char32_t>(key - SDLK_KP_1);
+		using enum platform::key;
+		if (key >= SDLK_A && key <= SDLK_Z)
+			return static_cast<platform::key>(std::to_underlying(a) + static_cast<uint16_t>(key - SDLK_A));
+		if (key >= SDLK_0 && key <= SDLK_9)
+			return static_cast<platform::key>(std::to_underlying(d0) + static_cast<uint16_t>(key - SDLK_0));
+		if (key >= SDLK_F1 && key <= SDLK_F12)
+			return static_cast<platform::key>(std::to_underlying(f1) + static_cast<uint16_t>(key - SDLK_F1));
+		if (key >= SDLK_F13 && key <= SDLK_F24)
+			return static_cast<platform::key>(std::to_underlying(f13) + static_cast<uint16_t>(key - SDLK_F13));
+		if (key >= SDLK_KP_1 && key <= SDLK_KP_9)
+			return static_cast<platform::key>(std::to_underlying(numpad1) + static_cast<uint16_t>(key - SDLK_KP_1));
 
 		switch (key)
 		{
-		case SDLK_KP_0: return 0x60;
-		case SDLK_BACKSPACE: return 0x08;
-		case SDLK_TAB: return 0x09;
+		case SDLK_KP_0: return numpad0;
+		case SDLK_BACKSPACE: return backspace;
+		case SDLK_TAB: return tab;
 		case SDLK_RETURN:
-		case SDLK_KP_ENTER: return 0x0D;
+		case SDLK_KP_ENTER: return enter;
 		case SDLK_LSHIFT:
-		case SDLK_RSHIFT: return 0x10;
+		case SDLK_RSHIFT: return shift;
 		case SDLK_LCTRL:
-		case SDLK_RCTRL: return 0x11;
+		case SDLK_RCTRL: return control;
 		case SDLK_LALT:
-		case SDLK_RALT: return 0x12;
-		case SDLK_PAUSE: return 0x13;
-		case SDLK_CAPSLOCK: return 0x14;
-		case SDLK_ESCAPE: return 0x1B;
-		case SDLK_SPACE: return 0x20;
-		case SDLK_PAGEUP: return 0x21;
-		case SDLK_PAGEDOWN: return 0x22;
-		case SDLK_END: return 0x23;
-		case SDLK_HOME: return 0x24;
-		case SDLK_LEFT: return 0x25;
-		case SDLK_UP: return 0x26;
-		case SDLK_RIGHT: return 0x27;
-		case SDLK_DOWN: return 0x28;
-		case SDLK_PRINTSCREEN: return 0x2C;
-		case SDLK_INSERT: return 0x2D;
-		case SDLK_DELETE: return 0x2E;
-		case SDLK_APPLICATION: return 0x5D;
-		case SDLK_KP_MULTIPLY: return 0x6A;
-		case SDLK_KP_PLUS: return 0x6B;
-		case SDLK_KP_MINUS: return 0x6D;
-		case SDLK_KP_PERIOD: return 0x6E;
-		case SDLK_KP_DIVIDE: return 0x6F;
-		case SDLK_NUMLOCKCLEAR: return 0x90;
-		case SDLK_SCROLLLOCK: return 0x91;
-		case SDLK_AC_BACK: return 0xA6;
-		case SDLK_AC_FORWARD: return 0xA7;
-		case SDLK_AC_REFRESH: return 0xA8;
-		case SDLK_AC_STOP: return 0xA9;
-		case SDLK_AC_SEARCH: return 0xAA;
-		case SDLK_AC_BOOKMARKS: return 0xAB;
-		case SDLK_AC_HOME: return 0xAC;
-		case SDLK_MUTE: return 0xAD;
-		case SDLK_VOLUMEDOWN: return 0xAE;
-		case SDLK_VOLUMEUP: return 0xAF;
-		case SDLK_MEDIA_NEXT_TRACK: return 0xB0;
-		case SDLK_MEDIA_PREVIOUS_TRACK: return 0xB1;
-		case SDLK_MEDIA_STOP: return 0xB2;
-		case SDLK_MEDIA_PLAY_PAUSE: return 0xB3;
-		case SDLK_SEMICOLON: return 0xBA;
-		case SDLK_EQUALS: return 0xBB;
-		case SDLK_COMMA: return 0xBC;
-		case SDLK_MINUS: return 0xBD;
-		case SDLK_PERIOD: return 0xBE;
-		case SDLK_SLASH: return 0xBF;
-		case SDLK_GRAVE: return 0xC0;
-		case SDLK_LEFTBRACKET: return 0xDB;
-		case SDLK_BACKSLASH: return 0xDC;
-		case SDLK_RIGHTBRACKET: return 0xDD;
-		case SDLK_APOSTROPHE: return 0xDE;
-		default: return 0;
+		case SDLK_RALT: return alt;
+		case SDLK_PAUSE: return pause;
+		case SDLK_CAPSLOCK: return caps_lock;
+		case SDLK_ESCAPE: return escape;
+		case SDLK_SPACE: return space;
+		case SDLK_PAGEUP: return page_up;
+		case SDLK_PAGEDOWN: return page_down;
+		case SDLK_END: return end;
+		case SDLK_HOME: return home;
+		case SDLK_LEFT: return left;
+		case SDLK_UP: return up;
+		case SDLK_RIGHT: return right;
+		case SDLK_DOWN: return down;
+		case SDLK_PRINTSCREEN: return print_screen;
+		case SDLK_INSERT: return insert;
+		case SDLK_DELETE: return del;
+		case SDLK_LGUI: return left_meta;
+		case SDLK_RGUI: return right_meta;
+		case SDLK_APPLICATION: return menu;
+		case SDLK_KP_MULTIPLY: return numpad_multiply;
+		case SDLK_KP_PLUS: return numpad_add;
+		case SDLK_KP_MINUS: return numpad_subtract;
+		case SDLK_KP_PERIOD: return numpad_decimal;
+		case SDLK_KP_DIVIDE: return numpad_divide;
+		case SDLK_NUMLOCKCLEAR: return num_lock;
+		case SDLK_SCROLLLOCK: return scroll_lock;
+		case SDLK_AC_BACK: return browser_back;
+		case SDLK_AC_FORWARD: return browser_forward;
+		case SDLK_AC_REFRESH: return browser_refresh;
+		case SDLK_AC_STOP: return browser_stop;
+		case SDLK_AC_SEARCH: return browser_search;
+		case SDLK_AC_BOOKMARKS: return browser_favorites;
+		case SDLK_AC_HOME: return browser_home;
+		case SDLK_MUTE: return volume_mute;
+		case SDLK_VOLUMEDOWN: return volume_down;
+		case SDLK_VOLUMEUP: return volume_up;
+		case SDLK_MEDIA_NEXT_TRACK: return media_next_track;
+		case SDLK_MEDIA_PREVIOUS_TRACK: return media_prev_track;
+		case SDLK_MEDIA_STOP: return media_stop;
+		case SDLK_MEDIA_PLAY_PAUSE: return media_play_pause;
+		case SDLK_SEMICOLON: return semicolon;
+		case SDLK_EQUALS: return equal;
+		case SDLK_COMMA: return comma;
+		case SDLK_MINUS: return minus;
+		case SDLK_PERIOD: return period;
+		case SDLK_SLASH: return slash;
+		case SDLK_GRAVE: return grave;
+		case SDLK_LEFTBRACKET: return left_bracket;
+		case SDLK_BACKSLASH: return backslash;
+		case SDLK_RIGHTBRACKET: return right_bracket;
+		case SDLK_APOSTROPHE: return apostrophe;
+		default: return none;
 		}
 	}
 
@@ -225,9 +235,9 @@ namespace
 		                                          : std::max(1, core::round(client_size.cx / chosen->scale));
 		const auto height = client_size.is_empty() ? std::max(200, chosen->usable.h * 3 / 4)
 		                                           : std::max(1, core::round(client_size.cy / chosen->scale));
-		const SDL_Rect logical{chosen->usable.x + (chosen->usable.w - width) / 2,
-		                       chosen->usable.y + (chosen->usable.h - height) / 2, width, height};
-		return physical_rect(logical, chosen->scale);
+		const auto ox = chosen->physical_usable.left + core::round((chosen->usable.w - width) * chosen->scale) / 2;
+		const auto oy = chosen->physical_usable.top + core::round((chosen->usable.h - height) * chosen->scale) / 2;
+		return {ox, oy, ox + core::round(width * chosen->scale), oy + core::round(height * chosen->scale)};
 	}
 }
 
@@ -272,7 +282,11 @@ namespace platform
 			y = std::clamp(y, display->usable.y, display->usable.y + display->usable.h - cy);
 		}
 
-		return window_placement{physical_rect({x, y, cx, cy}, display->scale), maximized != 0};
+		const auto left = display->physical_bounds.left + core::round((x - display->bounds.x) * display->scale);
+		const auto top = display->physical_bounds.top + core::round((y - display->bounds.y) * display->scale);
+		return window_placement{{left, top, left + core::round(cx * display->scale),
+		                         top + core::round(cy * display->scale)},
+		                        maximized != 0};
 	}
 
 	void defer_window_moves(const std::span<const window_move> moves)
@@ -294,11 +308,11 @@ namespace platform
 		return false;
 	}
 
-	window_ptr create_window(const window_options& options, std::weak_ptr<window_events> events)
+	window_ptr create_window(const window_options& options, window_events& events)
 	{
-		if (options.kind == window_kind::child || !SDL_WasInit(SDL_INIT_VIDEO)) return {};
+		if (options.kind() == window_kind::child || !SDL_WasInit(SDL_INIT_VIDEO)) return {};
 
-		auto result = std::make_shared<sdl_detail::sdl_window>(options, std::move(events));
+		auto result = std::make_unique<sdl_detail::sdl_window>(options, events);
 		if (!result->valid()) return {};
 
 		sdl_detail::register_window(result.get());
@@ -309,6 +323,95 @@ namespace platform
 
 namespace platform::sdl_detail
 {
+	void layout_physical_displays(std::vector<display_geometry>& all)
+	{
+		if (all.empty()) return;
+
+		const auto uniform_scale = std::ranges::all_of(all, [&](const display_geometry& d)
+		{ return std::abs(d.scale - all.front().scale) < 0.001f; });
+
+		for (auto& d : all)
+		{
+			if (uniform_scale)
+			{
+				d.physical_bounds = physical_rect(d.bounds, d.scale);
+			}
+			else
+			{
+				const auto pw = std::max(1, core::round(d.bounds.w * d.scale));
+				const auto ph = std::max(1, core::round(d.bounds.h * d.scale));
+				d.physical_bounds = {d.bounds.x, d.bounds.y, d.bounds.x + pw, d.bounds.y + ph};
+			}
+		}
+
+		if (!uniform_scale)
+		{
+			// Anchor from the display nearest the origin (typically primary at 0,0) and pack any neighbour whose
+			// scaled extent would overlap an adjacent display in mixed-DPI setups (e.g. macOS 2x Retina + 1x monitor).
+			std::vector<size_t> order(all.size());
+			for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+			std::ranges::sort(order, [&](const size_t a, const size_t b)
+			{
+				const auto da = static_cast<int64_t>(all[a].bounds.x) * all[a].bounds.x +
+				                static_cast<int64_t>(all[a].bounds.y) * all[a].bounds.y;
+				const auto db = static_cast<int64_t>(all[b].bounds.x) * all[b].bounds.x +
+				                static_cast<int64_t>(all[b].bounds.y) * all[b].bounds.y;
+				return da < db;
+			});
+
+			std::vector<size_t> placed;
+			placed.reserve(all.size());
+			for (const auto idx : order)
+			{
+				auto& d = all[idx];
+				const auto pw = d.physical_bounds.width();
+				const auto ph = d.physical_bounds.height();
+				auto px = d.bounds.x;
+				auto py = d.bounds.y;
+
+				for (const auto p_idx : placed)
+				{
+					const auto& p = all[p_idx];
+					const auto v_overlap = d.bounds.y < p.bounds.y + p.bounds.h && d.bounds.y + d.bounds.h > p.bounds.y;
+					const auto h_overlap = d.bounds.x < p.bounds.x + p.bounds.w && d.bounds.x + d.bounds.w > p.bounds.x;
+					if (v_overlap && d.bounds.x >= p.bounds.x + p.bounds.w)
+					{
+						px = p.physical_bounds.right + core::round((d.bounds.x - (p.bounds.x + p.bounds.w)) * d.scale);
+						py = p.physical_bounds.top + core::round((d.bounds.y - p.bounds.y) * p.scale);
+					}
+					else if (v_overlap && d.bounds.x + d.bounds.w <= p.bounds.x)
+					{
+						px = p.physical_bounds.left - pw -
+						     core::round((p.bounds.x - (d.bounds.x + d.bounds.w)) * d.scale);
+						py = p.physical_bounds.top + core::round((d.bounds.y - p.bounds.y) * p.scale);
+					}
+					else if (h_overlap && d.bounds.y >= p.bounds.y + p.bounds.h)
+					{
+						py = p.physical_bounds.bottom + core::round((d.bounds.y - (p.bounds.y + p.bounds.h)) * d.scale);
+						px = p.physical_bounds.left + core::round((d.bounds.x - p.bounds.x) * p.scale);
+					}
+					else if (h_overlap && d.bounds.y + d.bounds.h <= p.bounds.y)
+					{
+						py = p.physical_bounds.top - ph -
+						     core::round((p.bounds.y - (d.bounds.y + d.bounds.h)) * d.scale);
+						px = p.physical_bounds.left + core::round((d.bounds.x - p.bounds.x) * p.scale);
+					}
+				}
+
+				d.physical_bounds = {px, py, px + pw, py + ph};
+				placed.push_back(idx);
+			}
+		}
+
+		for (auto& d : all)
+		{
+			const auto ux = d.physical_bounds.left + core::round((d.usable.x - d.bounds.x) * d.scale);
+			const auto uy = d.physical_bounds.top + core::round((d.usable.y - d.bounds.y) * d.scale);
+			d.physical_usable = {ux, uy, ux + core::round(d.usable.w * d.scale),
+			                     uy + core::round(d.usable.h * d.scale)};
+		}
+	}
+
 	std::vector<display_geometry> displays()
 	{
 		std::vector<display_geometry> result;
@@ -325,6 +428,7 @@ namespace platform::sdl_detail
 			result.push_back(geometry);
 		}
 		SDL_free(ids);
+		layout_physical_displays(result);
 		return result;
 	}
 
@@ -334,13 +438,70 @@ namespace platform::sdl_detail
 		        core::round((rect.y + rect.h) * scale)};
 	}
 
+	core::pointi sdl_point_to_physical(const float x, const float y, const std::vector<display_geometry>& all)
+	{
+		if (all.empty()) return {core::round(x), core::round(y)};
+		const display_geometry* chosen = &all.front();
+		int64_t best_dist = INT64_MAX;
+		for (const auto& d : all)
+		{
+			const auto dx = x < d.bounds.x                 ? d.bounds.x - x
+			                : x >= d.bounds.x + d.bounds.w ? x - (d.bounds.x + d.bounds.w - 1)
+			                                               : 0.0f;
+			const auto dy = y < d.bounds.y                 ? d.bounds.y - y
+			                : y >= d.bounds.y + d.bounds.h ? y - (d.bounds.y + d.bounds.h - 1)
+			                                               : 0.0f;
+			const auto dist = static_cast<int64_t>(dx * dx + dy * dy);
+			if (dist < best_dist)
+			{
+				best_dist = dist;
+				chosen = &d;
+				if (dist == 0) break;
+			}
+		}
+		return {chosen->physical_bounds.left + core::round((x - chosen->bounds.x) * chosen->scale),
+		        chosen->physical_bounds.top + core::round((y - chosen->bounds.y) * chosen->scale)};
+	}
+
+	core::pointi physical_point_to_sdl(const core::pointi p, const std::vector<display_geometry>& all, float& scale_out)
+	{
+		if (all.empty())
+		{
+			scale_out = 1.0f;
+			return p;
+		}
+		const display_geometry* chosen = &all.front();
+		int64_t best_dist = INT64_MAX;
+		for (const auto& d : all)
+		{
+			const auto dx = p.x < d.physical_bounds.left     ? d.physical_bounds.left - p.x
+			                : p.x >= d.physical_bounds.right ? p.x - (d.physical_bounds.right - 1)
+			                                                 : 0;
+			const auto dy = p.y < d.physical_bounds.top       ? d.physical_bounds.top - p.y
+			                : p.y >= d.physical_bounds.bottom ? p.y - (d.physical_bounds.bottom - 1)
+			                                                  : 0;
+			const auto dist = static_cast<int64_t>(dx) * dx + static_cast<int64_t>(dy) * dy;
+			if (dist < best_dist)
+			{
+				best_dist = dist;
+				chosen = &d;
+				if (dist == 0) break;
+			}
+		}
+		scale_out = chosen->scale;
+		return {chosen->bounds.x + core::round((p.x - chosen->physical_bounds.left) / chosen->scale),
+		        chosen->bounds.y + core::round((p.y - chosen->physical_bounds.top) / chosen->scale)};
+	}
+
 	const display_geometry* display_at(const core::recti physical, const std::vector<display_geometry>& all)
 	{
 		const display_geometry* result = all.empty() ? nullptr : &all.front();
 		int64_t largest = -1;
 		for (const auto& display : all)
 		{
-			const auto overlap = physical.intersection(physical_rect(display.bounds, display.scale));
+			const auto bounds = display.physical_bounds.is_empty() ? physical_rect(display.bounds, display.scale)
+			                                                       : display.physical_bounds;
+			const auto overlap = physical.intersection(bounds);
 			const auto area = static_cast<int64_t>(std::max(0, overlap.width())) * std::max(0, overlap.height());
 			if (area > largest)
 			{
@@ -363,22 +524,32 @@ namespace platform::sdl_detail
 		return ::key_state_of(mod);
 	}
 
-	char32_t key_from_sdl(const SDL_Keycode key)
+	platform::key key_from_sdl(const SDL_Keycode key)
 	{
 		return ::to_key(key);
 	}
 
-	sdl_window::sdl_window(const platform::window_options& options, std::weak_ptr<platform::window_events> events) :
-		_kind(options.kind), _events(std::move(events)), _parent(options.parent),
-		_minimum_client(options.minimum_client), _title(options.title), _can_focus(options.can_focus || options.menu),
-		_layered(options.layered), _offscreen(options.offscreen), _drawn_caption(options.drawn_caption),
-		_resizable(options.resizable), _container(options.container), _accepts_drops(options.accepts_drops),
-		_maximized(options.maximized && !options.offscreen)
+	namespace
 	{
-		_resize_scale = options.resize_scale;
+		sdl_window* as_sdl_window(platform::window* const w) noexcept
+		{
+			return w && w->backend() == platform::window_backend::sdl ? static_cast<sdl_window*>(w) : nullptr;
+		}
+	}
+
+	sdl_window::sdl_window(const platform::window_options& options, platform::window_events& events) :
+		platform::window(platform::window_backend::sdl), _kind(options.kind()), _events(events),
+		_parent(as_sdl_window(options.parent) ? as_sdl_window(options.parent)->id() : 0),
+		_minimum_client(options.minimum_client()), _title(options.title),
+		_can_focus(options.can_focus() || options.menu()), _layered(options.layered()), _offscreen(options.offscreen),
+		_drawn_caption(options.drawn_caption()), _resizable(options.resizable()), _container(options.container()),
+		_accepts_drops(options.accepts_drops()), _maximized(options.maximized() && !options.offscreen)
+	{
+		_resize_scale = options.resize_scale();
 		if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
 
-		const auto initial_bounds = options.bounds.is_empty() && options.kind == window_kind::app
+		const auto kind = options.kind();
+		const auto initial_bounds = options.bounds.is_empty() && kind == window_kind::app
 		                                ? default_window_bounds(options.client_size)
 		                                : options.bounds;
 		_bounds = initial_bounds;
@@ -388,41 +559,54 @@ namespace platform::sdl_detail
 		const auto requested_height = std::max(1, core::round(initial_bounds.height() / initial_scale));
 		SDL_WindowFlags flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 
-		if (options.kind == window_kind::app || options.kind == window_kind::dialog)
+		if (kind == window_kind::app || kind == window_kind::dialog)
 		{
-			// A window that draws its own caption is borderless. Dialogs always are, as the old SDL layer
-			// made them, even when one happens not to expose a caption.
-			if (options.drawn_caption || options.kind == window_kind::dialog) flags |= SDL_WINDOW_BORDERLESS;
-			if (options.resizable) flags |= SDL_WINDOW_RESIZABLE;
-			if (!options.can_focus || options.offscreen) flags |= SDL_WINDOW_NOT_FOCUSABLE;
+			// On macOS, a drawn_caption app window keeps native frame/shadows/traffic lights via
+			// NSWindowStyleMaskFullSizeContentView instead of SDL_WINDOW_BORDERLESS (which strips shadows & corners).
+#ifdef __APPLE__
+			const bool use_native_caption = options.drawn_caption() && kind == window_kind::app && !options.offscreen &&
+			                                !is_offscreen_driver();
+			if ((options.drawn_caption() && !use_native_caption) || kind == window_kind::dialog)
+				flags |= SDL_WINDOW_BORDERLESS;
+#else
+			const bool use_native_caption = false;
+			if (options.drawn_caption() || kind == window_kind::dialog) flags |= SDL_WINDOW_BORDERLESS;
+#endif
+			if (options.resizable()) flags |= SDL_WINDOW_RESIZABLE;
+			if (!options.can_focus() || options.offscreen) flags |= SDL_WINDOW_NOT_FOCUSABLE;
 			_sdl = SDL_CreateWindow(_title.c_str(), requested_width, requested_height, flags);
+			if (_sdl && use_native_caption)
+			{
+				if (!platform::sys::configure_native_drawn_caption(_sdl, _titlebar_insets))
+					SDL_SetWindowBordered(_sdl, false);
+			}
 			if (_sdl && options.parent)
 			{
-				if (auto* parent = dynamic_cast<sdl_window*>(options.parent); parent && parent->_sdl)
+				if (auto* parent = as_sdl_window(options.parent); parent && parent->_sdl)
 				{
 					SDL_SetWindowParent(_sdl, parent->_sdl);
-					if (options.kind == window_kind::dialog) SDL_SetWindowModal(_sdl, true);
+					if (kind == window_kind::dialog) SDL_SetWindowModal(_sdl, true);
 				}
 			}
 		}
-		else if (options.kind == window_kind::presentation)
+		else if (kind == window_kind::presentation)
 		{
 			// A top-level window rather than a popup, which Wayland would keep by its parent's window. A utility window
 			// has no taskbar entry of its own: it shows what the application's window shows.
 			flags |= SDL_WINDOW_BORDERLESS | SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_UTILITY;
 			_sdl = SDL_CreateWindow(_title.c_str(), requested_width, requested_height, flags);
 			if (_sdl)
-				if (auto* parent = dynamic_cast<sdl_window*>(options.parent); parent && parent->_sdl)
+				if (auto* parent = as_sdl_window(options.parent); parent && parent->_sdl)
 					SDL_SetWindowParent(_sdl, parent->_sdl);
 		}
-		else if (options.kind == window_kind::popup)
+		else if (kind == window_kind::popup)
 		{
-			auto* parent = dynamic_cast<sdl_window*>(options.parent);
+			auto* parent = as_sdl_window(options.parent);
 			if (!parent || !parent->_sdl) return;
 
-			const auto no_focus_popup = (!options.menu && !options.can_focus) || options.layered;
+			const auto no_focus_popup = (!options.menu() && !options.can_focus()) || options.layered();
 			if (no_focus_popup) flags |= SDL_WINDOW_NOT_FOCUSABLE;
-			if (options.layered) flags |= SDL_WINDOW_TRANSPARENT;
+			if (options.layered()) flags |= SDL_WINDOW_TRANSPARENT;
 
 			const auto parent_density = std::max(0.5f, parent->_density);
 			const auto origin = parent->screen_origin();
@@ -432,8 +616,12 @@ namespace platform::sdl_detail
 			const auto offset_y = options.bounds.is_empty()
 			                          ? 0
 			                          : core::round((options.bounds.top - origin.y) / parent_density);
-			const auto width = std::max(1, core::round(requested_width / parent_density));
-			const auto height = std::max(1, core::round(requested_height / parent_density));
+			// options.bounds / client_size are physical pixels; divide once by parent_density (not by initial_scale
+			// first, which would quarter popup sizes on 2x Retina displays).
+			const auto phys_w = options.bounds.is_empty() ? options.client_size.cx : options.bounds.width();
+			const auto phys_h = options.bounds.is_empty() ? options.client_size.cy : options.bounds.height();
+			const auto width = std::max(1, core::round(phys_w / parent_density));
+			const auto height = std::max(1, core::round(phys_h / parent_density));
 			_sdl = SDL_CreatePopupWindow(parent->_sdl, offset_x, offset_y, width, height,
 			                             flags | (no_focus_popup ? SDL_WINDOW_TOOLTIP : SDL_WINDOW_POPUP_MENU));
 
@@ -486,9 +674,7 @@ namespace platform::sdl_detail
 		}
 		update_drop_support();
 
-		// SDL may choose a GPU-backed surface when the first request arrives. Requesting it while
-		// hidden preserves the old popup behaviour: creating a surface must not hide a shown menu.
-		SDL_GetWindowSurface(_sdl);
+		// Leave surface / GPU creation to render::window_device so SDL windows are not locked out of SDL_GPU (Metal/Vulkan).
 
 		update_metrics(false);
 		sync_geometry(false);
@@ -503,12 +689,12 @@ namespace platform::sdl_detail
 
 		if (!initial_bounds.is_empty()) set_bounds(initial_bounds, _offscreen ? false : options.visible);
 		else if (options.visible && !_offscreen) show(true);
-		if (options.maximized && !options.offscreen)
+		if (options.maximized() && !options.offscreen)
 		{
 			SDL_MaximizeWindow(_sdl);
 			_maximized = true;
 		}
-		if (options.layered) SDL_SetWindowOpacity(_sdl, 1.0f);
+		if (options.layered()) SDL_SetWindowOpacity(_sdl, 1.0f);
 	}
 
 	sdl_window::~sdl_window()
@@ -518,7 +704,7 @@ namespace platform::sdl_detail
 
 	sdl_window* sdl_window::parent_native() const
 	{
-		return dynamic_cast<sdl_window*>(_parent);
+		return _parent ? window_for(_parent) : nullptr;
 	}
 
 	platform::window* sdl_window::root()
@@ -526,19 +712,14 @@ namespace platform::sdl_detail
 		// SDL has no native child windows; mirror the Windows root contract by walking only
 		// child kinds, not an owned dialog or popup's owner chain.
 		if (_kind != window_kind::child) return this;
-		auto* result = static_cast<platform::window*>(this);
-		for (auto* parent = _parent; parent;)
-		{
-			result = parent;
-			const auto native_parent = dynamic_cast<sdl_window*>(parent);
-			parent = native_parent ? native_parent->_parent : nullptr;
-		}
+		auto* result = this;
+		for (auto* parent = parent_native(); parent; parent = parent->parent_native()) result = parent;
 		return result;
 	}
 
-	std::any sdl_window::native_handle() const
+	platform::native_window_handle sdl_window::native_handle() const
 	{
-		return _sdl ? std::any(_sdl) : std::any{};
+		return {platform::native_window_kind::sdl, _sdl};
 	}
 
 	void sdl_window::update_metrics(const bool tell_events)
@@ -546,9 +727,10 @@ namespace platform::sdl_detail
 		const auto old_scale = _scale;
 		_scale = std::max(0.5, static_cast<double>(SDL_GetWindowDisplayScale(_sdl)));
 		_density = std::max(0.5f, SDL_GetWindowPixelDensity(_sdl));
+		if (_titlebar_insets.native_buttons) platform::sys::refresh_native_titlebar_insets(_sdl, _titlebar_insets);
 		if (tell_events && old_scale != _scale)
 		{
-			if (const auto events = _events.lock()) events->scale_changed(_scale);
+			_events.on_event(platform::window_scale_event{_scale});
 		}
 	}
 
@@ -566,12 +748,11 @@ namespace platform::sdl_detail
 		_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
 		_occluded = (flags & SDL_WINDOW_OCCLUDED) != 0;
 		_full_screen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
+		if (_drawn_caption && _kind == window_kind::app && !_offscreen)
+			platform::sys::refresh_native_titlebar_insets(_sdl, _titlebar_insets);
 		if ((flags & SDL_WINDOW_HIDDEN) != 0 && !_offscreen) _visible = false;
 
-		int x = 0;
-		int y = 0;
-		SDL_GetWindowPosition(_sdl, &x, &y);
-		_bounds = core::recti(core::pointi{core::round(x * _density), core::round(y * _density)}, _extent);
+		_bounds = core::recti(screen_origin(), _extent);
 		if (!_maximized && !_minimized && !_full_screen && !_extent.is_empty()) _restored = _bounds;
 
 		if (tell_events) notify_size(true);
@@ -580,7 +761,7 @@ namespace platform::sdl_detail
 	void sdl_window::notify_size(const bool force)
 	{
 		if (!force && !_extent.is_empty()) return;
-		if (const auto events = _events.lock()) events->size_changed(_extent, _minimized);
+		_events.on_event(platform::window_size_event{_extent, _minimized});
 	}
 
 	core::pointi sdl_window::point_from_window(const float x, const float y) const
@@ -594,13 +775,17 @@ namespace platform::sdl_detail
 		int x = 0;
 		int y = 0;
 		SDL_GetWindowPosition(_sdl, &x, &y);
-		return {core::round(x * _density), core::round(y * _density)};
+		const auto all = displays();
+		if (all.empty()) return {core::round(x * _density), core::round(y * _density)};
+		return sdl_point_to_physical(static_cast<float>(x), static_cast<float>(y), all);
 	}
 
 	SDL_HitTestResult sdl_window::hit_test(const core::pointi p) const
 	{
 		if (!_sdl) return SDL_HITTEST_NORMAL;
-		if (_drawn_caption && _resizable && !_maximized && !_full_screen)
+		// Skip the manual inner resize band when the OS supplies a native resizable frame (macOS full-size content
+		// view with traffic lights), so it never steals edge clicks or overlaps the native caption buttons.
+		if (_drawn_caption && !_titlebar_insets.native_buttons && _resizable && !_maximized && !_full_screen)
 		{
 			using enum detail::resize_edge;
 			switch (detail::resize_edge_at(_extent, p, _scale * std::max(1.0, _resize_scale)))
@@ -618,8 +803,7 @@ namespace platform::sdl_detail
 		}
 
 		if (!_drawn_caption && _kind != window_kind::dialog) return SDL_HITTEST_NORMAL;
-		const auto events = _events.lock();
-		const auto region = events ? events->hit_test(p) : platform::hit_region::client;
+		const auto region = _events.hit_test(p);
 		if (region == platform::hit_region::caption) return SDL_HITTEST_DRAGGABLE;
 		return SDL_HITTEST_NORMAL;
 	}
@@ -627,8 +811,8 @@ namespace platform::sdl_detail
 	SDL_HitTestResult SDLCALL sdl_window::hit_test_callback(SDL_Window*, const SDL_Point* area, void* data)
 	{
 		const auto* const window = static_cast<const sdl_window*>(data);
-		return window && area ? window->hit_test(window->point_from_window(static_cast<float>(area->x),
-		                                                                   static_cast<float>(area->y)))
+		return window && area ? window->hit_test(
+									window->point_from_window(static_cast<float>(area->x), static_cast<float>(area->y)))
 		                      : SDL_HITTEST_NORMAL;
 	}
 
@@ -638,9 +822,9 @@ namespace platform::sdl_detail
 		const auto maximize = events.hit_test(loc) == platform::hit_region::maximize_button;
 		if (maximize == _caption_hover) return;
 		_caption_hover = maximize;
-		events.caption_button(maximize ? platform::caption_button_action::hover
-		                               : platform::caption_button_action::leave,
-		                      loc);
+		events.on_event(platform::window_caption_button_event{maximize ? platform::caption_button_action::hover
+		                                                               : platform::caption_button_action::leave,
+		                                                      loc});
 	}
 
 	void sdl_window::paint_now()
@@ -649,41 +833,40 @@ namespace platform::sdl_detail
 		const auto damage = _damage;
 		_damage = {};
 		_dirty = false;
-		if (const auto events = _events.lock()) events->paint(damage);
+		_events.on_event(platform::window_paint_event{damage});
 	}
 
 	void sdl_window::destroy()
 	{
+		// What hears the window go may let go of it there, which then lasts until this returns.
+		const platform::dispatch_scope dispatching;
 		if (_destroyed) return;
-		[[maybe_unused]] const auto keep_alive = weak_from_this().lock();
 		_destroyed = true;
 		_timers.clear();
 		release_capture(false);
 
-		auto events = _events.lock();
-		// Keep only weak references in the snapshot: destroying a child can release its frame and
-		// recursively destroy grandchildren, so raw pointers left in the original list are stale.
-		const auto current = windows();
-		std::vector<std::weak_ptr<sdl_window>> children;
-		children.reserve(current.size());
-		for (auto* const candidate : current)
+		// The snapshot keeps ids: destroying a child can release its frame and recursively destroy grandchildren, so a
+		// window in it may have gone by its turn.
+		std::vector<SDL_WindowID> children;
+		for (auto* const candidate : windows())
 		{
-			if (candidate != this && candidate->parent_native() == this)
-				children.emplace_back(candidate->weak_from_this());
+			if (candidate != this && _id != 0 && candidate->_parent == _id) children.push_back(candidate->id());
 		}
-		for (const auto& weak : children)
-			if (const auto child = weak.lock()) child->destroy();
+		for (const auto child : children)
+			if (auto* const window = window_for(child)) window->destroy();
 
-		if (_sdl)
-		{
-			unregister_window(this);
-			SDL_DestroyWindow(_sdl);
-			_sdl = nullptr;
-		}
+		auto* const sdl = _sdl;
+		unregister_window(this);
 		_id = 0;
 		_visible = false;
 		release_drops();
-		if (events) events->destroyed();
+		// Notify listeners while _sdl is still live so GPU swapchains unclaim before SDL_DestroyWindow runs.
+		_events.on_event(platform::window_destroyed_event{});
+		if (sdl)
+		{
+			_sdl = nullptr;
+			SDL_DestroyWindow(sdl);
+		}
 	}
 
 	void sdl_window::shutdown_native()
@@ -701,7 +884,7 @@ namespace platform::sdl_detail
 		_id = 0;
 		_visible = false;
 		release_drops();
-		if (const auto events = _events.lock()) events->destroyed();
+		_events.on_event(platform::window_destroyed_event{});
 	}
 
 	void sdl_window::set_bounds(const core::recti bounds, const bool visible)
@@ -713,7 +896,7 @@ namespace platform::sdl_detail
 		{
 			if (_kind == platform::window_kind::popup)
 			{
-				auto* parent = dynamic_cast<sdl_window*>(_parent);
+				auto* parent = parent_native();
 				if (parent && parent->_sdl)
 				{
 					const auto density = std::max(0.5f, parent->_density);
@@ -729,11 +912,16 @@ namespace platform::sdl_detail
 			}
 			else
 			{
-				// Bounds are screen pixels. SDL positions and sizes are display points, so use the
-				// density of the display the new rectangle belongs to rather than the old window
-				// density; otherwise restoring a placement onto a scaled monitor doubles its size.
-				const auto density = std::max(0.5f, scale_for_bounds(bounds, displays()));
-				SDL_SetWindowPosition(_sdl, core::round(bounds.left / density), core::round(bounds.top / density));
+				// Bounds are physical screen pixels. Map the top-left origin through the display layout so
+				// mixed-DPI multi-monitor setups (such as a 2x Retina display beside a 1x monitor) land at the
+				// exact SDL point coordinates without distorting across displays.
+				const auto all = displays();
+				float target_scale = 1.0f;
+				const auto sdl_pos = all.empty() ? core::pointi{core::round(bounds.left / _density),
+				                                                core::round(bounds.top / _density)}
+				                                 : physical_point_to_sdl(bounds.top_left(), all, target_scale);
+				const auto density = std::max(0.5f, all.empty() ? _density : target_scale);
+				SDL_SetWindowPosition(_sdl, sdl_pos.x, sdl_pos.y);
 				if (std::abs(density - _density) > 0.001f)
 				{
 					SDL_SyncWindow(_sdl);
@@ -797,6 +985,11 @@ namespace platform::sdl_detail
 		if (_sdl) SDL_SetWindowTitle(_sdl, _title.c_str());
 	}
 
+	void sdl_window::set_dark_caption(const bool dark)
+	{
+		if (_sdl && !_offscreen) platform::sys::set_native_dark_caption(_sdl, dark);
+	}
+
 	void sdl_window::focus()
 	{
 		if (_sdl && !_offscreen && _can_focus && _enabled)
@@ -819,7 +1012,7 @@ namespace platform::sdl_detail
 		SDL_CaptureMouse(false);
 		if (notify)
 		{
-			if (const auto events = _events.lock()) events->cancel_mode();
+			_events.on_event(platform::window_cancel_mode_event{});
 		}
 	}
 
@@ -840,7 +1033,10 @@ namespace platform::sdl_detail
 			return point_from_window(x, y);
 		}
 		SDL_GetGlobalMouseState(&x, &y);
-		return screen_to_client({core::round(x * _density), core::round(y * _density)});
+		const auto all = displays();
+		const auto screen = all.empty() ? core::pointi{core::round(x * _density), core::round(y * _density)}
+		                                : sdl_point_to_physical(x, y, all);
+		return screen_to_client(screen);
 	}
 
 	core::pointi sdl_window::client_to_screen(const core::pointi p) const
@@ -904,7 +1100,7 @@ namespace platform::sdl_detail
 			auto found = _timers.find(id);
 			if (found == _timers.end()) continue;
 			found->second.due = std::max(found->second.due + found->second.period, now + 1);
-			if (const auto events = _events.lock()) events->timer(id);
+			_events.on_event(platform::window_timer_event{id});
 		}
 	}
 
@@ -974,9 +1170,9 @@ namespace platform::sdl_detail
 		return {_maximized || _minimized || _full_screen ? _restored : _bounds, _maximized};
 	}
 
-	bool sdl_window::post_key(const char32_t key, const bool down, const bool repeat)
+	bool sdl_window::post_key(const platform::key key, const bool down, const bool repeat)
 	{
-		if (!_sdl || key == 0) return false;
+		if (!_sdl || key == platform::key::none) return false;
 		const auto keycode = sdl_key_for(key);
 
 		SDL_Keymod modifier = SDL_KMOD_NONE;
@@ -988,6 +1184,8 @@ namespace platform::sdl_detail
 		case SDLK_RCTRL: modifier = SDL_KMOD_RCTRL; break;
 		case SDLK_LALT: modifier = SDL_KMOD_LALT; break;
 		case SDLK_RALT: modifier = SDL_KMOD_RALT; break;
+		case SDLK_LGUI: modifier = SDL_KMOD_LGUI; break;
+		case SDLK_RGUI: modifier = SDL_KMOD_RGUI; break;
 		default: break;
 		}
 		// As SDL reports a modifier's own event: held in its press, released in its release.
@@ -1000,7 +1198,8 @@ namespace platform::sdl_detail
 		event.key.windowID = _id;
 		SDL_Keymod ignored = SDL_KMOD_NONE;
 		// The key between left Shift and Z on ISO keyboards is known by its position, as the window reads it.
-		event.key.scancode = key == 0xE2 ? SDL_SCANCODE_NONUSBACKSLASH : SDL_GetScancodeFromKey(keycode, &ignored);
+		event.key.scancode = key == platform::key::oem_102 ? SDL_SCANCODE_NONUSBACKSLASH
+		                                                   : SDL_GetScancodeFromKey(keycode, &ignored);
 		event.key.key = keycode;
 		event.key.mod = _posted_mods;
 		event.key.down = down;
@@ -1143,7 +1342,7 @@ namespace platform::sdl_detail
 
 			if (files.empty())
 			{
-				events.drag_leave();
+				events.on_event(platform::window_drag_leave_event{});
 				break;
 			}
 
@@ -1159,8 +1358,7 @@ namespace platform::sdl_detail
 	void sdl_window::handle_event(const SDL_Event& event)
 	{
 		if (_destroyed) return;
-		auto events = _events.lock();
-		if (!events) return;
+		auto* const events = &_events;
 
 		switch (event.type)
 		{
@@ -1234,8 +1432,8 @@ namespace platform::sdl_detail
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			if (!_can_focus) break;
 			_has_focus = true;
-			events->activated(true);
-			events->focus_changed(true);
+			events->on_event(platform::window_activated_event{true});
+			events->on_event(platform::window_focus_event{true});
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_LOST:
 			_has_focus = false;
@@ -1246,8 +1444,8 @@ namespace platform::sdl_detail
 				_text_input = false;
 			}
 			release_capture(true);
-			events->activated(false);
-			events->focus_changed(false);
+			events->on_event(platform::window_activated_event{false});
+			events->on_event(platform::window_focus_event{false});
 			break;
 		case SDL_EVENT_WINDOW_MOUSE_LEAVE:
 		{
@@ -1256,19 +1454,23 @@ namespace platform::sdl_detail
 			if (caption_hover)
 			{
 				_caption_hover = false;
-				events->caption_button(platform::caption_button_action::leave, cursor_location());
+				events->on_event(
+					platform::window_caption_button_event{platform::caption_button_action::leave, cursor_location()});
 			}
-			if (!captured) events->pointer_leave();
+			if (!captured)
+				events->on_event(platform::window_pointer_event{platform::pointer_action::leave});
 			break;
 		}
-		case SDL_EVENT_WINDOW_CLOSE_REQUESTED: events->close_requested(); break;
+		case SDL_EVENT_WINDOW_CLOSE_REQUESTED: events->on_event(platform::window_close_event{}); break;
 		case SDL_EVENT_WINDOW_DESTROYED: native_destroyed(); break;
 		case SDL_EVENT_MOUSE_MOTION:
 		{
 			platform::note_user_action();
 			const auto loc = point_from_window(event.motion.x, event.motion.y);
 			update_caption_hover(loc, *events);
-			events->pointer_move(loc, key_state_of(SDL_GetModState()));
+			events->on_event(platform::window_pointer_event{platform::pointer_action::move,
+			                                                platform::pointer_button::left, loc,
+			                                                key_state_of(SDL_GetModState())});
 			break;
 		}
 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -1286,41 +1488,54 @@ namespace platform::sdl_detail
 				if (down)
 				{
 					_caption_pressed = true;
-					events->caption_button(platform::caption_button_action::press, loc);
+					events->on_event(
+						platform::window_caption_button_event{platform::caption_button_action::press, loc});
 				}
 				else if (_caption_pressed)
 				{
 					_caption_pressed = false;
-					events->caption_button(platform::caption_button_action::release, loc);
+					events->on_event(
+						platform::window_caption_button_event{platform::caption_button_action::release, loc});
 				}
 				break;
 			}
 			if (down && button == platform::pointer_button::left) capture(true);
 			if (down)
 			{
-				if (event.button.clicks >= 2) events->double_click(button, loc, key_state_of(SDL_GetModState()));
-				else events->pointer_down(button, loc, key_state_of(SDL_GetModState()));
+				const auto action = event.button.clicks >= 2 ? platform::pointer_action::double_click
+				                                             : platform::pointer_action::down;
+				events->on_event(
+					platform::window_pointer_event{action, button, loc, key_state_of(SDL_GetModState())});
 			}
 			else
 			{
 				const auto screen = client_to_screen(loc);
 				const auto id = _id;
-				events->pointer_up(button, loc, key_state_of(SDL_GetModState()));
+				events->on_event(platform::window_pointer_event{platform::pointer_action::up, button, loc,
+				                                                key_state_of(SDL_GetModState())});
 				if (button == platform::pointer_button::left && window_for(id) == this) release_capture(false);
-				if (button == platform::pointer_button::right) events->context_menu(screen, false);
+				if (button == platform::pointer_button::right)
+					events->on_event(platform::window_context_menu_event{screen, false});
 			}
 			break;
 		}
 		case SDL_EVENT_MOUSE_WHEEL:
 		{
 			if (!_enabled) break;
+			// On macOS, SDL sets SDL_MOUSEWHEEL_FLIPPED when Natural Scrolling is enabled and event.wheel already
+			// carries the natural scroll direction; negating it would invert scrolling opposite to system settings.
+#ifdef __APPLE__
+			constexpr float flip = 1.0f;
+#else
 			const auto flip = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
+#endif
 			const auto loc = point_from_window(event.wheel.mouse_x, event.wheel.mouse_y);
 			const auto keys = key_state_of(SDL_GetModState());
 			const auto dy = static_cast<int>(std::lround(event.wheel.y * flip * 120.0f));
 			const auto dx = static_cast<int>(std::lround(event.wheel.x * flip * 120.0f));
-			if (dy != 0) events->wheel(loc, dy, platform::wheel_axis::vertical, keys);
-			if (dx != 0) events->wheel(loc, dx, platform::wheel_axis::horizontal, keys);
+			if (dy != 0) events->on_event(platform::window_wheel_event{loc, dy, platform::wheel_axis::vertical, keys});
+			if (dx != 0)
+				events->on_event(platform::window_wheel_event{loc, dx, platform::wheel_axis::horizontal, keys});
 			break;
 		}
 		case SDL_EVENT_KEY_DOWN:
@@ -1328,30 +1543,39 @@ namespace platform::sdl_detail
 		{
 			// The key between left Shift and Z on ISO keyboards is VK_OEM_102 on Windows; its keycode is whatever the
 			// layout prints there, so it is known by its position.
-			const auto key = event.key.scancode == SDL_SCANCODE_NONUSBACKSLASH ? char32_t{0xE2} : to_key(event.key.key);
-			if (!key || !_enabled) break;
+			const auto key = event.key.scancode == SDL_SCANCODE_NONUSBACKSLASH ? platform::key::oem_102
+			                                                                   : to_key(event.key.key);
+			if (key == platform::key::none || !_enabled) break;
 			auto keys = key_state_of(event.key.mod);
 			keys.repeat = event.type == SDL_EVENT_KEY_DOWN && event.key.repeat;
-			if (key != platform::keys::LEFT && key != platform::keys::RIGHT) platform::note_user_action();
-			const auto system = keys.alt || key == 0x79;
+			platform::note_user_action();
+			const auto system = platform::alt_activates_menu_bar && (keys.alt || key == platform::key::f10);
 			if (event.type == SDL_EVENT_KEY_DOWN)
 			{
 				if (event.key.key == SDLK_APPLICATION ||
 				    (event.key.key == SDLK_F10 && (event.key.mod & SDL_KMOD_SHIFT)))
 				{
-					events->context_menu({-1, -1}, true);
+					events->on_event(platform::window_context_menu_event{{-1, -1}, true});
 					break;
 				}
-				events->key_down(key, keys, system);
+				events->on_event(platform::window_key_down_event{key, keys, system});
 			}
 			else
 			{
-				events->key_up(key, keys, system);
+				events->on_event(platform::window_key_up_event{key, keys, system});
 			}
 			break;
 		}
 		case SDL_EVENT_TEXT_INPUT:
-			if (_enabled && event.text.text) events->text(event.text.text);
+			if (_enabled && event.text.text) events->on_event(platform::window_text_event{event.text.text});
+			break;
+		case SDL_EVENT_TEXT_EDITING:
+			if (_enabled)
+			{
+				events->on_event(platform::window_text_editing_event{event.edit.text ? std::string_view(event.edit.text)
+				                                                                     : std::string_view{},
+				                                                     event.edit.start, event.edit.length});
+			}
 			break;
 		case SDL_EVENT_DROP_BEGIN:
 		case SDL_EVENT_DROP_POSITION:
@@ -1363,10 +1587,20 @@ namespace platform::sdl_detail
 		case SDL_EVENT_PINCH_END:
 		{
 			const auto begins = event.type == SDL_EVENT_PINCH_BEGIN;
-			const auto delta = begins || event.type == SDL_EVENT_PINCH_END
-			                       ? 0
-			                       : static_cast<int>(std::lround((event.pinch.scale - 1.0f) * 120.0f));
-			events->pinch(cursor_location(), delta, begins);
+			int delta = 0;
+			if (begins || event.type == SDL_EVENT_PINCH_END)
+			{
+				_pinch_pending = 0.0;
+			}
+			else
+			{
+				// Accumulate sub-unit pinch deltas across updates so slow Mac trackpad pinches don't round away.
+				_pinch_pending += (static_cast<double>(event.pinch.scale) - 1.0) * 120.0;
+				delta = static_cast<int>(std::trunc(_pinch_pending));
+				_pinch_pending -= delta;
+				if (delta == 0) break;
+			}
+			events->on_event(platform::gesture_event{platform::pinch_gesture{cursor_location(), delta, begins}});
 			break;
 		}
 		default: break;

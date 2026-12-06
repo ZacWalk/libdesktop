@@ -42,6 +42,8 @@ namespace ui::syntax
 		markdown,
 		cpp,
 		rust,
+		csharp,
+		typescript,
 		python,
 		powershell,
 	};

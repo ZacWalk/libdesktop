@@ -57,7 +57,7 @@ namespace
 	public:
 		static bool acquire()
 		{
-			std::lock_guard lock(_cs);
+			std::scoped_lock lock(_cs);
 
 			if (_count == 0)
 			{
@@ -76,7 +76,7 @@ namespace
 
 		static void release()
 		{
-			std::lock_guard lock(_cs);
+			std::scoped_lock lock(_cs);
 
 			if (_count > 0 && --_count == 0)
 			{

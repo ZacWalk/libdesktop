@@ -33,44 +33,44 @@ namespace
 	void should_hold_keys_between_their_press_and_release()
 	{
 		ui::key_input keys;
-		keys.down('A');
-		assert_equal(true, keys.held('A'), "a key goes down");
-		assert_equal(true, keys.pressed('A'), "pressed in the step it went down in");
+		keys.down(platform::key::a);
+		assert_equal(true, keys.held(platform::key::a), "a key goes down");
+		assert_equal(true, keys.pressed(platform::key::a), "pressed in the step it went down in");
 
 		keys.next_step();
-		keys.down('A');
-		assert_equal(true, keys.held('A'), "still held through a repeat");
-		assert_equal(false, keys.pressed('A'), "which is no new press");
+		keys.down(platform::key::a);
+		assert_equal(true, keys.held(platform::key::a), "still held through a repeat");
+		assert_equal(false, keys.pressed(platform::key::a), "which is no new press");
 
-		keys.up('A');
-		assert_equal(false, keys.held('A'), "let go");
-		assert_equal(true, keys.released('A'), "released in the step it went up in");
+		keys.up(platform::key::a);
+		assert_equal(false, keys.held(platform::key::a), "let go");
+		assert_equal(true, keys.released(platform::key::a), "released in the step it went up in");
 
 		keys.next_step();
-		assert_equal(false, keys.released('A'), "and not after");
+		assert_equal(false, keys.released(platform::key::a), "and not after");
 	}
 
 	// A tap shorter than a step is both pressed and released in one, so a step still sees it.
 	void should_keep_a_tap_shorter_than_a_step()
 	{
 		ui::key_input keys;
-		keys.down(platform::keys::SPACE);
-		keys.up(platform::keys::SPACE);
-		assert_equal(true, keys.pressed(platform::keys::SPACE), "the tap is a press");
-		assert_equal(true, keys.released(platform::keys::SPACE), "and a release");
-		assert_equal(false, keys.held(platform::keys::SPACE), "and nothing held");
+		keys.down(platform::key::space);
+		keys.up(platform::key::space);
+		assert_equal(true, keys.pressed(platform::key::space), "the tap is a press");
+		assert_equal(true, keys.released(platform::key::space), "and a release");
+		assert_equal(false, keys.held(platform::key::space), "and nothing held");
 	}
 
 	void should_let_go_of_every_key_when_the_keyboard_goes()
 	{
 		ui::key_input keys;
-		keys.down('W');
-		keys.down('S');
+		keys.down(platform::key::w);
+		keys.down(platform::key::s);
 		keys.release_all();
-		assert_equal(false, keys.held('W'), "losing the keyboard lets go of every key");
-		assert_equal(false, keys.held('S'), "both of them");
-		assert_equal(true, keys.released('W'), "as a release");
-		assert_equal(false, keys.held(0x1000), "and a code past the table is never held");
+		assert_equal(false, keys.held(platform::key::w), "losing the keyboard lets go of every key");
+		assert_equal(false, keys.held(platform::key::s), "both of them");
+		assert_equal(true, keys.released(platform::key::w), "as a release");
+		assert_equal(false, keys.held(static_cast<platform::key>(0x1000)), "and a code past the table is never held");
 	}
 
 	void should_step_at_a_fixed_rate()
@@ -171,7 +171,7 @@ namespace
 	{
 		core::recti drawn;
 		core::recti clip;
-		const auto canvas = std::make_shared<ui::canvas_element>([&](render::draw_context& dc, const core::recti bounds)
+		const auto canvas = std::make_unique<ui::canvas_element>([&](render::draw_context& dc, const core::recti bounds)
 		{
 			drawn = bounds;
 			clip = dc.clip_bounds();
@@ -190,14 +190,14 @@ namespace
 	// asks for the scene to be painted again.
 	void should_present_a_new_picture_without_painting_again()
 	{
-		const auto element = std::make_shared<ui::surface_element>();
-		const auto frame = std::make_shared<recording_frame>();
+		recording_frame frame;
+		const auto element = std::make_unique<ui::surface_element>();
 		ui::test::recording_draw_context dc;
 		element->layout(dc, {0, 0, 200, 100});
 
 		const auto first = picture({100, 50}, 0xff112233u);
 		element->present(first, frame);
-		assert_equal(1, static_cast<int>(frame->invalidated.size()), "the first picture is painted");
+		assert_equal(1, static_cast<int>(frame.invalidated.size()), "the first picture is painted");
 
 		element->render(dc, {});
 		assert_equal(1, static_cast<int>(dc.textures.size()), "and drawn");
@@ -206,9 +206,9 @@ namespace
 
 		const auto second = picture({100, 50}, 0xff445566u);
 		element->present(second, frame);
-		assert_equal(1, static_cast<int>(frame->invalidated.size()), "the next of its size is not painted");
-		assert_equal(1, static_cast<int>(frame->redrawn.size()), "but re-presented");
-		assert_equal(true, frame->redrawn.back() == core::recti(0, 0, 200, 100), "over the picture alone");
+		assert_equal(1, static_cast<int>(frame.invalidated.size()), "the next of its size is not painted");
+		assert_equal(1, static_cast<int>(frame.redrawn.size()), "but re-presented");
+		assert_equal(true, frame.redrawn.back() == core::recti(0, 0, 200, 100), "over the picture alone");
 		assert_equal(true, dc.textures.back().texture->surface == second, "with its pixels in the texture");
 
 		const auto mapped = element->picture_point({150, 75});
@@ -224,15 +224,15 @@ namespace
 		assert_equal(true, dc.textures.back().texture->surface == second, "holding the picture shown");
 
 		element->present(picture({64, 64}, 0xff000000u), frame);
-		assert_equal(2, static_cast<int>(frame->invalidated.size()), "a new size is painted again");
+		assert_equal(2, static_cast<int>(frame.invalidated.size()), "a new size is painted again");
 	}
 
 	// A picture placed - zoomed past the bounds - is drawn where it is put, clipped to the element, and a point maps onto
 	// it there; placed nowhere, it is fitted again.
 	void should_draw_a_picture_where_it_is_placed()
 	{
-		const auto element = std::make_shared<ui::surface_element>();
-		const auto frame = std::make_shared<recording_frame>();
+		recording_frame frame;
+		const auto element = std::make_unique<ui::surface_element>();
 		ui::test::recording_draw_context dc;
 		element->layout(dc, {0, 0, 200, 100});
 		element->present(picture({100, 50}, 0xff112233u), frame);
@@ -253,8 +253,8 @@ namespace
 	// for the next frame while nothing else holds it, and a view it cannot copy presents nothing new.
 	void should_present_pixels_another_holds()
 	{
-		const auto element = std::make_shared<ui::surface_element>();
-		const auto frame = std::make_shared<recording_frame>();
+		recording_frame frame;
+		const auto element = std::make_unique<ui::surface_element>();
 		ui::test::recording_draw_context dc;
 		element->layout(dc, {0, 0, 200, 100});
 
@@ -282,7 +282,7 @@ namespace
 
 	void should_capture_an_element_with_no_window()
 	{
-		const auto canvas = std::make_shared<ui::canvas_element>([](render::draw_context& dc, const core::recti bounds)
+		const auto canvas = std::make_unique<ui::canvas_element>([](render::draw_context& dc, const core::recti bounds)
 		{
 			const std::array<core::pointd, 3> triangle{{{bounds.left + 4.0, bounds.top + 4.0},
 			                                            {bounds.right - 4.0, bounds.top + 4.0},
@@ -290,7 +290,7 @@ namespace
 			dc.draw_polygon(triangle, {.fill = core::color(0.0f, 1.0f, 0.0f, 1.0f), .smooth = false});
 		});
 
-		const auto surface = ui::render_to_surface(canvas, {64, 48}, core::color(0.0f, 0.0f, 0.0f, 1.0f));
+		const auto surface = ui::render_to_surface(*canvas, {64, 48}, core::color(0.0f, 0.0f, 0.0f, 1.0f));
 		assert_equal(true, surface != nullptr, "a capture is drawn");
 		if (!surface) return;
 		assert_equal(true, surface->dimensions() == core::sizei{64, 48}, "at the size asked for");
@@ -305,77 +305,80 @@ namespace
 		pointer_shell() : shell(ui::shell_options{}) {}
 
 		ui::element_ptr make_content() override { return {}; }
-		const ui::frame_ptr frame() const override { return recorder; }
+		ui::frame& frame() const override { return recorder; }
 		bool hovered() const { return _hover; }
 
-		bool key(const char32_t key, platform::key_state) override
+		bool key(const platform::key key, platform::key_state) override
 		{
 			heard.push_back(key);
 			return true;
 		}
 
-		std::shared_ptr<recording_frame> recorder = std::make_shared<recording_frame>();
-		std::vector<char32_t> heard;
+		mutable recording_frame recorder;
+		std::vector<platform::key> heard;
 	};
 
 	// A key pressed while the steps stood paused is held, not newly pressed, once they go on.
 	void should_hold_a_key_pressed_while_paused()
 	{
-		const auto shell = std::make_shared<pointer_shell>();
-		shell->pause(true);
-		assert_equal(true, shell->paused(), "the steps stand paused");
-		shell->keys().down('A');
-		shell->pause(false);
-		assert_equal(false, shell->paused(), "and go on");
-		assert_equal(true, shell->keys().held('A') && !shell->keys().pressed('A'), "with the key held, not pressed");
+		pointer_shell shell;
+		shell.pause(true);
+		assert_equal(true, shell.paused(), "the steps stand paused");
+		shell.keys().down(platform::key::a);
+		shell.pause(false);
+		assert_equal(false, shell.paused(), "and go on");
+		assert_equal(true, shell.keys().held(platform::key::a) && !shell.keys().pressed(platform::key::a),
+		             "with the key held, not pressed");
 	}
 
 	// Keys reach the application's key through the shell's own key_down, which no application can replace, after its
 	// menus' chords and accelerators; and losing the keyboard ends a chord begun.
 	void should_give_the_application_the_keys_its_menus_leave()
 	{
-		const auto shell = std::make_shared<pointer_shell>();
-		assert_equal(true, shell->key_down(U'A', {}), "a key the menus leave is the application's");
-		assert_equal(true, static_cast<ui::frame_host&>(*shell).key_down(U'B', {}), "however the frame asks");
-		assert_equal(true, shell->heard == std::vector<char32_t>{U'A', U'B'}, "each heard by its key");
+		pointer_shell shell;
+		assert_equal(true, shell.key_down(platform::key::a, {}), "a key the menus leave is the application's");
+		assert_equal(true, static_cast<ui::frame_host&>(shell).send_event(ui::key_event{platform::key::b, {}}),
+		             "however the frame asks");
+		assert_equal(true, shell.heard == std::vector<platform::key>{platform::key::a, platform::key::b},
+		             "each heard by its key");
 
 		std::vector<std::string> waits;
-		shell->commands().chords().waiting = [&waits](const std::string_view first)
+		shell.commands().chords().waiting = [&waits](const std::string_view first)
 		{
 			waits.emplace_back(first);
 		};
 		const auto folder = std::make_shared<ui::command>();
-		folder->chord = {U'K', platform::keyboard_accelerator_t::control};
-		folder->accelerators.push_back({U'O', platform::keyboard_accelerator_t::control});
-		shell->commands().add(folder);
+		folder->chord = {platform::key::k, platform::keyboard_accelerator_t::control};
+		folder->accelerators.push_back({platform::key::o, platform::keyboard_accelerator_t::control});
+		shell.commands().add(folder);
 		platform::key_state control;
 		control.control = true;
-		assert_equal(true, shell->key_down(U'K', control), "a chord begun");
-		assert_equal(true, shell->heard.size() == 2u, "which the application does not hear");
-		shell->activate(false);
-		assert_equal(true, !shell->commands().chords().pending() && waits.size() == 2 && waits.back().empty(),
+		assert_equal(true, shell.key_down(platform::key::k, control), "a chord begun");
+		assert_equal(true, shell.heard.size() == 2u, "which the application does not hear");
+		shell.send_event(ui::activate_event{false});
+		assert_equal(true, !shell.commands().chords().pending() && waits.size() == 2 && waits.back().empty(),
 		             "ends when the window loses the keyboard");
 	}
 
 	void should_not_paint_again_for_a_pointer_over_nothing()
 	{
-		const auto shell = std::make_shared<pointer_shell>();
+		pointer_shell shell;
 		ui::test::fake_measure_context mc;
-		shell->on_window_layout(mc, {320, 200}, false);
+		shell.on_window_layout(mc, {320, 200}, false);
 
-		shell->on_pointer_move({.loc = {40, 50}, .captured = false});
-		shell->on_pointer_move({.loc = {41, 52}, .captured = false});
-		assert_equal(0, static_cast<int>(shell->recorder->invalidated.size()),
+		shell.send_event(ui::pointer_move_event{{.loc = {40, 50}, .captured = false}});
+		shell.send_event(ui::pointer_move_event{{.loc = {41, 52}, .captured = false}});
+		assert_equal(0, static_cast<int>(shell.recorder.invalidated.size()),
 		             "moving over content with nothing to answer the pointer paints nothing again");
-		assert_equal(true, shell->hovered(), "though the pointer is over the window");
+		assert_equal(true, shell.hovered(), "though the pointer is over the window");
 
-		shell->on_pointer_move({.loc = {400, 50}, .captured = false});
-		assert_equal(false, shell->hovered(), "and is not once it leaves the laid out window");
+		shell.send_event(ui::pointer_move_event{{.loc = {400, 50}, .captured = false}});
+		assert_equal(false, shell.hovered(), "and is not once it leaves the laid out window");
 
-		shell->on_pointer_move({.loc = {40, 50}, .captured = false});
-		shell->on_pointer_leave({.loc = {40, 50}});
-		assert_equal(0, static_cast<int>(shell->recorder->invalidated.size()), "nor does it leaving the window");
-		assert_equal(false, shell->hovered(), "which it is then not over");
+		shell.send_event(ui::pointer_move_event{{.loc = {40, 50}, .captured = false}});
+		shell.send_event(ui::pointer_leave_event{{.loc = {40, 50}}});
+		assert_equal(0, static_cast<int>(shell.recorder.invalidated.size()), "nor does it leaving the window");
+		assert_equal(false, shell.hovered(), "which it is then not over");
 	}
 }
 

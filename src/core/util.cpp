@@ -12,6 +12,10 @@
 #include "libdesktop/core/util.h"
 #include "libdesktop/core/simd.h"
 
+#include <iomanip>
+#include <regex>
+#include <sstream>
+
 using namespace std::literals;
 
 namespace
@@ -58,29 +62,29 @@ std::string_view core::app_id()
 	return state.id.empty() ? std::string_view(state.file_stem) : std::string_view(state.id);
 }
 
-df_assert_pod(core::file_size);
-df_assert_pod(core::day_range_t);
-df_assert_pod(core::day_t);
-df_assert_pod(core::date_t);
-df_assert_pod(core::sizei);
-df_assert_pod(core::pointi);
-df_assert_pod(core::recti);
-df_assert_pod(core::sized);
-df_assert_pod(core::pointd);
-df_assert_pod(core::rectd);
-df_assert_pod(core::affined);
-df_assert_pod(core::quadd);
-df_assert_pod(core::xy8);
-df_assert_pod(core::xy16);
-df_assert_pod(core::xy32);
-df_assert_pod(core::int_counter);
-df_assert_pod(core::file_path);
-df_assert_pod(core::folder_path);
-df_assert_pod(std::string_view);
+core_assert_pod(core::file_size);
+core_assert_pod(core::day_range_t);
+core_assert_pod(core::day_t);
+core_assert_pod(core::date_t);
+core_assert_pod(core::sizei);
+core_assert_pod(core::pointi);
+core_assert_pod(core::recti);
+core_assert_pod(core::sized);
+core_assert_pod(core::pointd);
+core_assert_pod(core::rectd);
+core_assert_pod(core::affined);
+core_assert_pod(core::quadd);
+core_assert_pod(core::xy8);
+core_assert_pod(core::xy16);
+core_assert_pod(core::xy32);
+core_assert_pod(core::int_counter);
+core_assert_pod(core::file_path);
+core_assert_pod(core::folder_path);
+core_assert_pod(std::string_view);
 
-df_assert_pod(core::cspan);
-df_assert_pod(core::span);
-df_assert_move_only(core::blob);
+core_assert_pod(core::cspan);
+core_assert_pod(core::span);
+core_assert_move_only(core::blob);
 
 std::atomic_int core::cancel_token::empty;
 
@@ -182,7 +186,7 @@ void core::log(const std::string_view context, const std::string_view message)
 	core::exclusive_lock ll(log_mutex);
 	static const auto start_time = core::now_ms();
 
-#ifdef _DEBUG
+#if !defined(NDEBUG) || defined(_DEBUG)
 	core::debug_output(std::format("{}:{}\n", context, message));
 #endif
 
@@ -215,7 +219,7 @@ void core::log(const std::string_view context, const std::string_view message)
 
 void core::trace([[maybe_unused]] const std::string_view message)
 {
-#ifdef _DEBUG
+#if !defined(NDEBUG) || defined(_DEBUG)
 	core::debug_output(std::format("{}\n", message));
 #endif
 }
@@ -296,6 +300,7 @@ namespace
 		static bool hex_digit(const int c) { return digit(c) || ((c | 0x20) >= 'a' && (c | 0x20) <= 'f'); }
 		static int lower(const int c) { return c >= 'A' && c <= 'Z' ? c | 0x20 : c; }
 
+#if !defined(_LIBCPP_VERSION) || _LIBCPP_VERSION >= 200100
 		// Where the first significant digit of a number from_chars found out of range lies, as an
 		// exponent of its base: positive for one too large, negative for one too small.
 		static int64_t leading_exponent(const std::string_view s, const bool hex)
@@ -343,10 +348,21 @@ namespace
 			const auto digits = integer_digits > 0 ? integer_digits - 1 : -fraction_zeros - 1;
 			return (hex ? 4 * digits : digits) + exponent;
 		}
+#endif
 
 		// What strtod makes of the number item begins with: false when it begins with none.
 		static bool convert(std::string_view item, double& out)
 		{
+#if defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200100
+			// Older libc++ (such as Xcode 16's Apple Clang) supports integer from_chars only.
+			static const locale_t c_locale = ::newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0));
+			const std::string copy(item);
+			char* end = nullptr;
+			const double value = ::strtod_l(copy.c_str(), &end, c_locale);
+			if (end == copy.c_str()) return false;
+			out = value;
+			return true;
+#else
 			const auto negative = !item.empty() && item[0] == '-';
 			if (!item.empty() && (item[0] == '-' || item[0] == '+')) item.remove_prefix(1);
 
@@ -371,6 +387,7 @@ namespace
 
 			out = negative ? -value : value;
 			return true;
+#endif
 		}
 
 		bool take_word(const std::string_view word, std::string& item)

@@ -8,9 +8,16 @@
 
 #include <clocale>
 #include <format>
+#include <numbers>
 #include <set>
 
 using namespace std::literals;
+
+static_assert(!std::is_polymorphic_v<render::measure_context>);
+static_assert(!std::is_polymorphic_v<render::draw_context>);
+static_assert(!std::is_polymorphic_v<render::draw_context_device>);
+static_assert(!std::is_polymorphic_v<render::window_device>);
+static_assert(!std::is_polymorphic_v<render::software_text_engine>);
 
 static void should_leave_colour_unchanged_when_neutral()
 {
@@ -121,7 +128,7 @@ static std::array<int, 3> grade_pixel(const render::color_adjust& adjust, const 
 
 static double hue_degrees(const std::array<int, 3>& c)
 {
-	return std::atan2(0.8660254 * (c[1] - c[2]), c[0] - 0.5 * (c[1] + c[2])) * 180.0 / 3.14159265358979;
+	return std::atan2(0.8660254 * (c[1] - c[2]), c[0] - 0.5 * (c[1] + c[2])) * 180.0 / std::numbers::pi;
 }
 
 static double hsv_saturation(const std::array<int, 3>& c)
@@ -464,39 +471,37 @@ namespace
 {
 	// A text engine that draws nothing and keeps the clip of each call, which a command over the whole frame
 	// gets once for every band the frame is replayed in.
-	class clip_recorder final : public render::software_text_engine
+	struct clip_recorder final
 	{
-	public:
-		std::vector<core::recti> clips;
+		std::vector<core::recti>& clips;
 
-		void base_font_size(int) override {}
+		explicit clip_recorder(std::vector<core::recti>& out) : clips(out) {}
 
-		core::sizei measure_text(std::string_view, render::font_face, render::text_style, int, int) override
-		{
-			return {};
-		}
+		void base_font_size(int) {}
 
-		int text_line_height(render::font_face) override { return 0; }
+		core::sizei measure_text(std::string_view, render::font_face, render::text_style, int, int) { return {}; }
 
-		int text_baseline(render::font_face) override { return 0; }
+		int text_line_height(render::font_face) { return 0; }
 
-		render::text_layout_ptr create_text_layout(render::font_face) override { return nullptr; }
+		int text_baseline(render::font_face) { return 0; }
 
-		void draw_text(render::draw_context&, render::software_canvas& canvas, std::string_view, core::recti,
-		               render::font_face, render::text_style, core::color, core::color) override
+		render::text_layout_ptr create_text_layout(render::font_face) { return nullptr; }
+
+		void draw_text(render::text_bg_fn, render::software_canvas& canvas, std::string_view, core::recti,
+		               render::font_face, render::text_style, core::color, core::color)
 		{
 			clips.push_back(canvas._clip);
 		}
 
-		void draw_text(render::draw_context&, render::software_canvas& canvas, std::string_view,
-		               const std::vector<render::text_highlight_t>&, core::recti, render::font_face, render::text_style,
-		               core::color, core::color) override
+		void draw_text(render::text_bg_fn, render::software_canvas& canvas, std::string_view,
+		               std::span<const render::text_highlight_t>, core::recti, render::font_face, render::text_style,
+		               core::color, core::color)
 		{
 			clips.push_back(canvas._clip);
 		}
 
-		void draw_text(render::draw_context&, render::software_canvas& canvas, const render::text_layout_ptr&,
-		               core::recti, core::color, core::color) override
+		void draw_text(render::text_bg_fn, render::software_canvas& canvas, const render::text_layout_ptr&, core::recti,
+		               core::color, core::color)
 		{
 			clips.push_back(canvas._clip);
 		}
@@ -505,8 +510,10 @@ namespace
 	// The clip of every band a frame repainting damage was replayed in.
 	std::vector<core::recti> replayed_bands(const core::sizei extent, const core::recti damage)
 	{
-		const auto recorder = std::make_shared<clip_recorder>();
-		const auto ctx = render::create_software_draw_context(recorder, render::create_memory_present_target(),
+		std::vector<core::recti> clips;
+		auto recorder = render::make_software_text_engine<clip_recorder>(clips);
+		const auto ctx = render::create_software_draw_context(std::move(recorder),
+		                                                      render::create_memory_present_target(),
 		                                                      render::default_font_size);
 
 		// A new buffer is painted whole whatever the damage, so the frame that is asked about comes second.
@@ -517,7 +524,7 @@ namespace
 		ctx->draw_text("band", core::recti(extent), render::font_face::dialog, render::text_style::single_line,
 		               core::color(1.0f, 1.0f, 1.0f, 1.0f), {});
 		ctx->render();
-		return recorder->clips;
+		return clips;
 	}
 
 	// Whether the bands lie one after another from the top of the damage to its bottom, across its width and each
@@ -863,7 +870,7 @@ namespace
 
 	void hear_at_exit(const std::string_view line)
 	{
-		if (line.find("perf render") != std::string_view::npos) heard_at_exit.emplace_back(line);
+		if (line.contains("perf render")) heard_at_exit.emplace_back(line);
 	}
 }
 
@@ -1110,6 +1117,8 @@ static void should_draw_text_inside_its_box()
 // A family each platform's build machines have, and one no system has.
 #ifdef _WIN32
 static constexpr std::string_view installed_font_family = "Arial";
+#elif defined(__APPLE__)
+static constexpr std::string_view installed_font_family = "Helvetica Neue";
 #else
 static constexpr std::string_view installed_font_family = "DejaVu Sans";
 #endif
@@ -1167,6 +1176,91 @@ static void should_resolve_a_font_family_list_to_its_first_installed_family()
 	assert_equal(true, face == render::make_font(serif, desc), "the face of that family");
 }
 
+static void should_reject_truncated_software_texture_buffers_and_nonfinite_colors()
+{
+	const auto target = render::create_memory_present_target();
+	const auto ctx = render::create_software_draw_context(render::create_text_engine(render::default_font_size), target,
+	                                                      render::default_font_size);
+	const auto tex = ctx->create_texture();
+	assert_equal(true, tex != nullptr, "software texture created");
+	if (!tex) return;
+
+	// 4x4 bgra8 needs at least 3*16 + 16 = 64 bytes; truncated buffer must fail.
+	const std::vector<uint8_t> small_buf(40, 0x80);
+	assert_equal(true,
+	             tex->update({4, 4}, core::pixel_format::bgra8, core::orientation::top_left, small_buf.data(), 16,
+	                         small_buf.size()) == render::texture_update_result::failed,
+	             "truncated 8-bit buffer is rejected");
+
+	// Stride narrower than width * bpp must fail.
+	assert_equal(true,
+	             tex->update({4, 4}, core::pixel_format::bgra8, core::orientation::top_left, small_buf.data(), 8,
+	                         small_buf.size()) == render::texture_update_result::failed,
+	             "stride narrower than row bytes is rejected");
+
+	// Wide 4x4 rgba16 needs 4*32 = 128 bytes; truncated buffer must fail.
+	const std::vector<uint8_t> small_wide(64, 0x80);
+	assert_equal(true,
+	             tex->update({4, 4}, core::pixel_format::rgba16, core::orientation::top_left, small_wide.data(), 32,
+	                         small_wide.size()) == render::texture_update_result::failed,
+	             "truncated 16-bit buffer is rejected");
+
+	// Exact full buffer succeeds.
+	const std::vector<uint8_t> full_buf(64, 0x80);
+	assert_equal(true,
+	             tex->update({4, 4}, core::pixel_format::bgra8, core::orientation::top_left, full_buf.data(), 16,
+	                         full_buf.size()) == render::texture_update_result::tex_created,
+	             "full 8-bit buffer succeeds");
+
+	// Switching BGRA (4x4) -> NV12 (8x8) -> BGRA (4x4) must report tex_created on the size return.
+	const auto nv12 = std::make_shared<core::surface>();
+	assert_equal(true, nv12->alloc(8, 8, core::pixel_format::nv12) != nullptr, "nv12 allocated");
+	std::memset(nv12->pixels(), 128, nv12->size());
+	assert_equal(true, tex->update(core::const_surface_ptr(nv12)) == render::texture_update_result::tex_created,
+	             "nv12 size change reports tex_created");
+	assert_equal(true,
+	             tex->update({4, 4}, core::pixel_format::bgra8, core::orientation::top_left, full_buf.data(), 16,
+	                         full_buf.size()) == render::texture_update_result::tex_created,
+	             "returning to old BGRA size after lazy YUV still reports tex_created");
+
+	// Rotated quad draw of a lazy YUV texture across parallel bands must synchronize safely.
+	assert_equal(true, tex->update(core::const_surface_ptr(nv12)) == render::texture_update_result::tex_created,
+	             "re-upload nv12 for parallel quad test");
+	{
+		const core::scope_exit reset_bands([]
+		{
+			render::test_set_software_band_rows(0);
+			render::test_set_software_threads(0);
+		});
+		render::test_set_software_band_rows(4);
+		render::test_set_software_threads(4);
+		core::quadd rotated;
+		rotated[0] = {2.0, 1.0};
+		rotated[1] = {15.0, 3.0};
+		rotated[2] = {13.0, 15.0};
+		rotated[3] = {1.0, 13.0};
+		ctx->begin_draw({16, 16}, render::default_font_size, {});
+		ctx->clear(core::color(0.0f, 0.0f, 0.0f, 1.0f));
+		ctx->draw_texture(tex, rotated, {0, 0, 8, 8}, 1.0f, render::texture_sampler::bilinear);
+		ctx->render();
+	}
+
+	// NaN and Inf colour channels clamp cleanly without undefined float-to-int conversion.
+	constexpr core::sizei extent{16, 16};
+	const auto nan = std::numeric_limits<float>::quiet_NaN();
+	const auto inf = std::numeric_limits<float>::infinity();
+	ctx->begin_draw(extent, render::default_font_size, {});
+	ctx->clear(core::color(0.0f, 0.0f, 0.0f, 1.0f));
+	ctx->draw_rect(core::recti(0, 0, 8, 8), core::color(nan, inf, -inf, 1.0f));
+	ctx->draw_rect(core::recti(8, 0, 16, 8), core::color(1.0f, 1.0f, 1.0f, nan));
+	ctx->render();
+	const auto pixels = client_pixels(target, extent);
+	assert_equal(0, static_cast<int>(pixels[0]), "-inf blue clamps to 0");
+	assert_equal(255, static_cast<int>(pixels[1]), "+inf green clamps to 255");
+	assert_equal(0, static_cast<int>(pixels[2]), "NaN red clamps to 0");
+	assert_equal(0, static_cast<int>(pixels[8 * 4 + 1]), "NaN alpha draws nothing");
+}
+
 #ifdef _WIN32
 void register_render_win_tests(test_registry& tests);
 #endif
@@ -1216,6 +1310,8 @@ static void register_tests(test_registry& tests)
 	tests.add("Should answer which font families are installed"s, should_answer_which_font_families_are_installed);
 	tests.add("Should resolve a font family list to its first installed family"s,
 	          should_resolve_a_font_family_list_to_its_first_installed_family);
+	tests.add("Should reject truncated software texture buffers and non-finite colours"s,
+	          should_reject_truncated_software_texture_buffers_and_nonfinite_colors);
 }
 
 int main(const int argc, char* argv[])
