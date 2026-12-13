@@ -111,7 +111,7 @@ namespace
 			return false;
 		}
 
-		void crash(core::file_path) override {}
+		void crash(const platform::crash_info&) override {}
 		void save_recovery_state() override {}
 	};
 }

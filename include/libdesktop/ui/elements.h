@@ -36,6 +36,8 @@ namespace ui
 		generic,
 		text,
 		link,
+		// A ui::selectable_text: text an agent reads, with the links it holds.
+		selectable_text,
 	};
 
 	class element : public platform::deferred_deletion<element>

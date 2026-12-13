@@ -275,6 +275,11 @@ namespace platform
 	// Test seam: when set, show_choice asks this which button was pressed rather than showing a task dialog, given the
 	// ids it numbered the dialog's buttons with; IDCANCEL is the dialog cancelled, as Escape cancels it.
 	extern std::function<int(const std::vector<int>& button_ids)> test_choice_dialog;
+
+	// Test seam: when set, the application's data folder, where crash reports go, in place of the one under
+	// %LOCALAPPDATA%, which no environment variable moves: a test and the child processes it crashes agree on a folder
+	// of the run's own.
+	extern core::folder_path test_app_data_folder;
 }
 
 // What platform::run needs from process.cpp, which carries the process lifecycle around the window: for the
@@ -294,19 +299,3 @@ void show_fatal_error(std::string_view message);
 // a hung or crashing process is terminated.
 void setup_restart(std::string_view restart_cmd_line);
 void unregister_restart();
-
-#ifndef WINSTORE
-// Writes a minidump and reports the crash for as long as it is in scope.
-struct unhandled_exception_filter
-{
-	PTOP_LEVEL_EXCEPTION_FILTER _original = nullptr;
-
-	unhandled_exception_filter();
-	~unhandled_exception_filter();
-};
-
-// What the filter does once it has tried to write the minidump to dump_file_path, apart for a test: gives the dump to
-// the application's crash(), or an empty path where none was written, and deletes it when crash() returns, so no dump
-// is left in the temporary folder. An application that keeps the dump moves it in crash().
-void report_crash(platform::process_events& application, core::file_path dump_file_path, bool dump_written);
-#endif

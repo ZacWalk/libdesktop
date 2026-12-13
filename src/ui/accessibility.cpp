@@ -9,6 +9,7 @@
 // backing Windows UI Automation and future AT-SPI backends).
 
 #include "libdesktop/ui/accessibility.h"
+#include "libdesktop/ui/selectable_text.h"
 
 #include <cmath>
 
@@ -45,6 +46,8 @@ namespace
 		ui::element* element = nullptr;
 		ui::command_ptr command;
 		int tab_index = -1;
+		// Which link of a selectable text the node is; -1 for the text itself and everything else.
+		int link = -1;
 	};
 
 	core::recti to_screen(const ui::frame& f, const core::recti client_bounds)
@@ -248,6 +251,38 @@ namespace
 				out.push_back(std::move(entry));
 			}
 		}
+		else if (e.element_content() == ui::content_kind::selectable_text)
+		{
+			// Text to read is read as text, and each address in it is a link of its own, which invoking opens.
+			const auto& text = static_cast<const ui::selectable_text&>(e);
+			if (!text.text().empty())
+			{
+				last_text = text.text();
+				resolved_entry entry;
+				entry.element = &e;
+				entry.node.id = runtime_id_for(&e);
+				entry.node.role = platform::a11y_role::text;
+				entry.node.name = text.text();
+				entry.node.screen_bounds = to_screen(owner_frame, client_rect);
+				entry.node.enabled = here_enabled;
+				out.push_back(std::move(entry));
+			}
+
+			const auto links = text.link_bounds();
+			for (size_t i = 0; i < links.size(); ++i)
+			{
+				if (links[i].is_empty()) continue;
+				resolved_entry entry;
+				entry.element = &e;
+				entry.link = static_cast<int>(i);
+				entry.node.id = runtime_id_for(&e, static_cast<int32_t>(i) + 1);
+				entry.node.role = platform::a11y_role::link;
+				entry.node.name = text.links()[i].url;
+				entry.node.screen_bounds = to_screen(owner_frame, links[i].offset(offset));
+				entry.node.enabled = here_enabled;
+				out.push_back(std::move(entry));
+			}
+		}
 
 		const auto below = offset + e.children_offset();
 		e.visit_children([&](ui::element& child)
@@ -308,6 +343,11 @@ bool ui::accessibility_tree::invoke(const frame& owner_frame, frame_host& host, 
 		if (entry.element && entry.element->element_content() == ui::content_kind::link)
 		{
 			entry.element->dispatch_event({ui::element_event_type::invoke, host.as_element_host()});
+			return true;
+		}
+		if (entry.element && entry.link >= 0 && entry.element->element_content() == ui::content_kind::selectable_text)
+		{
+			static_cast<const ui::selectable_text*>(entry.element)->open_link(static_cast<size_t>(entry.link));
 			return true;
 		}
 		return false;

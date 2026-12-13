@@ -124,6 +124,7 @@ namespace ui
 		element(options), _tree_state(std::move(tree_state)), _auto_expand_limit(auto_expand_limit)
 	{
 		if (!_tree_state) _tree_state = std::make_shared<property_tree_state>();
+		if (!_tree_state->texts) _tree_state->texts = std::make_shared<selectable_texts>();
 
 		_rows.reserve(rows.size());
 		for (auto& r : rows)
@@ -140,6 +141,12 @@ namespace ui
 			added.is_raw = r.is_raw;
 			added.prose = r.prose;
 			added.detail_element = std::move(r.detail_element);
+
+			// Prose is read, so it is selected and copied as text, and the addresses in it open.
+			if (added.prose && !added.detail_element && !added.detail.empty())
+			{
+				added.detail_element = std::make_unique<selectable_text>(added.detail, _tree_state->texts, added.id);
+			}
 		}
 
 		// A container owns every following row until the depth returns to its own level.
@@ -283,6 +290,24 @@ namespace ui
 		return parts;
 	}
 
+	std::vector<core::recti> property_tree_element::link_bounds() const
+	{
+		std::vector<core::recti> links;
+
+		for (const auto& v : _visible)
+		{
+			const auto& e = _rows[v.index].detail_element;
+			if (v.detail_height <= 0 || !e || e->element_content() != content_kind::selectable_text) continue;
+
+			for (const auto& link : static_cast<const selectable_text&>(*e).link_bounds())
+			{
+				if (!link.is_empty()) links.push_back(link.offset(children_offset()));
+			}
+		}
+
+		return links;
+	}
+
 	void property_tree_element::layout(render::measure_context& mc, const core::recti bounds_in)
 	{
 		bounds = bounds_in;
@@ -295,7 +320,8 @@ namespace ui
 			const auto& r = _rows[v.index];
 			if (v.detail_height <= 0 || !r.detail_element) continue;
 			const auto available = std::max(0, bounds.width() - _detail_left);
-			const auto width = v.detail_width > 0 ? std::min(v.detail_width, available) : available;
+			// Prose reads from the left as the key does; anything narrower than the row is centred under it.
+			const auto width = v.detail_width > 0 && !r.prose ? std::min(v.detail_width, available) : available;
 			const auto left = _detail_left + (available - width) / 2;
 			r.detail_element->set_style_bit(element_style::visible, true);
 			r.detail_element->layout(mc, {left, v.top + _line_height, left + width, v.top + v.height});

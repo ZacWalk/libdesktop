@@ -83,6 +83,34 @@ static ComPtr<ID3D11Device> create_warp_device(ComPtr<ID3D11DeviceContext>& cont
 	return device;
 }
 
+// An upload is checked against the bytes its buffer holds before a driver reads it: past a short buffer's end,
+// a fault inside the driver looks like the driver's own, and for a planar picture closes the YUV gate for good.
+static void should_refuse_an_upload_its_buffer_cannot_fill()
+{
+	const auto f = std::make_shared<factories>();
+	f->d3d_device = create_warp_device(f->d3d_context);
+	assert_equal(true, f->d3d_device != nullptr, "a WARP device");
+	if (!f->d3d_device) return;
+
+	constexpr core::sizei dims{8, 8};
+	const auto upload = [&](const core::pixel_format fmt, const size_t stride, const size_t size)
+	{
+		const std::vector<uint8_t> pixels(size, 0x80);
+		return d3d11_create_texture(f)->update(dims, fmt, core::orientation::top_left, pixels.data(), stride, size);
+	};
+	constexpr auto created = render::texture_update_result::tex_created;
+	constexpr auto failed = render::texture_update_result::failed;
+
+	assert_equal(true, upload(core::pixel_format::bgra8, 32, 32 * 8) == created, "a packed picture that fills it");
+	assert_equal(true, upload(core::pixel_format::bgra8, 40, 40 * 7 + 32) == created,
+	             "a padded one whose last row stops at its pixels");
+	assert_equal(true, upload(core::pixel_format::bgra8, 32, 32 * 8 - 1) == failed, "one byte short is refused");
+	assert_equal(true, upload(core::pixel_format::bgra8, 16, 4096) == failed, "as is a stride shorter than a row");
+	assert_equal(true, upload(core::pixel_format::nv12, 16, 16 * 11 + 8) == created,
+	             "a planar picture with its chroma rows");
+	assert_equal(true, upload(core::pixel_format::nv12, 16, 16 * 8) == failed, "its luma rows alone are refused");
+}
+
 static ComPtr<ID3D11Texture2D> create_plain_texture(ID3D11Device* device, const core::sizei dims)
 {
 	D3D11_TEXTURE2D_DESC desc = {};
@@ -222,6 +250,34 @@ static void should_key_glyph_cache_by_size()
 	             "a font-size change yields a distinct glyph key");
 	assert_equal(true, keys.key(nullptr, 16.0f, 42) != keys.key(nullptr, 16.0f, 43),
 	             "a different glyph yields a distinct key");
+}
+
+// A text view lays monospaced text out a measured character's width at a time and draws it a run at a time. At a size
+// where Consolas advanced a fraction of a pixel - 13.2 of its 14-pixel cells at 24 - a run measured narrower than its
+// characters one by one, so a run drifted from the view's grid and jumped back where the next began: the text after a
+// selection's end shuffled as the selection was dragged. Consolas advances 1126/2048 of an em.
+static void should_advance_a_monospaced_face_a_whole_pixel()
+{
+	if (!render::font_family_installed("Consolas")) return;
+	const auto engine = render::create_text_engine(render::default_font_size);
+	assert_equal(true, engine != nullptr, "the platform has a text engine");
+	if (!engine) return;
+
+	for (const auto size : {12, 16, 20, 24, 25, 31})
+	{
+		const auto face = render::make_font(render::font_desc{"Consolas", size});
+		const auto measure = [&](const std::string_view text)
+		{
+			return engine->measure_text(text, face, render::text_style::single_line, 100000, 0).cx;
+		};
+		const auto cell = measure("M");
+		assert_equal(cell * 64, measure(std::string(64, 'M')), std::format("64 letters measure 64 cells at {}", size));
+		constexpr std::string_view code = "int value = 42; // iiiWWW";
+		assert_equal(cell * static_cast<int>(code.size()), measure(code),
+		             std::format("and code a cell a character at {}", size));
+		assert_equal(true, std::abs(cell * 2048 - size * 1126) <= 1024,
+		             std::format("the cell the nearest whole pixel to its advance at {} ({})", size, cell));
+	}
 }
 
 static void should_translate_highlight_spans_to_utf16_clusters()
@@ -508,6 +564,44 @@ static void should_read_chroma_where_it_is_sited()
 	             std::format("centred, column 2 blends it with the one before ({})", centred[2]));
 	assert_equal(true, std::abs(left[0] - 128) <= 1 && std::abs(centred[0] - 128) <= 1,
 	             std::format("column 0 is the neutral sample either way ({}, {})", left[0], centred[0]));
+}
+
+// A video's frames are written into one texture, through a staging copy the texture keeps between frames. Chroma
+// rows land after the luma rows at the driver's row pitch, so the second frame drawn is the second picture whole.
+static void should_update_a_planar_texture_in_place()
+{
+	constexpr core::sizei extent{8, 4};
+	const auto grey = make_nv12_picture(extent, [](int, int) { return 128; },
+	                                    [](int, int) { return std::pair{128, 128}; });
+	const auto red = make_nv12_picture(extent, [](int, int) { return 128; },
+	                                   [](int, int) { return std::pair{128, 160}; });
+
+	const auto yuv_before = render::yuv_textures_enabled;
+	const core::scope_exit restore([yuv_before] { render::yuv_textures_enabled = yuv_before; });
+	render::yuv_textures_enabled = true;
+
+	auto first = render::texture_update_result::failed;
+	auto second = render::texture_update_result::failed;
+	auto third = render::texture_update_result::failed;
+	const auto drawn = render::test_draw_d3d11(extent, [&](render::draw_context& dc)
+	{
+		dc.clear(core::color(0.0f, 0.0f, 0.0f, 1.0f));
+		const auto texture = dc.create_texture();
+		first = texture->update(grey);
+		second = texture->update(grey);
+		third = texture->update(red);
+		dc.draw_texture(texture, core::recti(0, 0, extent.cx, extent.cy), 1.0f, render::texture_sampler::point);
+	});
+
+	assert_equal(true, first == render::texture_update_result::tex_created, "the first frame makes the texture");
+	assert_equal(true, second == render::texture_update_result::tex_updated && third == second,
+	             "later frames of its shape are written into it");
+	assert_equal(true, drawn != nullptr, "the frame is drawn");
+	if (!drawn) return;
+
+	// Full-range BT.601, as above: Cr 160 over mid grey is red 174.
+	const auto r = red_of(drawn->get_pixel(5, 3));
+	assert_equal(true, std::abs(r - 174) <= 1, std::format("the last frame is the one drawn ({})", r));
 }
 
 // A picture drawn at a quarter of its size averages the texels under each pixel: stripes one texel white in four
@@ -798,6 +892,7 @@ static void should_batch_multiple_font_faces_without_cbuffer_uploads()
 void register_render_win_tests(test_registry& tests)
 {
 	tests.add("Should read chroma where it is sited"s, should_read_chroma_where_it_is_sited);
+	tests.add("Should update a planar texture in place"s, should_update_a_planar_texture_in_place);
 	tests.add("Should average a picture drawn small"s, should_average_a_picture_drawn_small);
 	tests.add("Should draw minified bgrx8 without alpha byte"s, should_draw_minified_bgrx8_without_alpha_byte);
 	tests.add("Should draw audio bars with body and shadow"s, should_draw_audio_bars_with_body_and_shadow);
@@ -814,12 +909,14 @@ void register_render_win_tests(test_registry& tests)
 	tests.add("Should recognise the Microsoft Basic Render Driver as software"s,
 	          should_recognise_the_basic_render_driver);
 	tests.add("Should need shader sampling for planar video textures"s, should_need_sampling_for_planar_video);
+	tests.add("Should refuse an upload its buffer cannot fill"s, should_refuse_an_upload_its_buffer_cannot_fill);
 	tests.add("Should count shared memory for an integrated GPU"s, should_count_shared_memory_for_an_integrated_gpu);
 	tests.add("Should recycle a texture only when nothing draws it"s,
 	          should_recycle_a_texture_only_when_nothing_draws_it);
 	tests.add("Issue #219: Should fall back for missing glyphs"s, should_fall_back_for_missing_glyphs);
 	tests.add("Issue #232/#189: Should cache font faces per face and size"s, should_cache_font_faces_per_face_and_size);
 	tests.add("Issue #189: Should key glyph cache by size"s, should_key_glyph_cache_by_size);
+	tests.add("Should advance a monospaced face a whole pixel"s, should_advance_a_monospaced_face_a_whole_pixel);
 	tests.add("Should translate highlight spans to utf16 clusters"s,
 	          should_translate_highlight_spans_to_utf16_clusters);
 	tests.add("Should build text cluster spans once per run"s, should_build_text_cluster_spans_once_per_run);

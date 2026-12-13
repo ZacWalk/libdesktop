@@ -255,15 +255,90 @@ std::string core::url_extract(const std::string_view text)
 	return {};
 }
 
+std::vector<core::url_range> core::url_ranges(const std::string_view text)
+{
+	static constexpr std::string_view schemes[] = {"https://", "http://", "mailto:"};
+	const auto ends_link = [](const char c)
+	{
+		return static_cast<unsigned char>(c) <= ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`';
+	};
+	const auto is_word_char = [](const char c)
+	{
+		return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+	};
+
+	std::vector<url_range> result;
+	size_t i = 0;
+
+	while (i < text.size())
+	{
+		size_t scheme = 0;
+		if (i == 0 || !is_word_char(text[i - 1]))
+		{
+			for (const auto s : schemes)
+			{
+				if (text.size() - i >= s.size() && icmp(text.substr(i, s.size()), s) == 0)
+				{
+					scheme = s.size();
+					break;
+				}
+			}
+		}
+
+		if (scheme == 0)
+		{
+			++i;
+			continue;
+		}
+
+		auto end = i + scheme;
+		while (end < text.size() && !ends_link(text[end])) ++end;
+
+		// A sentence's full stop or comma follows a link rather than ending it, and a bracket closes around it unless
+		// the link opened it - as a Wikipedia address's "(film)" does. The brackets are counted once, and a closing one
+		// taken off the end is taken off its count, so a link of a million brackets costs no more than its length.
+		static constexpr std::string_view opens = "([{";
+		static constexpr std::string_view closes = ")]}";
+		ptrdiff_t opened[3] = {};
+		ptrdiff_t closed[3] = {};
+
+		for (const auto c : text.substr(i, end - i))
+		{
+			if (const auto o = opens.find(c); o != std::string_view::npos) ++opened[o];
+			else if (const auto k = closes.find(c); k != std::string_view::npos) ++closed[k];
+		}
+
+		while (end > i + scheme)
+		{
+			const auto last = text[end - 1];
+			const auto k = closes.find(last);
+
+			if (std::string_view(".,;:!?").find(last) != std::string_view::npos ||
+			    (k != std::string_view::npos && closed[k] > opened[k]))
+			{
+				if (k != std::string_view::npos) --closed[k];
+				--end;
+			}
+			else
+			{
+				break;
+			}
+		}
+
+		if (end > i + scheme) result.push_back({i, end});
+		i = std::max(end, i + scheme);
+	}
+
+	return result;
+}
+
 std::vector<std::string> core::url_extract_all(const std::string_view text)
 {
-	static const std::regex url_regex(R"((https?:\/\/[^\s\"\']+))");
 	std::vector<std::string> result;
 
-	for (std::regex_iterator<std::string_view::const_iterator> i(text.begin(), text.end(), url_regex), end; i != end;
-	     ++i)
+	for (const auto& r : url_ranges(text))
 	{
-		auto found = (*i)[1].str();
+		auto found = std::string(text.substr(r.start, r.end - r.start));
 		if (std::ranges::find(result, found) == result.end()) result.emplace_back(std::move(found));
 	}
 

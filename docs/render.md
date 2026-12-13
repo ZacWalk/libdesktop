@@ -138,6 +138,10 @@ context's pixels, like a GDI `lfHeight` - the character height, or the cell
 height with `cell_size` - and render never scales it, so an application scales
 it by the frame's `scale_factor()`.
 
+A monospaced face advances a whole pixel a character, so text measured a character at a time lines up with the same
+text drawn as one run, as a text view's grid needs. Where its advance at that size is a fraction of a pixel,
+DirectWrite sets the face at the nearest size where it is whole; Pango rounds glyph positions to whole pixels itself.
+
 `render::metrics(mc, face)` builds on the context: `ascent` is the backend's own
 baseline (DirectWrite and Pango measure it exactly), `descent` the rest of the
 line, `avg_char_width` the width of `0`. Measured text includes the whitespace
@@ -172,6 +176,18 @@ it: a picture decoded on the render device is copied once into the texture the
 scene draws, and one from another device crosses through a keyed-mutex texture
 the two share. A released plain texture is kept for the next of its size and
 format, once nothing will draw it again.
+
+Direct3D textures are made empty and then filled, never given their pixels at
+creation: older Intel drivers crash that way and newer ones are unreliable, so
+Chromium and Firefox avoid it and SDL never does it. A packed picture is
+written with `UpdateSubresource`. A planar one (NV12, P010) is written into a
+staging texture at the driver's own row pitch and copied on the GPU, as SDL
+fills every texture and Chromium fills planar ones on the old Intel drivers
+whose `UpdateSubresource` crashes on them; a texture taking a video's frames
+keeps its staging texture between frames. An upload whose buffer is shorter
+than its rows is refused rather than read past. A driver fault in a planar
+upload closes the YUV gates (`on_yuv_fault`), and the device's driver version
+is logged when the device is made, since driver bugs are known by it.
 
 A texture drawn at less than half its size is averaged over each pixel's
 footprint - a grid of bilinear taps over the texels the pixel covers - rather
@@ -396,6 +412,8 @@ each scene's thousandth frame as a BMP for comparing two builds' pictures.
 ## Known gaps
 
 - `metrics()` gives the line height as `x_height`: no backend measures ink.
+- CoreText advances a monospaced face a fraction of a pixel, so on macOS a text view's runs can drift from its grid
+  as DirectWrite's did.
 - Linux and macOS rasterise scenes on the CPU (presented through `SDL_GPU`
   Vulkan/Metal or SDL surfaces), without GPU shaders or fades
   (`render::animations_enabled()` is false).

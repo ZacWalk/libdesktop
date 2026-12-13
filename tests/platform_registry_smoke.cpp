@@ -65,7 +65,7 @@ namespace
 		}
 
 		bool init(std::string_view) override { return false; }
-		void crash(core::file_path) override {}
+		void crash(const platform::crash_info&) override {}
 		void save_recovery_state() override {}
 	};
 
@@ -118,7 +118,7 @@ namespace
 			else if (_flooding && ++_idle_during_flood >= 3) finish(true);
 		}
 
-		void crash(core::file_path) override {}
+		void crash(const platform::crash_info&) override {}
 		void save_recovery_state() override {}
 	};
 
@@ -179,7 +179,7 @@ namespace
 			if (++_ticks >= 200) finish(2);
 		}
 
-		void crash(core::file_path) override {}
+		void crash(const platform::crash_info&) override {}
 		void save_recovery_state() override {}
 	};
 
@@ -230,7 +230,7 @@ namespace
 			if (++_ticks >= 100) finish();
 		}
 
-		void crash(core::file_path) override {}
+		void crash(const platform::crash_info&) override {}
 		void save_recovery_state() override {}
 	};
 
@@ -304,7 +304,7 @@ namespace
 			if (++_ticks >= 200) finish();
 		}
 
-		void crash(core::file_path) override {}
+		void crash(const platform::crash_info&) override {}
 		void save_recovery_state() override {}
 	};
 
@@ -364,7 +364,7 @@ namespace
 			}
 		}
 
-		void crash(core::file_path) override {}
+		void crash(const platform::crash_info&) override {}
 		void save_recovery_state() override {}
 	};
 
@@ -530,7 +530,7 @@ namespace
 		bool parse_command_line(std::string_view) override { return false; }
 		std::shared_ptr<core::mcp::server> agent_server() override { return _server; }
 		bool init(std::string_view) override { return platform::is_agent_session(); }
-		void crash(core::file_path) override {}
+		void crash(const platform::crash_info&) override {}
 		void save_recovery_state() override {}
 	};
 

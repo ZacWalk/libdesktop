@@ -91,6 +91,19 @@ namespace ui
 					reset_caret_blink();
 					return true;
 				}
+				// Return is a key and never text - Windows' WM_CHAR '\r' and SDL's text input leave it out
+				if (e.key == platform::key::enter && !e.keys.has_command_modifier())
+				{
+					clear_composition();
+					if (_doc->query_editable())
+					{
+						undo_group group(*_doc);
+						const auto pos = _doc->delete_text(group, _doc->selection());
+						_doc->select(_doc->insert_text(group, pos, "\n"));
+					}
+					reset_caret_blink();
+					return true;
+				}
 				if (e.key == platform::key::del && !e.keys.shift && !e.keys.has_command_modifier())
 				{
 					clear_composition();

@@ -6,20 +6,15 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: The process lifecycle platform::run runs around the window: the console the command-line tools
-// write to, the fatal-error message, the crash dump and the unhandled-exception filter that writes it,
-// restart and recovery registration with Windows, and the graphics crash guard read at startup.
+// write to, the fatal-error message, restart and recovery registration with Windows, and the graphics crash guard
+// read at startup. Crash reports are crash.cpp's.
 
 #include "libdesktop/platform.h"
 #include "libdesktop/platform/win32.h"
 #include "../agent.h"
-#include "../crash_internal.h"
 
 #include <io.h>
 #include <fcntl.h>
-
-#ifndef WINSTORE
-#include <DbgHelp.h>
-#endif
 
 std::atomic<platform::process_events*> g_process_events = nullptr;
 
@@ -183,115 +178,6 @@ void platform::detail::write_agent_diagnostic(const std::string_view text)
 	write_all(agent_error, std::string(text) + "\n");
 }
 
-#ifndef WINSTORE
-
-static bool create_dump(EXCEPTION_POINTERS* exception_pointers, const core::file_path dump_file_path)
-{
-	using MINIDUMP_WRITE_DUMP = BOOL(WINAPI*)(IN HANDLE hProcess, IN uint32_t ProcessId, IN HANDLE hFile,
-	                                          IN MINIDUMP_TYPE DumpType,
-	                                          IN PMINIDUMP_EXCEPTION_INFORMATION ExceptionParam,
-	                                          OPTIONAL IN PMINIDUMP_USER_STREAM_INFORMATION UserStreamParam,
-	                                          OPTIONAL IN PMINIDUMP_CALLBACK_INFORMATION CallbackParam OPTIONAL);
-
-	auto* const dbg_help = LoadLibrary(L"DBGHELP.DLL");
-	auto dump_successful = false;
-
-	if (dbg_help)
-	{
-		const auto write_dump = (MINIDUMP_WRITE_DUMP)GetProcAddress(dbg_help, "MiniDumpWriteDump");
-
-		if (write_dump)
-		{
-			const auto w = platform::to_file_system_path(dump_file_path);
-			auto* const dump_file = CreateFile(w.c_str(), GENERIC_READ | GENERIC_WRITE,
-			                                   FILE_SHARE_WRITE | FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
-
-			if (dump_file != INVALID_HANDLE_VALUE)
-			{
-				MINIDUMP_EXCEPTION_INFORMATION exception_information;
-				exception_information.ThreadId = GetCurrentThreadId();
-				exception_information.ExceptionPointers = exception_pointers;
-				exception_information.ClientPointers = TRUE;
-
-				auto dump_flags = MiniDumpWithDataSegs |        // Include DS from all loaded modules
-				                  MiniDumpWithHandleData |      // Include high level OS handle info
-				                  MiniDumpScanMemory |          // Scan for pointer references in module list
-				                  MiniDumpWithUnloadedModules | // Recently unloaded modules
-				                  MiniDumpWithThreadInfo |      // Include thread state information
-				                  MiniDumpIgnoreInaccessibleMemory |
-				                  // Ignore memory read failures when attempting to read inaccessible regions
-				                  MiniDumpNormal; // Normal stack trace info
-
-				dump_successful = write_dump(GetCurrentProcess(), GetCurrentProcessId(), dump_file,
-				                             static_cast<MINIDUMP_TYPE>(dump_flags), &exception_information, nullptr,
-				                             nullptr);
-
-				CloseHandle(dump_file);
-			}
-		}
-	}
-
-	if (dbg_help)
-	{
-		FreeLibrary(dbg_help);
-	}
-
-	return dump_successful;
-}
-
-// How long a thread that faults while another writes its report waits before ending the process itself:
-// long enough for a dump and its upload, bounded in case the report needs a lock that thread was holding.
-constexpr DWORD second_fault_wait_ms = 60'000;
-
-static LONG WINAPI exception_callback(EXCEPTION_POINTERS* pExceptionPointers)
-{
-	// One thread reports. MiniDumpWriteDump must not run on two threads at once, and a second faulting
-	// thread that returned at once would end the process under the first one's dump and report; it waits
-	// instead, and the first ends the process when it is done. A fault on the reporting thread itself, in
-	// the handler, ends it at once.
-	static std::atomic<DWORD> reporting_thread = 0;
-	const auto this_thread = GetCurrentThreadId();
-	DWORD unclaimed = 0;
-
-	if (!reporting_thread.compare_exchange_strong(unclaimed, this_thread))
-	{
-		if (unclaimed != this_thread) Sleep(second_fault_wait_ms);
-		return EXCEPTION_CONTINUE_SEARCH;
-	}
-
-	if (auto* const app = g_process_events.load())
-	{
-		const auto dump_file_path = platform::temp_file();
-		report_crash(*app, dump_file_path, create_dump(pExceptionPointers, dump_file_path));
-	}
-
-	return EXCEPTION_CONTINUE_SEARCH;
-}
-
-void report_crash(platform::process_events& application, const core::file_path dump_file_path, const bool dump_written)
-{
-	// A failed write still leaves the file create_dump opened.
-	if (!dump_written) platform::delete_file(dump_file_path);
-
-	// Reported even when no dump could be written: dbghelp or the temp file can fail, and that
-	// is exactly the machine whose next launch would crash again. The handler also records the
-	// crashed file in the skip list, which must not depend on the minidump.
-	application.crash(dump_written ? dump_file_path : core::file_path{});
-
-	if (dump_written) platform::delete_file(dump_file_path);
-}
-
-unhandled_exception_filter::unhandled_exception_filter() : _original(SetUnhandledExceptionFilter(exception_callback))
-{
-}
-
-unhandled_exception_filter::~unhandled_exception_filter()
-{
-	SetUnhandledExceptionFilter(_original);
-}
-
-#endif // !WINSTORE
-
 // The application recovery/restart APIs live in kernel32 but are not implemented on every
 // host. Wine, for example, terminates the process when its unimplemented
 // UnregisterApplicationRecoveryCallback stub is called. Resolve them dynamically so a missing
@@ -428,55 +314,4 @@ void show_fatal_error(const std::string_view message)
 void platform::show_startup_failure(const std::string_view message)
 {
 	show_fatal_error(message);
-}
-
-// A fatal signal's report is Linux's. This process reports in process, through the exception filter above and
-// process_events::crash, and so has no report to find, no text or work to keep for one and no stack to set aside.
-platform::crash_reporter::crash_reporter()
-{
-}
-
-platform::crash_reporter::~crash_reporter()
-{
-}
-
-bool platform::crash_reporting()
-{
-	return false;
-}
-
-std::vector<core::file_path> platform::pending_crash_reports()
-{
-	return {};
-}
-
-std::optional<platform::crash_report> platform::read_crash_report(core::file_path)
-{
-	return {};
-}
-
-bool platform::remove_crash_report(core::file_path)
-{
-	return false;
-}
-
-void platform::set_crash_report_text(std::string_view)
-{
-}
-
-platform::crash_work_id platform::add_crash_work(std::string_view)
-{
-	return 0;
-}
-
-void platform::remove_crash_work(crash_work_id)
-{
-}
-
-void platform::detail::use_crash_stack()
-{
-}
-
-void platform::detail::keep_log_tail(std::string_view)
-{
 }

@@ -1330,50 +1330,6 @@ static void should_tell_alt_graph_typing_from_a_ctrl_alt_shortcut()
 	assert_equal(false, press('A'), "and Ctrl without Alt is a shortcut whatever the layout");
 }
 
-static void should_delete_the_crash_dump_once_crash_returns()
-{
-	struct crashing_application final : platform::process_events
-	{
-		core::file_path given;
-		bool dump_there = false;
-		core::file_path keep_at;
-
-		void crash(const core::file_path dump_file_path) override
-		{
-			given = dump_file_path;
-			dump_there = platform::exists(dump_file_path);
-			if (!keep_at.is_empty()) platform::move_file(dump_file_path, keep_at, true);
-		}
-
-		void save_recovery_state() override {}
-	};
-
-	const auto written_dump = []
-	{
-		const auto path = temps.next_path(".dmp");
-		write_test_file(path, "MDMP");
-		return path;
-	};
-
-	crashing_application dropping;
-	const auto dropped = written_dump();
-	report_crash(dropping, dropped, true);
-	assert_equal(true, dropping.given == dropped && dropping.dump_there, "the application is given the dump");
-	assert_equal(false, platform::exists(dropped), "which is deleted when crash returns");
-
-	crashing_application keeping;
-	keeping.keep_at = temps.next_path(".dmp");
-	const auto kept = written_dump();
-	report_crash(keeping, kept, true);
-	assert_equal(true, platform::exists(keeping.keep_at), "a dump the application moved is kept");
-
-	crashing_application unwritten;
-	const auto failed = written_dump();
-	report_crash(unwritten, failed, false);
-	assert_equal(true, unwritten.given.is_empty(), "a crash with no dump is reported without one");
-	assert_equal(false, platform::exists(failed), "and the file the write left is deleted first");
-}
-
 static void should_offer_each_drag_format_once()
 {
 	const auto dir = temps.next_folder("drag-formats");
@@ -1472,7 +1428,6 @@ void register_platform_system_win_tests(test_registry& tests)
 	tests.add("Should keep move failures and rename nonempty trees"s,
 	          should_keep_move_failures_and_rename_nonempty_trees);
 	tests.add("Should send web requests to and from long paths"s, should_send_web_requests_to_and_from_long_paths);
-	tests.add("Should delete the crash dump once crash returns"s, should_delete_the_crash_dump_once_crash_returns);
 	tests.add("Should offer each drag format once"s, should_offer_each_drag_format_once);
 	tests.add("Should classify MAPI results"s, should_classify_mapi_results);
 }

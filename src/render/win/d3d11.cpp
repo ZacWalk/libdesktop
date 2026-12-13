@@ -88,9 +88,8 @@ static void set_can_animate(const bool can_animate)
 // Whether a decoder may produce NV12 for this backend. Three things have to agree: the CPU
 // renderer presents BGRA and would convert a planar surface straight back, a device may not
 // sample NV12 at all, and render::yuv_textures_allowed is the latch a driver fault clears (see
-// disable_yuv_textures), which the application keeps. It is not a preference - nothing offers it to
-// the user. P010 is asked of
-// the device separately, since sampling NV12 does not imply it.
+// disable_yuv_textures), which the application keeps. It is not a preference - nothing offers it
+// to the user. P010 is asked of the device separately, since sampling NV12 does not imply it.
 static void set_yuv_textures(const bool enabled, const bool p010 = false)
 {
 	render::yuv_textures_enabled = enabled;
@@ -137,6 +136,13 @@ bool can_sample_texture_format(const UINT support)
 {
 	constexpr UINT needed = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
 	return (support & needed) == needed;
+}
+
+// The four 16-bit fields of a driver version, as Windows shows it: 20.19.15.5171.
+static std::string format_driver_version(const int64_t version)
+{
+	const auto v = static_cast<uint64_t>(version);
+	return std::format("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff);
 }
 
 uint64_t gpu_texture_memory(const uint64_t dedicated, const uint64_t shared, const bool unified_memory)
@@ -548,6 +554,16 @@ bool factories::init(const bool use_gpu)
 
 			core::log(__FUNCTION__, "     "s + description);
 			core::log(__FUNCTION__, "     "s + gpu_id);
+
+			// Driver bugs are keyed by driver version, as Chromium's and Firefox's lists key them, so a
+			// report needs it. A WDDM 2.3 or later driver reports its package's version here; an older
+			// one its Direct3D 9 user-mode driver's, which may differ.
+			LARGE_INTEGER umd_version = {};
+			if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_version)))
+			{
+				core::log(__FUNCTION__, "     driver "s + format_driver_version(umd_version.QuadPart));
+			}
+
 			core::log(__FUNCTION__, "     DedicatedVideoMemory "s +
 			                            platform::format_size(core::file_size(adapter_desc.DedicatedVideoMemory)));
 			core::log(__FUNCTION__, "     DedicatedSystemMemory "s +
@@ -1197,6 +1213,9 @@ class d3d11_texture final : public render::texture
 public:
 	factories_ptr _f;
 	ComPtr<ID3D11Texture2D> _texture;
+	// The staging copy a planar picture is written through, kept while the texture takes picture after
+	// picture of one shape - a video's frames - and let go with it.
+	ComPtr<ID3D11Texture2D> _staging;
 
 	std::unique_ptr<render::surface_scaler> _scaler;
 	// Cross-device video sharing, for a decoder on a D3D11 device of its own - one decoding on the render
@@ -1245,6 +1264,7 @@ public:
 		}
 
 		_texture.Reset();
+		_staging.Reset();
 		_binding = {};
 		_binding_source = nullptr;
 		_binding_format = core::pixel_format::none;
@@ -1302,6 +1322,10 @@ public:
 	friend class av_video_frames;
 
 private:
+	// Fills target, a texture of exactly dims and format, from a buffer upload_fits has accepted.
+	HRESULT upload(ID3D11Texture2D* target, core::sizei dims, core::pixel_format format, const uint8_t* pixels,
+	               size_t stride, bool streaming);
+
 	texture_binding _binding;
 	ID3D11Texture2D* _binding_source = nullptr;
 	core::pixel_format _binding_format = core::pixel_format::none;
@@ -3741,14 +3765,36 @@ int d3d11_draw_context_impl::line_height(const render::font_face font)
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-static void log_update_texture_crash(const core::pixel_format fmt)
+static bool is_planar_format(const core::pixel_format fmt)
 {
-	core::log(__FUNCTION__, std::format("UpdateSubresource {} ****** crashed ******", to_string(fmt)));
+	return fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010;
 }
 
-// Only swallow access violations from the known-problematic YUV texture driver path (see the
-// Chromium gpu_driver_bug_list reference below); let every other exception code - and all
-// non-YUV faults - propagate to the global crash handler so real bugs are not hidden.
+// Whether a caller's buffer holds every byte an upload reads: rows of cx samples at its stride, a planar
+// picture's half-height chroma rows following its luma rows. The driver would read past a shorter one, where
+// the fault looks like the driver's own - and for a planar picture would close the YUV gate for good.
+static bool upload_fits(const core::sizei dims, const core::pixel_format fmt, const size_t stride,
+                        const size_t buffer_size)
+{
+	if (dims.cx < 1 || dims.cy < 1) return false;
+
+	const auto row = static_cast<size_t>(dims.cx) * static_cast<size_t>(core::bytes_per_pixel(fmt));
+	const auto luma_rows = static_cast<size_t>(dims.cy);
+	const auto rows = is_planar_format(fmt) ? luma_rows + luma_rows / 2 : luma_rows;
+
+	if (stride < row || stride > std::numeric_limits<UINT>::max()) return false;
+	if (rows - 1 > (std::numeric_limits<size_t>::max() - row) / stride) return false;
+	return buffer_size >= stride * (rows - 1) + row;
+}
+
+static void log_planar_upload_crash(const core::pixel_format fmt)
+{
+	core::log(__FUNCTION__, std::format("{} staging upload ****** crashed ******", to_string(fmt)));
+}
+
+// Only swallow access violations from the YUV texture driver paths (try_create_tex and
+// try_upload_planar, after the Chromium and Firefox workarounds they cite); let every other exception
+// code - and all non-YUV faults - propagate to the global crash handler so real bugs are not hidden.
 static int yuv_upload_seh_filter(const bool is_yuv, const unsigned int code)
 {
 	return (is_yuv && code == EXCEPTION_ACCESS_VIOLATION) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
@@ -3766,12 +3812,14 @@ static void disable_yuv_textures()
 	render::p010_textures_enabled = false;
 }
 
-static HRESULT try_create_tex(ID3D11Device* pDevice, const D3D11_TEXTURE2D_DESC& desc,
-                              const D3D11_SUBRESOURCE_DATA* p_source, ID3D11Texture2D** t)
+// Every texture is made empty and filled afterwards. Given its pixels, CreateTexture2D crashed on older
+// Intel drivers (Firefox bug 1221348) and is unreliable on Intel's D3D11 drivers to Gen12 (Chromium's
+// dont_use_d3d11_initial_data); SDL never passes them.
+static HRESULT try_create_tex(ID3D11Device* pDevice, const D3D11_TEXTURE2D_DESC& desc, ID3D11Texture2D** t)
 {
 	__try
 	{
-		return pDevice->CreateTexture2D(&desc, p_source, t);
+		return pDevice->CreateTexture2D(&desc, nullptr, t);
 	}
 	__except (
 		yuv_upload_seh_filter(desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010, GetExceptionCode()))
@@ -3789,31 +3837,77 @@ static HRESULT try_create_tex(ID3D11Device* pDevice, const D3D11_TEXTURE2D_DESC&
 	return E_FAIL;
 }
 
-static HRESULT try_update_tex(ID3D11DeviceContext* context, ID3D11Texture2D* texture,
-                              const core::sizei texture_dimensions, const core::pixel_format fmt, const uint8_t* pixels,
-                              const size_t stride, const size_t buffer_size)
+// Writes a planar picture into a mapped staging texture at the driver's own row pitch - chroma rows after
+// luma rows, as Direct3D lays NV12 and P010 out - then copies it into target on the GPU. SDL fills every
+// texture this way, and Chromium fills planar ones this way on the old Intel drivers whose UpdateSubresource
+// faults on them (crbug.com/344109884), so no driver reads the caller's buffer. A fault closes the YUV gate.
+static HRESULT try_upload_planar(ID3D11DeviceContext* context, ID3D11Texture2D* target, ID3D11Texture2D* staging,
+                                 const core::pixel_format fmt, const size_t row_bytes, const size_t rows,
+                                 const uint8_t* pixels, const size_t stride)
 {
-	D3D11_BOX box;
-	box.left = 0;
-	box.top = 0;
-	box.front = 0;
-	box.right = texture_dimensions.cx;
-	box.bottom = texture_dimensions.cy;
-	box.back = 1;
-
 	__try
 	{
-		context->UpdateSubresource(texture, 0, &box, pixels, static_cast<UINT>(stride), static_cast<UINT>(buffer_size));
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		const auto hr = context->Map(staging, 0, D3D11_MAP_WRITE, 0, &mapped);
+		if (FAILED(hr)) return hr;
+
+		if (!mapped.pData || mapped.RowPitch < row_bytes)
+		{
+			context->Unmap(staging, 0);
+			return E_UNEXPECTED;
+		}
+
+		auto* const dst = static_cast<uint8_t*>(mapped.pData);
+		for (size_t y = 0; y < rows; ++y) std::memcpy(dst + y * mapped.RowPitch, pixels + y * stride, row_bytes);
+
+		context->Unmap(staging, 0);
+		context->CopyResource(target, staging);
 		return S_OK;
 	}
-	__except (
-		yuv_upload_seh_filter(fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010, GetExceptionCode()))
+	__except (yuv_upload_seh_filter(true, GetExceptionCode()))
 	{
-		log_update_texture_crash(fmt);
+		log_planar_upload_crash(fmt);
 		disable_yuv_textures();
 	}
 
 	return E_FAIL;
+}
+
+HRESULT d3d11_texture::upload(ID3D11Texture2D* const target, const core::sizei dims, const core::pixel_format format,
+                              const uint8_t* const pixels, const size_t stride, const bool streaming)
+{
+	auto* const context = _f->d3d_context.Get();
+
+	if (!is_planar_format(format))
+	{
+		// The upload Chromium and Firefox make into a texture made empty.
+		context->UpdateSubresource(target, 0, nullptr, pixels, static_cast<UINT>(stride), 0);
+		return S_OK;
+	}
+
+	auto staging = streaming ? _staging : ComPtr<ID3D11Texture2D>{};
+
+	if (!staging)
+	{
+		D3D11_TEXTURE2D_DESC desc = {};
+		target->GetDesc(&desc);
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.BindFlags = 0;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		desc.MiscFlags = 0;
+
+		const auto hr = try_create_tex(_f->d3d_device.Get(), desc, &staging);
+		if (FAILED(hr)) return hr;
+	}
+
+	const auto row_bytes = static_cast<size_t>(dims.cx) * static_cast<size_t>(core::bytes_per_pixel(format));
+	const auto luma_rows = static_cast<size_t>(dims.cy);
+	const auto hr = try_upload_planar(context, target, staging.Get(), format, row_bytes, luma_rows + luma_rows / 2,
+	                                  pixels, stride);
+
+	// Kept for the next frame of a stream; a single picture's copy goes, so a still does not hold two.
+	_staging = SUCCEEDED(hr) && streaming ? staging : nullptr;
+	return hr;
 }
 
 render::texture_update_result d3d11_texture::update(const core::sizei dims, const core::pixel_format fmt,
@@ -3824,11 +3918,13 @@ render::texture_update_result d3d11_texture::update(const core::sizei dims, cons
 	auto result = render::texture_update_result::failed;
 
 	core::assert_true(platform::is_ui_thread());
-	// https://chromium.googlesource.com/chromium/src/gpu/+/master/config/gpu_driver_bug_list.json
 
-	auto cx = dims.cx;
-	auto cy = dims.cy;
-	const auto is_yuv = fmt == core::pixel_format::nv12 || fmt == core::pixel_format::p010;
+	const auto cx = dims.cx;
+	const auto cy = dims.cy;
+	const auto is_yuv = is_planar_format(fmt);
+
+	// A driver that faulted on a planar upload, in this run or an earlier one, is not asked again.
+	if (is_yuv && !render::yuv_textures_allowed) return result;
 
 	if (is_yuv)
 	{
@@ -3854,29 +3950,13 @@ render::texture_update_result d3d11_texture::update(const core::sizei dims, cons
 		return result;
 	}
 
-	D3D11_TEXTURE2D_DESC desc = {};
-	desc.Width = cx;
-	desc.Height = cy;
-	desc.MipLevels = 1;
-	desc.ArraySize = 1;
-	desc.Format = to_format(fmt);
-	desc.SampleDesc.Count = 1;
-	desc.SampleDesc.Quality = 0;
-	desc.Usage = D3D11_USAGE_DEFAULT;
-	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-	desc.CPUAccessFlags = 0;
-	desc.MiscFlags = 0;
+	const auto has_pixels = pixels && stride;
 
-	D3D11_SUBRESOURCE_DATA source_data = {};
-	source_data.pSysMem = pixels;
-	source_data.SysMemPitch = static_cast<UINT>(stride);
-	source_data.SysMemSlicePitch = static_cast<UINT>(buffer_size);
-
-	const D3D11_SUBRESOURCE_DATA* p_source = nullptr;
-
-	if (pixels && stride)
+	if (has_pixels && !upload_fits(dims, fmt, stride, buffer_size))
 	{
-		p_source = &source_data;
+		core::log(__FUNCTION__, std::format("{} ({} x {}) upload refused: {} bytes at stride {} are too few",
+		                                    to_string(fmt), cx, cy, buffer_size, stride));
+		return result;
 	}
 
 	if (!_texture || _format != fmt || dims != _dimensions || _mipped)
@@ -3886,12 +3966,11 @@ render::texture_update_result d3d11_texture::update(const core::sizei dims, cons
 
 		// Overwriting a released texture of this shape costs a fraction of making one. Only with
 		// pixels to overwrite it with: a texture made without them would show the last picture.
-		if (p_source && _f->texture_pool)
+		if (has_pixels && _f->texture_pool)
 		{
 			auto reused = _f->texture_pool->take(dims, fmt);
 
-			if (reused.texture &&
-			    SUCCEEDED(try_update_tex(context, reused.texture.Get(), dims, fmt, pixels, stride, buffer_size)))
+			if (reused.texture && SUCCEEDED(upload(reused.texture.Get(), dims, fmt, pixels, stride, false)))
 			{
 				_texture = std::move(reused.texture);
 				_dimensions = dims;
@@ -3912,10 +3991,22 @@ render::texture_update_result d3d11_texture::update(const core::sizei dims, cons
 			}
 		}
 
-		if (!_texture)
+		if (!_texture && !(is_yuv && !render::yuv_textures_allowed))
 		{
+			D3D11_TEXTURE2D_DESC desc = {};
+			desc.Width = cx;
+			desc.Height = cy;
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = to_format(fmt);
+			desc.SampleDesc.Count = 1;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
 			ComPtr<ID3D11Texture2D> t;
-			const auto hr = try_create_tex(device, desc, p_source, &t);
+			auto hr = try_create_tex(device, desc, &t);
+			const auto made = SUCCEEDED(hr);
+			if (made && has_pixels) hr = upload(t.Get(), dims, fmt, pixels, stride, false);
 
 			if (SUCCEEDED(hr))
 			{
@@ -3928,23 +4019,31 @@ render::texture_update_result d3d11_texture::update(const core::sizei dims, cons
 			}
 			else
 			{
+				const auto step = made ? "Filling" : "CreateTexture2D";
+
 				if (hr == E_FAIL)
 				{
-					core::log(__FUNCTION__, std::format("CreateTexture2D {} ({} x {}) ****** crashed ******",
-					                                    to_string(fmt), cx, cy));
+					core::log(__FUNCTION__,
+					          std::format("{} {} ({} x {}) ****** crashed ******", step, to_string(fmt), cx, cy));
 				}
 				else
 				{
-					core::log(__FUNCTION__, std::format("CreateTexture2D {} ({} x {}) failed: {:x}", to_string(fmt), cx,
-					                                    cy, static_cast<uint32_t>(hr)));
+					core::log(__FUNCTION__, std::format("{} {} ({} x {}) failed: {:x}", step, to_string(fmt), cx, cy,
+					                                    static_cast<uint32_t>(hr)));
 				}
 			}
 		}
 	}
-	else
+	else if (has_pixels)
 	{
-		const auto hr = try_update_tex(context, _texture.Get(), _dimensions, _format, pixels, stride, buffer_size);
+		const auto hr = upload(_texture.Get(), _dimensions, _format, pixels, stride, true);
 		result = SUCCEEDED(hr) ? render::texture_update_result::tex_updated : render::texture_update_result::failed;
+
+		if (FAILED(hr) && hr != E_FAIL)
+		{
+			core::log(__FUNCTION__, std::format("Updating {} ({} x {}) failed: {:x}", to_string(fmt), cx, cy,
+			                                    static_cast<uint32_t>(hr)));
+		}
 	}
 
 	if (result != render::texture_update_result::failed)
@@ -3987,7 +4086,7 @@ bool d3d11_texture::ensure_mipped()
 	desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
 
 	ComPtr<ID3D11Texture2D> mipped;
-	if (FAILED(try_create_tex(device, desc, nullptr, &mipped)) || !mipped) return false;
+	if (FAILED(try_create_tex(device, desc, &mipped)) || !mipped) return false;
 
 	context->CopySubresourceRegion(mipped.Get(), 0, 0, 0, 0, _texture.Get(), 0, nullptr);
 
@@ -4017,8 +4116,9 @@ void d3d11_texture::tone_map(const core::tone_map_lut_ptr& lut)
 	_tone_map_view.Reset();
 
 	auto* const device = _f ? _f->d3d_device.Get() : nullptr;
+	auto* const context = _f ? _f->d3d_context.Get() : nullptr;
 
-	if (lut && device && lut->size > 1 &&
+	if (lut && device && context && lut->size > 1 &&
 	    lut->rgba.size() >= static_cast<size_t>(lut->size) * lut->size * lut->size * 4)
 	{
 		const auto n = static_cast<UINT>(lut->size);
@@ -4029,15 +4129,19 @@ void d3d11_texture::tone_map(const core::tone_map_lut_ptr& lut)
 		desc.Depth = n;
 		desc.MipLevels = 1;
 		desc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
-		desc.Usage = D3D11_USAGE_IMMUTABLE;
+		desc.Usage = D3D11_USAGE_DEFAULT;
 		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
 		const UINT row_pitch = n * 4 * static_cast<UINT>(sizeof(uint16_t));
-		const D3D11_SUBRESOURCE_DATA data = {lut->rgba.data(), row_pitch, row_pitch * n};
 
+		// Made empty and filled, as every texture here is (try_create_tex says why).
 		ComPtr<ID3D11Texture3D> cube;
-		auto hr = device->CreateTexture3D(&desc, &data, &cube);
-		if (SUCCEEDED(hr)) hr = device->CreateShaderResourceView(cube.Get(), nullptr, &_tone_map_view);
+		auto hr = device->CreateTexture3D(&desc, nullptr, &cube);
+		if (SUCCEEDED(hr))
+		{
+			context->UpdateSubresource(cube.Get(), 0, nullptr, lut->rgba.data(), row_pitch, row_pitch * n);
+			hr = device->CreateShaderResourceView(cube.Get(), nullptr, &_tone_map_view);
+		}
 
 		if (FAILED(hr))
 		{
@@ -4124,7 +4228,7 @@ render::texture_update_result d3d11_texture::update_mipped(const core::const_sur
 
 	// No initial data: a request for the full chain would need every level supplied, so level 0 is
 	// written afterwards and the rest generated from it.
-	if (FAILED(try_create_tex(device, desc, nullptr, &t)) || !t)
+	if (FAILED(try_create_tex(device, desc, &t)) || !t)
 	{
 		return render::texture_update_result::failed;
 	}

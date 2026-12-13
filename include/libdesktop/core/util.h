@@ -1228,7 +1228,18 @@ namespace core
 
 	std::string url_extract(std::string_view text);
 
-	// Every distinct link in source order, so a caller can offer a choice rather than the first hit.
+	// Where text names a web page or a mail address - http://, https:// or mailto: at the start of a word - in reading
+	// order. Each runs to the space, quote or angle bracket after it, less the punctuation that ends a sentence around
+	// it and a closing bracket it did not open.
+	struct url_range
+	{
+		size_t start = 0;
+		size_t end = 0;
+	};
+
+	std::vector<url_range> url_ranges(std::string_view text);
+
+	// Every distinct link url_ranges finds, in source order, so a caller can offer a choice rather than the first hit.
 	std::vector<std::string> url_extract_all(std::string_view text);
 
 	inline std::string url_encode(const std::string_view url)

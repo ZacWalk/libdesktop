@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
+#include <map>
 
 namespace
 {
@@ -109,6 +111,12 @@ std::vector<platform::sound_device> platform::list_audio_playback_devices()
 		d.name = std::move(device.name);
 		result.emplace_back(std::move(d));
 	}
+
+	// Outputs of one name - the speakers of two monitors of a model - are numbered after the first, so a list of
+	// them tells them apart.
+	std::map<std::string, int> named;
+	for (auto& d : result)
+		if (const auto count = ++named[d.name]; count > 1) d.name = std::format("{} ({})", d.name, count);
 
 	if (result.empty())
 	{

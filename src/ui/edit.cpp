@@ -15,6 +15,7 @@
 #include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/views/scrollbar.h"
 #include "controls_internal.h"
+#include "text_lines.h"
 
 namespace
 {
@@ -245,16 +246,7 @@ namespace ui
 	class drawn_edit final : public control_with_features<drawn_edit, edit>
 	{
 	public:
-		struct visual_line
-		{
-			size_t start = 0;
-			size_t end = 0;
-			// The line ends at a line break or the text's end, rather than where it wrapped.
-			bool paragraph_end = true;
-			// Every boundary in [start, end], as model offsets, and its x from the line's start.
-			std::vector<size_t> offsets;
-			std::vector<int> xs;
-		};
+		using visual_line = detail::text_line;
 
 		edit_styles _styles;
 		text_edit_model _model;
@@ -386,120 +378,10 @@ namespace ui
 
 		int content_height() const { return static_cast<int>(_lines.size()) * _line_height; }
 
-		// Every boundary of a paragraph, as model offsets, and its x from the paragraph's start as it is drawn.
-		struct shaped_paragraph
-		{
-			std::vector<size_t> offsets;
-			std::vector<int> xs;
-		};
-
-		shaped_paragraph shape_paragraph(render::measure_context& mc, const render::text_layout_ptr& layout,
-		                                 const size_t start, const size_t end) const
-		{
-			const auto& text = _model.text();
-			shaped_paragraph result;
-			std::vector<size_t> shaped_offsets;
-			std::string shaped;
-
-			for (auto i = start; i < end; i = _model.next_boundary(i))
-			{
-				result.offsets.push_back(i);
-				shaped_offsets.push_back(shaped.size());
-
-				if (_styles.password)
-				{
-					shaped += password_char;
-				}
-				else
-				{
-					shaped.append(text, i, _model.next_boundary(i) - i);
-				}
-			}
-
-			result.offsets.push_back(end);
-			shaped_offsets.push_back(shaped.size());
-
-			if (layout)
-			{
-				layout->update(shaped, render::text_style::single_line);
-				result.xs = layout->offset_xs(shaped_offsets, 100000);
-			}
-
-			if (result.xs.size() != shaped_offsets.size())
-			{
-				result.xs.clear();
-				for (const auto o : shaped_offsets)
-				{
-					result.xs.push_back(o == 0 ? 0
-					                           : mc.measure_text(std::string_view(shaped).substr(0, o), _styles.font,
-					                                             render::text_style::single_line, 100000)
-					                                 .cx);
-				}
-			}
-
-			return result;
-		}
-
-		void wrap_paragraph(const shaped_paragraph& paragraph, const int width) const
-		{
-			const auto& text = _model.text();
-			const auto& offsets = paragraph.offsets;
-			const auto& xs = paragraph.xs;
-
-			const auto add_line = [&](const size_t first, const size_t last, const bool paragraph_end)
-			{
-				visual_line line;
-				line.start = offsets[first];
-				line.end = offsets[last];
-				line.paragraph_end = paragraph_end;
-				line.offsets.assign(offsets.begin() + static_cast<ptrdiff_t>(first),
-				                    offsets.begin() + static_cast<ptrdiff_t>(last) + 1);
-				line.xs.reserve(line.offsets.size());
-				for (auto i = first; i <= last; ++i) line.xs.push_back(xs[i] - xs[first]);
-				_lines.emplace_back(std::move(line));
-			};
-
-			if (!_styles.multi_line || width <= 0)
-			{
-				add_line(0, offsets.size() - 1, true);
-				return;
-			}
-
-			size_t first = 0;
-
-			while (true)
-			{
-				auto last = first;
-				while (last + 1 < offsets.size() && xs[last + 1] - xs[first] <= width) ++last;
-
-				if (last + 1 >= offsets.size())
-				{
-					add_line(first, offsets.size() - 1, true);
-					break;
-				}
-
-				// Wrap after the last space that fits, a space that would just overflow included, or mid-word
-				// when a single word is wider than the line.
-				size_t wrap = 0;
-				for (auto k = std::min(last + 1, offsets.size() - 1); k > first; --k)
-				{
-					if (offsets[k] > 0 && text[offsets[k] - 1] == ' ')
-					{
-						wrap = k;
-						break;
-					}
-				}
-				if (wrap == 0) wrap = std::max(last, first + 1);
-
-				add_line(first, wrap, false);
-				first = wrap;
-			}
-		}
-
-		void wrap_text(const std::vector<shaped_paragraph>& paragraphs, const int width) const
+		void wrap_text(const std::vector<detail::shaped_paragraph>& paragraphs, const int width) const
 		{
 			_lines.clear();
-			for (const auto& p : paragraphs) wrap_paragraph(p, width);
+			for (const auto& p : paragraphs) detail::wrap_paragraph(_lines, _model.text(), p, width);
 		}
 
 		void ensure_layout(render::measure_context& mc) const
@@ -519,15 +401,16 @@ namespace ui
 			const auto height = _styles.multi_line ? inner.height() : 0;
 			if (_layout_valid && _layout_scale == s && _layout_width == width && _layout_height == height) return;
 
-			std::vector<shaped_paragraph> paragraphs;
+			std::vector<detail::shaped_paragraph> paragraphs;
 			const auto& text = _model.text();
 			const auto layout = mc.create_text_layout(_styles.font);
+			const auto mask = _styles.password ? password_char : std::string_view{};
 			size_t start = 0;
 
 			while (true)
 			{
 				const auto end = _styles.multi_line ? std::min(text.find('\n', start), text.size()) : text.size();
-				paragraphs.emplace_back(shape_paragraph(mc, layout, start, end));
+				paragraphs.emplace_back(detail::shape_paragraph(mc, layout, _styles.font, _model, start, end, mask));
 				if (end >= text.size()) break;
 				start = end + 1;
 			}
@@ -557,54 +440,14 @@ namespace ui
 		}
 
 		// The visual line holding an offset. Where a line wrapped, the offset it ends on starts the next.
-		size_t line_of(const size_t pos) const
-		{
-			for (size_t i = 0; i < _lines.size(); ++i)
-			{
-				const auto& l = _lines[i];
-				if (pos >= l.start && (pos < l.end || (pos == l.end && l.paragraph_end))) return i;
-			}
+		size_t line_of(const size_t pos) const { return detail::line_of(_lines, pos); }
 
-			return _lines.empty() ? 0 : _lines.size() - 1;
-		}
+		static int x_of(const visual_line& l, const size_t pos) { return detail::x_of(l, pos); }
 
-		static int x_of(const visual_line& l, const size_t pos)
-		{
-			if (l.xs.empty()) return 0;
-			const auto found = std::ranges::lower_bound(l.offsets, pos);
-			const auto i = found == l.offsets.end() ? l.offsets.size() - 1
-			                                        : static_cast<size_t>(found - l.offsets.begin());
-			return l.xs[i];
-		}
+		// The end of a wrapped line is the start of the next, so a press past it stays on this line.
+		static size_t offset_at(const visual_line& l, const int x) { return detail::offset_at(l, x); }
 
-		static size_t offset_at(const visual_line& l, const int x)
-		{
-			if (l.xs.empty()) return l.start;
-
-			const auto found = std::ranges::lower_bound(l.xs, x);
-			size_t result;
-
-			if (found == l.xs.begin())
-			{
-				result = l.offsets.front();
-			}
-			else if (found == l.xs.end())
-			{
-				result = l.offsets.back();
-			}
-			else
-			{
-				const auto high = static_cast<size_t>(found - l.xs.begin());
-				const auto low = high - 1;
-				result = x - l.xs[low] <= l.xs[high] - x ? l.offsets[low] : l.offsets[high];
-			}
-
-			// The end of a wrapped line is the start of the next, so a press past it stays on this line.
-			if (!l.paragraph_end && result == l.end && l.offsets.size() >= 2) result = l.offsets[l.offsets.size() - 2];
-			return result;
-		}
-
-		int text_width(const visual_line& l) const { return l.xs.empty() ? 0 : l.xs.back(); }
+		static int text_width(const visual_line& l) { return detail::text_width(l); }
 
 		// Where offset 0 of a single line is drawn, scrolled or centred.
 		int origin_x(const core::recti& inner) const

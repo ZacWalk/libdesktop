@@ -24,6 +24,7 @@ Each header's comments are its reference.
 | `ui/frame.h` | `frame_host` (with single virtual `on_event(const frame_event&)`), `frame_style`, `frame`, `window_frame`, `dialog_frame`, `create_app_frame`, the bubble, `null_frame`, saving and restoring the focus, and input given from outside |
 | `ui/app.h` | `ui::app`, the UI's part of the application |
 | `ui/elements.h` | Elements, flex layout, hit testing and controllers, `element_host`, the scroller and the named bands and marks on its bar, frame elements, the looks entries' states are drawn in, and text, link, icon, divider and padding elements |
+| `ui/selectable_text.h` | `selectable_text`, text to read - wrapped, selected as a text field's is, its web and mail addresses links - and `selectable_texts`, the one selection a panel's texts share |
 | `ui/table_element.h` | Element tables: ordinary tree-owned cells, shared column sizing, optional headings that sort the rows and resize the columns, and optional scrolling |
 | `ui/table_headings.h` | The band of headings any table draws over its rows: its look, the sort a click leaves, row sort keys, and the heading and divider controllers |
 | `ui/list_selection.h` | `list_selection`: which of a list's entries are selected, the keyboard's cursor and the anchor a range starts from, by the rules every list that selects follows; `is_drag` and `edge_scroll`: when a press becomes a drag and how fast a drag held at an end carries the list |
@@ -389,6 +390,20 @@ muted otherwise, so a selection never reads as a hover; `hover_fill`;
 it. An element drawing a state of its own passes its colour to
 `render_background`, which keeps the corners and repaint margin. An area with
 nothing to show says so with `draw_empty_message`: faint, centred and wrapped.
+
+Text that is read rather than edited - a description, a comment - is a
+`selectable_text`: wrapped to its width, and selected by a drag, a double click
+(a word) or a Shift press, as a text field's is. The web and mail addresses in
+it (`core::url_ranges`) are links: a click opens one and a drag from one
+selects. A panel's texts share one selection, `selectable_texts`, which each
+text finds again by its name as the panel is rebuilt: a press on a text moves
+the selection and the keyboard to it. The panel's owner takes the keyboard back
+on a press elsewhere (`release`, leaving the selection shown dimmed), answers
+Copy and Select all from it while it has the keyboard, and drops it on Escape. A
+`property_tree_element` shows the prose of its rows as selectable texts named by
+their ids, sharing its state's `texts`. A screen reader reads the text and reaches
+each link, which it can open, and an agent reads the text and lists each link as
+one that needs launch ([mcp.md](mcp.md)).
 
 A scroll bar marks where things its content holds lie - what is selected, what
 is pointed at - with `scroller::marks`, each where the thumb's centre is while

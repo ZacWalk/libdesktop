@@ -16,6 +16,7 @@
 #include "../threads_internal.h"
 #include "primitives.h"
 #include "../agent.h"
+#include "../crash_internal.h"
 #include "../files_internal.h"
 
 #include <psapi.h>
@@ -1233,8 +1234,12 @@ static core::folder_path path_of(const os::known_folder folder, const bool creat
 	return core::folder_path(os::known_folder_path(folder, create));
 }
 
+core::folder_path platform::test_app_data_folder;
+
 static core::folder_path app_data()
 {
+	if (!platform::test_app_data_folder.is_empty()) return platform::test_app_data_folder;
+
 	const auto folder = path_of(os::known_folder::local_app_data, true).combine(core::app_name());
 	platform::create_folder(folder);
 	return folder;
@@ -1762,6 +1767,9 @@ platform::thread_init::thread_init() : thread_init(thread_purpose::shell)
 
 platform::thread_init::thread_init(const thread_purpose purpose) : _purpose(purpose)
 {
+	// Before anything else, so a stack overflow anywhere in the thread is reported.
+	detail::use_crash_stack();
+
 	// https://support.microsoft.com/en-us/help/287087/info-calling-shell-functions-and-interfaces-from-a-multithreaded-apart
 	switch (purpose)
 	{

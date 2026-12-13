@@ -94,7 +94,7 @@ if(PROJECT_IS_TOP_LEVEL)
         tests/platform/platform_tasks_tests.cpp tests/platform/platform_media_tests.cpp
         tests/platform/platform_services_tests.cpp tests/platform/platform_shell_tests.cpp
         tests/platform/platform_web_tests.cpp tests/platform/loopback_http.cpp tests/platform/loopback_http.h
-        tests/platform/platform_picker_tests.cpp
+        tests/platform/platform_picker_tests.cpp tests/platform/crash_send_tests.cpp
         tests/platform/test_support.h tests/test.h)
     target_link_libraries(libdesktop_platform_tests PRIVATE libdesktop::platform)
     target_include_directories(libdesktop_platform_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
@@ -105,6 +105,7 @@ if(PROJECT_IS_TOP_LEVEL)
             tests/platform/win/system_tests.cpp tests/platform/win/render_tests.cpp
             tests/platform/win/os_tests.cpp tests/platform/win/media_tests.cpp
             tests/platform/win/instance_tests.cpp tests/platform/win/prompt_tests.cpp
+            tests/platform/win/crash_tests.cpp
             tests/tests.manifest)
         target_include_directories(libdesktop_platform_tests PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win")

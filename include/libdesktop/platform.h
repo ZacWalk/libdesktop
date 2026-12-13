@@ -34,6 +34,7 @@ namespace platform
 #include "libdesktop/platform/process.h"
 #include "libdesktop/platform/image.h"
 #include "libdesktop/platform/web.h"
+#include "libdesktop/platform/crash_send.h"
 #include "libdesktop/platform/text.h"
 #include "libdesktop/platform/shell.h"
 #include "libdesktop/platform/dialogs.h"
