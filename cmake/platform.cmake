@@ -1,250 +1,203 @@
-# libdesktop-platform: OS services and application-facing platform facilities.
+# libdesktop-platform: platform, the top of libdesktop (docs/platform.md) - the application and its loop, its
+# windows and popups as the surfaces of each window's ui, input and the input method, the clipboard, drags, the system's
+# dialogs, cursors, the tray, audio, presentation, textures, accessibility providers and the agent's transport. It links
+# ui, draw and its system text engine, and sys. Its public headers are include/libdesktop/platform.h and
+# include/libdesktop/platform/; the loop is src/platform/pf_*.c, written once over the backend seam
+# (platform/backend.h), and each system is a backend of fenced files that CMake selects below: src/platform/win/ is
+# Windows' (Win32, Direct3D 11, DirectWrite through draw's adapter, UI Automation); src/platform/sdl/ is SDL3's, for
+# Linux and macOS, with linux/ and macos/ beside it. Its suites are registered in cmake/platform_tests.cmake.
 
 set(libdesktop_platform_headers
     include/libdesktop/platform.h
-    include/libdesktop/platform/accessibility.h
-    include/libdesktop/platform/resources.h
+    include/libdesktop/platform/agent.h
     include/libdesktop/platform/app.h
-    include/libdesktop/platform/environment.h
-    include/libdesktop/platform/file.h
-    include/libdesktop/platform/input.h
-    include/libdesktop/platform/window.h
-    include/libdesktop/platform/media.h
-    include/libdesktop/platform/messages.h
-    include/libdesktop/platform/system.h
-    include/libdesktop/platform/locale.h
-    include/libdesktop/platform/threads.h
-    include/libdesktop/platform/settings.h
-    include/libdesktop/platform/drives.h
+    include/libdesktop/platform/audio.h
+    include/libdesktop/platform/backend.h
     include/libdesktop/platform/clipboard.h
-    include/libdesktop/platform/storage.h
-    include/libdesktop/platform/crash.h
-    include/libdesktop/platform/crash_send.h
-    include/libdesktop/platform/tasks.h
-    include/libdesktop/platform/process.h
-    include/libdesktop/platform/image.h
-    include/libdesktop/platform/web.h
-    include/libdesktop/platform/text.h
-    include/libdesktop/platform/shell.h
+    include/libdesktop/platform/data.h
     include/libdesktop/platform/dialogs.h
-    include/libdesktop/platform/test_support.h
+    include/libdesktop/platform/drag.h
+    include/libdesktop/platform/image.h
+    include/libdesktop/platform/input.h
+    include/libdesktop/platform/post.h
+    include/libdesktop/platform/shell.h
+    include/libdesktop/platform/system.h
+    include/libdesktop/platform/window.h
 )
 
-add_library(libdesktop-platform STATIC
-    ${libdesktop_platform_headers}
-    src/platform/agent.h
-    src/platform/agent.cpp
-    src/platform/child_process.cpp
-    src/platform/crash_internal.h
-    src/platform/crash_reports.cpp
-    src/platform/crash_send.cpp
-    src/platform/dispatch.cpp
-    src/platform/fetch.cpp
-    src/platform/files.cpp
-    src/platform/files_internal.h
-    src/platform/platform_common.cpp
-    src/platform/process_internal.h
-    src/platform/keys.cpp
-    src/platform/resources.cpp
-    src/platform/crash_guards.cpp
-    src/platform/settings.cpp
-    src/platform/settings_internal.h
-    src/platform/tasks.cpp
-    src/platform/tasks_internal.h
-    src/platform/terminal.cpp
-    src/platform/threads_internal.h
-    src/platform/workers.cpp
-    src/platform/text.cpp
-    src/platform/text_internal.h
-    src/platform/audio_mixer.cpp)
+# The loop, which every backend shares.
+set(libdesktop_platform_sources
+    src/platform/pf_internal.h
+    src/platform/pf_agent.c
+    src/platform/pf_audio_mix.c
+    src/platform/pf_audio_mix.h
+    src/platform/pf_core.c
+    src/platform/pf_data.c
+    src/platform/pf_event.c
+    src/platform/pf_guard.c
+    src/platform/pf_image.c
+    src/platform/pf_image_internal.h
+    src/platform/pf_log.c
+    src/platform/pf_mail.c
+    src/platform/pf_menu.c
+    src/platform/pf_present.c
+    src/platform/pf_session.c
+    src/platform/pf_text.c
+    src/platform/pf_ui.c
+    src/platform/pf_window.c
+)
+
+add_library(libdesktop-platform STATIC ${libdesktop_platform_headers} ${libdesktop_platform_sources})
 add_library(libdesktop::platform ALIAS libdesktop-platform)
 
-target_compile_features(libdesktop-platform PUBLIC cxx_std_23)
-target_link_libraries(libdesktop-platform PUBLIC libdesktop::core)
-target_include_directories(libdesktop-platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_precompile_headers(libdesktop-platform PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/libdesktop/platform.h")
+set_target_properties(libdesktop-platform PROPERTIES LINKER_LANGUAGE C)
+dd_c_target(libdesktop-platform)
+target_link_libraries(libdesktop-platform
+    PUBLIC libdesktop::ui libdesktop::draw libdesktop::sys libdesktop::base
+    PRIVATE libdesktop::draw_native)
+target_include_directories(libdesktop-platform
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/platform")
 
-if(MSVC)
-    target_compile_options(libdesktop-platform PUBLIC /utf-8 PRIVATE /bigobj /W4 /sdl)
-    libdesktop_enable_msvc_exceptions(libdesktop-platform)
-elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(libdesktop-platform PRIVATE -Wall -Wno-unknown-pragmas -Wno-multichar)
+# The faces' sizes and the layers' placement call libm's lround, floor and ceil; MSVC's C runtime has them without one.
+if(NOT MSVC)
+    target_link_libraries(libdesktop-platform PUBLIC m)
 endif()
 
 if(LIBDESKTOP_BACKEND STREQUAL "win")
+    # The Windows backend: its own window procedure, the drawn caption, DWM, per-monitor DPI, GDI and Direct3D 11, and
+    # the services - clipboard, drags, dialogs, the shell, audio, UI Automation - each a file of its own.
     target_sources(libdesktop-platform PRIVATE
-        include/libdesktop/platform/win32.h
-        src/platform/win/os.h
-        src/platform/win/os_text.h
-        src/platform/win/platform.cpp
-        src/platform/win/files.cpp
-        src/platform/win/crash.cpp
-        src/platform/win/process.cpp
-        src/platform/win/settings.cpp
-        src/platform/win/share.cpp
-        src/platform/win/web.cpp
-        src/platform/win/os.cpp
-        src/platform/win/os_audio.cpp
-        src/platform/win/sound.cpp
-        src/platform/win/movie_writer.cpp
-        src/platform/win/window.cpp
-        src/platform/win/app.cpp
-        src/platform/win/child_process.cpp
-        src/platform/win/image.cpp
-        src/platform/win/compound_preview.cpp
-        src/platform/win/async_web.cpp
-        src/platform/win/text_encoding.cpp
-        src/platform/win/shell.cpp
-        src/platform/win/dialogs.cpp
-        src/platform/win/system_prompts.cpp
-        src/platform/win/file_io.cpp
-        src/platform/win/uia_internal.h
-        src/platform/win/uia.cpp
+        src/platform/win/win_internal.h
+        src/platform/win/win_core.c
+        src/platform/win/win_d3d.c
+        src/platform/win/win_present.c
+        src/platform/win/win_stdio.c
+        src/platform/win/win_system.c
+        src/platform/win/win_window.c
+        src/platform/win/win_wndproc.c
+        src/platform/win/access_win.c
+        src/platform/win/access_win.h
+        src/platform/win/audio_output_win.c
+        src/platform/win/audio_win.c
+        src/platform/win/audio_win.h
+        src/platform/win/uia_provider_win.c
+        src/platform/win/clipboard_formats_win.h
+        src/platform/win/clipboard_win.c
+        src/platform/win/dialogs_win.c
+        src/platform/win/system_prompts_win.c
+        src/platform/win/drag_win.c
+        src/platform/win/image_win.c
+        src/platform/win/png_win.c
+        src/platform/win/shell_win.c
     )
+    target_compile_definitions(libdesktop-platform PRIVATE UNICODE _UNICODE)
 
-    # Cursor files are application-independent platform assets. Convert them while configuring so
-    # the platform archive owns their bytes rather than requiring every executable to include an RC.
-    set(libdesktop_platform_cursor_cpp "${CMAKE_CURRENT_BINARY_DIR}/libdesktop_platform_cursors.cpp")
-    set(libdesktop_platform_cursor_text "// Generated from src/platform/win/res by CMake. Do not edit.\n#include <cstddef>\n\n")
-    foreach(pair IN ITEMS
-            "color_select=color_select.cur"
-            "hand=hand.cur"
-            "hand_down=hand_down.cur"
-            "hand_up=hand_up.cur"
-            "move=move.cur"
-            "select=select.cur"
-            "zoom=zoom.cur")
-        string(REPLACE "=" ";" pair "${pair}")
-        list(GET pair 0 symbol)
-        list(GET pair 1 file)
-        set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win/res/${file}")
+    # The pointers the platform brings are .cur files, turned into arrays while configuring, so the library owns their
+    # bytes and no executable needs a resource script for them.
+    set(libdesktop_platform_cursor_c "${CMAKE_CURRENT_BINARY_DIR}/platform_cursors.c")
+    set(libdesktop_platform_cursor_text
+        "// Generated from src/platform/win/res by CMake. Do not edit.\n#include <stddef.h>\n#include <stdint.h>\n\n")
+    foreach(cursor IN ITEMS hand hand_down hand_up move select zoom)
+        set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win/res/${cursor}.cur")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(READ "${path}" hex HEX)
         string(REGEX REPLACE "([0-9A-Fa-f][0-9A-Fa-f])" "0x\\1," bytes "${hex}")
         string(LENGTH "${hex}" hex_length)
         math(EXPR length "${hex_length} / 2")
         string(APPEND libdesktop_platform_cursor_text
-            "extern const unsigned char libdesktop_cursor_${symbol}[] = {${bytes}};\n"
-            "extern const std::size_t libdesktop_cursor_${symbol}_size = ${length};\n")
+            "extern const uint8_t pf_cursor_${cursor}[];\n"
+            "const uint8_t pf_cursor_${cursor}[] = {${bytes}};\n"
+            "extern const size_t pf_cursor_${cursor}_size;\n"
+            "const size_t pf_cursor_${cursor}_size = ${length};\n")
     endforeach()
-    file(WRITE "${libdesktop_platform_cursor_cpp}.in" "${libdesktop_platform_cursor_text}")
-    configure_file("${libdesktop_platform_cursor_cpp}.in" "${libdesktop_platform_cursor_cpp}" COPYONLY)
-    set_source_files_properties("${libdesktop_platform_cursor_cpp}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-    target_sources(libdesktop-platform PRIVATE "${libdesktop_platform_cursor_cpp}")
-
-    target_include_directories(libdesktop-platform PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/core/win")
-    target_compile_definitions(libdesktop-platform PRIVATE UNICODE _UNICODE)
-
-    option(LIBDESKTOP_STORE_PACKAGE "Build libdesktop-platform for a Store package (defines WINSTORE)" OFF)
-    if(LIBDESKTOP_STORE_PACKAGE)
-        target_compile_definitions(libdesktop-platform PUBLIC WINSTORE)
-    endif()
+    file(WRITE "${libdesktop_platform_cursor_c}.in" "${libdesktop_platform_cursor_text}")
+    configure_file("${libdesktop_platform_cursor_c}.in" "${libdesktop_platform_cursor_c}" COPYONLY)
+    target_sources(libdesktop-platform PRIVATE "${libdesktop_platform_cursor_c}")
 
     target_link_libraries(libdesktop-platform PUBLIC
-        user32 gdi32 shell32 comdlg32 ole32 oleaut32 wininet winhttp ws2_32 avrt
-        mfplat mfreadwrite mfuuid winmm dwmapi imm32 uxtheme comctl32 wtsapi32 shlwapi shcore version)
-elseif(LIBDESKTOP_SDL_POSIX)
-    # What any SDL desktop shares: the event loop, windows and input, audio, the clipboard, message boxes and images.
-    set(libdesktop_platform_sdl_sources
-        src/platform/sdl/app.cpp
-        src/platform/sdl/audio.cpp
-        src/platform/sdl/audio_internal.h
-        src/platform/sdl/clipboard.cpp
-        src/platform/sdl/clipboard_internal.h
-        src/platform/sdl/desktop.cpp
-        src/platform/sdl/image.cpp
-        src/platform/sdl/message_boxes.cpp
-        src/platform/sdl/window.cpp
-        src/platform/sdl/window_internal.h
-    )
-    # What any POSIX system shares: files and settings, processes, instances, launching, the web and crash reports, and
-    # the seams through which these and the SDL backend ask the system for what each Unix does its own way.
-    set(libdesktop_platform_posix_sources
-        src/platform/posix/async_web.cpp
-        src/platform/posix/child_process.cpp
-        src/platform/posix/crash.cpp
-        src/platform/posix/curl_internal.h
-        src/platform/posix/desktop.cpp
-        src/platform/posix/desktop_internal.h
-        src/platform/posix/file_pickers.cpp
-        src/platform/posix/files.cpp
-        src/platform/posix/instance.cpp
-        src/platform/posix/launch.cpp
-        src/platform/posix/move_internal.h
-        src/platform/posix/platform.cpp
-        src/platform/posix/services.cpp
-        src/platform/posix/settings.cpp
-        src/platform/posix/shell.cpp
-        src/platform/posix/system.h
-        src/platform/posix/web.cpp
-        src/platform/posix/web_internal.h
-    )
-    target_sources(libdesktop-platform PRIVATE include/libdesktop/platform/posix.h
-        ${libdesktop_platform_sdl_sources} ${libdesktop_platform_posix_sources})
-    if(LIBDESKTOP_BACKEND STREQUAL "linux")
-        # What Linux alone has - the mount table and drives, the Trash, the X11 session, Linux desktop stand-ins -
-        # and its answers to the seams.
-        set(libdesktop_platform_linux_sources
-            src/platform/linux/clipboard_formats.cpp
-            src/platform/linux/clipboard_formats.h
-            src/platform/linux/crash.cpp
-            src/platform/linux/desktop_services.cpp
-            src/platform/linux/folder_watcher.cpp
-            src/platform/linux/mount_table.cpp
-            src/platform/linux/mount_table.h
-            src/platform/linux/mounts.cpp
-            src/platform/linux/session.cpp
-            src/platform/linux/storage.cpp
-            src/platform/linux/system.cpp
-            src/platform/linux/trash.cpp
-            src/platform/linux/trash.h
-            src/platform/linux/x11_guard.cpp
-        )
-        target_sources(libdesktop-platform PRIVATE ${libdesktop_platform_linux_sources})
-    elseif(LIBDESKTOP_BACKEND STREQUAL "macos")
-        set(libdesktop_platform_macos_sources
-            src/platform/macos/crash.cpp
-            src/platform/macos/desktop_services.mm
-            src/platform/macos/folder_watcher.cpp
-            src/platform/macos/image.mm
-            src/platform/macos/mounts.cpp
-            src/platform/macos/session.mm
-            src/platform/macos/storage.cpp
-            src/platform/macos/system.cpp
-        )
-        set_source_files_properties(
-            src/platform/macos/desktop_services.mm
-            src/platform/macos/image.mm
-            src/platform/macos/session.mm
-            PROPERTIES
-                COMPILE_OPTIONS "-fobjc-arc"
-                SKIP_PRECOMPILE_HEADERS ON
-        )
-        find_package(Iconv REQUIRED)
-        target_sources(libdesktop-platform PRIVATE ${libdesktop_platform_macos_sources})
-        target_link_libraries(libdesktop-platform PRIVATE
-            Iconv::Iconv
-            "-framework AppKit"
-            "-framework CoreFoundation"
-            "-framework CoreGraphics"
-            "-framework CoreServices"
-            "-framework Foundation"
-            "-framework ImageIO"
-            "-framework IOKit"
-            "-framework UniformTypeIdentifiers"
-        )
+        user32 gdi32 shell32 ole32 oleaut32 dwmapi imm32 d3d11 dxgi dxguid wtsapi32 shcore advapi32 uuid windowscodecs
+        avrt oleacc UIAutomationCore)
+
+    # The shaders the GPU path draws a list with - the solid fill, the anti-aliased circle, the glyph atlas's coverage,
+    # the picture shaders with the grade, the layers' composite and the glass of the visualiser's bars - compiled by fxc
+    # into headers of byte arrays that win_d3d.c includes.
+    file(GLOB libdesktop_platform_fxc_candidates
+        "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/*/x64/fxc.exe"
+        "$ENV{ProgramFiles}/Windows Kits/10/bin/*/x64/fxc.exe")
+    set(libdesktop_platform_fxc_dirs "")
+    foreach(candidate IN LISTS libdesktop_platform_fxc_candidates)
+        get_filename_component(dir "${candidate}" DIRECTORY)
+        list(APPEND libdesktop_platform_fxc_dirs "${dir}")
+    endforeach()
+    list(SORT libdesktop_platform_fxc_dirs)
+    list(REVERSE libdesktop_platform_fxc_dirs)
+    find_program(FXC_EXECUTABLE NAMES fxc HINTS ${libdesktop_platform_fxc_dirs} DOC "The Direct3D shader compiler")
+    if(NOT FXC_EXECUTABLE)
+        message(FATAL_ERROR "fxc was not found; libdesktop-platform's shaders cannot be built")
     endif()
+
+    set(libdesktop_platform_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/platform_shaders")
+    file(MAKE_DIRECTORY "${libdesktop_platform_shader_dir}")
+    file(GLOB libdesktop_platform_shader_includes CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win/shaders/*.hlsli")
+    set(libdesktop_platform_shader_outputs "")
+    foreach(shader IN ITEMS vs solid_ps circle_ps font_ps rgb_ps rgb_plain_ps rgb_bicubic_ps layer_ps
+        audio_vis_ps pano_ps yuv_ps yuv_bicubic_ps)
+        set(shader_src "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win/shaders/${shader}.hlsl")
+        if(shader STREQUAL "vs")
+            set(profile vs_4_0)
+        else()
+            set(profile ps_4_0)
+        endif()
+        set(out "${libdesktop_platform_shader_dir}/pf_shader_${shader}.h")
+        add_custom_command(
+            OUTPUT "${out}"
+            COMMAND "${FXC_EXECUTABLE}" /nologo /T ${profile} /E main /Vn pf_shader_${shader} /Fh "${out}"
+                "${shader_src}"
+            DEPENDS "${shader_src}" ${libdesktop_platform_shader_includes}
+            COMMENT "Compiling ${shader}.hlsl (${profile})"
+            VERBATIM)
+        list(APPEND libdesktop_platform_shader_outputs "${out}")
+    endforeach()
+    add_custom_target(libdesktop_platform_shaders DEPENDS ${libdesktop_platform_shader_outputs})
+    add_dependencies(libdesktop-platform libdesktop_platform_shaders)
+    # The shaders' headers are fxc's, included as the system's are, so dd's warnings do not reach them.
+    if(MSVC)
+        target_compile_options(libdesktop-platform PRIVATE "/external:I${libdesktop_platform_shader_dir}")
+    else()
+        target_include_directories(libdesktop-platform SYSTEM PRIVATE "${libdesktop_platform_shader_dir}")
+    endif()
+elseif(LIBDESKTOP_SDL_POSIX)
+    # The SDL backend, for Linux and macOS: windows, input, the loop's wait and presentation over SDL3 - SDL_GPU where
+    # there is a device, the window's surface where there is not, which is every run of SDL's offscreen driver - and
+    # what each system answers its own way in linux/ or macos/.
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl3.cmake")
+    target_sources(libdesktop-platform PRIVATE
+        src/platform/sdl/sdl_internal.h
+        src/platform/sdl/services_sdl.h
+        src/platform/sdl/sdl_core.c
+        src/platform/sdl/sdl_events.c
+        src/platform/sdl/sdl_gpu.c
+        src/platform/sdl/sdl_keys.c
+        src/platform/sdl/sdl_png.c
+        src/platform/sdl/sdl_present.c
+        src/platform/sdl/sdl_stdio.c
+        src/platform/sdl/sdl_system.c
+        src/platform/sdl/sdl_window.c
+        src/platform/sdl/access_sdl.c
+        src/platform/sdl/audio_sdl.c
+        src/platform/sdl/clipboard_sdl.c
+        src/platform/sdl/dialogs_sdl.c
+        src/platform/sdl/drag_sdl.c
+        src/platform/sdl/image_sdl.c
+        src/platform/sdl/shell_sdl.c
+    )
+    target_include_directories(libdesktop-platform PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/sdl")
     target_link_libraries(libdesktop-platform PRIVATE SDL3::SDL3-static ${CMAKE_DL_LIBS})
-    # The web client is the system's libcurl: TLS trusts what the system trusts, and the Flatpak runtime ships it.
-    # 7.85 is where the protocol options take names.
-    find_package(CURL 7.85 REQUIRED)
-    target_link_libraries(libdesktop-platform PRIVATE CURL::libcurl)
     # JPEG decoding uses a caller-provided static JPEG target when LIBDESKTOP_JPEG_TARGET is set (such as
-    # libfiles::jpeg), Apple ImageIO on macOS, or else the system's libjpeg-turbo loaded at run time (sdl/image.cpp).
-    # PNG and BMP are decoded by SDL.
+    # libfiles::jpeg), Apple ImageIO on macOS (image_macos.m), or else the system's libjpeg-turbo loaded at run time
+    # (image_sdl.c). PNG and BMP are decoded by SDL.
     set(LIBDESKTOP_JPEG_TARGET "" CACHE STRING
         "Optional CMake target providing static libjpeg headers and archive on Unix instead of system libjpeg")
     if(LIBDESKTOP_JPEG_TARGET)
@@ -255,8 +208,23 @@ elseif(LIBDESKTOP_SDL_POSIX)
         target_compile_definitions(libdesktop-platform PRIVATE LIBDESKTOP_STATIC_JPEG=1)
     elseif(NOT APPLE)
         find_package(JPEG REQUIRED)
-        target_include_directories(libdesktop-platform PRIVATE ${JPEG_INCLUDE_DIRS})
+        target_include_directories(libdesktop-platform SYSTEM PRIVATE ${JPEG_INCLUDE_DIRS})
     endif()
-    find_package(Threads REQUIRED)
-    target_link_libraries(libdesktop-platform PUBLIC Threads::Threads)
+    if(LIBDESKTOP_BACKEND STREQUAL "linux")
+        target_sources(libdesktop-platform PRIVATE src/platform/linux/os_linux.c)
+    elseif(LIBDESKTOP_BACKEND STREQUAL "macos")
+        # The fenced Objective-C files are ARC's; the rest of macOS's seams are C.
+        target_sources(libdesktop-platform PRIVATE
+            src/platform/macos/os_macos.c
+            src/platform/macos/appkit_macos.m
+            src/platform/macos/image_macos.m)
+        set_source_files_properties(src/platform/macos/appkit_macos.m src/platform/macos/image_macos.m
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_link_libraries(libdesktop-platform PRIVATE "-framework AppKit" "-framework Foundation"
+            "-framework ImageIO" "-framework CoreGraphics")
+    endif()
+endif()
+
+if(NOT PROJECT_IS_TOP_LEVEL AND NOT DD_WORKSPACE_BUILD)
+    set_target_properties(libdesktop-platform PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()

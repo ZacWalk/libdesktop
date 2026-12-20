@@ -1,87 +1,150 @@
-// This file is part of libdesktop, a C++20 platform layer for desktop applications
+// This file is part of libdesktop, a platform layer for desktop applications
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: Bounded platform image decoding, compound-document previews, and encoding a surface as PNG.
+// Purpose: the system's image codecs: bounded decoding, compound-document previews, the application's own artwork, the
+// formats the system decodes, and encoding a picture as PNG. A decoded picture - or the failure that made none - is one
+// packed block placed by the caller's pack and read through the accessors below; a decoder's working memory is the
+// caller's scratch arena, restored before the call returns. Every call may be made from any thread. C17 that also
+// compiles as C++.
 
-#pragma once
+#ifndef LIBDESKTOP_PLATFORM_IMAGE_H
+#define LIBDESKTOP_PLATFORM_IMAGE_H
 
-#include "libdesktop/core.h"
+#include "libdesktop/base.h"
+#include "libdesktop/platform/data.h"
 
-namespace platform
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C"
 {
-	// Source pixels and returned BGRA bytes are separate budgets. A zero budget means no limit.
-	struct image_load_options
-	{
-		uint64_t max_pixels = 0;
-		uint64_t max_decoded_bytes = 0;
-		uint32_t target_width = 0;
-		uint32_t target_height = 0;
-		bool thumbnail = false;
-		bool apply_orientation = false;
-		std::function<bool()> cancelled;
-		std::function<void(uint64_t decoded_bytes, uint64_t source_bytes)> progress;
-	};
+#endif
 
-	enum class image_load_error
-	{
-		none,
-		unavailable,
-		invalid_data,
-		too_large,
-		cancelled,
-		io_error
-	};
+/* Why a load made no picture. PF_IMAGE_NONE is a picture made. */
+typedef enum pf_image_error
+{
+	PF_IMAGE_NONE = 0,
+	PF_IMAGE_UNAVAILABLE,
+	PF_IMAGE_INVALID_DATA,
+	PF_IMAGE_TOO_LARGE,
+	PF_IMAGE_CANCELLED,
+	PF_IMAGE_IO_ERROR
+} pf_image_error;
 
-	struct image_load_result
-	{
-		core::surface_ptr image;
-		image_load_error error = image_load_error::none;
-		std::string diagnostic;
-		// Original dimensions in the returned orientation, before reduction.
-		uint32_t source_width = 0;
-		uint32_t source_height = 0;
-		uint16_t stored_orientation = 1;
+enum
+{
+	PF_IMAGE_ERROR_COUNT = 6,
+	/* The magic and version of a picture's block. */
+	PF_IMAGE_MAGIC = 0x4D494650, /* "PFIM" */
+	PF_IMAGE_VERSION = 1
+};
 
-		[[nodiscard]] bool success() const { return image != nullptr && error == image_load_error::none; }
-	};
+/* Asked between the steps of a load; true stops it, with PF_IMAGE_CANCELLED. */
+typedef bool (*pf_image_cancel_fn)(void* ctx);
+/* Told how many of the picture's decoded bytes are done, of how many it will take: first zero, then all. */
+typedef void (*pf_image_progress_fn)(void* ctx, uint64_t done, uint64_t total);
 
-	struct image_probe
-	{
-		uint32_t width = 0;
-		uint32_t height = 0;
-		uint32_t frame_count = 0;
-		uint16_t orientation = 1;
-		std::string container;
-		bool has_alpha = false;
-	};
+/* The limits and steps a load takes. A null options pointer, to the load and probe calls, is the plain form: it decodes
+   whatever it is given, with no source limit and no budget. Any other options apply their limits. Source pixels and
+   returned BGRA bytes are separate budgets, and a zero budget means no limit. */
+typedef struct pf_image_options
+{
+	uint64_t max_pixels;        /* the source's pixels; more fails with PF_IMAGE_TOO_LARGE */
+	uint64_t max_decoded_bytes; /* the BGRA bytes returned; more fails with PF_IMAGE_TOO_LARGE */
+	uint32_t target_width;      /* with target_height, the size the picture is reduced to */
+	uint32_t target_height;
+	bool thumbnail;         /* fit the target without growing; a thumbnail is not held to the 100,000-pixel limit */
+	bool apply_orientation; /* turn the picture upright by its EXIF orientation, and report it as stored at 1 */
+	pf_image_cancel_fn cancelled;
+	void* cancel_ctx;
+	pf_image_progress_fn progress;
+	void* progress_ctx;
+} pf_image_options;
 
-	// The plain forms decode whatever they are given, for images the application trusts (its own
-	// resources and bundled files). The forms taking options also refuse a source over 100,000 pixels on
-	// a side, apply the option limits, cancellation and progress, and say why a load failed.
-	core::surface_ptr load_image_file(const core::file_path& path);
-	image_load_result load_image_file(const core::file_path& path, const image_load_options& options);
-	std::optional<image_probe> probe_image_file(const core::file_path& path);
+/* What a probe says of a picture, without decoding it. container is NUL-terminated: "png", "jpeg", "gif", "bmp",
+   "tiff", "ico" or "unknown". */
+typedef struct pf_image_probe
+{
+	uint32_t width;
+	uint32_t height;
+	uint32_t frame_count;
+	uint16_t orientation;
+	bool has_alpha;
+	char container[16];
+} pf_image_probe;
 
-	core::surface_ptr load_image_memory(std::span<const uint8_t> data);
-	image_load_result load_image_memory(std::span<const uint8_t> data, const image_load_options& options);
-	std::optional<image_probe> probe_image_memory(std::span<const uint8_t> data);
-	std::vector<std::string> installed_image_extensions();
+/* A decoded picture, or the failure that made none, in one block: the header, the diagnostic's text, and the pixels -
+   BGRA8, straight alpha, top left - stride bytes a row. */
+typedef struct pf_image_block
+{
+	dd_block header;
+	dd_ref diagnostic;
+	dd_ref pixels;
+	uint32_t error; /* pf_image_error */
+	uint32_t source_width;
+	uint32_t source_height;
+	uint32_t stored_orientation;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t reserved;
+} pf_image_block;
 
-	// The application's own artwork, in colour: the app-icon.bmp libdesktop_add_app embeds beside its ICON on every
-	// platform, 128 pixels square with straight alpha. Null where the application embeds none.
-	core::surface_ptr load_app_icon();
+/* Decodes the file at path, UTF-8, into one block that pack places, with scratch for the decoder's working memory.
+   Whatever the load meets, the block says it: *out is written with DD_OK and the picture or the failure, the accessors
+   telling which. The source limit - 100,000 pixels a side, unless a thumbnail - applies to the forms with options.
+   DD_TOO_SMALL with pack->needed where the pack has neither room nor an allocator, DD_NO_MEMORY when its allocator or
+   the scratch refuses, with *out untouched. */
+dd_status pf_image_load_file(dd_string path, const pf_image_options* options, dd_pack* pack, dd_arena* scratch,
+                             const pf_image_block** out);
+/* The same for bytes the caller holds, which the block does not keep: empty data and more than 4 GiB fail as invalid
+   data and too large. */
+dd_status pf_image_load_memory(dd_view_u8 data, const pf_image_options* options, dd_pack* pack, dd_arena* scratch,
+                               const pf_image_block** out);
+/* A compound document's OLE thumbnail as a picture: a Windows metafile, rendered. Where the platform has no compound
+   documents the block fails as unavailable. */
+dd_status pf_image_load_compound_preview(dd_view_u8 data, const pf_image_options* options, dd_pack* pack,
+                                         dd_arena* scratch, const pf_image_block** out);
+/* The application's own artwork: the app-icon.bmp the build registers beside its icon, 128 pixels square, decoded as
+   the plain form. DD_NOT_FOUND where no such resource is registered. */
+dd_status pf_image_app_icon(dd_pack* pack, dd_arena* scratch, const pf_image_block** out);
 
-	// Extract and rasterise an OLE SummaryInformation PIDSI_THUMBNAIL metafile preview. Source
-	// dimensions retain the stored logical extent, just as a regular image result does.
-	image_load_result load_compound_preview(std::span<const uint8_t> data, const image_load_options& options = {});
+/* What the file or the bytes are, without decoding them. out is written on DD_OK only. DD_IO where the file cannot be
+   opened; DD_INVALID_ARGUMENT for data that is not an image the platform decodes, a header it cannot read, or a side
+   past 100,000 pixels; DD_UNSUPPORTED where the decoder for the format is missing. */
+dd_status pf_image_probe_file(dd_string path, pf_image_probe* out);
+dd_status pf_image_probe_memory(dd_view_u8 data, pf_image_probe* out);
 
-	// Packed pixels as a compressed PNG file's bytes, their alpha straight - a bgrx8 view of a picture writes it opaque,
-	// whatever its fourth bytes hold: a screenshot, a picture for a README. Empty, and logged, for a planar or wide
-	// picture, or where the platform has no PNG encoder - WIC's on Windows, which writes an opaque picture without alpha
-	// and keeps the smaller of its rows unfiltered and filtered; SDL's on Linux.
-	std::vector<uint8_t> encode_png(const core::surface_view& image);
+/* The extensions the platform decodes, lower case and with their dot, sorted and without repeats, as one block of texts
+   (PF_PATHS_TEXT) that pack places, with scratch for the system's list on the way. */
+dd_status pf_image_installed_extensions(dd_pack* pack, dd_arena* scratch, const pf_paths_block** out);
+
+/* bytes as a picture's block - a copy kept - or null unless it is exactly one. */
+const pf_image_block* pf_image_check(dd_view_u8 bytes);
+/* Whether the block is a load's picture, and the reason it is not one. */
+pf_image_error pf_image_failure(const pf_image_block* image);
+bool pf_image_success(const pf_image_block* image);
+/* The text that says why a load failed; empty where none was given. */
+dd_string pf_image_diagnostic(const pf_image_block* image);
+/* The picture's pixels: BGRA8, straight alpha, top left, valid while the block is. Empty where the load failed. The
+   source size and the orientation the file stored, 1 to 8 - or 1 where apply_orientation turned the picture - are the
+   block's fields. */
+dd_image_view pf_image_view(const pf_image_block* image);
+
+/* A picture as the bytes of a PNG file, in one block that pack places, with scratch for the encoder. Alpha is written
+   straight for a BGRA8 picture and not at all for a BGRX8 one, whatever its fourth bytes hold; the pixels are written
+   as they lie, whatever orientation the view names. DD_UNSUPPORTED for a planar or wide picture or where the platform
+   has no encoder, and DD_INVALID_ARGUMENT for a view with no pixels, an empty size or a stride below a row. */
+dd_status pf_image_encode_png(const dd_image_view* image, dd_pack* pack, dd_arena* scratch, const pf_bytes_block** out);
+
+#ifdef __cplusplus
 }
+#endif
+
+#endif

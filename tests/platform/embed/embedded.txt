@@ -1,0 +1,2 @@
+An embedded file, read back by name: été.
+Its second line.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# This file is part of libdesktop, a C++20 platform layer for desktop applications
+# This file is part of libdesktop, a platform layer for desktop applications
 # Copyright 2026  Zac Walker
 #
 # This Source Code Form is subject to the terms of the Mozilla Public
@@ -169,7 +169,9 @@ class _Lanes:
         """|x - y| for lanes of bytes."""
         d = x + self.c256 - y
         m = self.mask((d >> 8) & self.ones)
-        return ((d + self.c4096 - self.c256) & self.fff & m) | ((self.c256 + self.c4096 - d) & self.fff & (self.all ^ m))
+        above = (d + self.c4096 - self.c256) & self.fff & m
+        below = (self.c256 + self.c4096 - d) & self.fff & (self.all ^ m)
+        return above | below
 
     def ge(self, x, y):
         """1 in each lane where x >= y, for lanes up to 1023."""
@@ -485,17 +487,19 @@ class Session:
             written.append(target)
         return written
 
-    def screenshot(self, path, timeout=None, optimize=True, **arguments):
-        """Takes a screenshot - of the window, or with target='dialog' of the dialog in front - and saves the PNG it
-        answers with to path, here rather than where the application runs, at the window's own size unless max_size
-        says otherwise, and compressed again unless optimize is false. Needs -mcp-allow:capture. Answers with its
-        structured content: width, height and whether the window had settled."""
-        arguments.setdefault("image", True)
-        arguments.setdefault("max_size", 16384)
+    def screenshot(self, path, timeout=None, optimize=True, window=None):
+        """Takes a screenshot of a window - the main one, or the one list_windows numbers window - and saves the PNG it
+        answers with to path, here rather than where the application runs, compressed again unless optimize is false.
+        Needs -mcp-allow:capture. Answers with the picture's width and height, which the tool says."""
+        arguments = {} if window is None else {"window": window}
         result = self.call("screenshot", arguments, timeout=timeout, check=True)
         if not self.save_images(result, path, optimize):
             raise ToolError("screenshot", result)
-        return result.get("structuredContent", {})
+        width, _, height = text_of(result).strip().partition("x")
+        try:
+            return {"width": int(width), "height": int(height)}
+        except ValueError:
+            return {}
 
     def close(self, timeout=30):
         """Ends the session: its input closed, which ends the application; killed where it does not end in time. The
@@ -558,8 +562,9 @@ def main(argv=None):
                     "compresses PNG files again, without an application.")
     parser.add_argument("--exe", help="the application")
     parser.add_argument("--args", nargs="*", default=[], help="more of its command line")
-    parser.add_argument("--allow", help="-mcp-allow's tiers: write,capture,network,dev,launch; capture is added for a "
-                                        "screenshot where none is given")
+    parser.add_argument("--allow", help="-mcp-allow's tiers: write,capture,network,dev,launch; where none is given, "
+                                        "write is added for --size and for a screenshot the application saves, and "
+                                        "capture for a screenshot")
     parser.add_argument("--ui", choices=["none", "offscreen", "visible"], help="-mcp-ui: where its window is")
     parser.add_argument("--size", help="the window's client area first, WIDTHxHEIGHT")
     parser.add_argument("--call", nargs="+", action="append", default=[], metavar="TOOL [NAME=VALUE ...]",
@@ -586,8 +591,13 @@ def main(argv=None):
         return 0
 
     allow = options.allow
-    if allow is None and any(c[0] == "screenshot" for c in options.call):
-        allow = "capture"
+    if allow is None:
+        # What the calls asked for needs: resizing the window acts on it, a screenshot captures it, and one the
+        # application saves - another type than the PNG saved here - writes a file.
+        shots = [c for c in options.call if c[0] == "screenshot"]
+        saves = any(p.startswith("path=") and not p.lower().endswith(".png") for c in shots for p in c[1:])
+        wanted = (["write"] if options.size or saves else []) + (["capture"] if shots else [])
+        allow = ",".join(wanted) or None
     env = dict(e.split("=", 1) for e in options.env if "=" in e)
     optimize = not options.no_optimize
 
@@ -600,21 +610,18 @@ def main(argv=None):
 
         if options.size:
             width, _, height = options.size.lower().partition("x")
-            session.call("window", {"width": int(width), "height": int(height)}, check=True)
+            session.call("resize_window", {"width": int(width), "height": int(height)}, check=True)
 
         for call in options.call:
             name, pairs = call[0], call[1:]
             saved = None
             if name == "screenshot":
-                # A PNG is saved here, from the picture the call answers with, so the application's own path rules and
-                # tiers - replacing a file needs write - do not come into it; another type is the application's to save.
+                # A PNG is saved here, from the picture the call answers with when it names no path, so the
+                # application's own path rules and tiers do not come into it; another type is the application's to save.
                 path = next((p[5:] for p in pairs if p.startswith("path=")), None)
                 if path and path.lower().endswith(".png"):
                     saved = path
                     pairs = [p for p in pairs if not p.startswith("path=")]
-                    pairs.append(json.dumps({"image": True}))
-                    if not any(p.startswith("max_size=") for p in pairs):
-                        pairs.append("max_size=16384")
                 elif path:
                     pairs = [f"path={os.path.abspath(path)}" if p.startswith("path=") else p for p in pairs]
             result = session.call_pairs(name, pairs)
