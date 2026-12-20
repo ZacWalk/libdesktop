@@ -28,6 +28,12 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     },
     {
+      "name": "asan",
+      "displayName": "AddressSanitizer (x64)",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "DD_SANITIZE": "ON" }
+    },
+    {
       "name": "release",
       "displayName": "Release (x64)",
       "inherits": "base",
@@ -49,6 +55,12 @@
       "displayName": "Linux Debug (x64)",
       "inherits": "linux-base",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "linux-asan",
+      "displayName": "Linux AddressSanitizer",
+      "inherits": "linux-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "DD_SANITIZE": "ON" }
     },
     {
       "name": "linux-release",
@@ -75,6 +87,12 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     },
     {
+      "name": "macos-asan",
+      "displayName": "macOS AddressSanitizer",
+      "inherits": "macos-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "DD_SANITIZE": "ON" }
+    },
+    {
       "name": "macos-release",
       "displayName": "macOS Release",
       "inherits": "macos-base",
@@ -83,18 +101,24 @@
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug", "nativeToolOptions": ["-k", "0"] },
+    { "name": "asan", "configurePreset": "asan", "nativeToolOptions": ["-k", "0"] },
     { "name": "release", "configurePreset": "release", "nativeToolOptions": ["-k", "0"] },
     { "name": "linux-debug", "configurePreset": "linux-debug", "nativeToolOptions": ["-k", "0"] },
+    { "name": "linux-asan", "configurePreset": "linux-asan", "nativeToolOptions": ["-k", "0"] },
     { "name": "linux-release", "configurePreset": "linux-release", "nativeToolOptions": ["-k", "0"] },
     { "name": "macos-debug", "configurePreset": "macos-debug", "nativeToolOptions": ["-k", "0"] },
+    { "name": "macos-asan", "configurePreset": "macos-asan", "nativeToolOptions": ["-k", "0"] },
     { "name": "macos-release", "configurePreset": "macos-release", "nativeToolOptions": ["-k", "0"] }
   ],
   "testPresets": [
     { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
+    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
     { "name": "linux-debug", "configurePreset": "linux-debug", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
+    { "name": "linux-asan", "configurePreset": "linux-asan", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
     { "name": "linux-release", "configurePreset": "linux-release", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
     { "name": "macos-debug", "configurePreset": "macos-debug", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
+    { "name": "macos-asan", "configurePreset": "macos-asan", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } },
     { "name": "macos-release", "configurePreset": "macos-release", "output": { "outputOnFailure": true, "verbosity": "verbose" }, "execution": { "noTestsAction": "error" } }
   ]
 }

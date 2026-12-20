@@ -1,0 +1,5 @@
+# LeakSanitizer suppressions for draw's native text suite on Linux. Nothing of draw's own code is suppressed: fontconfig
+# and Pango keep their process-wide configuration and font sets, which neither FcFini nor pango_fc_font_map_shutdown
+# releases, and Pango builds some of them on threads of its own.
+leak:*libfontconfig*
+leak:*libpangoft2*

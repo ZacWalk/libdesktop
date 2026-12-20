@@ -14,7 +14,8 @@
   </asmv3:application>
   <dependency>
     <dependentAssembly>
-      <assemblyIdentity language="*" name="Microsoft.Windows.Common-Controls" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" type="win32" version="6.0.0.0"/>
+      <assemblyIdentity language="*" name="Microsoft.Windows.Common-Controls" processorArchitecture="*"
+                        publicKeyToken="6595b64144ccf1df" type="win32" version="6.0.0.0"/>
     </dependentAssembly>
   </dependency>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">

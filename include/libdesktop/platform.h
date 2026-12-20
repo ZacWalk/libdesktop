@@ -1,40 +1,31 @@
-// This file is part of libdesktop, a C++20 platform layer for desktop applications
+// This file is part of libdesktop, a platform layer for desktop applications
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: platform's umbrella; desktop services and application-facing facilities.
+// Purpose: the umbrella of platform, the window system at the top of libdesktop's layers (docs/platform.md): the
+// application and its loop, posted work, windows and their input, the clipboard, drags, file dialogs, the shell's
+// taskbar, tray and spell checker, the system's theme and screens, audio, the system's image codecs, the packed results
+// these hand out, and the agent's transport. Written once over Win32 or SDL, it wires base, sys, text, draw and ui.
+// backend.h, which a backend implements, is not here. C17 that also compiles as C++.
 
-#pragma once
+#ifndef LIBDESKTOP_PLATFORM_H
+#define LIBDESKTOP_PLATFORM_H
 
-#include "libdesktop/core.h"
-
-namespace platform
-{
-	using namespace std::literals;
-}
-#include "libdesktop/platform/environment.h"
-#include "libdesktop/platform/messages.h"
-#include "libdesktop/platform/system.h"
-#include "libdesktop/platform/locale.h"
-#include "libdesktop/platform/threads.h"
-#include "libdesktop/platform/settings.h"
-#include "libdesktop/platform/drives.h"
-#include "libdesktop/platform/clipboard.h"
-#include "libdesktop/platform/crash.h"
-#include "libdesktop/platform/file.h"
-#include "libdesktop/platform/input.h"
+#include "libdesktop/platform/agent.h"
 #include "libdesktop/platform/app.h"
-#include "libdesktop/platform/resources.h"
-#include "libdesktop/platform/window.h"
-#include "libdesktop/platform/media.h"
-#include "libdesktop/platform/tasks.h"
-#include "libdesktop/platform/process.h"
-#include "libdesktop/platform/image.h"
-#include "libdesktop/platform/web.h"
-#include "libdesktop/platform/crash_send.h"
-#include "libdesktop/platform/text.h"
-#include "libdesktop/platform/shell.h"
+#include "libdesktop/platform/audio.h"
+#include "libdesktop/platform/clipboard.h"
+#include "libdesktop/platform/data.h"
 #include "libdesktop/platform/dialogs.h"
+#include "libdesktop/platform/drag.h"
+#include "libdesktop/platform/image.h"
+#include "libdesktop/platform/input.h"
+#include "libdesktop/platform/post.h"
+#include "libdesktop/platform/shell.h"
+#include "libdesktop/platform/system.h"
+#include "libdesktop/platform/window.h"
+
+#endif

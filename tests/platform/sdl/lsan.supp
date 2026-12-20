@@ -1,0 +1,9 @@
+# LeakSanitizer suppressions for programs on the SDL backend. fontconfig keeps its process-wide configuration: Pango has it made on
+# a thread of its own when the first font map is asked for, and neither FcFini nor pango_fc_font_map_shutdown releases it (each
+# makes fontconfig build its state again). It is 320 bytes in 3 allocations, all fontconfig's own, listed in ld-draw-text.md.
+# Nothing of the platform's own code is suppressed.
+#
+# The platform names the same thing itself - __lsan_default_suppressions in src/platform/linux/os_linux.c - so a program on it
+# needs no environment variable; the platform's test program (cmake/platform_tests.cmake) points at this file as well, so the
+# suppression holds where a sanitizer build links the platform without that definition.
+leak:*libfontconfig*
