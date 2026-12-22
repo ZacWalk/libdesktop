@@ -5,127 +5,79 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: UTF-8 and UTF-16 read and written. Malformed text takes fixed replacements: a stray byte
-// decodes as '?', a sequence cut short by the end of the text as 0, and a lone surrogate as U+FFFD.
+// Purpose: UTF-8 and UTF-16 read and written. Malformed text has one rule everywhere: a byte that opens no well-formed
+// sequence decodes as U+FFFD on its own, and the text resumes at the next byte; a lone surrogate in UTF-16 is U+FFFD.
 
 #include "libdesktop/text/utf.h"
 
-/* The states of the validating automaton: S between code points, A to G while a sequence still owes bytes,
-   and X once a byte cannot follow. */
-enum txt_utf8_state
+/* The length of the well-formed sequence at pos, by the Unicode Standard's table of well-formed byte sequences, or 0
+   when the bytes there do not open one: a stray continuation byte, C0, C1 or F5 to FF, a lead without the bytes it
+   needs, an overlong form, a surrogate, or a value above U+10FFFF. pos must be below s.len. */
+static size_t txt_utf8_sequence_at(dd_string s, size_t pos)
 {
-	TXT_UTF8_S,
-	TXT_UTF8_A,
-	TXT_UTF8_B,
-	TXT_UTF8_C,
-	TXT_UTF8_D,
-	TXT_UTF8_E,
-	TXT_UTF8_F,
-	TXT_UTF8_G,
-	TXT_UTF8_X,
-	TXT_UTF8_STATES
-};
-
-/* The row of the automaton a byte reads: ASCII, the continuation bytes by the range a second byte may take, and each
-   lead byte by the sequence it opens. */
-static uint8_t txt_utf8_class_of(uint8_t b)
-{
-	if (b < 0x80)
-	{
-		return 0;
-	}
-	if (b < 0x90)
+	const uint8_t lead = s.p[pos];
+	if (lead < 0x80)
 	{
 		return 1;
 	}
-	if (b < 0xA0)
+	size_t need = 0;
+	uint8_t low = 0x80;
+	uint8_t high = 0xBF;
+	if (lead < 0xC2)
 	{
-		return 2;
+		return 0;
 	}
-	if (b < 0xC0)
+	if (lead < 0xE0)
 	{
-		return 3;
+		need = 2;
 	}
-	if (b < 0xC2)
+	else if (lead < 0xF0)
 	{
-		return 4;
+		need = 3;
+		low = lead == 0xE0 ? 0xA0 : 0x80;
+		high = lead == 0xED ? 0x9F : 0xBF;
 	}
-	if (b < 0xE0)
+	else if (lead < 0xF5)
 	{
-		return 5;
+		need = 4;
+		low = lead == 0xF0 ? 0x90 : 0x80;
+		high = lead == 0xF4 ? 0x8F : 0xBF;
 	}
-	if (b == 0xE0)
+	else
 	{
-		return 6;
+		return 0;
 	}
-	if (b < 0xED)
+	if (need > s.len - pos || s.p[pos + 1] < low || s.p[pos + 1] > high)
 	{
-		return 7;
+		return 0;
 	}
-	if (b == 0xED)
+	for (size_t i = 2; i < need; ++i)
 	{
-		return 8;
+		if ((s.p[pos + i] & 0xC0) != 0x80)
+		{
+			return 0;
+		}
 	}
-	if (b < 0xF0)
-	{
-		return 7;
-	}
-	if (b == 0xF0)
-	{
-		return 9;
-	}
-	if (b < 0xF4)
-	{
-		return 10;
-	}
-	if (b == 0xF4)
-	{
-		return 11;
-	}
-	return 4;
+	return need;
 }
 
-/* The state each class moves to from each state: a row per class, a column per state. */
-// clang-format off
-static const uint8_t txt_utf8_transition[12][TXT_UTF8_STATES] = {
-	{TXT_UTF8_S, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_X, TXT_UTF8_S, TXT_UTF8_A, TXT_UTF8_X, TXT_UTF8_A, TXT_UTF8_B, TXT_UTF8_X, TXT_UTF8_B, TXT_UTF8_X},
-	{TXT_UTF8_X, TXT_UTF8_S, TXT_UTF8_A, TXT_UTF8_X, TXT_UTF8_A, TXT_UTF8_B, TXT_UTF8_B, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_X, TXT_UTF8_S, TXT_UTF8_A, TXT_UTF8_A, TXT_UTF8_X, TXT_UTF8_B, TXT_UTF8_B, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_A, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_C, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_B, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_D, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_F, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_E, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-	{TXT_UTF8_G, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X, TXT_UTF8_X},
-};
-// clang-format on
-
-/* The bytes the sequence a lead byte opens takes: 2, 3 or 4 for a lead, and 1 for ASCII and for a
-   stray byte, which decodes alone. */
-static size_t txt_utf8_sequence_len(uint8_t lead)
+/* The code point of the well-formed sequence of len bytes at b. */
+static uint32_t txt_utf8_value(const uint8_t* b, size_t len)
 {
-	if ((lead & 0xE0) == 0xC0)
+	if (len == 1)
 	{
-		return 2;
+		return b[0];
 	}
-	if ((lead & 0xF0) == 0xE0)
+	if (len == 2)
 	{
-		return 3;
+		return ((uint32_t)(b[0] & 0x1F) << 6) | (uint32_t)(b[1] & 0x3F);
 	}
-	if ((lead & 0xF8) == 0xF0)
+	if (len == 3)
 	{
-		return 4;
+		return ((uint32_t)(b[0] & 0x0F) << 12) | ((uint32_t)(b[1] & 0x3F) << 6) | (uint32_t)(b[2] & 0x3F);
 	}
-	return 1;
-}
-
-/* The low six bits of a continuation byte, taken as they are: the byte is not checked to be one. */
-static uint32_t txt_utf8_payload(uint8_t b)
-{
-	return (uint32_t)(b & 0x3F);
+	return ((uint32_t)(b[0] & 0x07) << 18) | ((uint32_t)(b[1] & 0x3F) << 12) | ((uint32_t)(b[2] & 0x3F) << 6) |
+	       (uint32_t)(b[3] & 0x3F);
 }
 
 /* The bytes cp takes in UTF-8, one to four. A value above U+10FFFF takes four. */
@@ -201,9 +153,8 @@ static uint32_t txt_utf16_read(dd_view_u16 s, size_t* pos)
 	return txt_utf16_is_trail(unit) ? 0xFFFD : unit;
 }
 
-/* The one or two units of the code point at *pos in s, which moves past what it read. A supplementary code point is a
-   pair. A surrogate written in UTF-8 is U+FFFD, unless it leads a pair with a trail after it: text from Java tools
-   encodes a pair as two surrogates (CESU-8), and that pair keeps its meaning. */
+/* The one or two units of the code point at *pos in s, which moves past what it read: a supplementary code point is a
+   pair, and a byte that opens no well-formed sequence is U+FFFD. */
 static size_t txt_utf8_units_at(dd_string s, size_t* pos, uint16_t units[2])
 {
 	const uint32_t cp = txt_utf8_pop(s, pos);
@@ -212,17 +163,6 @@ static size_t txt_utf8_units_at(dd_string s, size_t* pos, uint16_t units[2])
 		units[0] = (uint16_t)((cp >> 10) + 0xD7C0);
 		units[1] = (uint16_t)((cp & 0x3FF) + 0xDC00);
 		return 2;
-	}
-	if (txt_utf16_is_lead(cp) || txt_utf16_is_trail(cp))
-	{
-		if (txt_utf16_is_lead(cp) && *pos < s.len && txt_utf16_is_trail(txt_utf8_decode(s, *pos)))
-		{
-			units[0] = (uint16_t)cp;
-			units[1] = (uint16_t)txt_utf8_pop(s, pos);
-			return 2;
-		}
-		units[0] = 0xFFFD;
-		return 1;
 	}
 	units[0] = (uint16_t)cp;
 	return 1;
@@ -250,32 +190,23 @@ bool txt_utf8_is_continuation(uint8_t b)
 size_t txt_utf8_count(dd_string s)
 {
 	size_t count = 0;
-	for (size_t i = 0; i < s.len; ++i)
+	size_t pos = 0;
+	while (pos < s.len)
 	{
-		if (!txt_utf8_is_continuation(s.p[i]))
-		{
-			++count;
-		}
+		pos = s.p[pos] < 0x80 ? pos + 1 : txt_utf8_step(s, pos);
+		++count;
 	}
 	return count;
 }
 
 size_t txt_utf8_truncate(dd_string s, size_t max_codepoints)
 {
-	size_t counted = 0;
-	for (size_t i = 0; i < s.len; ++i)
+	size_t pos = 0;
+	for (size_t counted = 0; counted < max_codepoints && pos < s.len; ++counted)
 	{
-		if (txt_utf8_is_continuation(s.p[i]))
-		{
-			continue;
-		}
-		if (counted >= max_codepoints)
-		{
-			return i;
-		}
-		++counted;
+		pos = txt_utf8_step(s, pos);
 	}
-	return s.len;
+	return pos;
 }
 
 size_t txt_utf8_step(dd_string s, size_t pos)
@@ -285,8 +216,8 @@ size_t txt_utf8_step(dd_string s, size_t pos)
 	{
 		return s.len;
 	}
-	const size_t need = txt_utf8_sequence_len(s.p[pos]);
-	return need > s.len - pos ? s.len : pos + need;
+	const size_t len = txt_utf8_sequence_at(s, pos);
+	return pos + (len == 0 ? 1 : len);
 }
 
 uint32_t txt_utf8_decode(dd_string s, size_t pos)
@@ -296,49 +227,63 @@ uint32_t txt_utf8_decode(dd_string s, size_t pos)
 	{
 		return 0;
 	}
-	const uint8_t lead = s.p[pos];
-	const size_t need = txt_utf8_sequence_len(lead);
-	if (need == 1)
-	{
-		return lead < 0x80 ? lead : '?';
-	}
-	if (need > s.len - pos)
-	{
-		return 0;
-	}
-	const uint8_t* b = s.p + pos;
-	if (need == 2)
-	{
-		return ((uint32_t)(lead & 0x1F) << 6) | txt_utf8_payload(b[1]);
-	}
-	if (need == 3)
-	{
-		return ((uint32_t)(lead & 0x0F) << 12) | (txt_utf8_payload(b[1]) << 6) | txt_utf8_payload(b[2]);
-	}
-	return ((uint32_t)(lead & 0x0F) << 18) | (txt_utf8_payload(b[1]) << 12) | (txt_utf8_payload(b[2]) << 6) |
-	       txt_utf8_payload(b[3]);
+	const size_t len = txt_utf8_sequence_at(s, pos);
+	return len == 0 ? 0xFFFD : txt_utf8_value(s.p + pos, len);
 }
 
 uint32_t txt_utf8_pop(dd_string s, size_t* pos)
 {
-	const uint32_t cp = txt_utf8_decode(s, *pos);
-	*pos = txt_utf8_step(s, *pos);
-	return cp;
+	LD_CHECK(pos != NULL && *pos <= s.len);
+	const size_t at = *pos;
+	if (at == s.len)
+	{
+		return 0;
+	}
+	const uint8_t lead = s.p[at];
+	if (lead < 0x80)
+	{
+		*pos = at + 1;
+		return lead;
+	}
+	const size_t len = txt_utf8_sequence_at(s, at);
+	if (len == 0)
+	{
+		*pos = at + 1;
+		return 0xFFFD;
+	}
+	*pos = at + len;
+	return txt_utf8_value(s.p + at, len);
+}
+
+size_t txt_utf8_floor(dd_string s, size_t pos)
+{
+	LD_CHECK(pos <= s.len);
+	if (pos == s.len || !txt_utf8_is_continuation(s.p[pos]))
+	{
+		return pos;
+	}
+	/* A byte that is not a continuation always starts a code point, so only the sequence that may hold pos - one whose
+	   lead is at most three bytes back - is looked at. */
+	size_t lead = pos;
+	for (size_t back = 0; back < 3 && lead > 0 && txt_utf8_is_continuation(s.p[lead]); ++back)
+	{
+		--lead;
+	}
+	if (lead != pos && txt_utf8_sequence_at(s, lead) > pos - lead)
+	{
+		return lead;
+	}
+	return pos;
 }
 
 size_t txt_utf8_next(dd_string s, size_t pos)
 {
 	LD_CHECK(pos <= s.len);
-	if (pos >= s.len)
+	if (pos == s.len)
 	{
 		return pos;
 	}
-	++pos;
-	while (pos < s.len && txt_utf8_is_continuation(s.p[pos]))
-	{
-		++pos;
-	}
-	return pos;
+	return txt_utf8_step(s, txt_utf8_floor(s, pos));
 }
 
 size_t txt_utf8_prev(dd_string s, size_t pos)
@@ -348,33 +293,34 @@ size_t txt_utf8_prev(dd_string s, size_t pos)
 	{
 		return 0;
 	}
-	--pos;
-	while (pos > 0 && txt_utf8_is_continuation(s.p[pos]))
-	{
-		--pos;
-	}
-	return pos;
+	return txt_utf8_floor(s, pos - 1);
 }
 
 size_t txt_utf8_encode(uint32_t cp, dd_slice_u8 out)
 {
-	const size_t width = txt_utf8_width(cp);
+	const uint32_t scalar = cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) ? 0xFFFD : cp;
+	const size_t width = txt_utf8_width(scalar);
 	if (out.len < width)
 	{
 		return 0;
 	}
-	txt_utf8_write(cp, out.p);
+	txt_utf8_write(scalar, out.p);
 	return width;
 }
 
 bool txt_utf8_valid(dd_string s)
 {
-	uint8_t state = TXT_UTF8_S;
-	for (size_t i = 0; i < s.len && state != TXT_UTF8_X; ++i)
+	size_t pos = 0;
+	while (pos < s.len)
 	{
-		state = txt_utf8_transition[txt_utf8_class_of(s.p[i])][state];
+		const size_t len = txt_utf8_sequence_at(s, pos);
+		if (len == 0)
+		{
+			return false;
+		}
+		pos += len;
 	}
-	return state == TXT_UTF8_S;
+	return true;
 }
 
 size_t txt_utf8_to_utf16_size(dd_string s)

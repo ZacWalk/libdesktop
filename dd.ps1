@@ -95,12 +95,23 @@ try {
         'asan'         { Test-Config 'asan' $rest }
         'clean'        { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build\debug, build\release }
         'fmt'          {
-            $cf = Get-Command clang-format -ErrorAction SilentlyContinue
-            if (-not $cf) { throw 'clang-format not found on PATH.' }
-            $files = Get-ChildItem include, src, tests, examples -Recurse -File -ErrorAction SilentlyContinue |
+            $cf = (Get-Command clang-format -ErrorAction SilentlyContinue).Source
+            if (-not $cf) {
+                $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+                if (Test-Path $vswhere) {
+                    $vs = & $vswhere -latest -products * -property installationPath
+                    $candidate = Join-Path "$vs" 'VC\Tools\Llvm\x64\bin\clang-format.exe'
+                    if ($vs -and (Test-Path $candidate)) { $cf = $candidate }
+                }
+            }
+            if (-not $cf) { throw "clang-format not found on PATH or in Visual Studio's LLVM tools." }
+            # Relative paths in batches keep each call under Windows' command-line limit.
+            $files = @(Get-ChildItem include, src, tests, examples -Recurse -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.Extension -in @('.h', '.hpp', '.c', '.cpp', '.mm') } |
-                Select-Object -ExpandProperty FullName
-            if ($files) { Invoke-Checked $cf.Source (@('-i') + $files) }
+                Resolve-Path -Relative)
+            for ($i = 0; $i -lt $files.Count; $i += 100) {
+                Invoke-Checked $cf (@('-i') + $files[$i..([Math]::Min($i + 99, $files.Count - 1))])
+            }
         }
         default {
             [Console]::Error.WriteLine("Unknown command: $cmd`n")

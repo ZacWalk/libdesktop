@@ -14,6 +14,7 @@
 
 #include <curl/curl.h>
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -23,6 +24,8 @@ enum
 {
 	WEB_CURL_IDLE_HANDLES = 4,
 };
+
+_Static_assert(WEB_CURL_IDLE_HANDLES * 2 <= WEB_HOST_NATIVE, "host holds idle handle pairs");
 
 // libcurl's global state is made once, before any handle exists, and is not set up while another thread uses it.
 static sys_mutex curl_lock;
@@ -48,6 +51,11 @@ static CURLcode first_failure(const CURLcode so_far, const CURLcode next)
 	return so_far != CURLE_OK ? so_far : next;
 }
 
+static long curl_timeout(const uint64_t timeout)
+{
+	return timeout > (uint64_t)LONG_MAX ? LONG_MAX : (long)timeout;
+}
+
 // The options every transfer is made under, synchronous or not: the user agent, redirects followed to ten but never
 // from a secure host to an insecure address, TLS 1.2 or later checked against the system's authorities, the
 // environment's proxy except for this machine, and an end to a transfer that does not connect or moves no data for the
@@ -56,9 +64,9 @@ static CURLcode first_failure(const CURLcode so_far, const CURLcode next)
 static bool apply_policy(CURL* easy, const bool secure, const bool loopback, const char* agent,
                          const uint32_t timeout_ms, const bool no_redirects, char* error)
 {
-	const long connect_ms = (long)timeout_ms;
+	const long connect_ms = curl_timeout(timeout_ms);
 	// A stall is measured in whole seconds, and a stall shorter than a second is still at least one.
-	const long stall_s = (long)((timeout_ms + 999) / 1000);
+	const long stall_s = curl_timeout(((uint64_t)timeout_ms + 999u) / 1000u);
 
 	CURLcode code = curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, error);
 	code = first_failure(code, curl_easy_setopt(easy, CURLOPT_NOSIGNAL, (long)1));
@@ -85,9 +93,9 @@ static bool apply_policy(CURL* easy, const bool secure, const bool loopback, con
 	return code == CURLE_OK;
 }
 
-// The header lines of a request, as libcurl takes them: each one a C string of its own, in the arena. A POST that names
-// no type gets a blank one, which stops libcurl from calling its body a form, and a POST never waits for "100
-// Continue".
+// The header lines of a request, as libcurl takes them: each one a C string of its own, in the arena. An empty-value
+// header is sent as "Name;" so libcurl transmits it instead of suppressing it. A POST that names no type gets a blank
+// one, which stops libcurl from calling its body a form, and a POST never waits for "100 Continue".
 static struct curl_slist* header_list(const dd_string lines, const bool post, const bool names_type, dd_arena* arena,
                                       bool* ok)
 {
@@ -105,13 +113,46 @@ static struct curl_slist* header_list(const dd_string lines, const bool post, co
 		const dd_string line = ld_string_make(lines.p + at, end - at);
 		at = end + 2;
 
-		const dd_string copy = dd_arena_string(arena, line);
-		if (copy.p == NULL && line.len != 0)
+		size_t colon = 0;
+		while (colon < line.len && line.p[colon] != ':')
 		{
-			*ok = false;
-			break;
+			++colon;
 		}
-		struct curl_slist* next = curl_slist_append(list, (const char*)copy.p);
+		bool empty_value = colon < line.len;
+		for (size_t j = colon + 1; empty_value && j < line.len; ++j)
+		{
+			if (line.p[j] != ' ' && line.p[j] != '\t')
+			{
+				empty_value = false;
+			}
+		}
+
+		const char* header_text = NULL;
+		if (empty_value)
+		{
+			uint8_t* const text = (uint8_t*)dd_arena_alloc_uninit(arena, colon + 2, 1);
+			if (text == NULL)
+			{
+				*ok = false;
+				break;
+			}
+			memcpy(text, line.p, colon);
+			text[colon] = ';';
+			text[colon + 1] = 0;
+			header_text = (const char*)text;
+		}
+		else
+		{
+			const dd_string copy = dd_arena_string(arena, line);
+			if (copy.p == NULL && line.len != 0)
+			{
+				*ok = false;
+				break;
+			}
+			header_text = copy.p != NULL ? (const char*)copy.p : "";
+		}
+
+		struct curl_slist* const next = curl_slist_append(list, header_text);
 		if (next == NULL)
 		{
 			*ok = false;
@@ -124,11 +165,27 @@ static struct curl_slist* header_list(const dd_string lines, const bool post, co
 	{
 		if (!names_type)
 		{
-			list = curl_slist_append(list, "Content-Type:");
+			struct curl_slist* const next = curl_slist_append(list, "Content-Type:");
+			if (next == NULL)
+			{
+				*ok = false;
+			}
+			else
+			{
+				list = next;
+			}
 		}
-		if (list != NULL)
+		if (*ok)
 		{
-			list = curl_slist_append(list, "Expect:");
+			struct curl_slist* const next = curl_slist_append(list, "Expect:");
+			if (next == NULL)
+			{
+				*ok = false;
+			}
+			else
+			{
+				list = next;
+			}
 		}
 	}
 	if (!*ok)
@@ -177,23 +234,19 @@ static size_t sync_body(char* data, const size_t size, const size_t count, void*
 	return web_xfer_body(sync->x, ld_view_u8_make((const uint8_t*)data, length)) == DD_OK ? length : 0;
 }
 
-// Performs a synchronous transfer, and ends it once it has moved for nothing for timeout_ms. libcurl's own speed check
-// is not what ends it: this loop runs the transfer and is woken at the transfer's deadline, and at libcurl's next
-// timer, so a stall is ended on time whatever libcurl does with its limits. *timed_out says that the deadline ended it,
-// and *cancelled that a request for cancel did; the loop wakes at least every 100 milliseconds to look for one.
-static CURLcode perform_watched(CURL* easy, const uint32_t timeout_ms, curl_sync* sync, const sys_cancel* cancel,
-                                bool* timed_out, bool* cancelled)
+// Performs a synchronous transfer on its pooled {multi, easy} pair, and ends it once it has moved for nothing for
+// timeout_ms, or at total_ns (zero for none) however it moves. libcurl's own speed check is not what ends it: this loop
+// runs the transfer and is woken at the transfer's
+// deadline, and at libcurl's next timer, so a stall is ended on time whatever libcurl does with its limits. *timed_out
+// says that the deadline ended it, and *cancelled that a request for cancel did; when cancel is given, the loop wakes
+// at least every 100 milliseconds to look for one.
+static CURLcode perform_watched(CURLM* multi, CURL* easy, const uint32_t timeout_ms, const uint64_t total_ns,
+                                curl_sync* sync, const sys_cancel* cancel, bool* timed_out, bool* cancelled)
 {
 	*timed_out = false;
 	*cancelled = false;
-	CURLM* const multi = curl_multi_init();
-	if (multi == NULL)
-	{
-		return CURLE_OUT_OF_MEMORY;
-	}
 	if (curl_multi_add_handle(multi, easy) != CURLM_OK)
 	{
-		curl_multi_cleanup(multi);
 		return CURLE_FAILED_INIT;
 	}
 
@@ -202,8 +255,13 @@ static CURLcode perform_watched(CURL* easy, const uint32_t timeout_ms, curl_sync
 	sync->moved_ns = web_now_ns();
 	while (!done)
 	{
-		int32_t running = 0;
-		curl_multi_perform(multi, &running);
+		int running = 0;
+		const CURLMcode mcode = curl_multi_perform(multi, &running);
+		if (mcode != CURLM_OK && mcode != CURLM_CALL_MULTI_PERFORM)
+		{
+			result = CURLE_RECV_ERROR;
+			break;
+		}
 		for (int left = 0;;)
 		{
 			const CURLMsg* const message = curl_multi_info_read(multi, &left);
@@ -229,7 +287,7 @@ static CURLcode perform_watched(CURL* easy, const uint32_t timeout_ms, curl_sync
 		}
 
 		const uint64_t now = web_now_ns();
-		const uint64_t deadline = sync->moved_ns + (uint64_t)timeout_ms * 1000000u;
+		const uint64_t deadline = web_within_total(sync->moved_ns + (uint64_t)timeout_ms * 1000000u, total_ns);
 		if (now >= deadline)
 		{
 			*timed_out = true;
@@ -237,13 +295,18 @@ static CURLcode perform_watched(CURL* easy, const uint32_t timeout_ms, curl_sync
 			break;
 		}
 
-		int32_t wait = (int32_t)((deadline - now) / 1000000u) + 1;
-		if (wait > 100)
+		uint64_t wait_ms = (deadline - now) / 1000000u + 1u;
+		if (cancel != NULL && wait_ms > 100u)
 		{
-			wait = 100;
+			wait_ms = 100u;
 		}
+		if (wait_ms > (uint64_t)INT32_MAX)
+		{
+			wait_ms = (uint64_t)INT32_MAX;
+		}
+		int32_t wait = (int32_t)wait_ms;
 		long next_timer = -1;
-		if (curl_multi_timeout(multi, &next_timer) == CURLM_OK && next_timer >= 0 && next_timer < wait)
+		if (curl_multi_timeout(multi, &next_timer) == CURLM_OK && next_timer >= 0 && next_timer < (long)wait)
 		{
 			wait = (int32_t)next_timer;
 		}
@@ -254,37 +317,71 @@ static CURLcode perform_watched(CURL* easy, const uint32_t timeout_ms, curl_sync
 	}
 
 	curl_multi_remove_handle(multi, easy);
-	curl_multi_cleanup(multi);
 	return result;
 }
 
-static CURL* take_handle(web_host* host)
+typedef struct curl_pair
 {
-	CURL* easy = NULL;
+	CURL* easy;
+	CURLM* multi;
+} curl_pair;
+
+// Keeping the multi handle paired with the easy handle keeps libcurl's connection cache alive across transfers.
+static curl_pair take_pair(web_host* host)
+{
+	curl_pair pair = {NULL, NULL};
 	sys_mutex_lock_exclusive(&host->lock);
 	if (host->idle != 0)
 	{
-		easy = (CURL*)host->native[--host->idle];
+		--host->idle;
+		pair.easy = (CURL*)host->native[host->idle * 2];
+		pair.multi = (CURLM*)host->native[host->idle * 2 + 1];
+		host->native[host->idle * 2] = NULL;
+		host->native[host->idle * 2 + 1] = NULL;
 	}
 	sys_mutex_unlock_exclusive(&host->lock);
-	return easy != NULL ? easy : curl_easy_init();
+	if (pair.easy == NULL)
+	{
+		pair.easy = curl_easy_init();
+		pair.multi = pair.easy != NULL ? curl_multi_init() : NULL;
+		if (pair.multi == NULL && pair.easy != NULL)
+		{
+			curl_easy_cleanup(pair.easy);
+			pair.easy = NULL;
+		}
+	}
+	return pair;
 }
 
-// Only a handle whose transfer succeeded comes back: the connection of a failed one is not worth keeping.
-static void return_handle(web_host* host, CURL* easy)
+static void close_pair(const curl_pair pair)
 {
-	curl_easy_reset(easy);
+	if (pair.easy != NULL)
+	{
+		curl_easy_cleanup(pair.easy);
+	}
+	if (pair.multi != NULL)
+	{
+		curl_multi_cleanup(pair.multi);
+	}
+}
+
+// Only a handle pair whose transfer succeeded comes back: the connection of a failed one is not worth keeping.
+static void return_pair(web_host* host, const curl_pair pair)
+{
+	curl_easy_reset(pair.easy);
 	bool kept = false;
 	sys_mutex_lock_exclusive(&host->lock);
 	if (host->idle < WEB_CURL_IDLE_HANDLES)
 	{
-		host->native[host->idle++] = easy;
+		host->native[host->idle * 2] = pair.easy;
+		host->native[host->idle * 2 + 1] = pair.multi;
+		++host->idle;
 		kept = true;
 	}
 	sys_mutex_unlock_exclusive(&host->lock);
 	if (!kept)
 	{
-		curl_easy_cleanup(easy);
+		close_pair(pair);
 	}
 }
 
@@ -303,7 +400,13 @@ void web_backend_host_close(web_host* host)
 	sys_mutex_lock_exclusive(&host->lock);
 	while (host->idle != 0)
 	{
-		curl_easy_cleanup((CURL*)host->native[--host->idle]);
+		--host->idle;
+		curl_pair pair;
+		pair.easy = (CURL*)host->native[host->idle * 2];
+		pair.multi = (CURLM*)host->native[host->idle * 2 + 1];
+		host->native[host->idle * 2] = NULL;
+		host->native[host->idle * 2 + 1] = NULL;
+		close_pair(pair);
 	}
 	sys_mutex_unlock_exclusive(&host->lock);
 }
@@ -315,8 +418,8 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 		return web_fail(error, DD_IO, "libcurl did not start");
 	}
 
-	const dd_string url = web_host_url(host, x->target, x->arena);
-	if (url.p == NULL)
+	dd_string url = {NULL, 0};
+	if (web_host_url(host, x->target, x->arena, &url) != DD_OK)
 	{
 		return web_fail(error, DD_NO_MEMORY, "no memory for the URL");
 	}
@@ -334,8 +437,8 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 		return web_fail(error, DD_NO_MEMORY, "no memory for the headers");
 	}
 
-	CURL* const easy = take_handle(host);
-	if (easy == NULL)
+	const curl_pair pair = take_pair(host);
+	if (pair.easy == NULL)
 	{
 		curl_slist_free_all(headers);
 		return web_fail(error, DD_NO_MEMORY, "no handle for the transfer");
@@ -349,24 +452,24 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 	curl_sync watch = {x, 0};
 
 	CURLcode code = CURLE_OK;
-	if (apply_policy(easy, !host->plain_http, host->loopback, (const char*)agent_copy.p, timeout,
+	if (apply_policy(pair.easy, !host->plain_http, host->loopback, (const char*)agent_copy.p, timeout,
 	                 x->request->no_redirects, errbuf))
 	{
-		code = curl_easy_setopt(easy, CURLOPT_URL, (const char*)url.p);
+		code = curl_easy_setopt(pair.easy, CURLOPT_URL, (const char*)url.p);
 		if (code == CURLE_OK && headers != NULL)
 		{
-			code = curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
+			code = curl_easy_setopt(pair.easy, CURLOPT_HTTPHEADER, headers);
 		}
 		if (code == CURLE_OK && post)
 		{
-			code = first_failure(curl_easy_setopt(easy, CURLOPT_POST, (long)1),
-			                     curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)x->body.len));
-			code = first_failure(code, curl_easy_setopt(easy, CURLOPT_POSTFIELDS, (const char*)body));
+			code = first_failure(curl_easy_setopt(pair.easy, CURLOPT_POST, (long)1),
+			                     curl_easy_setopt(pair.easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)x->body.len));
+			code = first_failure(code, curl_easy_setopt(pair.easy, CURLOPT_POSTFIELDS, (const char*)body));
 		}
-		code = first_failure(code, curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, sync_header));
-		code = first_failure(code, curl_easy_setopt(easy, CURLOPT_HEADERDATA, (void*)&watch));
-		code = first_failure(code, curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, sync_body));
-		code = first_failure(code, curl_easy_setopt(easy, CURLOPT_WRITEDATA, (void*)&watch));
+		code = first_failure(code, curl_easy_setopt(pair.easy, CURLOPT_HEADERFUNCTION, sync_header));
+		code = first_failure(code, curl_easy_setopt(pair.easy, CURLOPT_HEADERDATA, (void*)&watch));
+		code = first_failure(code, curl_easy_setopt(pair.easy, CURLOPT_WRITEFUNCTION, sync_body));
+		code = first_failure(code, curl_easy_setopt(pair.easy, CURLOPT_WRITEDATA, (void*)&watch));
 	}
 	else
 	{
@@ -378,7 +481,8 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 	bool cancelled = false;
 	if (code == CURLE_OK)
 	{
-		code = perform_watched(easy, timeout, &watch, x->request->cancel, &timed_out, &cancelled);
+		code = perform_watched(pair.multi, pair.easy, timeout, web_total_deadline(x->started_ns, x->request), &watch,
+		                       x->request->cancel, &timed_out, &cancelled);
 	}
 	if (timed_out)
 	{
@@ -393,12 +497,12 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 	{
 		// Where the transfer ended, after any redirect; the request's own URL when libcurl names none.
 		const char* effective = NULL;
-		if (curl_easy_getinfo(easy, CURLINFO_EFFECTIVE_URL, &effective) == CURLE_OK && effective != NULL)
+		if (curl_easy_getinfo(pair.easy, CURLINFO_EFFECTIVE_URL, &effective) == CURLE_OK && effective != NULL)
 		{
 			x->url = dd_arena_string(x->arena, dd_string_cstr(effective));
 			if (x->url.p == NULL)
 			{
-				curl_easy_cleanup(easy);
+				close_pair(pair);
 				curl_slist_free_all(headers);
 				return web_fail(error, DD_NO_MEMORY, "no memory for the URL the transfer ended at");
 			}
@@ -408,7 +512,7 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 			x->url = url;
 		}
 		curl_slist_free_all(headers);
-		return_handle(host, easy);
+		return_pair(host, pair);
 		return DD_OK;
 	}
 
@@ -418,7 +522,7 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 	{
 		web_fail(error, DD_IO, errbuf[0] != 0 ? errbuf : curl_easy_strerror(code));
 	}
-	curl_easy_cleanup(easy);
+	close_pair(pair);
 	curl_slist_free_all(headers);
 	return status;
 }
@@ -496,15 +600,17 @@ static bool send_headers_once(web_async_slot* slot)
 		return !web_async_is_cancelled(slot);
 	}
 
-	const uint64_t length = slot->has_length && !slot->transfer_encoded ? slot->content_length : 0;
+	const uint64_t length = slot->has_length && !slot->transfer_encoded && !slot->content_encoded ? slot->content_length
+	                                                                                              : 0;
 	web_async_report_headers(slot, slot->status, slot->content_type, length, slot->content_range, effective_url(slot));
 	return !web_async_is_cancelled(slot);
 }
 
-// Gives a transfer its timeout again from now: it has moved, so the deadline that ends a stall is pushed on.
+// Gives a transfer its timeout again from now: it has moved, so the deadline that ends a stall is pushed on, but never
+// past the request's total deadline.
 static void moved(web_async_slot* slot)
 {
-	slot->deadline_ns = web_now_ns() + (uint64_t)slot->timeout_ms * 1000000u;
+	slot->deadline_ns = web_within_total(web_now_ns() + (uint64_t)slot->timeout_ms * 1000000u, slot->total_deadline_ns);
 }
 
 static size_t async_header(char* data, const size_t size, const size_t count, void* user)
@@ -518,25 +624,28 @@ static size_t async_header(char* data, const size_t size, const size_t count, vo
 	moved(slot);
 
 	// The answer to a redirect, or to a proxy, is not the response: the last block of headers is.
-	if (length >= 5 && memcmp(data, "HTTP/", 5) == 0)
+	if (web_ieq_prefix(ld_string_make((const uint8_t*)data, length), "HTTP/"))
 	{
 		slot->status = status_of_line(data, length);
 		slot->content_type = ld_string_make(NULL, 0);
 		slot->content_range = ld_string_make(NULL, 0);
 		slot->content_length = 0;
 		slot->has_length = false;
+		slot->bad_length = false;
 		slot->transfer_encoded = false;
+		slot->content_encoded = false;
 		slot->has_range = false;
 		slot->names_location = false;
 		slot->header_bytes = 0;
 	}
-	slot->header_bytes += length;
-	if (slot->max_header_bytes != 0 && slot->header_bytes > slot->max_header_bytes)
+	if (slot->max_header_bytes != 0 &&
+	    (slot->header_bytes > slot->max_header_bytes || length > slot->max_header_bytes - slot->header_bytes))
 	{
 		web_async_report_error(slot, dd_string_cstr("the response's headers passed a limit the request set"));
 		slot->reported = true;
 		return 0;
 	}
+	slot->header_bytes += length;
 
 	if (blank_text(data, length))
 	{
@@ -546,6 +655,13 @@ static size_t async_header(char* data, const size_t size, const size_t count, vo
 		    (slot->names_location && slot->status >= 300 && slot->status < 400))
 		{
 			return length;
+		}
+		if (!slot->transfer_encoded && !slot->content_encoded && slot->has_length && slot->status != 204 &&
+		    slot->status != 304 && slot->max_response_bytes != 0 && slot->content_length > slot->max_response_bytes)
+		{
+			web_async_report_error(slot, dd_string_cstr("the response passed a limit the request set"));
+			slot->reported = true;
+			return 0;
 		}
 		send_headers_once(slot);
 		return length;
@@ -566,20 +682,54 @@ static size_t async_header(char* data, const size_t size, const size_t count, vo
 	const dd_string value = trim_line(ld_string_make(line.p + colon + 1, line.len - colon - 1));
 	if (web_ieq(name, dd_string_cstr("Content-Type")))
 	{
-		slot->content_type = dd_arena_string(&slot->arena, value);
+		const dd_string copy = dd_arena_string(&slot->arena, value);
+		if (copy.p == NULL && value.len != 0)
+		{
+			web_async_report_error(slot, dd_string_cstr("no memory for the response headers"));
+			slot->reported = true;
+			return 0;
+		}
+		slot->content_type = copy;
 	}
 	else if (web_ieq(name, dd_string_cstr("Content-Range")))
 	{
-		slot->content_range = slot->has_range ? ld_string_make(NULL, 0) : dd_arena_string(&slot->arena, value);
+		if (slot->has_range)
+		{
+			slot->content_range = ld_string_make(NULL, 0);
+		}
+		else
+		{
+			const dd_string copy = dd_arena_string(&slot->arena, value);
+			if (copy.p == NULL && value.len != 0)
+			{
+				web_async_report_error(slot, dd_string_cstr("no memory for the response headers"));
+				slot->reported = true;
+				return 0;
+			}
+			slot->content_range = copy;
+		}
 		slot->has_range = true;
 	}
 	else if (web_ieq(name, dd_string_cstr("Content-Length")))
 	{
-		slot->has_length = web_parse_decimal_u64(value, &slot->content_length);
+		uint64_t parsed = 0;
+		if (!web_parse_decimal_u64(value, &parsed) || (slot->has_length && slot->content_length != parsed))
+		{
+			slot->bad_length = true;
+			web_async_report_error(slot, dd_string_cstr("the response's length is not one length"));
+			slot->reported = true;
+			return 0;
+		}
+		slot->has_length = true;
+		slot->content_length = parsed;
 	}
 	else if (web_ieq(name, dd_string_cstr("Transfer-Encoding")))
 	{
 		slot->transfer_encoded |= value.len != 0 && !web_ieq(value, dd_string_cstr("identity"));
+	}
+	else if (web_ieq(name, dd_string_cstr("Content-Encoding")))
+	{
+		slot->content_encoded |= value.len != 0 && !web_ieq(value, dd_string_cstr("identity"));
 	}
 	else if (web_ieq(name, dd_string_cstr("Location")))
 	{
@@ -602,7 +752,8 @@ static size_t async_body(char* data, const size_t size, const size_t count, void
 		return 0;
 	}
 
-	if (slot->max_response_bytes != 0 && slot->received + length > slot->max_response_bytes)
+	const uint64_t max = slot->max_response_bytes;
+	if (max != 0 && (slot->received > max || (uint64_t)length > max - slot->received))
 	{
 		web_async_report_error(slot, dd_string_cstr("the response passed a limit the request set"));
 		slot->reported = true;
@@ -699,7 +850,7 @@ dd_status web_backend_start(web_async_session* s, web_async_slot* slot)
 	}
 	// A compressed answer is taken and inflated, as the Windows session has WinHTTP do.
 	code = first_failure(code, curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, ""));
-	code = first_failure(code, curl_easy_setopt(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L));
+	code = first_failure(code, curl_easy_setopt(easy, CURLOPT_PRIVATE, (void*)slot));
 	code = first_failure(code, curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, async_header));
 	code = first_failure(code, curl_easy_setopt(easy, CURLOPT_HEADERDATA, (void*)slot));
 	code = first_failure(code, curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, async_body));
@@ -737,9 +888,12 @@ void web_backend_wake(web_async_session* s)
 void web_backend_pump(web_async_session* s, const uint32_t wait_ms)
 {
 	CURLM* const multi = (CURLM*)s->native[0];
+	sys_mutex_lock_exclusive(&s->lock);
+	const uint32_t span = s->span;
+	sys_mutex_unlock_exclusive(&s->lock);
 
 	// A cancelled transfer leaves at once, closing its connection, and what its callbacks hold goes with it.
-	for (uint32_t i = 0; i < s->capacity; ++i)
+	for (uint32_t i = 0; i < span; ++i)
 	{
 		web_async_slot* const slot = &s->slots[i];
 		sys_mutex_lock_exclusive(&s->lock);
@@ -758,13 +912,13 @@ void web_backend_pump(web_async_session* s, const uint32_t wait_ms)
 		web_async_release(slot);
 	}
 
-	int32_t running = 0;
-	curl_multi_perform(multi, &running);
+	int running = 0;
+	const CURLMcode mcode = curl_multi_perform(multi, &running);
 
-	// Each transfer that finished is found by its handle, and finished, until none is left.
+	// Each transfer that finished is found directly through its handle's private slot pointer, until none is left.
 	for (;;)
 	{
-		int32_t left = 0;
+		int left = 0;
 		const CURLMsg* message = curl_multi_info_read(multi, &left);
 		if (message == NULL)
 		{
@@ -777,17 +931,11 @@ void web_backend_pump(web_async_session* s, const uint32_t wait_ms)
 
 		CURL* const easy = message->easy_handle;
 		const CURLcode code = message->data.result;
+		char* priv = NULL;
 		web_async_slot* found = NULL;
-		for (uint32_t i = 0; found == NULL && i < s->capacity; ++i)
+		if (curl_easy_getinfo(easy, CURLINFO_PRIVATE, &priv) == CURLE_OK && priv != NULL)
 		{
-			web_async_slot* const slot = &s->slots[i];
-			sys_mutex_lock_exclusive(&s->lock);
-			const bool match = slot->state == WEB_SLOT_RUNNING && slot->native[0] == (void*)easy;
-			sys_mutex_unlock_exclusive(&s->lock);
-			if (match)
-			{
-				found = slot;
-			}
+			found = (web_async_slot*)priv;
 		}
 		if (found != NULL)
 		{
@@ -801,7 +949,7 @@ void web_backend_pump(web_async_session* s, const uint32_t wait_ms)
 	// time. A wake-up ends it at once.
 	const uint64_t now = web_now_ns();
 	uint64_t nearest = 0;
-	for (uint32_t i = 0; i < s->capacity; ++i)
+	for (uint32_t i = 0; i < span; ++i)
 	{
 		web_async_slot* const slot = &s->slots[i];
 		sys_mutex_lock_exclusive(&s->lock);
@@ -823,17 +971,27 @@ void web_backend_pump(web_async_session* s, const uint32_t wait_ms)
 		}
 	}
 
-	long next_timer = -1;
-	int32_t wait = (int32_t)wait_ms;
-	if (nearest != 0 && (nearest - now) / 1000000u + 1 < (uint64_t)wait)
+	uint64_t wait_u64 = wait_ms;
+	if (nearest != 0)
 	{
-		wait = (int32_t)((nearest - now) / 1000000u + 1);
+		const uint64_t left = (nearest - now) / 1000000u + 1u;
+		if (left < wait_u64)
+		{
+			wait_u64 = left;
+		}
 	}
-	if (curl_multi_timeout(multi, &next_timer) == CURLM_OK && next_timer >= 0 && next_timer < wait)
+	if (wait_u64 > (uint64_t)INT32_MAX)
+	{
+		wait_u64 = (uint64_t)INT32_MAX;
+	}
+	int32_t wait = (int32_t)wait_u64;
+	long next_timer = -1;
+	if (curl_multi_timeout(multi, &next_timer) == CURLM_OK && next_timer >= 0 && next_timer < (long)wait)
 	{
 		wait = (int32_t)next_timer;
 	}
-	if (curl_multi_poll(multi, NULL, 0, wait, NULL) != CURLM_OK)
+	if ((mcode != CURLM_OK && mcode != CURLM_CALL_MULTI_PERFORM) ||
+	    curl_multi_poll(multi, NULL, 0, wait, NULL) != CURLM_OK)
 	{
 		sys_sleep_ms(50);
 	}

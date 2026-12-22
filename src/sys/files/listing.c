@@ -100,9 +100,6 @@ dd_status sys_listing_list(dd_string folder, bool show_hidden, dd_arena* scratch
                            dd_error* error)
 {
 	sys_native_entries entries = {NULL, 0};
-	sys_native_entry* list = NULL;
-	size_t kept = 0;
-	size_t cap = 0;
 	dd_arena_mark mark;
 	dd_status status = sys_files_check_path(folder, error);
 	if (status != DD_OK)
@@ -115,24 +112,24 @@ dd_status sys_listing_list(dd_string folder, bool show_hidden, dd_arena* scratch
 	}
 	mark = dd_arena_save(scratch);
 	status = sys_native_list(folder, scratch, &entries, error);
-	for (size_t i = 0; status == DD_OK && i < entries.len; ++i)
-	{
-		if (!sys_listing_keeps(&entries.p[i], show_hidden))
-		{
-			continue;
-		}
-		list = (sys_native_entry*)sys_files_push(scratch, list, &kept, &cap, sizeof *list, &entries.p[i]);
-		if (list == NULL)
-		{
-			status = sys_files_no_memory(error);
-		}
-	}
 	if (status == DD_OK)
 	{
-		sys_native_entries kept_entries;
-		kept_entries.p = list;
-		kept_entries.len = kept;
-		status = sys_files_pack_listing(kept_entries, pack, out, error);
+		// Hidden entries are dropped where they lie, in the scratch the listing was made in, so a large folder is not
+		// copied a second time to leave them out.
+		if (!show_hidden)
+		{
+			sys_native_entry* const items = entries.p;
+			size_t kept = 0;
+			for (size_t i = 0; i < entries.len; ++i)
+			{
+				if (sys_listing_keeps(&items[i], false))
+				{
+					items[kept++] = items[i];
+				}
+			}
+			entries.len = kept;
+		}
+		status = sys_files_pack_listing(entries, pack, out, error);
 	}
 	dd_arena_restore(scratch, mark);
 	return status;
@@ -320,15 +317,49 @@ dd_status sys_listing_select(dd_string folder, dd_string wildcard, bool recursiv
 	return status;
 }
 
+// One folder level in a depth-first summary walk: its listing lives above mark and is restored when the folder ends.
+typedef struct sys_summary_level
+{
+	sys_native_entries entries;
+	size_t index;
+	dd_string path;
+	dd_arena_mark mark;
+	struct sys_summary_level* up;
+} sys_summary_level;
+
+static sys_summary_level* sys_summary_push(dd_arena* scratch, sys_summary_level* up, dd_string parent, dd_string name,
+                                           dd_status* status, dd_error* error)
+{
+	const dd_arena_mark mark = dd_arena_save(scratch);
+	sys_summary_level* level = (sys_summary_level*)dd_arena_alloc(scratch, sizeof *level, _Alignof(sys_summary_level));
+	const dd_string path = parent.len == 0 ? name : sys_files_join(scratch, parent, name);
+	if (level == NULL || path.p == NULL)
+	{
+		*status = sys_files_no_memory(error);
+		dd_arena_restore(scratch, mark);
+		return NULL;
+	}
+	level->entries.p = NULL;
+	level->entries.len = 0;
+	level->index = 0;
+	level->path = path;
+	level->mark = mark;
+	level->up = up;
+	*status = sys_native_list(path, scratch, &level->entries, error);
+	if (*status != DD_OK)
+	{
+		dd_arena_restore(scratch, mark);
+		return NULL;
+	}
+	return level;
+}
+
 dd_status sys_folder_summary(dd_string folder, bool show_hidden, const sys_cancel* cancel, dd_arena* scratch,
                              sys_summary* out, dd_error* error)
 {
-	sys_listing_pending* pending = NULL;
-	size_t pending_count = 0;
-	size_t pending_cap = 0;
-	sys_listing_pending root;
 	sys_summary summary = {0, 0, false};
 	dd_arena_mark mark;
+	sys_summary_level* top = NULL;
 	dd_status status = sys_files_check_path(folder, error);
 	if (status != DD_OK)
 	{
@@ -338,51 +369,45 @@ dd_status sys_folder_summary(dd_string folder, bool show_hidden, const sys_cance
 	{
 		return sys_no_scratch(error);
 	}
-	root.path = folder;
-	root.relative = dd_string_make(NULL, 0);
 	mark = dd_arena_save(scratch);
-	pending = (sys_listing_pending*)sys_files_push(scratch, pending, &pending_count, &pending_cap, sizeof root, &root);
-	if (pending == NULL)
+	if (sys_cancel_requested(cancel))
 	{
-		dd_arena_restore(scratch, mark);
-		return sys_files_no_memory(error);
+		summary.cancelled = true;
 	}
-	while (status == DD_OK && pending_count != 0)
+	else
 	{
-		sys_listing_pending item;
-		sys_native_entries entries = {NULL, 0};
+		top = sys_summary_push(scratch, NULL, dd_string_make(NULL, 0), folder, &status, error);
+	}
+	while (status == DD_OK && top != NULL)
+	{
 		if (sys_cancel_requested(cancel))
 		{
 			summary.cancelled = true;
 			break;
 		}
-		item = pending[--pending_count];
-		status = sys_native_list(item.path, scratch, &entries, error);
-		for (size_t i = 0; status == DD_OK && i < entries.len; ++i)
+		if (top->index >= top->entries.len)
 		{
-			const sys_native_entry* entry = &entries.p[i];
-			if (!sys_listing_keeps(entry, show_hidden))
+			const dd_arena_mark level_mark = top->mark;
+			top = top->up;
+			dd_arena_restore(scratch, level_mark);
+			continue;
+		}
+		const sys_native_entry* entry = &top->entries.p[top->index++];
+		if (!sys_listing_keeps(entry, show_hidden))
+		{
+			continue;
+		}
+		if ((entry->flags & SYS_STATE_DIRECTORY) == 0)
+		{
+			summary.files += 1;
+			summary.bytes += entry->size;
+		}
+		else if ((entry->flags & SYS_STATE_CAN_RECURSE) != 0)
+		{
+			sys_summary_level* child = sys_summary_push(scratch, top, top->path, entry->name, &status, error);
+			if (child != NULL)
 			{
-				continue;
-			}
-			if ((entry->flags & SYS_STATE_DIRECTORY) == 0)
-			{
-				summary.files += 1;
-				summary.bytes += entry->size;
-			}
-			else if ((entry->flags & SYS_STATE_CAN_RECURSE) != 0)
-			{
-				sys_listing_pending child;
-				child.path = sys_files_join(scratch, item.path, entry->name);
-				child.relative = dd_string_make(NULL, 0);
-				pending = child.path.p == NULL
-				              ? NULL
-				              : (sys_listing_pending*)sys_files_push(scratch, pending, &pending_count, &pending_cap,
-				                                                     sizeof child, &child);
-				if (pending == NULL)
-				{
-					status = sys_files_no_memory(error);
-				}
+				top = child;
 			}
 		}
 	}

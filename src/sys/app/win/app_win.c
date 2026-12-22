@@ -58,3 +58,46 @@ const sys_program_rules* sys_program_system_rules(void)
 {
 	return &sys_app_win_rules;
 }
+
+bool sys_program_is_file(dd_string path)
+{
+	sys_win_path wide;
+	if (sys_win_path_make(path, &wide, NULL) != DD_OK)
+	{
+		return false;
+	}
+	const DWORD attrs = GetFileAttributesW(wide.text);
+	if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+	{
+		return false;
+	}
+	if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+	{
+		return true;
+	}
+	// Follow symlinks so broken links and links to folders are rejected; App Execution Aliases (such as wt.exe in
+	// WindowsApps) cannot be opened with CreateFileW without FILE_FLAG_OPEN_REPARSE_POINT, so check their tag.
+	const HANDLE handle = CreateFileW(wide.text, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	if (handle != INVALID_HANDLE_VALUE)
+	{
+		BY_HANDLE_FILE_INFORMATION info;
+		const bool ok = GetFileInformationByHandle(handle, &info) != FALSE &&
+		                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+		CloseHandle(handle);
+		return ok;
+	}
+	WIN32_FIND_DATAW found;
+	const HANDLE search = FindFirstFileW(wide.text, &found);
+	if (search == INVALID_HANDLE_VALUE)
+	{
+		return false;
+	}
+	FindClose(search);
+#ifndef IO_REPARSE_TAG_APPEXECLINK
+	const DWORD app_exec_tag = 0x8000001Bu;
+#else
+	const DWORD app_exec_tag = IO_REPARSE_TAG_APPEXECLINK;
+#endif
+	return (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && found.dwReserved0 == app_exec_tag;
+}

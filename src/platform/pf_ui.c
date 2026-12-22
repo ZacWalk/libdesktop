@@ -749,6 +749,11 @@ void pf_ui_menu_chosen(pf_window* w, uint32_t command)
 
 void pf_ui_act(pf_window* w, const ui_action* action)
 {
+	if (action->kind == UI_DO_FOCUS && action->view == 0 && action->id == 0 && action->key == 0 && action->command == 0)
+	{
+		(void)pf_window_command(w->key, PF_CMD_FOCUS);
+		return;
+	}
 	if (w->ui != NULL)
 	{
 		ui_action a = *action;
@@ -759,19 +764,25 @@ void pf_ui_act(pf_window* w, const ui_action* action)
 	}
 }
 
-void pf_ui_post(struct ui_view* view, uint64_t token, uint64_t generation, dd_view_u8 payload)
+bool pf_ui_post(struct ui_view* view, uint64_t token, uint64_t generation, dd_view_u8 payload)
 {
-	/* Each window's ui compares the view with those it shows: the one that shows it hears it, the rest drop it. */
+	/* Each window's ui compares the view with those it shows: a view is shown in one window, so the first that shows it
+	   hears it, and the rest are not asked. */
 	for (uint32_t i = 0; i < PF_MAX_WINDOWS; ++i)
 	{
 		pf_window* w = pf.windows[i];
 		if (w != NULL && !w->closing && w->ui != NULL)
 		{
 			pf_busy_enter();
-			ui_window_post(w->ui, view, token, payload, generation);
+			const bool heard = ui_window_post(w->ui, view, token, payload, generation);
 			pf_busy_leave();
+			if (heard)
+			{
+				return true;
+			}
 		}
 	}
+	return false;
 }
 
 void pf_ui_step(void)

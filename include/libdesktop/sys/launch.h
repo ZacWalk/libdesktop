@@ -30,10 +30,18 @@ dd_status sys_open_url(dd_string url, dd_error* error);
 // Shows an item in the file manager: Explorer selects it. Linux and macOS have no such selection, so they open the folder
 // that holds it, or the folder itself.
 dd_status sys_reveal_path(dd_string path, dd_error* error);
-// Starts a program detached, with args after its own name, each given as it is: no shell reads them. It starts in
-// working_dir, or the caller's folder when empty. Its command line is made in scratch, which is given back before the
-// call returns.
+// Starts a program detached, with args after its own name, each given as it is: no shell reads them. On Windows a batch
+// file (.bat or .cmd) runs in cmd.exe, which reads its command line, so its arguments are escaped for cmd.exe as well,
+// and an argument with a line break, or a batch file whose name holds ", ^ or %, is refused with DD_INVALID_ARGUMENT. It
+// starts in working_dir, or the caller's folder when empty. Its command line is made in scratch, which is given back
+// before the call returns.
 dd_status sys_launch(dd_string program, dd_view_string args, dd_string working_dir, dd_arena* scratch, dd_error* error);
+// Starts a program detached with a command line's tail after its own name, as a user wrote it for a tool: the program is
+// named once, quoted, and the tail is passed as it is on Windows, so arguments the user quoted are not quoted again. On
+// Linux and macOS the tail is split as sys_split_command_args splits it. A batch file is refused with DD_UNSUPPORTED on
+// Windows, where cmd.exe would read the tail; give its arguments to sys_launch. Otherwise as sys_launch.
+dd_status sys_launch_command_line(dd_string program, dd_string tail, dd_string working_dir, dd_arena* scratch,
+                                  dd_error* error);
 
 // The systems a console is planned for.
 typedef enum sys_host

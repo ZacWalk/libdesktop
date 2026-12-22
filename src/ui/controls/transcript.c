@@ -25,6 +25,15 @@ enum
 
 static const float own_share = 0.85f; /* the widest a turn of the user's lies, as a share of the width */
 
+/* Where a turn's parts lie within its block, in the content's dips. */
+typedef struct turn_geo
+{
+	ld_rectf speaker;
+	ld_rectf bubble;
+	ld_rectf body;
+	bool own;
+} turn_geo;
+
 typedef struct turn_lines
 {
 	ui_ctx* c;
@@ -37,6 +46,9 @@ typedef struct turn_lines
 	float pad;   /* inside a turn's bubble */
 	float gap;   /* above each turn */
 	float speaker_height;
+	uint32_t cached_pos; /* 1-entry layout cache to avoid double ui_md_measure within one call */
+	float cached_height;
+	turn_geo cached_geo;
 } turn_lines;
 
 typedef struct transcript_call
@@ -45,15 +57,6 @@ typedef struct transcript_call
 	turn_lines lines;
 	ui_transcript_state* state;
 } transcript_call;
-
-/* Where a turn's parts lie within its block, in the content's dips. */
-typedef struct turn_geo
-{
-	ld_rectf speaker;
-	ld_rectf bubble;
-	ld_rectf body;
-	bool own;
-} turn_geo;
 
 static bool text_type(const ui_field* f)
 {
@@ -118,11 +121,14 @@ static float turn_layout(const turn_lines* L, const uint8_t* record, float y, tu
 	if (out->own)
 	{
 		const float most = ui_maxf(1.0f, inner * own_share);
-		const ld_sizef natural = ui_md_measure(L->c, body, most - 2.0f * L->pad);
-		width = ui_minf(most, natural.width + 2.0f * L->pad);
+		asked = ui_md_measure(L->c, body, ui_maxf(1.0f, most - 2.0f * L->pad));
+		width = ui_minf(most, asked.width + 2.0f * L->pad);
 		width = ui_maxf(width, ui_minf(most, 4.0f * L->pad));
 	}
-	asked = ui_md_measure(L->c, body, ui_maxf(1.0f, width - 2.0f * L->pad));
+	else
+	{
+		asked = ui_md_measure(L->c, body, ui_maxf(1.0f, width - 2.0f * L->pad));
+	}
 	out->speaker = ui_rectf(L->pad, y + L->gap, inner, L->speaker_height);
 	out->bubble = ui_rectf(out->own ? L->width - L->pad - width : L->pad, y + L->gap + L->speaker_height, width,
 	                       ceilf(asked.height) + 2.0f * L->pad);
@@ -133,13 +139,19 @@ static float turn_layout(const turn_lines* L, const uint8_t* record, float y, tu
 
 static void turn_line(void* ctx, uint32_t position, uint32_t* walk, ui_items_line* out)
 {
-	const turn_lines* L = (const turn_lines*)ctx;
-	turn_geo geo;
+	turn_lines* L = (turn_lines*)ctx;
 	(void)walk;
 	out->heading = 0.0f;
 	out->group = UINT32_MAX;
 	out->depth = 0;
-	out->height = turn_layout(L, ui_items_record(L->binding, position), 0.0f, &geo);
+	if (L->cached_pos == position)
+	{
+		out->height = L->cached_height;
+		return;
+	}
+	L->cached_height = turn_layout(L, ui_items_record(L->binding, position), 0.0f, &L->cached_geo);
+	L->cached_pos = position;
+	out->height = L->cached_height;
 }
 
 static void transcript_call_make(ui_ctx* c, ui_input_ctx* input, const ui_def* d, ui_transcript_state* s,
@@ -165,7 +177,7 @@ static void transcript_call_make(ui_ctx* c, ui_input_ctx* input, const ui_def* d
 	k->geo.area = s->control.bounds;
 	k->geo.width = ui_maxf(0.0f, k->geo.area.width - (float)m->scroll_bar);
 	k->geo.pad = (float)m->unit * 2.0f;
-	k->geo.offset = s->items.scroll.offset;
+	k->geo.offset = ui_scroller_offset(&s->items.scroll);
 	k->geo.line = turn_line;
 	k->geo.line_ctx = &tc->lines;
 	tc->lines.c = c;
@@ -184,6 +196,7 @@ static void transcript_call_make(ui_ctx* c, ui_input_ctx* input, const ui_def* d
 	tc->lines.speaker_height = tc->lines.speaker != NULL || tc->lines.time != NULL
 	                               ? ui_text_line_height(c, UI_FACE_SMALL) + 2.0f
 	                               : 0.0f;
+	tc->lines.cached_pos = UINT32_MAX;
 }
 
 /* Where a turn's parts lie in the view's dips, its block's rect given in the content's. */
@@ -191,7 +204,17 @@ static turn_geo turn_in_view(const transcript_call* tc, uint32_t position, ld_re
 {
 	const ui_items_geo* g = &tc->k.geo;
 	turn_geo geo;
-	(void)turn_layout(&tc->lines, ui_items_record(g->binding, position), block.y, &geo);
+	if (tc->lines.cached_pos == position)
+	{
+		geo = tc->lines.cached_geo;
+		geo.speaker.y += block.y;
+		geo.bubble.y += block.y;
+		geo.body.y += block.y;
+	}
+	else
+	{
+		(void)turn_layout(&tc->lines, ui_items_record(g->binding, position), block.y, &geo);
+	}
 	geo.speaker = ui_items_to_view(g, geo.speaker);
 	geo.bubble = ui_items_to_view(g, geo.bubble);
 	geo.body = ui_items_to_view(g, geo.body);
@@ -201,12 +224,12 @@ static turn_geo turn_in_view(const transcript_call* tc, uint32_t position, ld_re
 /* Whether the newest turn shows: the content scrolled to its end. */
 static bool at_end(const ui_items* it)
 {
-	return it->scroll.offset.y + it->scroll.viewport.height >= it->scroll.content.height - 1.0f;
+	return it->scroll.offset.y + (double)it->scroll.viewport.height >= it->scroll.content.height - 1.0;
 }
 
 static void follow_end(ui_items* it)
 {
-	(void)ui_scroller_by(&it->scroll, ui_pointf(0.0f, it->scroll.content.height));
+	(void)ui_scroller_by(&it->scroll, ui_pointf(0.0f, (float)it->scroll.content.height));
 }
 
 /* ---- The operations ------------------------------------------------------------------------------------------- */
@@ -259,11 +282,11 @@ static void transcript_arrange(ui_layout* l, const ui_def* d, void* state, ld_re
 	transcript_call tc;
 	const bool following = s->follow != 0;
 	const uint32_t n = it->binding.records != NULL ? ui_binding_count(&it->binding) : 0;
-	float extent = it->scroll.content.height;
+	float extent = (float)it->scroll.content.height;
 	(void)bounds;
 	transcript_call_make(ui_layout_base(l), NULL, d, s, &tc);
 	tc.k.layout = l;
-	if (it->stale != 0 || it->scroll.content.width != tc.k.geo.width || n == 0)
+	if (it->stale != 0 || it->scroll.content.width != (double)tc.k.geo.width || n == 0)
 	{
 		ui_items_flow_reset(it);
 		extent = ui_items_extent(&tc.k.geo);
@@ -291,7 +314,7 @@ static void transcript_arrange(ui_layout* l, const ui_def* d, void* state, ld_re
 	{
 		follow_end(it);
 	}
-	tc.k.geo.offset = it->scroll.offset;
+	tc.k.geo.offset = ui_scroller_offset(&it->scroll);
 	s->height = extent;
 	ui_items_range(&tc.k);
 }
@@ -550,8 +573,27 @@ static void transcript_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t
 		s->items.stale = 1;
 		ui_items_flow_reset(&s->items);
 	}
+	if (key == 0)
+	{
+		ui_items_forget(&s->items);
+		ui_items_sync_selection(&s->items);
+	}
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
+}
+
+static void transcript_selection(ui_ctx* c, const ui_def* d, void* state)
+{
+	(void)d;
+	ui_items_sync_selection(&((ui_transcript_state*)state)->items);
+	ui_ctx_dirty(c);
+}
+
+static void transcript_close(ui_ctx* c, const ui_def* d, void* state)
+{
+	(void)c;
+	(void)d;
+	ui_items_close(&((ui_transcript_state*)state)->items);
 }
 
 static void transcript_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
@@ -619,6 +661,8 @@ const ui_kind_ops* ui_ops_transcript(void)
 		.tick = transcript_tick,
 		.bind = transcript_bind,
 		.changed = transcript_changed,
+		.selection = transcript_selection,
+		.close = transcript_close,
 		.reveal = transcript_reveal,
 		.snapshot = transcript_snapshot,
 		.act = transcript_act,

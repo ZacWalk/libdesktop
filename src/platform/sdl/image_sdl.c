@@ -690,14 +690,19 @@ static bool image_jpeg_start(image_jpeg* j, uint32_t denominator, bool* is_cmyk)
 	return true;
 }
 
-static bool image_jpeg_scan_rows(image_jpeg* j, dd_image_slice* picture, JSAMPLE* cmyk, bool is_cmyk, bool inverted)
+static dd_status image_jpeg_scan_rows(pf_image_load* ld, image_jpeg* j, dd_image_slice* picture, JSAMPLE* cmyk,
+                                      bool is_cmyk, bool inverted)
 {
 	if (setjmp(j->jump) != 0)
 	{
-		return false;
+		return DD_IO;
 	}
 	while (j->info.output_scanline < j->info.output_height)
 	{
+		if ((j->info.output_scanline & 15u) == 0 && pf_image_cancelled(ld))
+		{
+			return DD_CANCELLED;
+		}
 		uint8_t* const line = picture->pixels + (ptrdiff_t)j->info.output_scanline * picture->stride;
 		JSAMPROW row = is_cmyk ? cmyk : line;
 		if (j->api->read_scanlines(&j->info, &row, 1) != 1)
@@ -710,11 +715,11 @@ static bool image_jpeg_scan_rows(image_jpeg* j, dd_image_slice* picture, JSAMPLE
 		}
 	}
 	(void)j->api->finish_decompress(&j->info);
-	return true;
+	return DD_OK;
 }
 
 /* The picture at 1/denominator of its size, as BGRA8 in the load's scratch. DD_IO where libjpeg failed - its words are
-   in j->message - and DD_NO_MEMORY where the scratch refuses the picture. */
+   in j->message - DD_CANCELLED when cancelled mid-scan, and DD_NO_MEMORY where the scratch refuses the picture. */
 static dd_status image_jpeg_decode(pf_image_load* ld, image_jpeg* j, uint32_t denominator, dd_image_slice* picture)
 {
 	bool is_cmyk = false;
@@ -737,7 +742,7 @@ static dd_status image_jpeg_decode(pf_image_load* ld, image_jpeg* j, uint32_t de
 		}
 		cmyk = row.p;
 	}
-	return image_jpeg_scan_rows(j, picture, cmyk, is_cmyk, inverted) ? DD_OK : DD_IO;
+	return image_jpeg_scan_rows(ld, j, picture, cmyk, is_cmyk, inverted);
 }
 
 static bool image_jpeg_available(void)
@@ -790,7 +795,11 @@ static void decode_jpeg_bytes(pf_image_load* ld, dd_view_u8 bytes)
 
 	dd_image_slice picture;
 	const dd_status scanned = image_jpeg_decode(ld, &j, image_jpeg_denominator(header, target), &picture);
-	if (scanned == DD_IO)
+	if (scanned == DD_CANCELLED)
+	{
+		fail_with(ld, PF_IMAGE_CANCELLED, NULL);
+	}
+	else if (scanned == DD_IO)
 	{
 		fail_could_not_decode(ld, IMAGE_KIND_JPEG, j.message);
 	}

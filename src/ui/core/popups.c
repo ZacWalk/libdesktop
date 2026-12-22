@@ -24,56 +24,72 @@ enum
 
 /* A menu's or a list's view: one UI_MENU filling it. */
 static const ui_def menu_defs[1] = {
-	{.kind = UI_MENU, .id = POPUP_MENU_ID, .state = (uint32_t)offsetof(ui_builtin, menu)},
+	{.kind = UI_MENU, .id = POPUP_MENU_ID, .state = (uint32_t)offsetof(ui_builtin, as.list.menu)},
 };
 
 /* A tooltip's heading, optional picture and detail. */
 static const ui_def tip_defs[] = {
-	{.kind = UI_COLUMN, .children = 3, .pad = 6, .pad_x = 2, .gap = 2, .state = (uint32_t)offsetof(ui_builtin, box)},
+	{.kind = UI_COLUMN,
+     .children = 3,
+     .pad = 10,
+     .pad_x = 2,
+     .flags = UI_CLIP,
+     .gap = 2,
+     .state = (uint32_t)offsetof(ui_builtin, as.tip.box)},
 	{.kind = UI_LABEL,
      .id = POPUP_HEADING_ID,
-     .state = (uint32_t)offsetof(ui_builtin, heading),
-     .buffer = (uint32_t)offsetof(ui_builtin, heading_text),
+     .state = (uint32_t)offsetof(ui_builtin, as.tip.heading),
+     .buffer = (uint32_t)offsetof(ui_builtin, as.tip.heading_text),
      .capacity = UI_BUILTIN_TEXT,
      .flags = UI_WRAP},
 	{.kind = UI_PICTURE,
      .id = POPUP_PICTURE_ID,
-     .state = (uint32_t)offsetof(ui_builtin, picture),
+     .state = (uint32_t)offsetof(ui_builtin, as.tip.picture),
      .max_width = 160,
      .max_height = 160,
      .align = UI_ALIGN_CENTRE},
 	{.kind = UI_LABEL,
      .id = POPUP_DETAIL_ID,
-     .state = (uint32_t)offsetof(ui_builtin, detail),
-     .buffer = (uint32_t)offsetof(ui_builtin, detail_text),
+     .state = (uint32_t)offsetof(ui_builtin, as.tip.detail),
+     .buffer = (uint32_t)offsetof(ui_builtin, as.tip.detail_text),
      .capacity = UI_BUILTIN_DETAIL,
      .style = UI_TEXT_SMALL,
      .flags = UI_WRAP},
 };
 
-/* A timeline keeps its time on one centered line without widening a narrower preview to the wrap limit. */
+/* Reserve the same frame before and after the asynchronous seek completes. */
 static const ui_def timeline_tip_defs[] = {
-	{.kind = UI_COLUMN, .children = 3, .pad = 6, .pad_x = 2, .gap = 2, .state = (uint32_t)offsetof(ui_builtin, box)},
+	{.kind = UI_COLUMN,
+     .children = 3,
+     .pad = 2,
+     .flags = UI_CLIP,
+     .gap = 2,
+     .state = (uint32_t)offsetof(ui_builtin, as.tip.box)},
 	{.kind = UI_LABEL,
      .id = POPUP_HEADING_ID,
-     .state = (uint32_t)offsetof(ui_builtin, heading),
-     .buffer = (uint32_t)offsetof(ui_builtin, heading_text),
+     .state = (uint32_t)offsetof(ui_builtin, as.tip.heading),
+     .buffer = (uint32_t)offsetof(ui_builtin, as.tip.heading_text),
      .capacity = UI_BUILTIN_TEXT,
      .align = UI_JUSTIFY_CENTRE},
 	{.kind = UI_PICTURE,
      .id = POPUP_PICTURE_ID,
-     .state = (uint32_t)offsetof(ui_builtin, picture),
-     .max_width = 160,
-     .max_height = 160,
+     .state = (uint32_t)offsetof(ui_builtin, as.tip.picture),
+     .width = 160,
+     .height = 90,
      .align = UI_ALIGN_CENTRE},
 	{.kind = UI_LABEL,
      .id = POPUP_DETAIL_ID,
-     .state = (uint32_t)offsetof(ui_builtin, detail),
-     .buffer = (uint32_t)offsetof(ui_builtin, detail_text),
+     .state = (uint32_t)offsetof(ui_builtin, as.tip.detail),
+     .buffer = (uint32_t)offsetof(ui_builtin, as.tip.detail_text),
      .capacity = UI_BUILTIN_DETAIL,
      .style = UI_TEXT_SMALL,
      .flags = UI_WRAP},
 };
+
+bool ui_is_tooltip_detail(const ui_def* d)
+{
+	return d == &tip_defs[3];
+}
 
 /* Copies s, cut at a character's boundary, with a zero after it. */
 static void copy_text(dd_slice_u8 to, dd_string s)
@@ -93,7 +109,7 @@ static void copy_text(dd_slice_u8 to, dd_string s)
 }
 /* A custom popup's view: a box filling it, whose content its owner's kind draws. */
 static const ui_def custom_defs[1] = {
-	{.kind = UI_COLUMN, .state = (uint32_t)offsetof(ui_builtin, box)},
+	{.kind = UI_COLUMN, .state = (uint32_t)offsetof(ui_builtin, as.tip.box)},
 };
 
 /* ---- The popups ----------------------------------------------------------------------------------------------- */
@@ -261,13 +277,13 @@ static void finish(ui_window* w, ui_popup_rt* p)
 	}
 	owner_open(w, p, false);
 	p->opened = 0;
+	memset(p, 0, sizeof *p);
+	p->number = number;
 	if (view != NULL && view->window == w)
 	{
 		ui_core_hide_view(w, view);
 	}
-	memset(p, 0, sizeof *p);
-	p->number = number;
-	if (had_keyboard && prev != NULL && prev->window == w)
+	if (had_keyboard && w->focus == NULL && prev != NULL && prev->window == w)
 	{
 		ui_window_set_focus(w, prev);
 	}
@@ -478,6 +494,12 @@ static ld_rect place_content(ui_window* w, ui_popup_rt* p, ld_sizef size, float 
 	if (ui_core_popup_bubble(p))
 	{
 		const float surround = 2.0f * (float)(w->theme.metrics.shadow + w->theme.metrics.arrow);
+		const ld_rect work = work_area(w);
+		const float limit = ui_maxf(1.0f, (float)(work.right - work.left) / scale - surround);
+		/* A wrapped line's measured ink can be narrower than the width it wrapped at. Arrange at
+		   the final pixel width, including any work-area constraint, before reserving height. */
+		size.width = ui_minf(limit, ceilf(size.width * scale) / scale);
+		size.height = ui_core_measure_view(w, p->view, ui_sizef(size.width, INFINITY)).height;
 		size.width += surround;
 		size.height += surround;
 	}
@@ -650,8 +672,8 @@ dd_status ui_popup_list(ui_input_ctx* ic, ld_rectf anchor, uint32_t selected)
 	p->source = UI_MENU_FROM_ROWS;
 	p->anchor = window_px(w, c->view, anchor);
 	builtin_begin(p, ui_def_list_make(menu_defs, 1), dd_string_cstr("list"));
-	p->builtin.menu.source = UI_MENU_FROM_ROWS;
-	p->builtin.menu.hot = selected;
+	p->builtin.as.list.menu.source = UI_MENU_FROM_ROWS;
+	p->builtin.as.list.menu.hot = selected;
 	builtin_show(w, p);
 	owner_open(w, p, true);
 	return DD_OK;
@@ -662,7 +684,7 @@ static dd_string popup_copy(ui_popup_rt* p, dd_string s, bool* cut)
 {
 	size_t room = UI_POPUP_TEXT - p->text_used;
 	size_t n = s.len < room ? s.len : room;
-	uint8_t* at = p->text + p->text_used;
+	uint8_t* at = p->builtin.as.list.text + p->text_used;
 	if (n < s.len)
 	{
 		while (n > 0 && (s.p[n] & 0xC0u) == 0x80u)
@@ -694,7 +716,7 @@ dd_status ui_popup_add(ui_input_ctx* ic, const ui_choice* choice)
 	{
 		return DD_LIMIT;
 	}
-	row = &p->rows[p->row_count];
+	row = &p->builtin.as.list.rows[p->row_count];
 	*row = *choice;
 	row->text = popup_copy(p, choice->text, &cut);
 	row->detail = popup_copy(p, choice->detail, &cut);
@@ -733,10 +755,10 @@ dd_status ui_popup_menu(ui_input_ctx* ic, uint32_t menu, ld_rectf anchor, uint64
 	p->item = item;
 	p->anchor = window_px(w, c->view, anchor);
 	builtin_begin(p, ui_def_list_make(menu_defs, 1), dd_string_cstr("menu"));
-	p->builtin.menu.menu = menu;
-	p->builtin.menu.source = UI_MENU_FROM_TABLE;
-	p->builtin.menu.item = item;
-	p->builtin.menu.owner = p->parent;
+	p->builtin.as.list.menu.menu = menu;
+	p->builtin.as.list.menu.source = UI_MENU_FROM_TABLE;
+	p->builtin.as.list.menu.item = item;
+	p->builtin.as.list.menu.owner = p->parent;
 	builtin_show(w, p);
 	owner_open(w, p, true);
 	return DD_OK;
@@ -758,13 +780,13 @@ bool ui_popup_step(ui_input_ctx* ic, int32_t delta)
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_popup_rt* p = owned(c->window, c);
-	int32_t i;
-	int32_t n = delta < 0 ? -delta : delta;
+	uint32_t i;
+	uint32_t n = delta < 0 ? (uint32_t)0 - (uint32_t)delta : (uint32_t)delta;
 	if (p == NULL)
 	{
 		return false;
 	}
-	for (i = 0; i < n && i < 1000; ++i)
+	for (i = 0; i < n && i < 1000u; ++i)
 	{
 		feed(c->window, p, delta < 0 ? (uint16_t)UI_KEY_UP : (uint16_t)UI_KEY_DOWN, c->via);
 	}
@@ -911,9 +933,9 @@ dd_status ui_menu_show(ui_view* view, uint32_t menu, uint32_t id, uint64_t item,
 	p->item = item;
 	p->anchor = window_px(w, view, ui_rectf(at.x, at.y, 0.0f, 0.0f));
 	builtin_begin(p, ui_def_list_make(menu_defs, 1), dd_string_cstr("context_menu"));
-	p->builtin.menu.menu = menu;
-	p->builtin.menu.source = UI_MENU_FROM_TABLE;
-	p->builtin.menu.item = item;
+	p->builtin.as.list.menu.menu = menu;
+	p->builtin.as.list.menu.source = UI_MENU_FROM_TABLE;
+	p->builtin.as.list.menu.item = item;
 	builtin_show(w, p);
 	ui_core_end(w);
 	return DD_OK;
@@ -959,6 +981,11 @@ dd_status ui_dialog_show(ui_window* w, ui_view* view, ui_view_fn* fn, void* app,
 	p->view = view;
 	p->prev_focus = w->focus;
 	ui_core_show_view(w, view, fn, app, p->number, 0);
+	if (p->closing != 0 || p->view != view || view->window != w)
+	{
+		ui_core_end(w);
+		return DD_OK;
+	}
 	if (size.width <= 0.0f || size.height <= 0.0f)
 	{
 		float width = size.width > 0.0f ? size.width : (float)w->theme.metrics.dialog_width;
@@ -977,6 +1004,7 @@ dd_status ui_dialog_show(ui_window* w, ui_view* view, ui_view_fn* fn, void* app,
 	p->bounds.bottom = p->bounds.top + ph;
 	p->placed = 1;
 	set_popup_view_bounds(w, p);
+	ui_core_dirty(w, p->view);
 	st = host_open(w, p);
 	if (st != DD_OK)
 	{
@@ -1025,10 +1053,16 @@ dd_status ui_bubble_show(ui_view* anchor, uint32_t id, ui_view* view, ui_view_fn
 	p->anchor = window_px(w, anchor, a);
 	p->view = view;
 	ui_core_show_view(w, view, fn, app, p->number, 0);
+	if (p->closing != 0 || p->view != view || view->window != w)
+	{
+		ui_core_end(w);
+		return DD_OK;
+	}
 	size = ui_core_measure_view(w, view, ui_sizef((float)w->theme.metrics.dialog_width, INFINITY));
 	p->bounds = place_content(w, p, size, s);
 	p->placed = 1;
 	set_popup_view_bounds(w, p);
+	ui_core_dirty(w, p->view);
 	st = host_open(w, p);
 	if (st != DD_OK)
 	{
@@ -1054,7 +1088,7 @@ static uint32_t answer_menu(ui_window* w, ui_popup_rt* p, const ui_event* e, ui_
 		}
 		for (i = 0; i < p->row_count; ++i)
 		{
-			(void)ui_reply_choice(reply, &p->rows[i]);
+			(void)ui_reply_choice(reply, &p->builtin.as.list.rows[i]);
 		}
 		return UI_ANSWERED;
 	}
@@ -1076,7 +1110,7 @@ static void chosen(ui_window* w, ui_popup_rt* p, uint32_t row, uint64_t item)
 	memset(&choice, 0, sizeof choice);
 	if (p->source == UI_MENU_FROM_ROWS && row < p->row_count)
 	{
-		choice = p->rows[row];
+		choice = p->builtin.as.list.rows[row];
 	}
 	else
 	{
@@ -1115,7 +1149,7 @@ uint32_t ui_core_popup_fn(void* app, ui_view* view, const ui_event* e, ui_reply*
 		memset(&choice, 0, sizeof choice);
 		if (p->source == UI_MENU_FROM_ROWS && row < p->row_count)
 		{
-			choice = p->rows[row];
+			choice = p->builtin.as.list.rows[row];
 		}
 		else
 		{
@@ -1131,8 +1165,20 @@ uint32_t ui_core_popup_fn(void* app, ui_view* view, const ui_event* e, ui_reply*
 
 /* ---- Tooltips ------------------------------------------------------------------------------------------------- */
 
+typedef struct tooltip_answer
+{
+	dd_string heading;
+	dd_string detail;
+	draw_texture_ref texture;
+	ld_size size;
+	bool pending;
+	uint8_t heading_buf[UI_BUILTIN_TEXT];
+	uint8_t detail_buf[64];
+} tooltip_answer;
+
 /* What the control under the pointer says: the view's answer, else its command's tooltip and keys. */
-static bool tooltip_text(ui_window* w, ui_view* view, uint32_t row, uint32_t element, ui_builtin* b, ld_rectf* anchor)
+static bool tooltip_text(ui_window* w, ui_view* view, uint32_t row, uint32_t element, tooltip_answer* out,
+                         ld_rectf* anchor)
 {
 	const ui_def* d = &view->def[row];
 	uint8_t* base = ui_core_base_of(view, row, element);
@@ -1141,8 +1187,7 @@ static bool tooltip_text(ui_window* w, ui_view* view, uint32_t row, uint32_t ele
 	uint32_t command = d->command;
 	int64_t value = w->tooltip_subject != 0 ? w->tooltip_value : 0;
 	bool ask = control != NULL && ((control->flags & UI_TOOLTIP) != 0 || w->tooltip_subject != 0);
-	b->heading_text[0] = 0;
-	b->detail_text[0] = 0;
+	memset(out, 0, sizeof *out);
 	if (d->kind == (uint16_t)UI_COMMANDS && control != NULL)
 	{
 		const ui_commands_state* cs = (const ui_commands_state*)(const void*)control;
@@ -1162,9 +1207,10 @@ static bool tooltip_text(ui_window* w, ui_view* view, uint32_t row, uint32_t ele
 		q.in.value = value;
 		if (ui_core_call(w, view, &q, r) == UI_ANSWERED)
 		{
-			copy_text(dd_slice_u8_make((uint8_t*)b->heading_text, sizeof b->heading_text), ui_answer_text(r));
-			copy_text(dd_slice_u8_make((uint8_t*)b->detail_text, sizeof b->detail_text), ui_answer_detail(r));
-			(void)ui_answer_picture(r, &b->picture.texture, &b->picture.size);
+			out->heading = ui_answer_text(r);
+			out->detail = ui_answer_detail(r);
+			(void)ui_answer_picture(r, &out->texture, &out->size);
+			out->pending = ui_answer_pending(r);
 			*anchor = r->tooltip_anchor;
 			if (anchor->width <= 0.0f && w->tooltip_subject != 0 &&
 			    (value == UI_TOOLTIP_MINIMAP_SECTION || (d->kind == UI_LIST && (d->flags & UI_LIST_LINKS) != 0)))
@@ -1173,11 +1219,10 @@ static bool tooltip_text(ui_window* w, ui_view* view, uint32_t row, uint32_t ele
 			}
 		}
 	}
-	if (b->heading_text[0] == 0 && command != 0)
+	if (out->heading.len == 0 && command != 0)
 	{
 		const ui_command* cmd = ui_app_command(tables, command);
 		dd_string tip = dd_string_make(NULL, 0);
-		uint8_t storage[UI_BUILTIN_TEXT];
 		if (cmd != NULL)
 		{
 			tip = cmd->tip != 0 ? ui_app_string(tables, cmd->tip) : cmd->tooltip;
@@ -1188,17 +1233,15 @@ static bool tooltip_text(ui_window* w, ui_view* view, uint32_t row, uint32_t ele
 			ui_ctx c;
 			ui_core_ctx(w, view, row, ui_core_block_at(view, base), element, &c);
 			const dd_string label = d->restore_icon != 0 ? ui_def_label(&c, d) : ui_ctx_command_text(&c, command);
-			tip = ui_mnemonic_parse(label, dd_slice_u8_make(storage, sizeof storage)).text;
+			tip = ui_mnemonic_parse(label, dd_slice_u8_make(out->heading_buf, sizeof out->heading_buf)).text;
 		}
-		copy_text(dd_slice_u8_make((uint8_t*)b->heading_text, sizeof b->heading_text), tip);
-		if (cmd != NULL && b->heading_text[0] != 0)
+		out->heading = tip;
+		if (cmd != NULL && out->heading.len != 0)
 		{
-			uint8_t keys[64];
-			copy_text(dd_slice_u8_make((uint8_t*)b->detail_text, sizeof b->detail_text),
-			          ui_command_keys_text(cmd, dd_slice_u8_make(keys, sizeof keys)));
+			out->detail = ui_command_keys_text(cmd, dd_slice_u8_make(out->detail_buf, sizeof out->detail_buf));
 		}
 	}
-	return b->heading_text[0] != 0;
+	return out->heading.len != 0;
 }
 
 /* The pointer's place in the window's client pixels. */
@@ -1301,7 +1344,7 @@ void ui_core_tooltip_tick(ui_window* w)
 	w->tooltip_view = view->index + 1;
 	w->tooltip_row = row;
 	w->tooltip_element = element;
-	ui_builtin answer = {0};
+	tooltip_answer answer;
 	ld_rectf anchor = {0};
 	const bool answered = tooltip_text(w, view, row, element, &answer, &anchor);
 	if (minimap_key != 0 && (w->hot != view || w->hot_row != row || w->hot_element != element ||
@@ -1334,12 +1377,16 @@ void ui_core_tooltip_tick(ui_window* w)
 		                                  : ui_def_list_make(tip_defs, sizeof tip_defs / sizeof tip_defs[0]);
 		builtin_begin(p, defs, dd_string_cstr("tooltip"));
 	}
-	memcpy(p->builtin.heading_text, answer.heading_text, sizeof p->builtin.heading_text);
-	memcpy(p->builtin.detail_text, answer.detail_text, sizeof p->builtin.detail_text);
-	p->builtin.picture.texture = answer.picture.texture;
-	p->builtin.picture.size = answer.picture.size;
-	p->builtin.detail.control.flags = answer.detail_text[0] == 0 ? UI_WRAP | UI_HIDDEN : UI_WRAP;
-	p->builtin.picture.control.flags = answer.picture.texture.generation == 0 ? UI_HIDDEN : 0;
+	copy_text(dd_slice_u8_make((uint8_t*)p->builtin.as.tip.heading_text, sizeof p->builtin.as.tip.heading_text),
+	          answer.heading);
+	copy_text(dd_slice_u8_make((uint8_t*)p->builtin.as.tip.detail_text, sizeof p->builtin.as.tip.detail_text),
+	          answer.detail);
+	p->builtin.as.tip.picture.texture = answer.texture;
+	p->builtin.as.tip.picture.size = answer.size;
+	p->builtin.as.tip.detail.control.flags = p->builtin.as.tip.detail_text[0] == 0 ? (uint64_t)(UI_WRAP | UI_HIDDEN)
+	                                                                               : (uint64_t)UI_WRAP;
+	const bool pending = timeline && answer.pending && answer.texture.generation == 0;
+	p->builtin.as.tip.picture.control.flags = answer.texture.generation == 0 && !pending ? (uint64_t)UI_HIDDEN : 0u;
 	const float s = w->scale > 0.0f ? w->scale : 1.0f;
 	const bool anchored = anchor.width > 0.0f && anchor.height > 0.0f;
 	p->tooltip_beside = anchored && !timeline;
@@ -1364,4 +1411,5 @@ void ui_core_tooltip_tick(ui_window* w)
 		p->placed = 0;
 		ui_update_view(p->view);
 	}
+	p->builtin.as.tip.picture.pending = pending;
 }

@@ -668,6 +668,10 @@ static void test_a_dialogs_answer_waits_for_the_mailbox(dd_test* t)
 	for (uint32_t i = 0; i < 4; ++i)
 	{
 		pt_pump_for(&f, 0);
+		if (i + 1 < 4)
+		{
+			(void)fill_the_mailbox(view, &filled);
+		}
 	}
 	DD_EXPECT_EQ_U64(t, 0, heard.answers);
 	/* The mailbox may grow, and takes it. */
@@ -686,6 +690,10 @@ static void test_a_dialogs_answer_waits_for_the_mailbox(dd_test* t)
 	for (uint32_t i = 0; i < PASSES; ++i)
 	{
 		pt_pump_for(&f, 0);
+		if (i + 1 < PASSES)
+		{
+			(void)fill_the_mailbox(view, &filled);
+		}
 	}
 	DD_EXPECT_EQ_U64(t, 1, heard.answers);
 	sys_atomic_store_u32(&gate.shut, 0);

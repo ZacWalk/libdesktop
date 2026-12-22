@@ -63,9 +63,10 @@ typedef struct sdl_surface_state
 	SDL_Surface*
 		surface; /* SDL replaces it when the window is resized, and what was drawn on the old one is not on the new */
 	ld_size surface_size;
-	uint8_t* canvas; /* BGRA, straight alpha, canvas_size.width * canvas_size.height * 4 bytes; null when not needed */
-	ld_size canvas_size;
-	float opacity; /* the window's opacity last asked of SDL */
+	uint8_t* canvas;     /* BGRA, straight alpha, canvas_held.width * 4 bytes a row; null when not needed */
+	ld_size canvas_size; /* the frame's size, drawn in its top left */
+	ld_size canvas_held; /* what it was made for: it grows, and is not made again for a frame that fits */
+	float opacity;       /* the window's opacity last asked of SDL */
 } sdl_surface_state;
 
 /* The system's record of one window. */
@@ -128,8 +129,10 @@ struct pf_native
 	uint8_t path; /* sdl_path */
 	sdl_surface_state surface;
 	struct sdl_gpu_window* gpu;
-	bool gpu_ready;   /* the window's last frame went through the device */
-	bool gpu_refused; /* the device was lost or could not be made: the CPU draws the window from now on */
+	bool gpu_ready;        /* the window's last frame went through the device */
+	bool gpu_refused;      /* the device was lost or failed the window too often: the CPU draws it from now on */
+	uint8_t gpu_failures;  /* frames in a row the device failed while it was still there */
+	uint64_t gpu_retry_ns; /* SDL_GetTicksNS when the device is offered the window again after a failure; 0 if not */
 	bool presented_once;
 	bool accessibility_wanted;
 };
@@ -158,11 +161,10 @@ typedef struct sdl_state
 	bool headless;  /* its driver is SDL's offscreen or dummy one: no window system, no GPU, no popup windows */
 	bool callbacks; /* the loop is driven by SDL's main callbacks */
 	bool quit_seen;
-	bool gpu_allowed;       /* pf_config.render is not PF_RENDER_SOFTWARE */
-	uint32_t wake_event;    /* the SDL event type that ends a wait: read from any thread, so atomically */
-	uint32_t wake_pending;  /* set atomically while a wake is queued: one is enough */
-	uint32_t timer_pending; /* set atomically while the loop's timer is armed and has not gone off */
-	SDL_TimerID timer;      /* the one-shot timer that ends a wait at the loop's next deadline */
+	bool in_app_quit;           /* the run is ending inside SDL's AppQuit, after which SDL quits itself */
+	bool gpu_allowed;           /* pf_config.render is not PF_RENDER_SOFTWARE */
+	SDL_TimerID timer;          /* the one-shot timer that ends a wait at the loop's next deadline */
+	uint64_t timer_deadline_ns; /* when it fires */
 	pf_appearance appearance;
 	bool appearance_known;
 	SDL_Cursor* cursors[SDLB_CURSOR_COUNT];
@@ -173,6 +175,18 @@ typedef struct sdl_state
 } sdl_state;
 
 extern sdl_state sdl;
+
+/* What wakes the loop from any thread: outside sdl_state, which each run's end clears, so that a thread waking the loop
+   as the run ends never finds it cleared under it. Each field is read and written atomically. */
+typedef struct sdl_waking
+{
+	uint32_t event;        /* the SDL event type that ends a wait; 0 outside a run, and once its end has begun */
+	uint32_t pending;      /* a wake is queued: one is enough */
+	uint32_t active_timer; /* SDL_TimerID of the armed one-shot timer, 0 when none or once it has fired */
+	uint32_t wakers;       /* threads inside sdl_wake: the run's end waits for none before SDL goes */
+} sdl_waking;
+
+extern sdl_waking sdl_waker;
 
 /* ---- sdl_core.c -------------------------------------------------------------------------------------------------- */
 
@@ -186,6 +200,8 @@ uint32_t sdl_report_simple(pf_native* native, pf_event_kind kind, bool flag);
 void sdl_report_size(pf_native* native);
 void sdl_report_expose(pf_native* native);
 void sdl_report_system(uint32_t what);
+/* Reads the primary screen's refresh rate again, for the threads that may not ask SDL. On the main thread. */
+void sdl_primary_hz_refresh(void);
 /* Room for a NUL-terminated string, as SDL's calls take their text. */
 typedef struct sdl_chars
 {
@@ -233,6 +249,8 @@ uint16_t sdl_mods_of(SDL_Keymod mods);
 ld_size sdl_client_size(const pf_native* native);
 /* Reads the window's scale and density from the system again; true where either changed. */
 bool sdl_update_metrics(pf_native* native);
+/* Updates the window's minimum size in SDL points for its current scale and pixel density. */
+void sdl_apply_min_size(pf_native* native);
 /* Whether a frame drawn now could be seen: the window is shown, and not minimised or covered. */
 bool sdl_can_be_seen(const pf_native* native);
 /* Notes where the window returns to when restored, while it is neither maximised, minimised nor full screen. */
@@ -248,14 +266,18 @@ ld_point sdl_client_from_points(const pf_native* native, float x, float y);
 /* ---- sdl_present.c, sdl_gpu.c ------------------------------------------------------------------------------------ */
 
 void sdl_surface_free(pf_native* native);
+/* What a buffer held for a side of held pixels is made for when a frame needs want: held where want fits, else a
+   quarter more than held where that is enough, so that a window dragged larger is not given new buffers at each step. */
+int32_t sdl_grown_side(int32_t want, int32_t held);
 /* Whether a hardware device can draw windows: probed once, and false for the offscreen driver and for
    PF_RENDER_SOFTWARE. */
 bool sdl_gpu_usable(void);
 /* Makes the window's swap chain and its texture; false leaves the window to the CPU path. */
 bool sdl_gpu_attach(pf_native* native);
 void sdl_gpu_detach(pf_native* native);
-/* Draws the frame's damage into the window's own canvas, uploads what changed and presents. DD_UNSUPPORTED where the
-   window cannot go on with the device. */
+/* Draws the frame's damage into the window's own canvas, uploads what changed and presents. DD_TIMEOUT where the
+   swapchain had no image free, so the frame waits for the next rather than the loop for the display; DD_UNSUPPORTED
+   where the window cannot go on with the device. */
 dd_status sdl_gpu_present(pf_native* native, const pf_frame* frame, bool* presented);
 void sdl_gpu_end(void);
 /* The device the windows are drawn on, for the agent's diagnostics: "Vulkan (adapter)", "Metal (adapter)"; empty where
@@ -385,12 +407,16 @@ dd_status sdl_os_drag_start(SDL_Window* window, const pf_clip_data* data, uint32
 bool sdl_os_file_dialogs_available(void);
 /* The system's spell checker for the language named (empty: the user's), by a handle of the system's own that is never
    0: DD_UNSUPPORTED where the system has none, DD_NOT_FOUND for a language it has no dictionary for. What pf_spell_*
-   answer with (shell_sdl.c). */
+   answer with (shell_sdl.c). sdl_os_spell_available is non-mutating and allocates no spell document tag. */
+bool sdl_os_spell_available(void);
 dd_status sdl_os_spell_open(dd_string language, uintptr_t* handle);
 bool sdl_os_spell_check(uintptr_t handle, dd_string word);
 dd_status sdl_os_spell_suggest(uintptr_t handle, dd_string word, dd_slice_u8 storage, dd_slice_string out,
                                size_t* count);
 dd_status sdl_os_spell_add(uintptr_t handle, dd_string word);
+/* Releases OS-owned shell and menu state at run end (called from sdl_shell_end and pf_native_end_run). */
+void sdl_os_shell_end(void);
+void sdl_os_menu_end(void);
 /* The title bar's insets over a window, which pf_native_begin.titlebar_insets answers with on macOS: its traffic
    lights. */
 void sdl_appkit_titlebar_insets(const pf_native* native, pf_titlebar_insets* out);

@@ -27,49 +27,10 @@
 
 enum
 {
-	SYS_MIME_MAX_FILE = 8 * 1024 * 1024
+	SYS_MIME_MAX_FILE = 8 * 1024 * 1024,
+	SYS_MIME_LINE_BUFFER = 4096,
+	SYS_MIME_TYPE_MAX = 256
 };
-
-// Reads a whole file into the arena. False when it is absent or too large.
-static bool sys_mime_read(dd_arena* arena, const char* path, dd_string* out)
-{
-	struct stat st;
-	uint8_t* buffer;
-	size_t done = 0;
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-	{
-		return false;
-	}
-	if (fstat(fd, &st) != 0 || st.st_size < 0 || (size_t)st.st_size > SYS_MIME_MAX_FILE)
-	{
-		close(fd);
-		return false;
-	}
-	buffer = (uint8_t*)dd_arena_alloc_uninit(arena, (size_t)st.st_size + 1, 1);
-	if (buffer == NULL)
-	{
-		close(fd);
-		return false;
-	}
-	while (done < (size_t)st.st_size)
-	{
-		const ssize_t got = read(fd, buffer + done, (size_t)st.st_size - done);
-		if (got < 0 && errno == EINTR)
-		{
-			continue;
-		}
-		if (got <= 0)
-		{
-			break;
-		}
-		done += (size_t)got;
-	}
-	close(fd);
-	buffer[done] = 0;
-	*out = ld_string_make(buffer, done);
-	return true;
-}
 
 // ASCII case-insensitive equality of two strings.
 static bool sys_mime_same(dd_string a, dd_string b)
@@ -97,37 +58,134 @@ static bool sys_mime_same(dd_string a, dd_string b)
 	return true;
 }
 
-// Finds the MIME type a glob of the form "*.ext" names in one globs2 file: "weight:type:glob" per line.
-static bool sys_mime_find(dd_string database, dd_string extension, dd_string* type)
+// Matches one globs2 line ("weight:type:glob[:flags]") against extension (without leading dot).
+static bool sys_mime_match_line(dd_string line, dd_string extension, dd_string* type)
 {
-	size_t at = 0;
-	while (at < database.len)
+	size_t end = line.len;
+	while (end > 0 && line.p[end - 1] == '\r')
 	{
-		size_t end = at, first = at, second = at;
-		while (end < database.len && database.p[end] != '\n')
+		--end;
+	}
+	if (end == 0 || line.p[0] == '#')
+	{
+		return false;
+	}
+	size_t first = 0;
+	while (first < end && line.p[first] != ':')
+	{
+		++first;
+	}
+	if (first >= end)
+	{
+		return false;
+	}
+	size_t second = first + 1;
+	while (second < end && line.p[second] != ':')
+	{
+		++second;
+	}
+	if (second >= end)
+	{
+		return false;
+	}
+	size_t glob_end = second + 1;
+	while (glob_end < end && line.p[glob_end] != ':')
+	{
+		++glob_end;
+	}
+	const dd_string glob = ld_string_make(line.p + second + 1, glob_end - second - 1);
+	if (glob.len == extension.len + 2 && glob.p[0] == '*' && glob.p[1] == '.' &&
+	    sys_mime_same(ld_string_make(glob.p + 2, glob.len - 2), extension))
+	{
+		*type = ld_string_make(line.p + first + 1, second - first - 1);
+		return true;
+	}
+	return false;
+}
+
+// Streams a globs2 file through a fixed stack buffer so the caller's output arena only receives the short MIME type.
+static bool sys_mime_search_file(const char* path, dd_string extension, uint8_t* out, size_t out_cap, size_t* out_len)
+{
+	const int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+	{
+		return false;
+	}
+	uint8_t buffer[SYS_MIME_LINE_BUFFER];
+	size_t used = 0;
+	size_t total = 0;
+	bool skip_long = false;
+	for (;;)
+	{
+		const ssize_t got = read(fd, buffer + used, sizeof buffer - used);
+		if (got < 0 && errno == EINTR)
 		{
-			++end;
+			continue;
 		}
-		while (first < end && database.p[first] != ':')
+		if (got < 0)
 		{
-			++first;
+			close(fd);
+			return false;
 		}
-		second = first + 1;
-		while (second < end && database.p[second] != ':')
+		if (got == 0)
 		{
-			++second;
+			break;
 		}
-		if (first < end && second < end && database.p[at] != '#')
+		total += (size_t)got;
+		if (total > SYS_MIME_MAX_FILE)
 		{
-			const dd_string glob = ld_string_make(database.p + second + 1, end - second - 1);
-			if (glob.len == extension.len + 2 && glob.p[0] == '*' && glob.p[1] == '.' &&
-			    sys_mime_same(ld_string_make(glob.p + 1, glob.len - 1), extension))
+			close(fd);
+			return false;
+		}
+		used += (size_t)got;
+
+		size_t line_start = 0;
+		for (size_t i = 0; i < used; ++i)
+		{
+			if (buffer[i] != '\n')
 			{
-				*type = ld_string_make(database.p + first + 1, second - first - 1);
-				return true;
+				continue;
+			}
+			if (!skip_long)
+			{
+				dd_string matched = {NULL, 0};
+				if (sys_mime_match_line(ld_string_make(buffer + line_start, i - line_start), extension, &matched) &&
+				    matched.len != 0 && matched.len <= out_cap)
+				{
+					memcpy(out, matched.p, matched.len);
+					*out_len = matched.len;
+					close(fd);
+					return true;
+				}
+			}
+			skip_long = false;
+			line_start = i + 1;
+		}
+		if (line_start > 0)
+		{
+			used -= line_start;
+			if (used > 0)
+			{
+				memmove(buffer, buffer + line_start, used);
 			}
 		}
-		at = end + 1;
+		else if (used == sizeof buffer)
+		{
+			skip_long = true;
+			used = 0;
+		}
+	}
+	close(fd);
+	if (!skip_long && used > 0)
+	{
+		dd_string matched = {NULL, 0};
+		if (sys_mime_match_line(ld_string_make(buffer, used), extension, &matched) && matched.len != 0 &&
+		    matched.len <= out_cap)
+		{
+			memcpy(out, matched.p, matched.len);
+			*out_len = matched.len;
+			return true;
+		}
 	}
 	return false;
 }
@@ -136,7 +194,6 @@ dd_status sys_native_shell(dd_string path, dd_arena* arena, sys_native_props* ou
 {
 	char name[SYS_POSIX_MAX_PATH];
 	struct stat st;
-	dd_string type = {NULL, 0};
 	dd_string extension = {NULL, 0};
 	const char* home = getenv("HOME");
 	(void)error;
@@ -175,23 +232,24 @@ dd_status sys_native_shell(dd_string path, dd_arena* arena, sys_native_props* ou
 			extension = ld_string_make(dot + 1, leaf.len - (size_t)(dot + 1 - leaf.p));
 		}
 	}
+	uint8_t found_type[SYS_MIME_TYPE_MAX];
+	size_t found_len = 0;
 	out->type_name = dd_string_cstr("application/octet-stream");
 	if (extension.len != 0 && extension.len < SYS_POSIX_MAX_PATH - 2)
 	{
 		// The system's database, then the user's, which is read only when the system's has no answer.
 		char pattern[SYS_POSIX_MAX_PATH];
-		dd_string database = {NULL, 0};
-		bool found = sys_mime_read(arena, "/usr/share/mime/globs2", &database) &&
-		             sys_mime_find(database, extension, &type);
+		bool found = sys_mime_search_file("/usr/share/mime/globs2", extension, found_type, sizeof found_type,
+		                                  &found_len);
 		if (!found && home != NULL && home[0] == '/')
 		{
 			const int n = snprintf(pattern, sizeof pattern, "%s/.local/share/mime/globs2", home);
-			found = n >= 0 && (size_t)n < sizeof pattern && sys_mime_read(arena, pattern, &database) &&
-			        sys_mime_find(database, extension, &type);
+			found = n >= 0 && (size_t)n < sizeof pattern &&
+			        sys_mime_search_file(pattern, extension, found_type, sizeof found_type, &found_len);
 		}
-		if (found && type.len != 0)
+		if (found && found_len != 0)
 		{
-			out->type_name = type;
+			out->type_name = ld_string_make(found_type, found_len);
 		}
 	}
 	out->type_name = dd_arena_string(arena, out->type_name);

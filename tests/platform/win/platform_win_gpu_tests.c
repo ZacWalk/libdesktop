@@ -383,6 +383,104 @@ static void test_a_list_the_shaders_cannot_draw_is_the_rasterisers(dd_test* t)
 	(void)pt_end(&f);
 }
 
+/* One frame of the list the shaders cannot draw: the ring, and a square at each of `marks` places. */
+static void record_ring(dd_test* t, draw_list* list, dd_arena* arena, ld_size size, int marks)
+{
+	memset(list, 0, sizeof *list);
+	draw_recorder rec = draw_list_begin(list, arena);
+	const ld_rect whole = {0, 0, size.width, size.height};
+	const draw_color ground = {0.1f, 0.2f, 0.3f, 1.0f};
+	const draw_color ring = {0.9f, 0.6f, 0.1f, 1.0f};
+	const draw_color mark = {0.2f, 0.8f, 0.4f, 1.0f};
+	draw_list_clear(&rec, whole, ground);
+	const ld_rect box = {12, 10, size.width - 14, size.height - 12};
+	draw_list_stroke_rounded_rect(&rec, box, 18, 3.5f, ring);
+	for (int i = 0; i < marks; ++i)
+	{
+		const ld_rect at = {30 + i * 60, 40, 50 + i * 60, 60};
+		draw_list_fill_rect(&rec, at, mark);
+	}
+	DD_EXPECT_OK(t, draw_list_end(&rec));
+}
+
+/* The rasteriser draws only what changed of a frame the shaders cannot draw, and the copy to the back buffer is only
+   what that buffer lacks: after partial frames, both buffers still hold the rasteriser's picture of the whole. */
+static void test_the_rasterisers_partial_frames_add_up(dd_test* t)
+{
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	if (!open_drawn(t, &f, PT_MAIN, size_of(240, 160)))
+	{
+		expect_the_cpu(t, PT_MAIN);
+		(void)pt_end(&f);
+		return;
+	}
+	pf_native* native = native_of(PT_MAIN);
+	win_gpu_capture_arm(native, true);
+	const pf_window_info info = info_of(PT_MAIN);
+	const ld_rect whole = {0, 0, info.size.width, info.size.height};
+	dd_arena arena;
+	dd_arena_init_growable(&arena, t->alloc, 16384);
+	draw_list list;
+	pf_frame frame;
+	memset(&frame, 0, sizeof frame);
+	frame.list = &list;
+	frame.textures = pf_textures();
+	frame.atlas = pf.atlas;
+	frame.size = info.size;
+	frame.alpha = 255;
+	size_t stride = 0;
+	size_t bytes = 0;
+	DD_EXPECT(t, dd_image_layout(DD_PIXEL_BGRX8, info.size.width, info.size.height, &stride, &bytes));
+	uint8_t* pixels = (uint8_t*)dd_alloc(t->alloc, bytes);
+	const dd_arena_mark mark = dd_arena_save(&arena);
+	for (int marks = 0; marks < 3 && pixels != NULL; ++marks)
+	{
+		record_ring(t, &list, &arena, info.size, marks);
+		if (marks == 0)
+		{
+			frame.damage = whole;
+		}
+		else
+		{
+			const ld_rect changed = {30 + (marks - 1) * 60, 40, 50 + (marks - 1) * 60, 60};
+			frame.damage = changed;
+		}
+		bool presented = false;
+		DD_EXPECT_OK(t, pf_native_present(native, &frame, &presented));
+		DD_EXPECT(t, presented && pf_native_gpu(native));
+		dd_image_view shown;
+		memset(&shown, 0, sizeof shown);
+		if (DD_EXPECT(t, win_gpu_capture_get(native, &shown)))
+		{
+			dd_image_slice raster;
+			memset(&raster, 0, sizeof raster);
+			raster.pixels = pixels;
+			raster.stride = (ptrdiff_t)stride;
+			raster.width = info.size.width;
+			raster.height = info.size.height;
+			raster.format = DD_PIXEL_BGRX8;
+			pf_frame all = frame;
+			all.damage = whole;
+			DD_EXPECT_OK(t, pf_frame_raster(&all, raster, whole));
+			const difference d = compare(&shown, raster, 0);
+			DD_EXPECT(t, d.same_size && d.total != 0 && d.beyond == 0);
+		}
+		dd_arena_restore(&arena, mark);
+	}
+	DD_EXPECT(t, pixels != NULL);
+	if (pixels != NULL)
+	{
+		dd_free(t->alloc, pixels, bytes);
+	}
+	dd_arena_free(&arena);
+	DD_EXPECT_OK(t, pf_window_close(PT_MAIN));
+	(void)pt_end(&f);
+}
+
 static void test_the_software_choice_is_kept(dd_test* t)
 {
 	pt_fixture f;
@@ -745,6 +843,7 @@ static const dd_test_case cases[] = {
 	{"disjoint_partial_presents", test_disjoint_partial_frames_preserve_previous_region},
 	{"resize", test_a_resize_makes_new_buffers},
 	{"rasteriser_fallback", test_a_list_the_shaders_cannot_draw_is_the_rasterisers},
+	{"rasteriser_partial", test_the_rasterisers_partial_frames_add_up},
 	{"software_choice", test_the_software_choice_is_kept},
 	{"two_windows", test_windows_share_the_device},
 	{"device_lost", test_a_lost_device_goes_to_the_cpu},

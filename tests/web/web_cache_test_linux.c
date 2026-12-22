@@ -18,7 +18,7 @@ dd_string web_t_cache_root(const dd_string name, const dd_string stem, const dd_
 	uint8_t value_storage[1024];
 	dd_string base = web_t_env("XDG_CACHE_HOME", dd_slice_u8_make(value_storage, sizeof value_storage));
 	const char* suffix = "";
-	if (base.len == 0)
+	if (base.len == 0 || base.p[0] != '/')
 	{
 		base = web_t_env("HOME", dd_slice_u8_make(value_storage, sizeof value_storage));
 		suffix = "/.cache";

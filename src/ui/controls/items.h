@@ -42,8 +42,9 @@ typedef struct ui_items_row
 /* One cell in a justified row (UI_ITEMS_ROWS), indexed by position. */
 typedef struct ui_items_cell
 {
-	float x;     /* cell's left in content dips */
-	float width; /* cell's width in content dips */
+	float x;      /* cell's left in content dips */
+	float width;  /* cell's width in content dips */
+	float aspect; /* record's cached aspect ratio (width / height), or 0 when none */
 } ui_items_cell;
 
 /* One section in UI_ITEMS_ROWS. */
@@ -97,6 +98,11 @@ typedef struct ui_items_geo
 	void* line_ctx;
 	uint32_t walk; /* the walk's state at position 0 */
 	bool trailing_heading;
+	/* What a line's height depends on besides its record and the width - theme, fonts, row height - folded to a
+	   number; 0: the kind does not say, and every layout walks every line. Else the lines' heights are kept between
+	   layouts, and a record's change (ui_items_changed) walks only from it. */
+	uint64_t metrics;
+	bool forward; /* a line depends on its record and those before it alone: closing one hides only lines after it */
 	/* Rows' (UI_ITEMS_ROWS) */
 	const ui_items_row* rows;
 	uint32_t row_count;
@@ -162,6 +168,11 @@ ld_pointf ui_items_to_content(const ui_items_geo* g, ld_pointf view);
 /* Starts a flow's walks at position 0 again: after a binding, an expand, a change of width. */
 void ui_items_flow_reset(ui_items* items);
 
+/* The record of key changed: its line is taken again and compared with what the last layout kept. False: its line is
+   as it was, and only drawing is due; true: the flow changed - its walks begin again where they must - and a layout is
+   due. key 0, or a kind that names no metrics: every line, true. */
+bool ui_items_changed(ui_items_geo* g, uint64_t key);
+
 /* ---- A call ----------------------------------------------------------------------------------------------------- */
 
 typedef struct ui_items_call ui_items_call;
@@ -188,6 +199,8 @@ typedef void ui_items_heading_fn(const ui_items_call* k, const ui_items_spot* sp
 /* What the kind adds to a record's entry in the snapshot - a tree's open state - after the engine's. */
 typedef void ui_items_entry_fn(const ui_items_call* k, uint32_t position, ui_snapshot_entry* entry);
 typedef void ui_items_section_snapshot_fn(const ui_items_call* k, ui_snapshot_ctx* sc, const ui_items_spot* spot);
+typedef bool ui_items_headings_visit_fn(const ui_items_call* k, const ui_items_spot* spot, ui_items_visit_fn* fn,
+                                        void* ctx);
 
 /* What an engine call works on, built by the kind for each operation. */
 struct ui_items_call
@@ -206,7 +219,8 @@ struct ui_items_call
 	ui_items_heading_fn* heading; /* null: the binding's sections */
 	ui_items_entry_fn* entry;     /* null: nothing more */
 	ui_items_section_snapshot_fn* section_snapshot;
-	void* self;  /* the kind's state, for its functions */
+	ui_items_headings_visit_fn* link_headings; /* optional: splits stacked decorative headings */
+	void* self;                                /* the kind's state, for its functions */
 	bool no_bar; /* the scroller draws no bar - the tiles' minimap stands in for it - so a press is
 	                never the bar's; the wheel still scrolls */
 	bool parent_scroll;
@@ -224,7 +238,6 @@ static inline uint64_t ui_items_section_heading_key(const ui_items_call* k, cons
 
 /* The heading at a spot: the kind's, or the binding's section's. */
 ui_items_heading ui_items_heading_at(const ui_items_call* k, const ui_items_spot* spot, ld_string_buf* text);
-bool ui_list_visit_link_headings(const ui_items_call* k, const ui_items_spot* spot, ui_items_visit_fn* fn, void* ctx);
 
 /* ---- Records, their keys and their state ---------------------------------------------------------------------- */
 
@@ -236,8 +249,24 @@ uint8_t ui_items_state(const ui_binding* b, uint32_t position);
 /* Whether the record of key is selected: its state byte's bit, or - without a state field - it is the focus. */
 bool ui_items_selected(const ui_items* items, const ui_binding* b, uint32_t position);
 
-/* The position of key, the focus's hint tried first; UINT32_MAX where it is not bound. */
+/* The position of key: by an index of the keys where the binding is long, else the focus's hint tried first;
+   UINT32_MAX where it is not bound. */
 uint32_t ui_items_find(const ui_items* items, uint64_t key);
+
+/* The index of keys is built again at the next find: a record's key changed in place. */
+void ui_items_forget(ui_items* items);
+
+/* Frees the engine's blocks - the key index, the selection's keys, a flow's marks, the kind's block: the kind's
+   close. */
+void ui_items_close(ui_items* items);
+
+/* A block of size bytes the kind keeps between calls, from the engine's allocator, freed at ui_items_close; null where
+   the collection has no blocks or the allocator refuses. *fresh: its bytes are not what the kind last left in them -
+   it was just made, at another size, or ui_items_forget or ui_items_kind_stale let it go - and are to be filled. */
+void* ui_items_kind_block(ui_items* items, size_t size, bool* fresh);
+
+/* What the kind keeps in its block is out of date: a record it measured changed. */
+void ui_items_kind_stale(ui_items* items);
 
 /* A record's title as text - its title field's, through the base and the tables - and its other fields as a person
    reads them, joined, into out. */
@@ -263,6 +292,8 @@ dd_status ui_items_bind(ui_ctx* c, ui_items* items, bool gallery_selection, cons
 
 /* The selection, as UI_EV_SELECT carries it. */
 ui_selection ui_items_selection(const ui_items* items);
+
+/* Counts the selection again from the records' bits - the application wrote them - and holds the cursor's bit. */
 void ui_items_sync_selection(ui_items* items);
 
 /* Pointer, keys, text, drags and drops, after the kind has taken what is its own: a heading's press, a chevron, a
@@ -347,6 +378,7 @@ void ui_items_paint_line(ui_paint* p, ld_rectf box, ui_face face, dd_string text
 
 /* A colour at a share of its alpha. */
 ui_color ui_items_fade(ui_color color, float share);
+ui_color ui_tiles_title_color(const ui_theme* theme, const ui_binding* b, const uint8_t* record, ui_color fallback);
 
 /* A part's number for the damage of a record, a heading, a column, a bar: unique in the control, never 0. */
 uint64_t ui_items_part(uint32_t what, uint64_t value);
@@ -355,10 +387,11 @@ enum
 {
 	UI_ITEMS_PART_RECORD = 1,
 	UI_ITEMS_PART_HEADING,
-	UI_ITEMS_PART_HEADER, /* a table's headings */
-	UI_ITEMS_PART_MAP,    /* the tiles' minimap */
-	UI_ITEMS_PART_BAR,    /* the scroll bar */
-	UI_ITEMS_PART_BAND    /* the band a drag selects by */
+	UI_ITEMS_PART_HEADER,   /* a table's headings */
+	UI_ITEMS_PART_MAP,      /* the tiles' minimap */
+	UI_ITEMS_PART_MAP_VIEW, /* the tiles' minimap viewport indicator */
+	UI_ITEMS_PART_BAR,      /* the scroll bar */
+	UI_ITEMS_PART_BAND      /* the band a drag selects by */
 };
 
 /* ---- Templates (templates.c) ---------------------------------------------------------------------------------- */

@@ -34,7 +34,6 @@ extern const dd_test_suite txt_buffer_suite;
 extern const dd_test_suite txt_syntax_suite;
 extern const dd_test_suite txt_markdown_suite;
 extern const dd_test_suite txt_table_suite;
-extern const dd_test_suite txt_lines_suite;
 
 /* ---- Corpora ------------------------------------------------------------------------------------------------ */
 
@@ -161,9 +160,5 @@ void txt_digest_note(txt_digest* d, const char* what);
 
 /* Makes the corpus with generate and holds it to golden/<name>.digest. */
 bool txt_digest_check(dd_test* t, const char* name, txt_digest_fn* generate);
-
-/* The golden file of the host's case mappings, which differ by host: text_case_<backend>.txt, named by the file of
-   text_case_host_<backend>.c that CMake builds. */
-extern const char* const txt_test_case_golden;
 
 #endif

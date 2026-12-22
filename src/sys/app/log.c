@@ -7,7 +7,9 @@
 
 // Purpose: the log (log.h). One block holds the instance: its state, the table of distinct messages SYS_LOG_ONCE has
 // logged, the line being formatted, the path of the file, and a ring of the latest lines for a reader. A line is
-// formatted in that block and written with one positional write, so a line costs no allocation.
+// formatted in that block and written with one positional write, so a line costs no allocation. A line of usual length
+// is copied to the writer's stack and its place in the file reserved under the lock, and the disk write is made after
+// the lock is let go, so a slow disk holds up only the thread that logged.
 
 #include "app_internal.h"
 
@@ -21,8 +23,18 @@ enum
 	SYS_LOG_MIN_LINE = 64,
 	SYS_LOG_CONTEXT_COLUMNS = 32,
 	// A kept line's record in the ring: its length in four bytes, then its text.
-	SYS_LOG_RECORD_HEADER = 4
+	SYS_LOG_RECORD_HEADER = 4,
+	// The longest line written to the file outside the lock; a longer one is written under it.
+	SYS_LOG_OUTSIDE_LINE = 1024
 };
+
+// A line to write to the file once the lock is let go: its bytes and the place reserved for them.
+typedef struct sys_log_pending
+{
+	uint64_t at;
+	size_t len;
+	uint8_t bytes[SYS_LOG_OUTSIDE_LINE];
+} sys_log_pending;
 
 struct sys_log
 {
@@ -30,12 +42,14 @@ struct sys_log
 	size_t size; // the block's, for destroy
 	sys_log_config config;
 	sys_mutex lock;
+	sys_mutex* lock_ptr; // points at lock so const getters can take it shared without casting away const
 	sys_file file;
 	bool open;
-	bool truncated;
-	uint64_t offset;   // the bytes the file holds
-	size_t counted;    // the text counted against max_bytes
-	uint64_t start_ns; // the first line's time: the milliseconds are since then
+	uint32_t truncated; // atomic so sys_log_truncated is lock-free
+	uint32_t writing;   // atomic: the writes made outside the lock that have not finished; close waits for them
+	uint64_t offset;    // the bytes the file holds
+	size_t counted;     // the text counted against max_bytes
+	uint64_t start_ns;  // the first line's time: the milliseconds are since then
 	sys_log_observer_fn observer;
 	void* observer_ctx;
 	uint64_t* once; // hashes of the distinct messages SYS_LOG_ONCE has logged
@@ -46,6 +60,8 @@ struct sys_log
 	size_t ring_used;
 	uint64_t first_number; // the number of the oldest line kept; next_number when none is
 	uint64_t next_number;  // the number the next line takes: 1 for the first
+	uint64_t cache_number; // cached cursor line number (0 = invalid) for O(1) sequential sys_log_read
+	size_t cache_at;       // byte offset in ring for cache_number
 	size_t path_len;
 	uint8_t path[SYS_LOG_PATH_MAX];
 	size_t previous_len;
@@ -116,6 +132,7 @@ dd_status sys_log_init(dd_slice_u8 block, const sys_log_config* config, sys_log*
 	log->magic = SYS_LOG_MAGIC;
 	log->size = total;
 	log->config = *config;
+	log->lock_ptr = &log->lock;
 	if (log->config.line_bytes < SYS_LOG_MIN_LINE)
 	{
 		log->config.line_bytes = SYS_LOG_MIN_LINE;
@@ -177,17 +194,23 @@ void sys_log_set_observer(sys_log* log, sys_log_observer_fn fn, void* ctx)
 
 dd_string sys_log_path(const sys_log* log)
 {
-	return dd_string_make(log->path, log->path_len);
+	sys_mutex_lock_shared(log->lock_ptr);
+	const dd_string path = dd_string_make(log->path, log->path_len);
+	sys_mutex_unlock_shared(log->lock_ptr);
+	return path;
 }
 
 dd_string sys_log_previous_path(const sys_log* log)
 {
-	return dd_string_make(log->previous, log->previous_len);
+	sys_mutex_lock_shared(log->lock_ptr);
+	const dd_string path = dd_string_make(log->previous, log->previous_len);
+	sys_mutex_unlock_shared(log->lock_ptr);
+	return path;
 }
 
 bool sys_log_truncated(const sys_log* log)
 {
-	return log->truncated;
+	return sys_atomic_load_u32(&log->truncated) != 0;
 }
 
 static bool is_session_summary(dd_string context)
@@ -201,80 +224,92 @@ static uint8_t lower(uint8_t c)
 	return c >= 'A' && c <= 'Z' ? (uint8_t)(c - 'A' + 'a') : c;
 }
 
-// The first place at or after from where pattern begins in text, ignoring ASCII case; text.len when there is none.
-static size_t find_ci(dd_view_u8 text, dd_string pattern, size_t from)
+// Characters that terminate a username following \users\, /users/ or /home/ in logs and crash reports.
+static bool is_user_delimiter(uint8_t c)
 {
-	if (pattern.len == 0 || text.len < pattern.len)
-	{
-		return text.len;
-	}
-	for (size_t at = from; at + pattern.len <= text.len; ++at)
-	{
-		size_t k = 0;
-		while (k < pattern.len && lower(text.p[at + k]) == lower(pattern.p[k]))
-		{
-			++k;
-		}
-		if (k == pattern.len)
-		{
-			return at;
-		}
-	}
-	return text.len;
+	return c == '\\' || c == '/' || c == '\n' || c == '\r' || c == '\0' || c == ' ' || c == '\t' || c == '"' ||
+	       c == '\'' || c == ':' || c == ',' || c == ';' || c == ')' || c == ']' || c == '>' || c == '}' || c == '?' ||
+	       c == '&' || c == '|';
 }
 
-// The scrub, in place in buf, whose first *len bytes are the text. Returns false when the result did not fit, and the
-// text was cut.
-static bool scrub_in_place(dd_slice_u8 buf, size_t* len)
+// Whether src at index at begins with \users\, /users/ or /home/ (ASCII case-insensitive).
+static bool match_user_prefix(dd_string src, size_t at, size_t* prefix_len)
 {
-	static const char* const users[] = {"\\users\\", "/users/", "/home/"};
-	static const dd_string token = DD_STR("%user%");
-	for (size_t u = 0; u < sizeof users / sizeof users[0]; ++u)
+	static const char* const prefixes[] = {"\\users\\", "/users/", "/home/"};
+	static const size_t lengths[] = {7, 7, 6};
+	for (size_t u = 0; u < sizeof prefixes / sizeof prefixes[0]; ++u)
 	{
-		const dd_string pattern = dd_string_cstr(users[u]);
-		size_t at = find_ci(dd_view_u8_make(buf.p, *len), pattern, 0);
-		while (at < *len)
+		const size_t n = lengths[u];
+		if (at + n <= src.len)
 		{
-			const size_t begin = at + pattern.len;
+			size_t k = 0;
+			while (k < n && lower(src.p[at + k]) == (uint8_t)prefixes[u][k])
+			{
+				++k;
+			}
+			if (k == n)
+			{
+				*prefix_len = n;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Single-pass O(N) scrub from src into non-overlapping dst. Returns false if dst could not hold the scrubbed text.
+static bool scrub_copy(dd_string src, dd_slice_u8 dst, size_t* out_len)
+{
+	static const dd_string token = DD_STR("%user%");
+	size_t r = 0;
+	size_t w = 0;
+	while (r < src.len)
+	{
+		size_t prefix_len = 0;
+		if ((src.p[r] == '\\' || src.p[r] == '/') && match_user_prefix(src, r, &prefix_len))
+		{
+			const size_t begin = r + prefix_len;
 			size_t end = begin;
-			size_t removed;
-			while (end < *len && buf.p[end] != '\\' && buf.p[end] != '/')
+			while (end < src.len && !is_user_delimiter(src.p[end]))
 			{
 				++end;
 			}
-			if (end == begin)
+			if (end > begin)
 			{
-				at = find_ci(dd_view_u8_make(buf.p, *len), pattern, begin);
+				if (dst.len - w < prefix_len + token.len)
+				{
+					const size_t copy_prefix = prefix_len < dst.len - w ? prefix_len : dst.len - w;
+					if (copy_prefix != 0)
+					{
+						memcpy(dst.p + w, src.p + r, copy_prefix);
+						w += copy_prefix;
+					}
+					*out_len = w;
+					return false;
+				}
+				memcpy(dst.p + w, src.p + r, prefix_len);
+				w += prefix_len;
+				memcpy(dst.p + w, token.p, token.len);
+				w += token.len;
+				r = end;
 				continue;
 			}
-			removed = end - begin;
-			if (*len - removed + token.len > buf.len)
-			{
-				// The replacement is not kept whole: the text is cut where this name begins.
-				*len = begin;
-				return false;
-			}
-			memmove(buf.p + begin + token.len, buf.p + end, *len - end);
-			memcpy(buf.p + begin, token.p, token.len);
-			*len = *len - removed + token.len;
-			at = find_ci(dd_view_u8_make(buf.p, *len), pattern, begin + token.len);
 		}
+		if (w >= dst.len)
+		{
+			*out_len = w;
+			return false;
+		}
+		dst.p[w++] = src.p[r++];
 	}
+	*out_len = w;
 	return true;
 }
 
 dd_status sys_log_scrub_user(dd_string text, dd_slice_u8 storage, dd_string* out)
 {
-	size_t len = text.len;
-	if (storage.len < text.len)
-	{
-		return DD_TOO_SMALL;
-	}
-	if (text.len != 0)
-	{
-		memcpy(storage.p, text.p, text.len);
-	}
-	if (!scrub_in_place(storage, &len))
+	size_t len = 0;
+	if (!scrub_copy(text, storage, &len))
 	{
 		return DD_TOO_SMALL;
 	}
@@ -342,16 +377,12 @@ static size_t format_line(sys_log* log, dd_string context, dd_string message)
 		n = cap;
 	}
 
-	// The message is copied after the header, then scrubbed in place within what remains. A message cut to fit ends with
-	// "...", so a reader can tell it was.
+	// The message is scrubbed directly into what remains of log->line in one O(N) pass. A message cut to fit ends
+	// with "...", so a reader can tell it was.
 	room = cap - n;
-	text_len = message.len < room ? message.len : room;
-	if (text_len != 0)
-	{
-		memcpy(out + n, message.p, text_len);
-	}
-	fits = scrub_in_place(dd_slice_u8_make(out + n, room), &text_len);
-	if (!fits || message.len > room)
+	text_len = 0;
+	fits = scrub_copy(message, dd_slice_u8_make(out + n, room), &text_len);
+	if (!fits)
 	{
 		const size_t keep = room >= 3 ? room - 3 : 0;
 		if (text_len > keep)
@@ -367,21 +398,41 @@ static size_t format_line(sys_log* log, dd_string context, dd_string message)
 	return n + text_len;
 }
 
-static void write_to_file(sys_log* log, dd_view_u8 data)
+// Writes data at a place in the file; the bytes written.
+static size_t write_at(sys_file* file, uint64_t at, dd_view_u8 data)
 {
 	size_t written = 0;
 	while (written < data.len)
 	{
 		size_t done = 0;
-		if (sys_file_write_at(&log->file, log->offset + written, ld_view_u8_from(data, written), &done, NULL) !=
-		        DD_OK ||
-		    done == 0)
+		if (sys_file_write_at(file, at + written, ld_view_u8_from(data, written), &done, NULL) != DD_OK || done == 0)
 		{
 			break;
 		}
 		written += done;
 	}
-	log->offset += written;
+	return written;
+}
+
+static void write_to_file(sys_log* log, dd_view_u8 data)
+{
+	log->offset += write_at(&log->file, log->offset, data);
+}
+
+// Reserves the line's place in the file and copies it to pending, to be written once the lock is let go; a line too long
+// for pending is written now. A write that fails after its place was reserved leaves zeros there.
+static void write_later(sys_log* log, dd_view_u8 data, sys_log_pending* pending)
+{
+	if (data.len > sizeof pending->bytes)
+	{
+		write_to_file(log, data);
+		return;
+	}
+	memcpy(pending->bytes, data.p, data.len);
+	pending->len = data.len;
+	pending->at = log->offset;
+	log->offset += data.len;
+	(void)sys_atomic_add_u32(&log->writing, 1);
 }
 
 // Copies bytes into the ring at a position, wrapping at its end.
@@ -453,6 +504,10 @@ static void keep_line(sys_log* log, dd_view_u8 text)
 		log->ring_used -= dropped;
 		log->first_number += 1;
 	}
+	if (log->cache_number != 0 && log->cache_number < log->first_number)
+	{
+		log->cache_number = 0;
+	}
 	header[0] = (uint8_t)len;
 	header[1] = (uint8_t)(len >> 8);
 	header[2] = (uint8_t)(len >> 16);
@@ -462,16 +517,16 @@ static void keep_line(sys_log* log, dd_view_u8 text)
 	log->ring_used += SYS_LOG_RECORD_HEADER + len;
 }
 
-// Delivers a line that is formatted (or the marker), its line end included: to the file, the ring, the observer, and the
-// count against the cap.
-static void deliver(sys_log* log, sys_log_level level, dd_view_u8 data)
+// Delivers a line that is formatted (or the marker), its line end included: to the file (through pending), the ring, the
+// observer, and the count against the cap.
+static void deliver(sys_log* log, sys_log_level level, dd_view_u8 data, sys_log_pending* pending)
 {
 	if (level != SYS_LOG_TRACE)
 	{
 		const size_t text = data.len != 0 && data.p[data.len - 1] == '\n' ? data.len - 1 : data.len;
 		if (log->open)
 		{
-			write_to_file(log, data);
+			write_later(log, data, pending);
 			sys_crash_keep_log(dd_string_of_bytes(data));
 		}
 		keep_line(log, dd_view_u8_make(data.p, text));
@@ -485,14 +540,14 @@ static void deliver(sys_log* log, sys_log_level level, dd_view_u8 data)
 		return;
 	}
 	log->counted += data.len;
-	if (!log->truncated && log->counted >= log->config.max_bytes)
+	if (sys_atomic_load_u32(&log->truncated) == 0 && log->counted >= log->config.max_bytes)
 	{
 		char marker[160];
 		const int n = snprintf(marker, sizeof marker,
 		                       "*** log truncated at %" PRIu64 " bytes - only end-of-session summaries follow ***\n",
 		                       (uint64_t)log->config.max_bytes);
 		size_t marker_len;
-		log->truncated = true;
+		sys_atomic_store_u32(&log->truncated, 1);
 		if (n <= 0)
 		{
 			return;
@@ -544,23 +599,30 @@ static bool once_new(sys_log* log, dd_string context, dd_string message)
 
 void sys_log_write(sys_log* log, sys_log_level level, dd_string context, dd_string message)
 {
+	sys_log_pending pending;
 	bool once_taken;
+	pending.len = 0;
 	if (log == NULL || log->magic != SYS_LOG_MAGIC)
 	{
 		return;
 	}
 	sys_mutex_lock_exclusive(&log->lock);
 	once_taken = level == SYS_LOG_ONCE && (log->config.once_capacity == 0 || !once_new(log, context, message));
-	if (!once_taken && (!log->truncated || is_session_summary(context)))
+	if (!once_taken && (sys_atomic_load_u32(&log->truncated) == 0 || is_session_summary(context)))
 	{
 		size_t n = format_line(log, context, message);
 		if (n < log->config.line_bytes)
 		{
 			log->line[n++] = '\n';
 		}
-		deliver(log, level, dd_view_u8_make(log->line, n));
+		deliver(log, level, dd_view_u8_make(log->line, n), &pending);
 	}
 	sys_mutex_unlock_exclusive(&log->lock);
+	if (pending.len != 0)
+	{
+		(void)write_at(&log->file, pending.at, dd_view_u8_make(pending.bytes, pending.len));
+		(void)sys_atomic_add_u32(&log->writing, UINT32_MAX);
+	}
 }
 
 void sys_log_close(sys_log* log)
@@ -572,6 +634,11 @@ void sys_log_close(sys_log* log)
 	sys_mutex_lock_exclusive(&log->lock);
 	if (log->open)
 	{
+		// A line whose place is reserved is written outside the lock; the file stays open until it is.
+		while (sys_atomic_load_u32(&log->writing) != 0)
+		{
+			sys_thread_yield();
+		}
 		sys_file_close(&log->file);
 	}
 	log->file.native = 0;
@@ -621,7 +688,7 @@ dd_status sys_log_open(sys_log* log, dd_string path, dd_string previous, dd_erro
 	log->file = file;
 	log->open = true;
 	log->offset = 0;
-	log->truncated = false;
+	sys_atomic_store_u32(&log->truncated, 0);
 	log->counted = 0;
 	sys_mutex_unlock_exclusive(&log->lock);
 	return DD_OK;
@@ -697,15 +764,28 @@ dd_status sys_log_read(sys_log* log, sys_log_cursor* cursor, sys_log_lines lines
 		}
 		cursor->next = log->first_number;
 	}
-	// The record of the cursor's line: the oldest's position, stepped past the lines before it.
-	at = log->ring_head;
-	number = log->first_number;
-	while (log->ring_used != 0 && number < cursor->next && number < log->next_number)
+	if (log->ring_used == 0 || cursor->next >= log->next_number)
+	{
+		sys_mutex_unlock_exclusive(&log->lock);
+		return DD_OK;
+	}
+	// Start from the cached position when it matches or precedes cursor->next (O(1) for sequential readers).
+	if (log->cache_number >= log->first_number && log->cache_number <= cursor->next)
+	{
+		at = log->cache_at;
+		number = log->cache_number;
+	}
+	else
+	{
+		at = log->ring_head;
+		number = log->first_number;
+	}
+	while (number < cursor->next && number < log->next_number)
 	{
 		at = ring_next(log, at);
 		++number;
 	}
-	while (n < lines.len && log->ring_used != 0 && number < log->next_number)
+	while (n < lines.len && number < log->next_number)
 	{
 		const size_t len = ring_record_len(log, at);
 		if (len > storage.len - used)
@@ -724,6 +804,8 @@ dd_status sys_log_read(sys_log* log, sys_log_cursor* cursor, sys_log_lines lines
 		at = ring_next(log, at);
 		++number;
 	}
+	log->cache_number = number;
+	log->cache_at = at;
 	if (status == DD_OK)
 	{
 		cursor->next = number > cursor->next ? number : cursor->next;

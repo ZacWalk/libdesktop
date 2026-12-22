@@ -330,6 +330,66 @@ static void log_previous(dd_test* t)
 	sys_log_destroy(log, t->alloc);
 }
 
+enum
+{
+	LOG_THREADS = 4,
+	LOG_THREAD_LINES = 200
+};
+
+static void log_from_thread(void* ctx)
+{
+	for (int i = 0; i < LOG_THREAD_LINES; ++i)
+	{
+		sys_log_write((sys_log*)ctx, SYS_LOG_MESSAGE, dd_string_cstr("thread"), dd_string_cstr("a line"));
+	}
+}
+
+static void log_threads(dd_test* t)
+{
+	const size_t cap = 64 * 1024;
+	uint8_t* raw = (uint8_t*)dd_alloc(t->alloc, cap);
+	sys_thread threads[LOG_THREADS];
+	int started = 0;
+	st_path p;
+	const dd_string path = st_path_in(t, &p, "threads.log");
+	sys_log* log = log_roomy(t);
+	if (log == NULL || raw == NULL || !log_open(t, log, path, dd_string_make(NULL, 0)))
+	{
+		sys_log_destroy(log, t->alloc);
+		dd_free(t->alloc, raw, cap);
+		return;
+	}
+	while (started < LOG_THREADS && DD_EXPECT_OK(t, sys_thread_start(&threads[started], log_from_thread, log, NULL)))
+	{
+		++started;
+	}
+	for (int i = 0; i < started; ++i)
+	{
+		sys_thread_join(&threads[i]);
+	}
+	sys_log_close(log);
+	// Lines written at once from many threads, each to its own place in the file, are all there, whole and apart.
+	const dd_view_u8 bytes = st_read_whole(t, path, dd_slice_u8_make(raw, cap));
+	size_t lines = 0;
+	size_t whole = 0;
+	size_t start = 0;
+	for (size_t i = 0; i < bytes.len; ++i)
+	{
+		if (bytes.p[i] == '\n')
+		{
+			++lines;
+			whole += i - start >= 6 && memcmp(bytes.p + i - 6, "a line", 6) == 0 &&
+			         memchr(bytes.p + start, 0, i - start) == NULL;
+			start = i + 1;
+		}
+	}
+	DD_EXPECT_EQ_U64(t, (uint64_t)started * LOG_THREAD_LINES, lines);
+	DD_EXPECT_EQ_U64(t, lines, whole);
+	DD_EXPECT_EQ_U64(t, start, bytes.len);
+	sys_log_destroy(log, t->alloc);
+	dd_free(t->alloc, raw, cap);
+}
+
 typedef struct log_observed
 {
 	uint8_t lines[3][128];
@@ -539,6 +599,7 @@ static const dd_test_case log_cases[] = {
 	{"once", log_once},
 	{"cut", log_cut},
 	{"previous", log_previous},
+	{"threads", log_threads},
 	{"observer", log_observer},
 	{"empty_path", log_empty_path},
 	{"in_block", log_in_block},

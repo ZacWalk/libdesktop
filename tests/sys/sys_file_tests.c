@@ -41,6 +41,36 @@ static void file_open_failures(dd_test* t)
 	DD_EXPECT(t, file.native == 0);
 }
 
+// An exclusive lock keeps another open of the file from any lock until it is released; shared locks share.
+static void file_lock(dd_test* t)
+{
+	st_path p;
+	const dd_string path = st_path_in(t, &p, "locked.bin");
+	sys_file first;
+	sys_file second;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	if (!st_write_text(t, path, "lock") || !DD_EXPECT_OK(t, sys_file_open(path, st_open_write, &first, &error)))
+	{
+		return;
+	}
+	if (DD_EXPECT_OK(t, sys_file_open(path, st_open_write, &second, &error)))
+	{
+		DD_EXPECT_OK(t, sys_file_lock(&first, true, 0, &error));
+		DD_EXPECT_STATUS(t, DD_TIMEOUT, sys_file_lock(&second, true, 0, &error));
+		DD_EXPECT_STATUS(t, DD_TIMEOUT, sys_file_lock(&second, false, 20, &error));
+		sys_file_unlock(&first);
+		DD_EXPECT_OK(t, sys_file_lock(&second, false, 0, &error));
+		DD_EXPECT_OK(t, sys_file_lock(&first, false, 0, &error));
+		sys_file_unlock(&first);
+		sys_file_unlock(&second);
+		DD_EXPECT_OK(t, sys_file_lock(&second, true, SYS_WAIT_INFINITE, &error));
+		sys_file_unlock(&second);
+		sys_file_close(&second);
+	}
+	sys_file_close(&first);
+}
+
 static void file_offsets(dd_test* t)
 {
 	st_path p;
@@ -646,6 +676,7 @@ static void file_mapping_reader(dd_test* t)
 static const dd_test_case file_cases[] = {
 	{"create_exclusive", file_create_exclusive},
 	{"open_failures", file_open_failures},
+	{"lock", file_lock},
 	{"offsets", file_offsets},
 	{"set_size", file_set_size},
 	{"info", file_info},

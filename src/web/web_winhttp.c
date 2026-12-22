@@ -44,7 +44,7 @@ static wchar_t* to_wide(const dd_string text, dd_arena* arena, DWORD* chars)
 	}
 	const int32_t count = text.len == 0 ? 0
 	                                    : MultiByteToWideChar(CP_UTF8, 0, (LPCSTR)text.p, (int32_t)text.len, NULL, 0);
-	if (count < 0)
+	if (count < 0 || (count == 0 && text.len != 0))
 	{
 		return NULL;
 	}
@@ -64,34 +64,42 @@ static wchar_t* to_wide(const dd_string text, dd_arena* arena, DWORD* chars)
 	return wide;
 }
 
-// A wide string, of up to length characters and ending at a NUL if one comes first, as UTF-8 in arena. Empty where it
-// cannot be converted.
-static dd_string to_utf8(const wchar_t* wide, const size_t length, dd_arena* arena)
+// A wide string, of up to length characters and ending at a NUL if one comes first, as UTF-8 in arena. Returns
+// DD_NO_MEMORY on arena refusal, DD_IO if conversion fails, or DD_OK with *out set (empty for empty input).
+static dd_status to_utf8_status(const wchar_t* wide, const size_t length, dd_arena* arena, dd_string* out)
 {
 	size_t chars = 0;
 	while (chars < length && wide[chars] != 0)
 	{
 		++chars;
 	}
-	const dd_string empty = {NULL, 0};
-	if (chars == 0 || chars >= INT_MAX)
+	*out = dd_string_cstr("");
+	if (chars == 0)
 	{
-		return empty;
+		return DD_OK;
+	}
+	if (chars >= INT_MAX)
+	{
+		return DD_IO;
 	}
 
 	const int32_t bytes = WideCharToMultiByte(CP_UTF8, 0, wide, (int32_t)chars, NULL, 0, NULL, NULL);
 	if (bytes <= 0)
 	{
-		return empty;
+		return DD_IO;
 	}
 	uint8_t* const text = (uint8_t*)dd_arena_alloc_uninit(arena, (size_t)bytes + 1, 1);
 	if (text == NULL)
 	{
-		return empty;
+		return DD_NO_MEMORY;
 	}
-	WideCharToMultiByte(CP_UTF8, 0, wide, (int32_t)chars, (LPSTR)text, bytes, NULL, NULL);
+	if (WideCharToMultiByte(CP_UTF8, 0, wide, (int32_t)chars, (LPSTR)text, bytes, NULL, NULL) <= 0)
+	{
+		return DD_IO;
+	}
 	text[bytes] = 0;
-	return ld_string_make(text, (size_t)bytes);
+	*out = ld_string_make(text, (size_t)bytes);
+	return DD_OK;
 }
 
 static dd_status winhttp_failure(dd_error* error, const char* what)
@@ -113,8 +121,14 @@ static void set_session_options(HINTERNET session)
 	DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
 #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
 	protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-#endif
+	if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols))
+	{
+		protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+		WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols);
+	}
+#else
 	WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols);
+#endif
 #if defined(WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL) && defined(WINHTTP_PROTOCOL_FLAG_HTTP2)
 	DWORD http = WINHTTP_PROTOCOL_FLAG_HTTP2;
 	WinHttpSetOption(session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http, sizeof http);
@@ -137,8 +151,9 @@ dd_status web_backend_host_open(web_host* host, dd_error* error)
 		return web_fail(error, DD_INVALID_ARGUMENT, "the host's name or user agent is too long");
 	}
 
-	HINTERNET const session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-	                                      WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+	const DWORD access = host->loopback ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+	HINTERNET const session = WinHttpOpen(agent, access, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+	                                      WINHTTP_FLAG_ASYNC);
 	if (session == NULL)
 	{
 		dd_arena_free(&scratch);
@@ -219,21 +234,34 @@ static dd_status deliver_raw_headers(web_xfer* x, HINTERNET request)
 	return web_xfer_header(x, ld_view_u8_make(octets, length));
 }
 
-// The URL the response came from, after the redirects WinHTTP followed.
-static dd_string request_url(HINTERNET request, dd_arena* arena)
+// The URL the response came from, after the redirects WinHTTP followed. Returns DD_NO_MEMORY on arena refusal.
+static dd_status request_url_status(HINTERNET request, dd_arena* arena, dd_string* out)
 {
-	const dd_string empty = {NULL, 0};
+	*out = ld_string_make(NULL, 0);
 	DWORD size = 0;
 	if (!WinHttpQueryOption(request, WINHTTP_OPTION_URL, NULL, &size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
 	    size >= sizeof(wchar_t))
 	{
 		wchar_t* const where = (wchar_t*)dd_arena_alloc_uninit(arena, size, sizeof(wchar_t));
-		if (where != NULL && WinHttpQueryOption(request, WINHTTP_OPTION_URL, where, &size))
+		if (where == NULL)
 		{
-			return to_utf8(where, size / sizeof(wchar_t), arena);
+			return DD_NO_MEMORY;
+		}
+		if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, where, &size))
+		{
+			dd_string text = {NULL, 0};
+			const dd_status conv = to_utf8_status(where, size / sizeof(wchar_t), arena, &text);
+			if (conv == DD_NO_MEMORY)
+			{
+				return DD_NO_MEMORY;
+			}
+			if (conv == DD_OK && text.len != 0)
+			{
+				*out = text;
+			}
 		}
 	}
-	return empty;
+	return DD_OK;
 }
 
 // ---- One synchronous request --------------------------------------------------------------------------------------
@@ -250,6 +278,9 @@ typedef struct win_transfer
 	DWORD error;
 	DWORD count;
 	DWORD timeout;
+	// The moment the whole request gives up; zero for none.
+	uint64_t total_deadline_ns;
+	bool callback_installed;
 } win_transfer;
 
 static void CALLBACK transfer_callback(HINTERNET handle, DWORD_PTR context, DWORD status, LPVOID info, DWORD length)
@@ -292,23 +323,28 @@ static void close_transfer(win_transfer* t)
 	HINTERNET const request = t->request;
 	t->request = NULL;
 	WinHttpCloseHandle(request);
-	WaitForSingleObject(t->closed, INFINITE);
+	if (t->callback_installed)
+	{
+		WaitForSingleObject(t->closed, INFINITE);
+	}
 }
 
-// Waits for the operation begun on the request, for its deadline. One that passes is cancelled and answers
-// ERROR_WINHTTP_TIMEOUT; one that a cancel request reaches answers ERROR_CANCELLED. The wait wakes at least every 100
-// milliseconds to look for the cancel, so a transfer that stalls is cancelled promptly.
+// Waits for the operation begun on the request, for its deadline, or the request's total one when that comes first.
+// One that passes is cancelled and answers
+// ERROR_WINHTTP_TIMEOUT; one that a cancel request reaches answers ERROR_CANCELLED. When cancel is given, the wait
+// wakes at least every 100 milliseconds to look for it, so a transfer that stalls is cancelled promptly.
 static DWORD await_operation(win_transfer* t, const sys_cancel* cancel)
 {
-	const uint64_t deadline = web_now_ns() + (uint64_t)t->timeout * 1000000u;
+	const uint64_t deadline = web_within_total(web_now_ns() + (uint64_t)t->timeout * 1000000u, t->total_deadline_ns);
 	for (;;)
 	{
 		const uint64_t now = web_now_ns();
-		DWORD wait = now < deadline ? (DWORD)((deadline - now) / 1000000u) + 1u : 0u;
-		if (wait > 100u)
+		uint64_t wait_ms = now < deadline ? (deadline - now) / 1000000u + 1u : 0u;
+		if (cancel != NULL && wait_ms > 100u)
 		{
-			wait = 100u;
+			wait_ms = 100u;
 		}
+		const DWORD wait = wait_ms > (uint64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)wait_ms;
 		if (WaitForSingleObject(t->done, wait) == WAIT_OBJECT_0)
 		{
 			return t->error;
@@ -355,6 +391,10 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 	if (connect == NULL)
 	{
 		return web_fail(error, DD_IO, "the host is not open");
+	}
+	if (x->body.len > (size_t)UINT32_MAX)
+	{
+		return web_fail(error, DD_TOO_LARGE, "the request body is larger than WinHTTP can send");
 	}
 
 	const wchar_t* const verb = x->request->verb == WEB_POST ? L"POST" : L"GET";
@@ -403,6 +443,7 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 	memset(&t, 0, sizeof t);
 	t.request = request;
 	t.timeout = (DWORD)timeout;
+	t.total_deadline_ns = web_total_deadline(x->started_ns, x->request);
 	t.done = CreateEventW(NULL, FALSE, FALSE, NULL);
 	t.closed = CreateEventW(NULL, TRUE, FALSE, NULL);
 	if (t.done == NULL || t.closed == NULL)
@@ -419,17 +460,23 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 		return web_fail(error, DD_NO_MEMORY, "no event for the request");
 	}
 	const DWORD_PTR context = (DWORD_PTR)(uintptr_t)&t;
-	if (status == DD_OK &&
-	    (!WinHttpSetOption(request, WINHTTP_OPTION_CONTEXT_VALUE, (LPVOID)&context, sizeof context) ||
-	     WinHttpSetStatusCallback(request, transfer_callback,
-	                              WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
-	                                  WINHTTP_CALLBACK_FLAG_HANDLES,
-	                              0) == WINHTTP_INVALID_STATUS_CALLBACK))
+	if (status == DD_OK)
 	{
-		status = winhttp_failure(error, "the callback could not be set");
+		if (!WinHttpSetOption(request, WINHTTP_OPTION_CONTEXT_VALUE, (LPVOID)&context, sizeof context) ||
+		    WinHttpSetStatusCallback(request, transfer_callback,
+		                             WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
+		                                 WINHTTP_CALLBACK_FLAG_HANDLES,
+		                             0) == WINHTTP_INVALID_STATUS_CALLBACK)
+		{
+			status = winhttp_failure(error, "the callback could not be set");
+		}
+		else
+		{
+			t.callback_installed = true;
+		}
 	}
 
-	const DWORD body_length = x->body.len > (size_t)UINT32_MAX ? UINT32_MAX : (DWORD)x->body.len;
+	const DWORD body_length = (DWORD)x->body.len;
 	if (status == DD_OK)
 	{
 		const BOOL sent = WinHttpSendRequest(request, headers, header_chars, (LPVOID)x->body.p, body_length,
@@ -464,7 +511,11 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 
 	if (status == DD_OK)
 	{
-		x->url = request_url(request, x->arena);
+		const dd_status url_status = request_url_status(request, x->arena, &x->url);
+		if (url_status == DD_NO_MEMORY)
+		{
+			status = web_fail(error, DD_NO_MEMORY, "no memory for the URL");
+		}
 	}
 
 	if (status == DD_OK)
@@ -511,7 +562,11 @@ dd_status web_backend_transfer(web_host* host, web_xfer* x, dd_error* error)
 	CloseHandle(t.closed);
 	if (status == DD_OK && x->url.p == NULL)
 	{
-		x->url = web_host_url(host, x->target, x->arena);
+		status = web_host_url(host, x->target, x->arena, &x->url);
+		if (status != DD_OK)
+		{
+			web_fail(error, status, "no memory for the URL");
+		}
 	}
 	return status;
 }
@@ -543,7 +598,7 @@ dd_status web_backend_session_open(web_async_session* s, dd_error* error)
 	set_session_options(session);
 	DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
 	WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof decompression);
-	DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+	DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
 	WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof redirects);
 
 	s->native[0] = (void*)session;
@@ -559,12 +614,13 @@ void web_backend_session_close(web_async_session* s)
 	s->native[0] = NULL;
 }
 
-// Arms the deadline of the operation a callback has just begun: it gives up after the request's timeout.
+// Arms the deadline of the operation a callback has just begun: it gives up after the request's timeout, or at the
+// request's total deadline when that comes first.
 static void set_deadline(web_async_slot* slot)
 {
 	web_async_session* const s = slot->session;
 	sys_mutex_lock_exclusive(&s->lock);
-	slot->deadline_ns = web_now_ns() + (uint64_t)slot->timeout_ms * 1000000u;
+	slot->deadline_ns = web_within_total(web_now_ns() + (uint64_t)slot->timeout_ms * 1000000u, slot->total_deadline_ns);
 	sys_mutex_unlock_exclusive(&s->lock);
 }
 
@@ -573,11 +629,19 @@ static void set_deadline(web_async_slot* slot)
 static uint64_t service_request(web_async_session* s, web_async_slot* slot, const uint64_t now)
 {
 	sys_mutex_lock_exclusive(&s->lock);
-	if (slot->state != WEB_SLOT_RUNNING || slot->native[1] == NULL || slot->callback_depth != 0)
+	if (slot->state != WEB_SLOT_RUNNING || slot->native[1] == NULL)
 	{
 		sys_mutex_unlock_exclusive(&s->lock);
 		return 0;
 	}
+	if (slot->callback_depth != 0)
+	{
+		// A callback owns the handle right now, so it must wake the worker once it finishes.
+		slot->wake_needed = true;
+		sys_mutex_unlock_exclusive(&s->lock);
+		return 0;
+	}
+	slot->wake_needed = false;
 	const bool cancelled = web_async_is_cancelled(slot);
 	if (!cancelled && (slot->deadline_ns == 0 || slot->deadline_ns > now))
 	{
@@ -623,36 +687,121 @@ static void finish_request(web_async_slot* slot)
 	sys_atomic_store_u32(&slot->cancelled, 1);
 }
 
-// One header value, empty where missing or repeated.
-static dd_string single_header(web_async_slot* slot, HINTERNET request, DWORD header)
+// Whether a response status carries no message body.
+static bool async_body_is_absent(const int32_t status)
 {
+	return status == 204 || status == 304 || (status >= 100 && status < 200);
+}
+
+// Finishes a transfer at EOF, or reports truncation when an uncompressed body ended before its announced length.
+static void complete_or_truncated(web_async_slot* slot)
+{
+	const bool expect_length = slot->has_length && !slot->transfer_encoded && !slot->content_encoded &&
+	                           !async_body_is_absent(slot->status);
+	if (expect_length && slot->received < slot->content_length)
+	{
+		fail_request(slot, "the body ended before the length the response announced");
+		return;
+	}
+	finish_request(slot);
+}
+
+// Whether any instance of header has a non-empty value other than ASCII "identity".
+static bool has_non_identity_header(HINTERNET request, const DWORD header)
+{
+	for (DWORD index = 0;;)
+	{
+		wchar_t value[64];
+		DWORD size = sizeof value;
+		if (WinHttpQueryHeaders(request, header, NULL, value, &size, &index))
+		{
+			size_t end = size / sizeof(wchar_t);
+			while (end != 0 && value[end - 1] == 0)
+			{
+				--end;
+			}
+			size_t start = 0;
+			while (start < end && (value[start] == L' ' || value[start] == L'\t'))
+			{
+				++start;
+			}
+			while (end > start && (value[end - 1] == L' ' || value[end - 1] == L'\t'))
+			{
+				--end;
+			}
+			const size_t len = end - start;
+			if (len == 0)
+			{
+				continue;
+			}
+			static const wchar_t identity[] = L"identity";
+			bool is_identity = len == 8;
+			for (size_t i = 0; is_identity && i < 8; ++i)
+			{
+				wchar_t c = value[start + i];
+				if (c >= L'A' && c <= L'Z')
+				{
+					c = (wchar_t)(c - L'A' + L'a');
+				}
+				is_identity = c == identity[i];
+			}
+			if (!is_identity)
+			{
+				return true;
+			}
+		}
+		else
+		{
+			return GetLastError() == ERROR_INSUFFICIENT_BUFFER;
+		}
+	}
+}
+
+// One header value, empty where missing or repeated; DD_NO_MEMORY if arena allocation fails.
+static dd_status single_header(web_async_slot* slot, HINTERNET request, DWORD header, dd_string* out)
+{
+	*out = dd_string_cstr("");
 	DWORD size = 0;
-	WinHttpQueryHeaders(request, header, NULL, NULL, &size, NULL);
-	if (size >= sizeof(wchar_t))
+	if (!WinHttpQueryHeaders(request, header, NULL, NULL, &size, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+	    size >= sizeof(wchar_t))
 	{
 		DWORD index = 0;
 		wchar_t* const value = (wchar_t*)dd_arena_alloc_uninit(&slot->arena, size, sizeof(wchar_t));
-		if (value != NULL && WinHttpQueryHeaders(request, header, NULL, value, &size, &index))
+		if (value == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		if (WinHttpQueryHeaders(request, header, NULL, value, &size, &index))
 		{
 			DWORD next_size = 0;
 			if (!WinHttpQueryHeaders(request, header, NULL, NULL, &next_size, &index) &&
 			    GetLastError() == ERROR_WINHTTP_HEADER_NOT_FOUND)
 			{
-				const dd_string text = to_utf8(value, size / sizeof(wchar_t), &slot->arena);
-				if (text.p != NULL)
+				dd_string text = dd_string_cstr("");
+				const dd_status conv = to_utf8_status(value, size / sizeof(wchar_t), &slot->arena, &text);
+				if (conv == DD_NO_MEMORY)
 				{
-					return text;
+					return DD_NO_MEMORY;
+				}
+				if (conv == DD_OK)
+				{
+					*out = text;
 				}
 			}
 		}
 	}
-	return dd_string_cstr("");
+	return DD_OK;
 }
 
-// The response's status, headers and URL, handed to the session.
-static void deliver_headers(web_async_slot* slot, HINTERNET request)
+// The response's status, headers and URL, handed to the session. False where an error ended the request.
+static bool deliver_headers(web_async_slot* slot, HINTERNET request)
 {
-	const dd_string where = request_url(request, &slot->arena);
+	dd_string where = {NULL, 0};
+	if (request_url_status(request, &slot->arena, &where) == DD_NO_MEMORY)
+	{
+		fail_request(slot, "no memory for the response headers");
+		return false;
+	}
 	const dd_string url = where.p != NULL ? where : slot->url.url;
 
 	DWORD status = 0;
@@ -662,38 +811,114 @@ static void deliver_headers(web_async_slot* slot, HINTERNET request)
 
 	dd_string content_type = dd_string_cstr("");
 	DWORD type_size = 0;
-	WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_TYPE, NULL, NULL, &type_size, NULL);
-	if (type_size >= sizeof(wchar_t))
+	if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_TYPE, NULL, NULL, &type_size, NULL) &&
+	    GetLastError() == ERROR_INSUFFICIENT_BUFFER && type_size >= sizeof(wchar_t))
 	{
 		wchar_t* const value = (wchar_t*)dd_arena_alloc_uninit(&slot->arena, type_size, sizeof(wchar_t));
-		if (value != NULL && WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_TYPE, NULL, value, &type_size, NULL))
+		if (value == NULL)
 		{
-			const dd_string text = to_utf8(value, type_size / sizeof(wchar_t), &slot->arena);
-			if (text.p != NULL)
+			fail_request(slot, "no memory for the response headers");
+			return false;
+		}
+		if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_TYPE, NULL, value, &type_size, NULL))
+		{
+			dd_string text = dd_string_cstr("");
+			const dd_status conv = to_utf8_status(value, type_size / sizeof(wchar_t), &slot->arena, &text);
+			if (conv == DD_NO_MEMORY)
+			{
+				fail_request(slot, "no memory for the response headers");
+				return false;
+			}
+			if (conv == DD_OK)
 			{
 				content_type = text;
 			}
 		}
 	}
 
+	bool has_length = false;
+	bool bad_length = false;
 	uint64_t length = 0;
-	DWORD length_size = 0;
-	WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, NULL, NULL, &length_size, NULL);
-	if (length_size >= sizeof(wchar_t))
+	for (DWORD index = 0;;)
 	{
-		wchar_t* const value = (wchar_t*)dd_arena_alloc_uninit(&slot->arena, length_size, sizeof(wchar_t));
-		if (value != NULL &&
-		    WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, NULL, value, &length_size, NULL))
+		DWORD length_size = 0;
+		DWORD probe_index = index;
+		if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, NULL, NULL, &length_size, &probe_index) ||
+		    GetLastError() != ERROR_INSUFFICIENT_BUFFER)
 		{
-			for (size_t i = 0; i < length_size / sizeof(wchar_t) && value[i] >= L'0' && value[i] <= L'9'; ++i)
-			{
-				length = length * 10 + (uint64_t)(value[i] - L'0');
-			}
+			break;
 		}
+		if (length_size < sizeof(wchar_t))
+		{
+			bad_length = true;
+			break;
+		}
+		wchar_t* const value = (wchar_t*)dd_arena_alloc_uninit(&slot->arena, length_size, sizeof(wchar_t));
+		if (value == NULL)
+		{
+			fail_request(slot, "no memory for the response headers");
+			return false;
+		}
+		if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, NULL, value, &length_size, &index))
+		{
+			break;
+		}
+		dd_string text = dd_string_cstr("");
+		const dd_status conv = to_utf8_status(value, length_size / sizeof(wchar_t), &slot->arena, &text);
+		if (conv == DD_NO_MEMORY)
+		{
+			fail_request(slot, "no memory for the response headers");
+			return false;
+		}
+		while (text.len != 0 && (text.p[0] == ' ' || text.p[0] == '\t'))
+		{
+			text.p++;
+			text.len--;
+		}
+		while (text.len != 0 && (text.p[text.len - 1] == ' ' || text.p[text.len - 1] == '\t'))
+		{
+			text.len--;
+		}
+		uint64_t parsed = 0;
+		if (!web_parse_decimal_u64(text, &parsed) || (has_length && length != parsed))
+		{
+			bad_length = true;
+			break;
+		}
+		has_length = true;
+		length = parsed;
+	}
+	if (bad_length)
+	{
+		fail_request(slot, "the response's length is not one length");
+		return false;
 	}
 
-	const dd_string content_range = single_header(slot, request, WINHTTP_QUERY_CONTENT_RANGE);
-	web_async_report_headers(slot, (int32_t)status, content_type, length, content_range, url);
+	const bool transfer_encoded = has_non_identity_header(request, WINHTTP_QUERY_TRANSFER_ENCODING);
+	const bool content_encoded = has_non_identity_header(request, WINHTTP_QUERY_CONTENT_ENCODING);
+	slot->status = (int32_t)status;
+	slot->has_length = has_length;
+	slot->content_length = length;
+	slot->transfer_encoded = transfer_encoded;
+	slot->content_encoded = content_encoded;
+
+	const bool check_length = has_length && !transfer_encoded && !content_encoded &&
+	                          !async_body_is_absent(slot->status);
+	if (check_length && slot->max_response_bytes != 0 && length > slot->max_response_bytes)
+	{
+		fail_request(slot, "the response passed a limit the request set");
+		return false;
+	}
+
+	dd_string content_range = dd_string_cstr("");
+	if (single_header(slot, request, WINHTTP_QUERY_CONTENT_RANGE, &content_range) == DD_NO_MEMORY)
+	{
+		fail_request(slot, "no memory for the response headers");
+		return false;
+	}
+	const uint64_t reported_length = has_length && !transfer_encoded && !content_encoded ? length : 0;
+	web_async_report_headers(slot, (int32_t)status, content_type, reported_length, content_range, url);
+	return !web_async_is_cancelled(slot);
 }
 
 // Begins a completion of the request's operation. Its deadline is cleared first, so the time a callback spends
@@ -717,8 +942,18 @@ static void end_completion(web_async_session* s, web_async_slot* slot)
 {
 	sys_mutex_lock_exclusive(&s->lock);
 	--slot->callback_depth;
-	sys_event_set(&s->wake);
+	bool need_wake = false;
+	if (slot->callback_depth == 0)
+	{
+		need_wake = web_async_is_cancelled(slot) || slot->wake_needed ||
+		            (slot->deadline_ns != 0 && (s->wake_at_ns == 0 || slot->deadline_ns < s->wake_at_ns));
+		slot->wake_needed = false;
+	}
 	sys_mutex_unlock_exclusive(&s->lock);
+	if (need_wake)
+	{
+		sys_event_set(&s->wake);
+	}
 }
 
 // The status callbacks of one asynchronous request. They run on WinHTTP's threads, one at a time for a request, and the
@@ -740,7 +975,7 @@ static void CALLBACK win_callback(HINTERNET handle, DWORD_PTR context, DWORD sta
 			return;
 		}
 		set_deadline(slot);
-		if (!WinHttpReceiveResponse(handle, NULL))
+		if (!WinHttpReceiveResponse(handle, NULL) && GetLastError() != ERROR_IO_PENDING)
 		{
 			fail_request(slot, "receive response failed");
 		}
@@ -751,13 +986,12 @@ static void CALLBACK win_callback(HINTERNET handle, DWORD_PTR context, DWORD sta
 		{
 			return;
 		}
-		deliver_headers(slot, handle);
-		if (web_async_is_cancelled(slot))
+		if (!deliver_headers(slot, handle))
 		{
 			break;
 		}
 		set_deadline(slot);
-		if (!WinHttpQueryDataAvailable(handle, NULL))
+		if (!WinHttpQueryDataAvailable(handle, NULL) && GetLastError() != ERROR_IO_PENDING)
 		{
 			fail_request(slot, "query data available failed");
 		}
@@ -772,7 +1006,7 @@ static void CALLBACK win_callback(HINTERNET handle, DWORD_PTR context, DWORD sta
 		const DWORD available = info != NULL ? *(DWORD*)info : 0;
 		if (available == 0)
 		{
-			finish_request(slot);
+			complete_or_truncated(slot);
 			break;
 		}
 		if (slot->native[WEB_WIN_SLOT_READ] == NULL)
@@ -786,7 +1020,7 @@ static void CALLBACK win_callback(HINTERNET handle, DWORD_PTR context, DWORD sta
 		}
 		const DWORD want = available < WEB_WIN_READ_BYTES ? available : (DWORD)WEB_WIN_READ_BYTES;
 		set_deadline(slot);
-		if (!WinHttpReadData(handle, slot->native[WEB_WIN_SLOT_READ], want, NULL))
+		if (!WinHttpReadData(handle, slot->native[WEB_WIN_SLOT_READ], want, NULL) && GetLastError() != ERROR_IO_PENDING)
 		{
 			fail_request(slot, "read data failed");
 		}
@@ -802,10 +1036,11 @@ static void CALLBACK win_callback(HINTERNET handle, DWORD_PTR context, DWORD sta
 		const size_t got = (size_t)info_length;
 		if (got == 0)
 		{
-			finish_request(slot);
+			complete_or_truncated(slot);
 			break;
 		}
-		if (slot->max_response_bytes != 0 && slot->received + got > slot->max_response_bytes)
+		const uint64_t max = slot->max_response_bytes;
+		if (max != 0 && (slot->received > max || (uint64_t)got > max - slot->received))
 		{
 			fail_request(slot, "the response passed a limit the request set");
 			break;
@@ -817,7 +1052,7 @@ static void CALLBACK win_callback(HINTERNET handle, DWORD_PTR context, DWORD sta
 			break;
 		}
 		set_deadline(slot);
-		if (!WinHttpQueryDataAvailable(handle, NULL))
+		if (!WinHttpQueryDataAvailable(handle, NULL) && GetLastError() != ERROR_IO_PENDING)
 		{
 			fail_request(slot, "query data available failed");
 		}
@@ -935,16 +1170,20 @@ dd_status web_backend_start(web_async_session* s, web_async_slot* slot)
 	                                                      WINHTTP_CALLBACK_FLAG_HANDLES,
 	                                                  0) != WINHTTP_INVALID_STATUS_CALLBACK;
 	set_deadline(slot);
-	if (called_back && WinHttpSendRequest(request, lines, header_chars, NULL, 0, 0, (DWORD_PTR)(uintptr_t)slot))
+	if (called_back)
 	{
-		return DD_OK;
+		const BOOL sent = WinHttpSendRequest(request, lines, header_chars, NULL, 0, 0, (DWORD_PTR)(uintptr_t)slot);
+		if (sent || GetLastError() == ERROR_IO_PENDING)
+		{
+			return DD_OK;
+		}
 	}
 
 	// The request did not go out, so no callback is made for it. It is taken back here, and the caller lets the slot
 	// go.
 	if (called_back)
 	{
-		WinHttpSetStatusCallback(request, NULL, 0, 0);
+		WinHttpSetStatusCallback(request, NULL, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0);
 	}
 	sys_mutex_lock_exclusive(&s->lock);
 	slot->native[0] = NULL;
@@ -975,7 +1214,10 @@ void web_backend_pump(web_async_session* s, const uint32_t wait_ms)
 	// deadline, and otherwise waits for a request, a wake-up or the nearest deadline, whichever comes first.
 	const uint64_t now = web_now_ns();
 	uint64_t nearest = 0;
-	for (uint32_t i = 0; i < s->capacity; ++i)
+	sys_mutex_lock_exclusive(&s->lock);
+	const uint32_t span = s->span;
+	sys_mutex_unlock_exclusive(&s->lock);
+	for (uint32_t i = 0; i < span; ++i)
 	{
 		const uint64_t due = service_request(s, &s->slots[i], now);
 		if (due != 0 && (nearest == 0 || due < nearest))
@@ -993,5 +1235,8 @@ void web_backend_pump(web_async_session* s, const uint32_t wait_ms)
 			wait = (uint32_t)left;
 		}
 	}
+	sys_mutex_lock_exclusive(&s->lock);
+	s->wake_at_ns = now + (uint64_t)wait * 1000000u;
+	sys_mutex_unlock_exclusive(&s->lock);
 	sys_event_wait(&s->wake, wait);
 }

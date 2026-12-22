@@ -610,12 +610,49 @@ static void float_colours_as_core_color_darkens_and_lightens(dd_test* t)
 	draw_test_expect_golden_digest(t, "grade.digest", "darken_lighten.float", digest);
 }
 
+/* NaN and non-finite inputs never read outside the curve table and produce finite clamped outputs. */
+static void nan_inputs_stay_in_bounds_and_finite(dd_test* t)
+{
+	static draw_grade g;
+	draw_transform tr;
+	const double invalid = (double)NAN;
+	const double infinity = (double)INFINITY;
+	const double nan_controls[9] = {invalid, invalid, invalid, invalid, invalid, invalid, invalid, invalid, invalid};
+	float r = NAN;
+	float gr = INFINITY;
+	float b = -INFINITY;
+	double rd = invalid;
+	double gd = infinity;
+	double bd = -infinity;
+	bool valid = true;
+	grade_from(&g, nan_controls);
+	for (int i = 0; i < DRAW_GRADE_CURVE_LEN; ++i)
+	{
+		valid = valid && isfinite(g.curve[i]) && g.curve[i] >= 0.0 && g.curve[i] <= 1.0;
+	}
+	DD_EXPECT(t, valid);
+	{
+		const double tone_nan = draw_grade_tone(&g, invalid);
+		DD_EXPECT(t, isfinite(tone_nan) && tone_nan >= 0.0 && tone_nan <= 1.0);
+	}
+	grade_from(&g, settings[1]);
+	draw_transform_identity(&tr);
+	draw_grade_transform(&g, &tr);
+	draw_grade_pixel(&r, &gr, &b, &tr);
+	DD_EXPECT(t, isfinite(r) && isfinite(gr) && isfinite(b));
+	DD_EXPECT(t, r >= 0.0f && r <= 1.0f && gr >= 0.0f && gr <= 1.0f && b >= 0.0f && b <= 1.0f);
+	draw_grade_pixel_d(&rd, &gd, &bd, &g);
+	DD_EXPECT(t, isfinite(rd) && isfinite(gd) && isfinite(bd));
+	DD_EXPECT(t, rd >= 0.0 && rd <= 1.0 && gd >= 0.0 && gd <= 1.0 && bd >= 0.0 && bd <= 1.0);
+}
+
 static const dd_test_case grade_cases[] = {
 	{"identity_tone_is_x", identity_tone_is_x},
 	{"zero_controls_are_an_identity", zero_controls_are_an_identity},
 	{"controls_past_their_range_are_held", controls_past_their_range_are_held},
 	{"transform_samples_the_curve", transform_samples_the_curve},
 	{"pixels_grade_by_hand", pixels_grade_by_hand},
+	{"nan_inputs_stay_in_bounds_and_finite", nan_inputs_stay_in_bounds_and_finite},
 	{"pictures_grade_in_place_and_apart", pictures_grade_in_place_and_apart},
 	{"refuse_planar_and_grey_pictures_and_mismatched_destinations",
      refuse_planar_and_grey_pictures_and_mismatched_destinations},

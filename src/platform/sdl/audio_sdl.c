@@ -17,6 +17,7 @@
 
 #include "../pf_audio_mix.h"
 
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 
@@ -36,10 +37,14 @@ typedef struct audio_output
 	struct audio_output* next;
 	dd_allocator alloc; /* what the output came from, which it goes back to */
 	sys_mutex lock;     /* the output's state and its SDL stream */
-	sys_mutex pull_lock;
-	sys_event signal;   /* auto-reset: the device took from the stream, or a wake */
+	sys_event signal;   /* auto-reset: the device took from the stream, lost it, or a wake */
 	uint32_t wake;      /* atomic: a wait is to end */
+#if UINTPTR_MAX >= UINT64_MAX
+	uintptr_t pulled_ns; /* atomic: the last take the device made */
+#else
+	sys_mutex pull_lock;
 	uint64_t pulled_ns; /* under pull_lock: the last take the device made */
+#endif
 	SDL_AudioStream* stream;
 	SDL_AudioDeviceID logical;
 	SDL_AudioDeviceID physical;
@@ -72,7 +77,6 @@ typedef struct audio_voice
 
 struct audio_engine
 {
-	dd_allocator alloc;   /* the first holder's, which the engine and its outputs come from */
 	sys_mutex mixer_lock; /* the voices: the application's calls on them, and the render */
 	pf_mixer* mixer;
 	pf_mix_format format;
@@ -263,9 +267,13 @@ static void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int additio
 	(void)additional;
 	(void)total;
 	audio_output* const o = (audio_output*)userdata;
+#if UINTPTR_MAX >= UINT64_MAX
+	sys_atomic_store_uptr(&o->pulled_ns, (uintptr_t)now_ns());
+#else
 	sys_mutex_lock_exclusive(&o->pull_lock);
 	o->pulled_ns = now_ns();
 	sys_mutex_unlock_exclusive(&o->pull_lock);
+#endif
 	sys_event_set(&o->signal);
 }
 
@@ -306,9 +314,13 @@ static double output_played_locked(audio_output* o)
 	const double taken = (double)(o->submitted > pending ? o->submitted - pending : 0);
 	const double rate = (double)o->format.sample_rate;
 
+#if UINTPTR_MAX >= UINT64_MAX
+	const uint64_t pulled = (uint64_t)sys_atomic_load_uptr(&o->pulled_ns);
+#else
 	sys_mutex_lock_exclusive(&o->pull_lock);
 	const uint64_t pulled = o->pulled_ns;
 	sys_mutex_unlock_exclusive(&o->pull_lock);
+#endif
 
 	const uint64_t since_from = pulled > o->resumed_ns ? pulled : o->resumed_ns;
 	const uint64_t current = now_ns();
@@ -341,6 +353,7 @@ static void output_close_locked(audio_output* o)
 	}
 	o->stopped = true;
 	o->lost = true;
+	sys_event_set(&o->signal);
 }
 
 static bool output_lost_locked(audio_output* o)
@@ -353,6 +366,7 @@ static bool output_lost_locked(audio_output* o)
 	{
 		log_audio("The playback device is gone");
 		o->lost = true;
+		sys_event_set(&o->signal);
 	}
 	return o->lost;
 }
@@ -380,6 +394,11 @@ static size_t output_write_locked(audio_output* o, const dd_view_u8 data)
 	if (frames > room)
 	{
 		frames = room;
+	}
+	const uint64_t max_frames = (uint64_t)INT_MAX / o->frame_bytes;
+	if (frames > max_frames)
+	{
+		frames = max_frames;
 	}
 	if (frames == 0)
 	{
@@ -695,6 +714,7 @@ void pf_audio_output_reset(pf_audio_output* output)
 		if (!SDL_PauseAudioStreamDevice(o->stream))
 		{
 			o->lost = true;
+			sys_event_set(&o->signal);
 		}
 		SDL_ClearAudioStream(o->stream);
 		o->submitted = 0;
@@ -722,6 +742,7 @@ void pf_audio_output_start(pf_audio_output* output)
 		else
 		{
 			o->lost = true;
+			sys_event_set(&o->signal);
 		}
 	}
 	sys_mutex_unlock_exclusive(&o->lock);
@@ -741,6 +762,7 @@ void pf_audio_output_stop(pf_audio_output* output)
 		if (!SDL_PauseAudioStreamDevice(o->stream))
 		{
 			o->lost = true;
+			sys_event_set(&o->signal);
 		}
 		o->stopped = true;
 	}
@@ -803,9 +825,9 @@ static dd_status output_wait_internal(audio_output* o, uint32_t timeout_ms)
 		}
 
 		sys_mutex_lock_exclusive(&o->lock);
-		const bool room = output_has_room_locked(o);
+		const bool done = output_lost_locked(o) || output_has_room_locked(o);
 		sys_mutex_unlock_exclusive(&o->lock);
-		if (room)
+		if (done)
 		{
 			return DD_OK;
 		}
@@ -894,7 +916,7 @@ static void engine_run(void* context)
 			}
 
 			audio_output* reopened = NULL;
-			if (output_open_internal(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, 0.0, &e->alloc, &reopened) == DD_OK)
+			if (output_open_internal(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, 0.0, sys_heap_allocator(), &reopened) == DD_OK)
 			{
 				pf_mix_format format;
 				if (mix_format_of(reopened->format, &format))
@@ -972,24 +994,23 @@ static void engine_run(void* context)
 	SDL_CleanupTLS();
 }
 
-/* With audio.lock held. */
 static void engine_free(audio_engine* e)
 {
-	const dd_allocator alloc = e->alloc;
-	dd_free(&alloc, e->pending, (size_t)PF_MIX_CHUNK_FRAMES * AUDIO_MAX_FRAME_BYTES);
-	dd_free(&alloc, e->mixer, sizeof *e->mixer);
-	dd_free(&alloc, e, sizeof *e);
+	const dd_allocator* alloc = sys_heap_allocator();
+	dd_free(alloc, e->pending, (size_t)PF_MIX_CHUNK_FRAMES * AUDIO_MAX_FRAME_BYTES);
+	dd_free(alloc, e->mixer, sizeof *e->mixer);
+	dd_free(alloc, e, sizeof *e);
 }
 
-static audio_engine* engine_start_locked(const dd_allocator* alloc)
+static audio_engine* engine_start_locked(void)
 {
+	const dd_allocator* alloc = sys_heap_allocator();
 	audio_engine* const e = (audio_engine*)dd_alloc(alloc, sizeof *e);
 	if (e == NULL)
 	{
 		return NULL;
 	}
 	memset(e, 0, sizeof *e);
-	e->alloc = *alloc;
 	e->mixer = (pf_mixer*)dd_alloc(alloc, sizeof *e->mixer);
 	e->pending = (uint8_t*)dd_alloc(alloc, (size_t)PF_MIX_CHUNK_FRAMES * AUDIO_MAX_FRAME_BYTES);
 	if (e->mixer == NULL || e->pending == NULL)
@@ -999,7 +1020,7 @@ static audio_engine* engine_start_locked(const dd_allocator* alloc)
 	}
 	memset(e->mixer, 0, sizeof *e->mixer);
 
-	if (output_open_internal(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, 0.0, &e->alloc, &e->out) != DD_OK ||
+	if (output_open_internal(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, 0.0, alloc, &e->out) != DD_OK ||
 	    !mix_format_of(e->out->format, &e->format))
 	{
 		if (e->out != NULL)
@@ -1024,15 +1045,16 @@ static audio_engine* engine_start_locked(const dd_allocator* alloc)
 	}
 	return e;
 }
-/* With audio.lock held: stops the thread, which takes no lock of the audio's, and frees the engine. */
-static void engine_stop_locked(audio_engine* e)
+
+/* Stops the engine thread and frees the engine. Called with audio.lock NOT held. */
+static void engine_stop(audio_engine* e)
 {
 	sys_atomic_store_u32(&e->quit, 1);
 	sys_thread_join(&e->thread);
 	engine_free(e);
 }
 
-static audio_engine* engine_hold(const dd_allocator* alloc)
+static audio_engine* engine_hold(void)
 {
 	sys_mutex_lock_exclusive(&audio.lock);
 	audio_engine* held = NULL;
@@ -1040,7 +1062,7 @@ static audio_engine* engine_hold(const dd_allocator* alloc)
 	{
 		if (audio.engine == NULL)
 		{
-			audio.engine = engine_start_locked(alloc);
+			audio.engine = engine_start_locked();
 		}
 		if (audio.engine != NULL)
 		{
@@ -1054,13 +1076,18 @@ static audio_engine* engine_hold(const dd_allocator* alloc)
 
 static void engine_drop(audio_engine* e)
 {
+	audio_engine* stop_me = NULL;
 	sys_mutex_lock_exclusive(&audio.lock);
 	if (--e->refs == 0 && audio.engine == e)
 	{
 		audio.engine = NULL;
-		engine_stop_locked(e);
+		stop_me = e;
 	}
 	sys_mutex_unlock_exclusive(&audio.lock);
+	if (stop_me != NULL)
+	{
+		engine_stop(stop_me);
+	}
 }
 
 /* ---- Voices ------------------------------------------------------------------------------------------------------ */
@@ -1097,14 +1124,20 @@ static void voice_destroy(audio_voice* v)
 	if (v->sound != NULL)
 	{
 		pf_mix_remove(e->mixer, v->sound);
-		pf_mix_sound_destroy(v->sound);
 	}
 	if (v->stream != NULL)
 	{
 		pf_mix_remove(e->mixer, v->stream);
-		pf_mix_stream_destroy(v->stream);
 	}
 	sys_mutex_unlock_exclusive(&e->mixer_lock);
+	if (v->sound != NULL)
+	{
+		pf_mix_sound_destroy(v->sound);
+	}
+	if (v->stream != NULL)
+	{
+		pf_mix_stream_destroy(v->stream);
+	}
 
 	sys_mutex_lock_exclusive(&audio.lock);
 	for (audio_voice** link = &audio.voices; *link != NULL; link = &(*link)->next)
@@ -1157,7 +1190,7 @@ dd_status pf_sound_create(dd_view_u8 wav, const dd_allocator* alloc, pf_sound* o
 		return parse;
 	}
 
-	audio_engine* const e = engine_hold(alloc);
+	audio_engine* const e = engine_hold();
 	if (e == NULL)
 	{
 		return DD_UNSUPPORTED;
@@ -1169,16 +1202,19 @@ dd_status pf_sound_create(dd_view_u8 wav, const dd_allocator* alloc, pf_sound* o
 		return DD_NO_MEMORY;
 	}
 
-	dd_status status = DD_OK;
-	sys_mutex_lock_exclusive(&e->mixer_lock);
-	status = pf_mix_sound_create(&parsed, alloc, &v->sound);
-	if (status == DD_OK && !pf_mix_add(e->mixer, v->sound, PF_MIX_SOUND))
+	dd_status status = pf_mix_sound_create(&parsed, alloc, &v->sound);
+	if (status == DD_OK)
 	{
-		pf_mix_sound_destroy(v->sound);
-		v->sound = NULL;
-		status = DD_LIMIT;
+		sys_mutex_lock_exclusive(&e->mixer_lock);
+		const bool added = pf_mix_add(e->mixer, v->sound, PF_MIX_SOUND);
+		sys_mutex_unlock_exclusive(&e->mixer_lock);
+		if (!added)
+		{
+			pf_mix_sound_destroy(v->sound);
+			v->sound = NULL;
+			status = DD_LIMIT;
+		}
 	}
-	sys_mutex_unlock_exclusive(&e->mixer_lock);
 
 	if (status != DD_OK)
 	{
@@ -1299,7 +1335,7 @@ dd_status pf_audio_stream_open(uint32_t sample_rate, uint32_t channels, uint32_t
 		return DD_UNSUPPORTED;
 	}
 
-	audio_engine* const e = engine_hold(alloc);
+	audio_engine* const e = engine_hold();
 	if (e == NULL)
 	{
 		return DD_UNSUPPORTED;
@@ -1312,16 +1348,19 @@ dd_status pf_audio_stream_open(uint32_t sample_rate, uint32_t channels, uint32_t
 	}
 
 	const uint32_t blocks = max_blocks != 0 ? max_blocks : AUDIO_DEFAULT_BLOCKS;
-	dd_status status = DD_OK;
-	sys_mutex_lock_exclusive(&e->mixer_lock);
-	status = pf_mix_stream_create(sample_rate, channels, blocks, stream_freed, v, alloc, &v->stream);
-	if (status == DD_OK && !pf_mix_add(e->mixer, v->stream, PF_MIX_STREAM))
+	dd_status status = pf_mix_stream_create(sample_rate, channels, blocks, stream_freed, v, alloc, &v->stream);
+	if (status == DD_OK)
 	{
-		pf_mix_stream_destroy(v->stream);
-		v->stream = NULL;
-		status = DD_LIMIT;
+		sys_mutex_lock_exclusive(&e->mixer_lock);
+		const bool added = pf_mix_add(e->mixer, v->stream, PF_MIX_STREAM);
+		sys_mutex_unlock_exclusive(&e->mixer_lock);
+		if (!added)
+		{
+			pf_mix_stream_destroy(v->stream);
+			v->stream = NULL;
+			status = DD_LIMIT;
+		}
 	}
-	sys_mutex_unlock_exclusive(&e->mixer_lock);
 
 	if (status != DD_OK)
 	{
@@ -1425,9 +1464,26 @@ bool pf_audio_stream_write(pf_audio_stream* stream, dd_view_u8 block)
 	{
 		return false;
 	}
-	sys_mutex_lock_exclusive(&v->engine->mixer_lock);
-	const bool written = pf_mix_stream_write(v->stream, block);
-	sys_mutex_unlock_exclusive(&v->engine->mixer_lock);
+	pf_mix_ring_buf buf = {NULL, 0};
+	bool written = false;
+	for (;;)
+	{
+		sys_mutex_lock_exclusive(&v->engine->mixer_lock);
+		const size_t need = pf_mix_stream_need(v->stream, block);
+		if (need == 0 || buf.cap >= need)
+		{
+			written = pf_mix_stream_write_locked(v->stream, block, &buf);
+			sys_mutex_unlock_exclusive(&v->engine->mixer_lock);
+			break;
+		}
+		sys_mutex_unlock_exclusive(&v->engine->mixer_lock);
+		pf_mix_stream_free_buf(v->stream, &buf);
+		if (!pf_mix_stream_alloc_buf(v->stream, need, &buf))
+		{
+			break;
+		}
+	}
+	pf_mix_stream_free_buf(v->stream, &buf);
 	return written;
 }
 
@@ -1497,13 +1553,19 @@ void sdl_audio_end(void)
 		output_free(o);
 	}
 
+	audio_engine* stop_me = NULL;
 	sys_mutex_lock_exclusive(&audio.lock);
 	if (audio.engine != NULL)
 	{
-		audio_engine* const e = audio.engine;
+		stop_me = audio.engine;
 		audio.engine = NULL;
-		engine_stop_locked(e);
 	}
+	sys_mutex_unlock_exclusive(&audio.lock);
+	if (stop_me != NULL)
+	{
+		engine_stop(stop_me);
+	}
+	sys_mutex_lock_exclusive(&audio.lock);
 	if (audio.started)
 	{
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);

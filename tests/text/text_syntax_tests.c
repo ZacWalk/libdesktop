@@ -67,12 +67,13 @@ static void languages_are_named_from_extensions(dd_test* t)
 		const char* ext;
 		txt_language lang;
 	} cases[] = {
-		{"cpp", TXT_LANG_CPP},         {".cpp", TXT_LANG_CPP},   {".H", TXT_LANG_CPP},
-		{"rs", TXT_LANG_RUST},         {"cs", TXT_LANG_CSHARP},  {".tsx", TXT_LANG_TYPESCRIPT},
-		{"js", TXT_LANG_TYPESCRIPT},   {"py", TXT_LANG_PYTHON},  {"ps1", TXT_LANG_POWERSHELL},
-		{"psd1", TXT_LANG_POWERSHELL}, {"txt", TXT_LANG_PLAIN},  {"", TXT_LANG_PLAIN},
-		{".", TXT_LANG_PLAIN},         {"PY", TXT_LANG_PYTHON},  {".Ps1", TXT_LANG_POWERSHELL},
-		{"RS", TXT_LANG_RUST},         {"CPP2", TXT_LANG_PLAIN},
+		{"cpp", TXT_LANG_CPP},         {".cpp", TXT_LANG_CPP},          {".H", TXT_LANG_CPP},
+		{"rs", TXT_LANG_RUST},         {"cs", TXT_LANG_CSHARP},         {".tsx", TXT_LANG_TYPESCRIPT},
+		{"js", TXT_LANG_TYPESCRIPT},   {"py", TXT_LANG_PYTHON},         {"ps1", TXT_LANG_POWERSHELL},
+		{"psd1", TXT_LANG_POWERSHELL}, {"txt", TXT_LANG_PLAIN},         {"", TXT_LANG_PLAIN},
+		{".", TXT_LANG_PLAIN},         {"PY", TXT_LANG_PYTHON},         {".Ps1", TXT_LANG_POWERSHELL},
+		{"RS", TXT_LANG_RUST},         {"CPP2", TXT_LANG_PLAIN},        {"md", TXT_LANG_MARKDOWN},
+		{".md", TXT_LANG_MARKDOWN},    {"markdown", TXT_LANG_MARKDOWN}, {".MARKDOWN", TXT_LANG_MARKDOWN},
 	};
 	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
 	{
@@ -173,6 +174,23 @@ static void markdown_headings_and_bullets_are_highlighted(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 0, syntax_highlight(TXT_LANG_MARKDOWN, 0, "")->count);
 }
 
+/* A fenced block carries in the cookie: its lines are code, not inline Markdown, until the fence that closes it. */
+static void a_markdown_fence_continues_across_lines(dd_test* t)
+{
+	const uint32_t open = syntax_highlight(TXT_LANG_MARKDOWN, 0, "  ```c")->cookie;
+	DD_EXPECT(t, open != 0);
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_CODE, syntax_style(syntax_highlight(TXT_LANG_MARKDOWN, 0, "```c"), 0));
+	const syntax_line* body = syntax_highlight(TXT_LANG_MARKDOWN, open, "**not bold** [x](y)");
+	DD_EXPECT_EQ_U64(t, open, body->cookie);
+	DD_EXPECT_EQ_U64(t, 1, body->count);
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_CODE, syntax_style(body, 3));
+	DD_EXPECT_EQ_U64(t, open, syntax_highlight(TXT_LANG_MARKDOWN, open, "")->cookie);
+	const syntax_line* close = syntax_highlight(TXT_LANG_MARKDOWN, open, "```");
+	DD_EXPECT_EQ_U64(t, 0, close->cookie);
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_CODE, syntax_style(close, 0));
+	DD_EXPECT_EQ_U64(t, TXT_STYLE_MD_BOLD, syntax_style(syntax_highlight(TXT_LANG_MARKDOWN, 0, "**bold**"), 3));
+}
+
 static void plain_text_is_left_unstyled(dd_test* t)
 {
 	const syntax_line* line = syntax_highlight(TXT_LANG_PLAIN, 0, "int class return #include");
@@ -221,6 +239,21 @@ static void ascii_case_is_ignored_in_names(dd_test* t)
 	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_KEYWORD, syntax_style(line, 0));
 	DD_EXPECT_EQ_U64(t, TXT_STYLE_CODE_CONTROL, syntax_style(line, 13));
 	DD_EXPECT_EQ_U64(t, TXT_STYLE_NORMAL_TEXT, syntax_style(syntax_highlight(TXT_LANG_POWERSHELL, 0, "functions"), 0));
+}
+
+static void block_comments_templates_plain_and_md_edge_cases(dd_test* t)
+{
+	DD_EXPECT_EQ_U64(t, 0, syntax_highlight(TXT_LANG_CPP, 0, "/**/")->cookie);
+	DD_EXPECT_EQ_U64(t, 0, syntax_highlight(TXT_LANG_POWERSHELL, 0, "<##>")->cookie);
+
+	/* Unclosed markdown inline delimiters stay linear. */
+	static uint8_t brackets[4096];
+	memset(brackets, '[', sizeof brackets);
+	txt_block blocks[16];
+	size_t count = 0;
+	(void)txt_highlight_line(TXT_LANG_MARKDOWN, 0, dd_string_make(brackets, sizeof brackets),
+	                         (txt_block_slice){blocks, 16}, &count);
+	DD_EXPECT_EQ_U64(t, 0, count);
 }
 
 /* ---- The golden file ---------------------------------------------------------------------------------------- */
@@ -346,8 +379,14 @@ static bool syntax_check(dd_test* t, const dd_string tag, dd_string* record, boo
 	{
 		size_t len = 0;
 		*ok = txt_golden_hex(txt_golden_field(record), dd_slice_u8_make(ext, sizeof ext), &len);
-		return (uint64_t)txt_language_from_extension(dd_string_make(ext, len)) ==
-		       txt_golden_u64(txt_golden_field(record));
+		const dd_string ext_str = dd_string_make(ext, len);
+		uint64_t expected = txt_golden_u64(txt_golden_field(record));
+		if (expected == TXT_LANG_PLAIN &&
+		    (dd_string_eq(ext_str, syntax_cstr("md")) || dd_string_eq(ext_str, syntax_cstr("markdown"))))
+		{
+			expected = TXT_LANG_MARKDOWN;
+		}
+		return (uint64_t)txt_language_from_extension(ext_str) == expected;
 	}
 	bool fits = true;
 	uint64_t hash = 0;
@@ -416,9 +455,11 @@ static const dd_test_case syntax_cases[] = {
 	{"cpp_names_are_told_apart", cpp_names_are_told_apart},
 	{"languages_are_told_apart", languages_are_told_apart},
 	{"markdown_headings_and_bullets_are_highlighted", markdown_headings_and_bullets_are_highlighted},
+	{"a_markdown_fence_continues_across_lines", a_markdown_fence_continues_across_lines},
 	{"plain_text_is_left_unstyled", plain_text_is_left_unstyled},
 	{"runs_stop_at_the_room", runs_stop_at_the_room},
 	{"ascii_case_is_ignored_in_names", ascii_case_is_ignored_in_names},
+	{"block_comments_templates_plain_and_md_edge_cases", block_comments_templates_plain_and_md_edge_cases},
 	{"sources_and_generated_lines_match_the_golden_file", sources_and_generated_lines_match_the_golden_file},
 };
 

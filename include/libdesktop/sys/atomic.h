@@ -29,10 +29,17 @@ extern "C"
 static inline uint32_t sys_atomic_load_u32(const uint32_t* p)
 {
 #if defined(_MSC_VER)
+#if defined(_M_X64) || defined(_M_IX86)
 	_ReadWriteBarrier();
 	const uint32_t value = *(const volatile uint32_t*)p;
 	_ReadWriteBarrier();
 	return value;
+#else
+	__dmb(0xB);
+	const uint32_t value = (uint32_t)__iso_volatile_load32((const volatile int*)p);
+	__dmb(0xB);
+	return value;
+#endif
 #else
 	return __atomic_load_n(p, __ATOMIC_SEQ_CST);
 #endif
@@ -86,10 +93,21 @@ static inline bool sys_atomic_compare_exchange_u32(uint32_t* p, uint32_t* expect
 static inline uintptr_t sys_atomic_load_uptr(const uintptr_t* p)
 {
 #if defined(_MSC_VER)
+#if defined(_M_X64) || defined(_M_IX86)
 	_ReadWriteBarrier();
 	const uintptr_t value = *(const volatile uintptr_t*)p;
 	_ReadWriteBarrier();
 	return value;
+#else
+	__dmb(0xB);
+#if UINTPTR_MAX == UINT64_MAX
+	const uintptr_t value = (uintptr_t)__iso_volatile_load64((const volatile __int64*)p);
+#else
+	const uintptr_t value = (uintptr_t)__iso_volatile_load32((const volatile int*)p);
+#endif
+	__dmb(0xB);
+	return value;
+#endif
 #else
 	return __atomic_load_n(p, __ATOMIC_SEQ_CST);
 #endif

@@ -24,10 +24,12 @@
 #include <stdio.h>
 #include <string.h>
 
-// The most a host takes when the destination names no limit: ten mebibytes.
+// The most a host takes when the destination names no limit: ten mebibytes, and the bounds on the host's response.
 enum
 {
-	WEB_CRASH_DEFAULT_UPLOAD = 10 * 1024 * 1024
+	WEB_CRASH_DEFAULT_UPLOAD = 10 * 1024 * 1024,
+	WEB_CRASH_MAX_HEADER_BYTES = 65536,
+	WEB_CRASH_MAX_RESPONSE_BYTES = 65536
 };
 // A report's times are whole UTC seconds since 1970, as sys's reporter writes them. A file's times are sys's: 100 ns
 // intervals since 1601, which is how the zip and the log's window are compared.
@@ -38,6 +40,8 @@ enum
 };
 static const int64_t WEB_CRASH_TICKS_PER_SECOND = INT64_C(10000000);
 static const int64_t WEB_CRASH_UNIX_EPOCH_TICKS = INT64_C(116444736000000000);
+static const int64_t WEB_CRASH_MIN_UNIX_S = INT64_C(-11644473600);
+static const int64_t WEB_CRASH_MAX_UNIX_S = (INT64_MAX - INT64_C(116444736000000000)) / INT64_C(10000000);
 
 // A report as the start reads it: sys's packed report with its strings resolved through its block.
 typedef struct web_report
@@ -71,8 +75,7 @@ static void web_report_of(const sys_crash_report* r, web_report* out)
 	out->code_name = dd_block_string(&r->block, r->code_name);
 	out->text = dd_block_string(&r->block, r->text);
 	out->shareable = dd_block_string(&r->block, r->shareable);
-	out->work = (const sys_crash_work_rec*)dd_block_array(&r->block, r->work, sizeof(sys_crash_work_rec),
-	                                                      _Alignof(sys_crash_work_rec), &out->work_count);
+	out->work = sys_crash_report_work(&r->block, &out->work_count);
 	out->started = r->started;
 	out->time = r->time;
 	out->address = r->address;
@@ -80,9 +83,17 @@ static void web_report_of(const sys_crash_report* r, web_report* out)
 	out->code = r->code;
 }
 
-// A report's Unix seconds as the 1601 ticks sys keeps files' times in.
+// A report's Unix seconds as the 1601 ticks sys keeps files' times in, clamped to avoid signed overflow.
 static int64_t ticks_of(const int64_t unix_seconds)
 {
+	if (unix_seconds < WEB_CRASH_MIN_UNIX_S)
+	{
+		return 0;
+	}
+	if (unix_seconds > WEB_CRASH_MAX_UNIX_S)
+	{
+		return INT64_MAX;
+	}
 	return unix_seconds * WEB_CRASH_TICKS_PER_SECOND + WEB_CRASH_UNIX_EPOCH_TICKS;
 }
 
@@ -125,30 +136,17 @@ static dd_string or_unknown(const dd_string text)
 	return text.len != 0 ? text : dd_string_cstr("unknown");
 }
 
-// The name of a path's last part, after its last separator.
-static dd_string base_name(const dd_string path)
-{
-	size_t start = path.len;
-	while (start > 0 && path.p[start - 1] != '/' && path.p[start - 1] != '\\')
-	{
-		--start;
-	}
-	return ld_string_make(path.p + start, path.len - start);
-}
-
-// What a path's extension is: from the last dot after the last separator, dot included.
+// What a path's extension is: from the last dot in its file name, dot included, but empty for a dot-file whose only
+// dot begins the name so a hidden file's name is never uploaded as an extension.
 static dd_string extension_of(const dd_string path)
 {
-	size_t at = path.len;
-	while (at > 0 && path.p[at - 1] != '/' && path.p[at - 1] != '\\' && path.p[at - 1] != '.')
+	const dd_string name = sys_path_file_name(path);
+	const dd_string ext = sys_path_extension(name);
+	if (ext.len == name.len)
 	{
-		--at;
+		return ld_string_make(NULL, 0);
 	}
-	if (at == 0 || path.p[at - 1] != '.')
-	{
-		return ld_string_make(path.p + path.len, 0);
-	}
-	return ld_string_make(path.p + at - 1, path.len - (at - 1));
+	return ext;
 }
 
 // Whether a path is absolute in either system's form: a root, a UNC share, or a drive letter and a separator.
@@ -205,7 +203,8 @@ typedef struct web_calendar
 static web_calendar calendar_of(const int64_t instant)
 {
 	web_calendar c;
-	const int64_t seconds = instant / WEB_CRASH_TICKS_PER_SECOND;
+	const int64_t clamped = instant < 0 ? 0 : instant;
+	const int64_t seconds = clamped / WEB_CRASH_TICKS_PER_SECOND;
 	const int64_t days = seconds / 86400 - 134774 + 719468; // from 1601 to 1970, then to civil's epoch
 	const int64_t era = (days >= 0 ? days : days - 146096) / 146097;
 	const int64_t doe = days - era * 146097;
@@ -255,8 +254,8 @@ static int64_t path_modified(const dd_string path)
 	return info.modified;
 }
 
-// The whole of a file, read into arena.
-static dd_status read_file(const dd_string path, dd_arena* arena, dd_view_u8* out)
+// The whole of a file, read into arena if it fits within max_bytes.
+static dd_status read_file(const dd_string path, const size_t max_bytes, dd_arena* arena, dd_view_u8* out)
 {
 	dd_error error;
 	memset(&error, 0, sizeof error);
@@ -274,7 +273,7 @@ static dd_status read_file(const dd_string path, dd_arena* arena, dd_view_u8* ou
 		sys_file_close(&file);
 		return DD_IO;
 	}
-	if (size >= UINT32_MAX)
+	if (size >= UINT32_MAX || size > max_bytes)
 	{
 		sys_file_close(&file);
 		return DD_LIMIT;
@@ -365,8 +364,19 @@ web_crash_run web_crash_read_run(const dd_string text)
 		{
 			++end;
 		}
-		const dd_string line = ld_string_make(text.p + at, end - at);
-		at = end + 1;
+		size_t line_end = end;
+		if (line_end > at && text.p[line_end - 1] == '\r')
+		{
+			--line_end;
+		}
+		const dd_string line = ld_string_make(text.p + at, line_end - at);
+		at = end < text.len ? end + 1 : text.len;
+
+		// Stop at the end of the leading Key: Value header block.
+		if (line.len == 0)
+		{
+			break;
+		}
 
 		// A key and a value are split at the first ": ".
 		size_t colon = 0;
@@ -374,9 +384,9 @@ web_crash_run web_crash_read_run(const dd_string text)
 		{
 			++colon;
 		}
-		if (colon + 1 >= line.len)
+		if (colon == 0 || colon + 1 >= line.len)
 		{
-			continue;
+			break;
 		}
 
 		const dd_string key = ld_string_make(line.p, colon);
@@ -389,9 +399,9 @@ web_crash_run web_crash_read_run(const dd_string text)
 		{
 			run.build = value;
 		}
-		else if (dd_string_eq(key, dd_string_cstr("Reports")))
+		else if (dd_string_eq(key, dd_string_cstr("Reports")) && dd_string_eq(value, dd_string_cstr("no")))
 		{
-			run.reports = !dd_string_eq(value, dd_string_cstr("no"));
+			run.reports = false;
 		}
 	}
 
@@ -457,14 +467,21 @@ static uint32_t zip_crc32(const dd_view_u8 data)
 }
 
 // A file's time as zip keeps it: local time in two-second steps, from 1980 to 2107.
-static void dos_time_and_date(const uint64_t modified, uint16_t* time, uint16_t* date)
+static void dos_time_and_date(const int64_t modified, uint16_t* time, uint16_t* date)
 {
-	int64_t local = (int64_t)modified;
-	if (sys_utc_to_local((int64_t)modified, &local) != DD_OK)
+	web_calendar c = {1980, 1, 1, 0, 0, 0};
+	if (modified != SYS_TIME_UNSET && modified >= 0)
 	{
-		local = (int64_t)modified;
+		int64_t local = modified;
+		if (sys_utc_to_local(modified, &local) != DD_OK)
+		{
+			local = modified;
+		}
+		if (local >= 0)
+		{
+			c = calendar_of(local);
+		}
 	}
-	web_calendar c = calendar_of(local);
 	if (c.year < 1980)
 	{
 		c = (web_calendar){1980, 1, 1, 0, 0, 0};
@@ -503,13 +520,33 @@ static void zip_init(web_zip* z, dd_arena* arena, const web_crash_destination* t
 	z->status = DD_OK;
 }
 
-static dd_status zip_add(web_zip* z, const dd_string name, const dd_view_u8 data, const uint64_t modified)
+static dd_status zip_add(web_zip* z, const dd_string name, const dd_view_u8 data, const int64_t modified)
 {
 	if (z->status != DD_OK)
 	{
 		return z->status;
 	}
-	if (data.len >= UINT32_MAX || z->bytes.len >= UINT32_MAX)
+	if (name.len == 0 || name.len > UINT16_MAX || z->count >= UINT16_MAX || data.len >= UINT32_MAX ||
+	    z->bytes.len >= UINT32_MAX)
+	{
+		return DD_LIMIT;
+	}
+
+	dd_view_u8 stored = data;
+	uint16_t method = 0;
+	if (z->to->deflate.compress != NULL && data.len != 0)
+	{
+		dd_view_u8 deflated = {NULL, 0};
+		if (z->to->deflate.compress(z->to->deflate.ctx, data, z->arena, &deflated) && deflated.len < data.len)
+		{
+			stored = deflated;
+			method = 8;
+		}
+	}
+
+	size_t after = 0;
+	if (!dd_add_size(z->bytes.len, 30, &after) || !dd_add_size(after, name.len, &after) ||
+	    !dd_add_size(after, stored.len, &after) || after >= UINT32_MAX)
 	{
 		return DD_LIMIT;
 	}
@@ -517,27 +554,16 @@ static dd_status zip_add(web_zip* z, const dd_string name, const dd_view_u8 data
 	web_zip_entry e;
 	memset(&e, 0, sizeof e);
 	e.name = dd_arena_string(z->arena, name);
-	if (e.name.p == NULL && name.len != 0)
+	if (e.name.p == NULL)
 	{
 		return z->status = DD_NO_MEMORY;
 	}
 	e.crc = zip_crc32(data);
 	e.size = (uint32_t)data.len;
 	e.offset = (uint32_t)z->bytes.len;
-	dos_time_and_date(modified, &e.time, &e.date);
-
-	dd_view_u8 stored = data;
-	e.method = 0;
-	if (z->to->deflate.compress != NULL && data.len != 0)
-	{
-		dd_view_u8 deflated = {NULL, 0};
-		if (z->to->deflate.compress(z->to->deflate.ctx, data, z->arena, &deflated) && deflated.len < data.len)
-		{
-			stored = deflated;
-			e.method = 8;
-		}
-	}
+	e.method = method;
 	e.compressed = (uint32_t)stored.len;
+	dos_time_and_date(modified, &e.time, &e.date);
 
 	dd_status status = zip_put32(&z->bytes, 0x04034B50);
 	if (status == DD_OK)
@@ -638,6 +664,10 @@ static dd_status zip_finish(web_zip* z, dd_view_u8* out)
 	{
 		return z->status;
 	}
+	if (z->count > UINT16_MAX || z->bytes.len >= UINT32_MAX)
+	{
+		return z->status = DD_LIMIT;
+	}
 	const size_t directory = z->bytes.len;
 
 	for (size_t i = 0; i < z->count; ++i)
@@ -719,6 +749,10 @@ static dd_status zip_finish(web_zip* z, dd_view_u8* out)
 	}
 
 	const size_t directory_size = z->bytes.len - directory;
+	if (directory_size >= UINT32_MAX)
+	{
+		return z->status = DD_LIMIT;
+	}
 	dd_status status = zip_put32(&z->bytes, 0x06054B50);
 	if (status == DD_OK)
 	{
@@ -769,11 +803,16 @@ static void note(const web_crash_destination* to, dd_arena* arena, const dd_stri
 	}
 	web_buf b;
 	web_buf_init(&b, arena);
-	for (size_t i = 0; i < count; ++i)
+	dd_status status = DD_OK;
+	for (size_t i = 0; i < count && status == DD_OK; ++i)
 	{
-		web_buf_put_string(&b, parts[i]);
+		status = web_buf_put_string(&b, parts[i]);
 	}
-	to->log.write(to->log.ctx, web_buf_string(&b));
+	dd_string line = {NULL, 0};
+	if (status == DD_OK && web_buf_finish(&b, &line) == DD_OK)
+	{
+		to->log.write(to->log.ctx, line);
+	}
 }
 
 // ---- The message --------------------------------------------------------------------------------------------------
@@ -837,7 +876,7 @@ static dd_status crash_message(const web_report* report, web_buf* b)
 	if (report->started != 0 && report->time >= report->started)
 	{
 		if (web_buf_put_string(b, dd_string_cstr("Running: ")) != DD_OK ||
-		    put_decimal(b, (uint64_t)(report->time - report->started)) != DD_OK ||
+		    put_decimal(b, (uint64_t)report->time - (uint64_t)report->started) != DD_OK ||
 		    web_buf_put_string(b, dd_string_cstr(" seconds\n")) != DD_OK)
 		{
 			return b->status;
@@ -898,9 +937,34 @@ static bool log_of_crashed_run(const web_report* report, const web_crash_destina
 	{
 		return false;
 	}
+	if (report->started < WEB_CRASH_MIN_UNIX_S + WEB_CRASH_LOG_BEFORE_S || report->started > WEB_CRASH_MAX_UNIX_S ||
+	    report->time < WEB_CRASH_MIN_UNIX_S || report->time > WEB_CRASH_MAX_UNIX_S - WEB_CRASH_LOG_AFTER_S)
+	{
+		return false;
+	}
 	const int64_t before = ticks_of(report->started - WEB_CRASH_LOG_BEFORE_S);
 	const int64_t after = ticks_of(report->time + WEB_CRASH_LOG_AFTER_S);
 	return modified >= before && modified <= after;
+}
+
+// Appends text for a ZIP entry file name, replacing path separators, control bytes and ".." sequences with '_'.
+static dd_status put_sanitized_segment(web_buf* b, const dd_string text)
+{
+	uint8_t prev = 0;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		uint8_t c = text.p[i];
+		if (c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' || (c == '.' && prev == '.'))
+		{
+			c = '_';
+		}
+		if (web_buf_put_byte(b, c) != DD_OK)
+		{
+			return b->status;
+		}
+		prev = c;
+	}
+	return DD_OK;
 }
 
 // The report's entry name in the zip: the product, the release and build, and when the crash was reported.
@@ -909,12 +973,12 @@ static dd_status entry_name(const web_report* report, const web_crash_run* run, 
 {
 	web_buf b;
 	web_buf_init(&b, arena);
-	if (web_buf_put_string(&b, to->product) != DD_OK || web_buf_put_byte(&b, '-') != DD_OK ||
-	    web_buf_put_string(&b, or_unknown(run->release)) != DD_OK)
+	if (put_sanitized_segment(&b, to->product) != DD_OK || web_buf_put_byte(&b, '-') != DD_OK ||
+	    put_sanitized_segment(&b, or_unknown(run->release)) != DD_OK)
 	{
 		return b.status;
 	}
-	if (run->build.len != 0 && (web_buf_put_byte(&b, '-') != DD_OK || web_buf_put_string(&b, run->build) != DD_OK))
+	if (run->build.len != 0 && (web_buf_put_byte(&b, '-') != DD_OK || put_sanitized_segment(&b, run->build) != DD_OK))
 	{
 		return b.status;
 	}
@@ -922,20 +986,21 @@ static dd_status entry_name(const web_report* report, const web_crash_run* run, 
 	{
 		return b.status;
 	}
-	*out = web_buf_string(&b);
-	return b.status;
+	return web_buf_finish(&b, out);
 }
 
 static dd_string with_suffix(dd_arena* arena, const dd_string stem, const char* suffix, dd_status* status)
 {
 	web_buf b;
 	web_buf_init(&b, arena);
-	if (web_buf_put_string(&b, stem) != DD_OK || web_buf_put_string(&b, dd_string_cstr(suffix)) != DD_OK)
+	dd_string out = ld_string_make(NULL, 0);
+	if (web_buf_put_string(&b, stem) != DD_OK || web_buf_put_string(&b, dd_string_cstr(suffix)) != DD_OK ||
+	    web_buf_finish(&b, &out) != DD_OK)
 	{
 		*status = b.status;
 		return ld_string_make(NULL, 0);
 	}
-	return web_buf_string(&b);
+	return out;
 }
 
 // The system's version, as the form's version field has it: the destination's, or else sys's own, which is Windows'
@@ -965,7 +1030,7 @@ static dd_status discard_body(void* ctx, const dd_view_u8 bytes)
 }
 
 static dd_status post_report(const web_report* report, const web_crash_run* run, const web_crash_destination* to,
-                             dd_arena* arena, int32_t* status)
+                             web_host** host_slot, dd_arena* arena, int32_t* status)
 {
 	*status = 0;
 	const size_t max_upload = to->max_upload_bytes != 0 ? to->max_upload_bytes : WEB_CRASH_DEFAULT_UPLOAD;
@@ -985,26 +1050,54 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 	{
 		return file_status;
 	}
-	zip_add(&zip, report_name, dd_string_bytes(report->shareable), (uint64_t)ticks_of(report->time));
+	const dd_status added_report = zip_add(&zip, report_name, dd_string_bytes(report->shareable),
+	                                       ticks_of(report->time));
+	if (added_report != DD_OK)
+	{
+		return added_report;
+	}
 
-	// The crashed run's own log goes with it. The run before it is kept nowhere once this one has started: this run's
-	// log has taken the name, and the crashed run's is its previous.
+	// The crashed run's own log goes with it, bounded by the upload cap before reading. The run before it is kept
+	// nowhere once this one has started: this run's log has taken the name, and the crashed run's is its previous.
 	if (log_of_crashed_run(report, to))
 	{
+		const size_t current = zip_size(&zip);
+		const size_t max_read = to->deflate.compress != NULL ? max_upload
+		                                                     : (current < max_upload ? max_upload - current : 0);
 		dd_view_u8 log = {NULL, 0};
-		const dd_status read = read_file(to->previous_log, arena, &log);
+		const dd_status read = read_file(to->previous_log, max_read, arena, &log);
 		if (read == DD_NO_MEMORY)
 		{
 			return read;
 		}
-		if (read == DD_OK)
+		if (read == DD_LIMIT)
+		{
+			const dd_string line[] = {
+				dd_string_cstr("the log of the crashed run is too large to send, so it is left out")};
+			note(to, arena, line, 1);
+		}
+		else if (read == DD_OK)
 		{
 			const dd_string log_name = with_suffix(arena, to->app_stem, ".log", &file_status);
 			if (file_status != DD_OK)
 			{
 				return file_status;
 			}
-			zip_add(&zip, log_name, log, (uint64_t)path_modified(to->previous_log));
+			const dd_status added_log = zip_add(&zip, log_name, log, path_modified(to->previous_log));
+			if (added_log == DD_NO_MEMORY)
+			{
+				return added_log;
+			}
+			if (added_log == DD_LIMIT || (added_log == DD_OK && zip_size(&zip) > max_upload))
+			{
+				if (added_log == DD_OK)
+				{
+					zip_remove_last(&zip);
+				}
+				const dd_string line[] = {
+					dd_string_cstr("the log of the crashed run is too large to send, so it is left out")};
+				note(to, arena, line, 1);
+			}
 		}
 	}
 	else
@@ -1017,23 +1110,39 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 	// takes less still gets the rest.
 	if (report->dump.len != 0 && path_exists(report->dump))
 	{
+		const size_t current = zip_size(&zip);
+		const size_t max_read = to->deflate.compress != NULL ? max_upload
+		                                                     : (current < max_upload ? max_upload - current : 0);
 		dd_view_u8 dump = {NULL, 0};
-		const dd_status read = read_file(report->dump, arena, &dump);
+		const dd_status read = read_file(report->dump, max_read, arena, &dump);
 		if (read == DD_NO_MEMORY)
 		{
 			return read;
 		}
-		if (read == DD_OK)
+		if (read == DD_LIMIT)
+		{
+			const dd_string line[] = {
+				dd_string_cstr("the minidump is too large to send, so the report goes without it")};
+			note(to, arena, line, 1);
+		}
+		else if (read == DD_OK)
 		{
 			const dd_string dump_name = with_suffix(arena, entry, ".dmp", &file_status);
 			if (file_status != DD_OK)
 			{
 				return file_status;
 			}
-			zip_add(&zip, dump_name, dump, (uint64_t)path_modified(report->dump));
-			if (zip_size(&zip) > max_upload)
+			const dd_status added_dump = zip_add(&zip, dump_name, dump, path_modified(report->dump));
+			if (added_dump == DD_NO_MEMORY)
 			{
-				zip_remove_last(&zip);
+				return added_dump;
+			}
+			if (added_dump == DD_LIMIT || (added_dump == DD_OK && zip_size(&zip) > max_upload))
+			{
+				if (added_dump == DD_OK)
+				{
+					zip_remove_last(&zip);
+				}
 				const dd_string line[] = {
 					dd_string_cstr("the minidump is too large to send, so the report goes without it")};
 				note(to, arena, line, 1);
@@ -1042,45 +1151,55 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 	}
 
 	dd_view_u8 zipped = {NULL, 0};
-	const bool has_zip = zip_finish(&zip, &zipped) == DD_OK;
-	if (!has_zip && zip.status == DD_NO_MEMORY)
+	const dd_status finished = zip_finish(&zip, &zipped);
+	if (finished != DD_OK)
 	{
-		return DD_NO_MEMORY;
+		return finished;
 	}
 
 	web_buf message;
 	web_buf_init(&message, arena);
-	if (crash_message(report, &message) != DD_OK)
+	dd_string message_text = {NULL, 0};
+	dd_status text_status = crash_message(report, &message);
+	if (text_status == DD_OK)
 	{
-		return message.status;
+		text_status = web_buf_finish(&message, &message_text);
+	}
+	if (text_status != DD_OK)
+	{
+		return text_status;
 	}
 
 	web_buf subject;
 	web_buf_init(&subject, arena);
-	if (web_buf_put_string(&subject, to->product) != DD_OK ||
-	    web_buf_put_string(&subject, dd_string_cstr(" CRASH report")) != DD_OK)
+	dd_string subject_text = {NULL, 0};
+	text_status = web_buf_put_string(&subject, to->product);
+	if (text_status == DD_OK)
 	{
-		return subject.status;
+		text_status = web_buf_put_string(&subject, dd_string_cstr(" CRASH report"));
+	}
+	if (text_status == DD_OK)
+	{
+		text_status = web_buf_finish(&subject, &subject_text);
+	}
+	if (text_status != DD_OK)
+	{
+		return text_status;
 	}
 
+	const dd_string release_field = to->release_field.len != 0 ? to->release_field : dd_string_cstr("release");
 	web_param fields[] = {
-		{dd_string_cstr("message"), web_buf_string(&message)},
-		{dd_string_cstr("version"), os_of(to, arena)},
-		{dd_string_cstr("diffractor"), or_unknown(run->release)},
-		{dd_string_cstr("build"), or_unknown(run->build)},
-		{dd_string_cstr("subject"), web_buf_string(&subject)},
-		{dd_string_cstr("submit"), dd_string_cstr("Send Report")},
+		{dd_string_cstr("message"), message_text}, {dd_string_cstr("version"), os_of(to, arena)},
+		{release_field, or_unknown(run->release)}, {dd_string_cstr("build"), or_unknown(run->build)},
+		{dd_string_cstr("subject"), subject_text}, {dd_string_cstr("submit"), dd_string_cstr("Send Report")},
 	};
 
 	web_form form;
 	memset(&form, 0, sizeof form);
 	form.fields = web_params(fields, sizeof fields / sizeof fields[0]);
-	if (has_zip)
-	{
-		form.file_field = dd_string_cstr("ff");
-		form.file_name = dd_string_cstr("crash.zip");
-		form.file = zipped;
-	}
+	form.file_field = dd_string_cstr("ff");
+	form.file_name = dd_string_cstr("crash.zip");
+	form.file = zipped;
 
 	web_form_body body;
 	size_t body_len = 0;
@@ -1102,6 +1221,8 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 	request.path = dd_string_cstr("/crash");
 	request.headers = web_params(&content_type, 1);
 	request.body = body.body;
+	request.max_header_bytes = WEB_CRASH_MAX_HEADER_BYTES;
+	request.max_response_bytes = WEB_CRASH_MAX_RESPONSE_BYTES;
 
 	if (to->transport.post != NULL)
 	{
@@ -1109,20 +1230,25 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 		return DD_OK;
 	}
 
-	web_host_config config;
-	memset(&config, 0, sizeof config);
-	config.name = to->host;
-	config.port = to->port;
-	config.plain_http = to->plain_http;
-
-	web_host* host = NULL;
 	dd_error error;
 	memset(&error, 0, sizeof error);
-	const size_t host_size = web_host_size(&config);
-	uint8_t* const host_block = host_size != 0 ? (uint8_t*)dd_arena_alloc(arena, host_size, 8) : NULL;
-	if (host_block == NULL || web_host_init(dd_slice_u8_make(host_block, host_size), &config, &host, &error) != DD_OK)
+	if (*host_slot == NULL)
 	{
-		return DD_OK;
+		web_host_config config;
+		memset(&config, 0, sizeof config);
+		config.name = to->host;
+		config.port = to->port;
+		config.plain_http = to->plain_http;
+
+		const dd_status created = web_host_create(&config, to->alloc, host_slot, &error);
+		if (created == DD_NO_MEMORY)
+		{
+			return DD_NO_MEMORY;
+		}
+		if (created != DD_OK)
+		{
+			return DD_OK;
+		}
 	}
 
 	// The body of the host's answer is not wanted: only its status is.
@@ -1133,7 +1259,7 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 	request.sink = discard;
 	dd_pack pack = dd_pack_alloc(to->alloc);
 	const web_response* response = NULL;
-	if (web_send(host, &request, arena, &pack, &response, &error) == DD_OK)
+	if (web_send(*host_slot, &request, arena, &pack, &response, &error) == DD_OK)
 	{
 		*status = response->status;
 		if (pack.allocated)
@@ -1141,7 +1267,6 @@ static dd_status post_report(const web_report* report, const web_crash_run* run,
 			dd_block_free(&response->block, to->alloc);
 		}
 	}
-	web_host_fini(host);
 	return DD_OK;
 }
 
@@ -1174,9 +1299,9 @@ static void sort_newest_first(size_t* order, const web_report* reports, const si
 }
 
 static dd_status deal_with(const web_report* report, const web_crash_policy* policy, const web_crash_destination* to,
-                           dd_arena* arena, bool* host_unavailable, size_t* sent)
+                           web_host** host_slot, dd_arena* arena, bool* host_unavailable, size_t* sent)
 {
-	const dd_string name = base_name(report->path);
+	const dd_string name = sys_path_file_name(report->path);
 
 	if (!path_exists(report->path))
 	{
@@ -1216,7 +1341,7 @@ static dd_status deal_with(const web_report* report, const web_crash_policy* pol
 	}
 
 	int32_t status = 0;
-	const dd_status posted = post_report(report, &run, to, arena, &status);
+	const dd_status posted = post_report(report, &run, to, host_slot, arena, &status);
 	if (posted != DD_OK)
 	{
 		return posted;
@@ -1268,7 +1393,12 @@ static dd_string path_in_folder(const dd_string folder, const dd_string name, dd
 	{
 		return ld_string_make(NULL, 0);
 	}
-	return web_buf_string(&b);
+	dd_string out = ld_string_make(NULL, 0);
+	if (web_buf_finish(&b, &out) != DD_OK)
+	{
+		return ld_string_make(NULL, 0);
+	}
+	return out;
 }
 
 dd_status web_crash_read_pending(const dd_string folder, const dd_string stem, dd_arena* scratch,
@@ -1319,7 +1449,7 @@ dd_status web_crash_read_pending(const dd_string folder, const dd_string stem, d
 		{
 			status = web_fail(error, DD_NO_MEMORY, "no memory for a crash report");
 		}
-		else
+		else if (read == DD_MALFORMED || read == DD_TRUNCATED)
 		{
 			(void)sys_crash_remove(path, stem);
 		}
@@ -1360,9 +1490,9 @@ dd_status web_crash_send(const web_crash_reports* reports, const web_crash_polic
 	{
 		*sent = 0;
 	}
-	if (policy == NULL || to == NULL || reports == NULL || to->alloc == NULL)
+	if (policy == NULL || to == NULL || reports == NULL || to->alloc == NULL || reports->len > WEB_CRASH_MAX_REPORTS)
 	{
-		return web_fail(error, DD_INVALID_ARGUMENT, "no crash policy, destination, allocator or reports");
+		return web_fail(error, DD_INVALID_ARGUMENT, "no crash policy, destination, allocator or valid reports");
 	}
 	for (size_t i = 0; i < reports->len; ++i)
 	{
@@ -1386,17 +1516,20 @@ dd_status web_crash_send(const web_crash_reports* reports, const web_crash_polic
 	bool already_running = false;
 	dd_error lock_error;
 	memset(&lock_error, 0, sizeof lock_error);
-	dd_status name_status = DD_OK;
-	const dd_string lock_name = with_suffix(&arena, to->app_stem, ".crash-reports", &name_status);
-	if (name_status != DD_OK)
+	static const char suffix[] = ".crash-reports";
+	uint8_t name[SYS_INSTANCE_NAME_MAX];
+	if (to->app_stem.len > sizeof name - (sizeof suffix - 1))
 	{
 		dd_arena_free(&arena);
-		return web_fail(error, name_status, "no memory for the crash reports' lock name");
+		return web_fail(error, DD_INVALID_ARGUMENT, "the crash reports' lock name is too long");
 	}
-
-	// sys takes only letters, digits, '.', '_' and '-' in a lock's name. A stem with anything else names no lock, so
-	// another instance could not be told of this one: nothing is sent, and the reports wait for an application whose
-	// stem can.
+	// Only the lock needs a portable name. Discovery and removal use the original file stem.
+	for (size_t i = 0; i < to->app_stem.len; ++i)
+	{
+		name[i] = to->app_stem.p[i] == ' ' ? '_' : to->app_stem.p[i];
+	}
+	memcpy(name + to->app_stem.len, suffix, sizeof suffix - 1);
+	const dd_string lock_name = dd_string_make(name, to->app_stem.len + sizeof suffix - 1);
 	const dd_status held = sys_instance_lock_acquire(lock_name, &lock, &already_running, &lock_error);
 	if (held == DD_INVALID_ARGUMENT)
 	{
@@ -1433,12 +1566,17 @@ dd_status web_crash_send(const web_crash_reports* reports, const web_crash_polic
 
 		// Once the host has not taken one, those still to go wait for the next start: a host that cannot be reached, or
 		// asks for fewer, would answer them no differently, and each would wait out the network's timeouts first.
+		web_host* host = NULL;
 		bool host_unavailable = false;
 		for (size_t i = 0; i < reports->len && status == DD_OK; ++i)
 		{
 			const dd_arena_mark mark = dd_arena_save(&arena);
-			status = deal_with(&resolved[order[i]], policy, to, &arena, &host_unavailable, &done);
+			status = deal_with(&resolved[order[i]], policy, to, &host, &arena, &host_unavailable, &done);
 			dd_arena_restore(&arena, mark);
+		}
+		if (host != NULL)
+		{
+			web_host_destroy(host, to->alloc);
 		}
 		if (status != DD_OK)
 		{

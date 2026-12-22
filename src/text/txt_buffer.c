@@ -82,6 +82,7 @@ struct txt_buffer
 	dd_arena undo_arena;
 	size_t undo_alloc; /* bytes handed out of the arena since it was made or compacted */
 	size_t undo_live;  /* bytes of the entries the history still holds */
+	size_t undo_limit; /* the config's: bytes of history kept, past the newest group; 0: no limit */
 	txt_step* steps;
 	size_t step_count;
 	size_t step_cap;
@@ -329,11 +330,19 @@ static void note_length(txt_buffer* b, const size_t len)
 }
 
 // Makes `at` a position in the document: its line exists, and its byte offset is within the line.
-static txt_location clamp_to_doc(const txt_buffer* b, txt_location at)
+static txt_location clamp_to_line(const txt_buffer* b, txt_location at)
 {
 	const int32_t last = (int32_t)b->line_count - 1;
 	at.y = i32_clamp(at.y, 0, last);
 	at.x = i32_clamp(at.x, 0, line_len(b, (size_t)at.y));
+	return at;
+}
+
+// Makes `at` a position in the document at the start of a character, so an edit there never splits one.
+static txt_location clamp_to_doc(const txt_buffer* b, txt_location at)
+{
+	at = clamp_to_line(b, at);
+	at.x = (int32_t)txt_utf8_floor(line_bytes(b, (size_t)at.y), (size_t)at.x);
 	return at;
 }
 
@@ -380,23 +389,23 @@ static void report_ensure_visible(txt_buffer* b, const txt_location at)
 
 // ---- Display columns -----------------------------------------------------------------------------------------------
 
+// The column after the character of text at pos, which starts at column: a tab runs to the next tab stop, and any
+// other character, each byte of malformed text among them, is one column.
+static int32_t column_after(const txt_buffer* b, const dd_string text, const size_t pos, const int32_t column)
+{
+	return text.p[pos] == '\t' ? column + b->tab_size - column % b->tab_size : column + 1;
+}
+
 static int32_t expanded_line_length(txt_buffer* b, const size_t i)
 {
 	txt_line_rec* rec = line_rec(b, i);
 	if (rec->width == -1)
 	{
 		int32_t expanded = 0;
-		const uint8_t* p = b->block + rec->off;
-		for (size_t k = 0; k < rec->len; ++k)
+		const dd_string text = line_bytes(b, i);
+		for (size_t k = 0; k < text.len; k = txt_utf8_step(text, k))
 		{
-			if (p[k] == '\t')
-			{
-				expanded += b->tab_size - expanded % b->tab_size;
-			}
-			else if (!txt_utf8_is_continuation(p[k]))
-			{
-				expanded++;
-			}
+			expanded = column_after(b, text, k, expanded);
 		}
 		rec->width = expanded;
 	}
@@ -412,24 +421,17 @@ static int32_t calc_offset(const txt_buffer* b, const int32_t line, const int32_
 	}
 
 	const dd_string text = line_bytes(b, (size_t)line);
-	const int32_t limit = x < (int32_t)text.len ? x : (int32_t)text.len;
-	for (int32_t i = 0; i < limit; ++i)
+	const size_t limit = x < 0 ? 0 : (size_t)x < text.len ? (size_t)x : text.len;
+	for (size_t i = 0; i < limit; i = txt_utf8_step(text, i))
 	{
-		if (text.p[i] == '\t')
-		{
-			result += b->tab_size - result % b->tab_size;
-		}
-		else if (!txt_utf8_is_continuation(text.p[i]))
-		{
-			result++;
-		}
+		result = column_after(b, text, i, result);
 	}
 	return result;
 }
 
 static int32_t calc_offset_approx(const txt_buffer* b, const int32_t line, const int32_t offset)
 {
-	if (offset == 0)
+	if (offset <= 0)
 	{
 		return 0;
 	}
@@ -438,27 +440,23 @@ static int32_t calc_offset_approx(const txt_buffer* b, const int32_t line, const
 		return 0;
 	}
 
+	// The character that reaches the column: the caret goes before it when the column is in its first half, else after
+	// it, past all of its bytes.
 	const dd_string text = line_bytes(b, (size_t)line);
 	int32_t current = 0;
-	for (size_t i = 0; i < text.len; ++i)
+	for (size_t i = 0; i < text.len;)
 	{
-		if (text.p[i] == '\t')
-		{
-			current += b->tab_size - current % b->tab_size;
-		}
-		else if (!txt_utf8_is_continuation(text.p[i]))
-		{
-			current++;
-		}
-
+		const size_t next = txt_utf8_step(text, i);
+		current = column_after(b, text, i, current);
 		if (current >= offset)
 		{
 			if (offset <= current - b->tab_size / 2)
 			{
 				return (int32_t)i;
 			}
-			return (int32_t)i + 1;
+			return (int32_t)next;
 		}
+		i = next;
 	}
 	return (int32_t)text.len;
 }
@@ -543,25 +541,32 @@ static void invalidate_line(txt_buffer* b, const size_t index)
 
 	report_lines(b, TXT_EVENT_LINES_CHANGED, (int32_t)index, (int32_t)index);
 
-	const int32_t new_len = expanded_line_length(b, index);
-	if (b->max_line_len >= 0 && new_len >= b->max_line_len)
+	// Until a caller asks for the maximum, leave the edited line's width lazy too.
+	if (b->max_line_len >= 0)
 	{
-		b->max_line_len = new_len;
-	}
-	else if (old_len == b->max_line_len)
-	{
-		b->max_line_len = -1;
+		const int32_t new_len = expanded_line_length(b, index);
+		if (new_len >= b->max_line_len)
+		{
+			b->max_line_len = new_len;
+		}
+		else if (old_len == b->max_line_len)
+		{
+			b->max_line_len = -1;
+		}
 	}
 
 	report_flag(b, TXT_EVENT_INVALIDATE_SCROLLBAR);
 }
 
+// Keeps the caret, anchor and selection inside the document after text is deleted. Like an insertion, a deletion does
+// not move them through the text, so they are only kept on their lines: the view places them from the edit's result,
+// and every position the buffer is given is clamped to a character start before it is used.
 static void clamp_locations(txt_buffer* b)
 {
-	b->cursor = clamp_to_doc(b, b->cursor);
-	b->anchor = clamp_to_doc(b, b->anchor);
-	b->selection.start = clamp_to_doc(b, b->selection.start);
-	b->selection.end = clamp_to_doc(b, b->selection.end);
+	b->cursor = clamp_to_line(b, b->cursor);
+	b->anchor = clamp_to_line(b, b->anchor);
+	b->selection.start = clamp_to_line(b, b->selection.start);
+	b->selection.end = clamp_to_line(b, b->selection.end);
 }
 
 // The line at y, with `ins` put in at byte x. ins is not empty and does not lie in the block.
@@ -572,6 +577,20 @@ static dd_status line_insert(txt_buffer* b, const size_t y, const size_t x, cons
 	if (!dd_add_size(old_len, ins.len, &new_len) || new_len > INT32_MAX)
 	{
 		return DD_LIMIT;
+	}
+
+	// The line last in the pool grows where it is, so typing into a long line moves its tail, not the whole line.
+	txt_line_rec* last = line_rec(b, y);
+	if (last->off + old_len == b->pool_end && b->block_cap - b->pool_end >= ins.len)
+	{
+		uint8_t* p = b->block + last->off;
+		memmove(p + x + ins.len, p + x, old_len - x);
+		copy_bytes(p + x, ins.p, ins.len);
+		last->len = (uint32_t)new_len;
+		last->width = -1;
+		note_length(b, new_len);
+		b->pool_end += ins.len;
+		return DD_OK;
 	}
 
 	const dd_status status = doc_reserve(b, 0, new_len);
@@ -598,6 +617,10 @@ static void line_delete_in_place(txt_buffer* b, const size_t y, const size_t sx,
 	txt_line_rec* rec = line_rec(b, y);
 	uint8_t* p = b->block + rec->off;
 	memmove(p + sx, p + ex, rec->len - ex);
+	if (rec->off + rec->len == b->pool_end)
+	{
+		b->pool_end -= ex - sx;
+	}
 	rec->len -= (uint32_t)(ex - sx);
 	rec->width = -1;
 }
@@ -606,7 +629,11 @@ static void line_delete_in_place(txt_buffer* b, const size_t y, const size_t sx,
 static dd_status lines_delete_range(txt_buffer* b, const size_t sy, const size_t sx, const size_t ey, const size_t ex)
 {
 	const size_t end_len = line_rec_c(b, ey)->len;
-	const size_t new_len = sx + (end_len - ex);
+	size_t new_len = 0;
+	if (!dd_add_size(sx, end_len - ex, &new_len) || new_len > (size_t)INT32_MAX)
+	{
+		return DD_LIMIT;
+	}
 	const dd_status status = doc_reserve(b, 0, new_len);
 	if (status != DD_OK)
 	{
@@ -688,9 +715,9 @@ static dd_status prim_insert_text(txt_buffer* b, txt_location at, const dd_strin
 
 	const size_t old_len = line_rec_c(b, y)->len;
 	size_t total = 0;
-	size_t tail = old_len - x;
-	if (!dd_add_size(x + first.len, middle_bytes, &total) || !dd_add_size(total, last.len, &total) ||
-	    !dd_add_size(total, tail, &total) || total > INT32_MAX)
+	const size_t tail = old_len - x;
+	if (!dd_add_size(x, first.len, &total) || !dd_add_size(total, middle_bytes, &total) ||
+	    !dd_add_size(total, last.len, &total) || !dd_add_size(total, tail, &total) || total > (size_t)INT32_MAX)
 	{
 		return DD_LIMIT;
 	}
@@ -878,7 +905,8 @@ static dd_status doc_replace(txt_buffer* b, const dd_string text, const size_t w
 	dd_string piece = {NULL, 0};
 	while (split_next(&split, &piece))
 	{
-		if (!dd_add_size(lines, 1, &lines) || !dd_add_size(bytes, piece.len, &bytes))
+		if (piece.len > (size_t)INT32_MAX || !dd_add_size(lines, 1, &lines) || lines > (size_t)INT32_MAX ||
+		    !dd_add_size(bytes, piece.len, &bytes))
 		{
 			return DD_LIMIT;
 		}
@@ -891,15 +919,34 @@ static dd_status doc_replace(txt_buffer* b, const dd_string text, const size_t w
 	size_t cap_lines = TXT_LINES_FLOOR;
 	while (cap_lines < lines)
 	{
+		if (cap_lines > SIZE_MAX / 2)
+		{
+			return DD_LIMIT;
+		}
 		cap_lines *= 2;
 	}
-	size_t pool = bytes < TXT_POOL_FLOOR ? TXT_POOL_FLOOR : bytes + bytes / 2;
-
-	size_t index_bytes = cap_lines * sizeof(txt_line_rec);
-	size_t total = index_bytes + pool;
-	if (total > UINT32_MAX)
+	size_t index_bytes = 0;
+	if (!dd_mul_size(cap_lines, sizeof(txt_line_rec), &index_bytes))
 	{
 		return DD_LIMIT;
+	}
+	size_t pool = TXT_POOL_FLOOR;
+	if (bytes >= TXT_POOL_FLOOR)
+	{
+		if (!dd_add_size(bytes, bytes / 2, &pool))
+		{
+			pool = bytes;
+		}
+	}
+
+	size_t total = 0;
+	if (!dd_add_size(index_bytes, pool, &total) || total > UINT32_MAX)
+	{
+		pool = bytes;
+		if (!dd_add_size(index_bytes, pool, &total) || total > UINT32_MAX)
+		{
+			return DD_LIMIT;
+		}
 	}
 	uint8_t* block = (uint8_t*)dd_alloc(b->alloc, total);
 	if (block == NULL)
@@ -955,6 +1002,7 @@ dd_status txt_buffer_init(const dd_slice_u8 block, const txt_buffer_config* conf
 	txt_buffer* b = (txt_buffer*)block.p;
 	memset(b, 0, sizeof *b);
 	b->alloc = config->alloc;
+	b->undo_limit = config->undo_limit;
 	b->self_size = sizeof *b;
 	dd_arena_init_growable(&b->undo_arena, b->alloc, 0);
 	b->tab_size = 4;
@@ -1028,6 +1076,7 @@ static void finish_replace(txt_buffer* b)
 dd_status txt_buffer_set_text(txt_buffer* b, const dd_string text)
 {
 	LD_CHECK(!inside_block(b, text));
+	LD_CHECK(!b->group_open);
 	const dd_status status = doc_replace(b, text, 0);
 	if (status != DD_OK)
 	{
@@ -1063,7 +1112,10 @@ static void drop_redo(txt_buffer* b);
 dd_status txt_buffer_append_line(txt_buffer* b, const dd_string text)
 {
 	LD_CHECK(!inside_block(b, text));
-	LD_CHECK(text.len <= INT32_MAX);
+	if (text.len > (size_t)INT32_MAX || b->line_count >= (size_t)INT32_MAX)
+	{
+		return DD_LIMIT;
+	}
 	const dd_status status = doc_reserve(b, 1, text.len);
 	if (status != DD_OK)
 	{
@@ -1106,10 +1158,12 @@ static void* undo_alloc(txt_buffer* b, const size_t count, const size_t size, co
 		return NULL;
 	}
 	void* p = dd_arena_alloc_uninit(&b->undo_arena, bytes, align);
-	if (p != NULL)
+	if (p == NULL)
 	{
-		b->undo_alloc += bytes;
+		b->undo_arena.failed = false;
+		return NULL;
 	}
+	b->undo_alloc += bytes;
 	return p;
 }
 
@@ -1185,6 +1239,25 @@ static dd_status undo_reserve_items(txt_buffer* b, const size_t n)
 	return DD_OK;
 }
 
+// Allocates uninitialised bytes in the undo arena, leaving it usable on failure.
+static dd_status undo_alloc_bytes(txt_buffer* b, const size_t bytes, uint8_t** out)
+{
+	if (bytes == 0)
+	{
+		*out = NULL;
+		return DD_OK;
+	}
+	uint8_t* p = dd_arena_alloc_uninit(&b->undo_arena, bytes, 1);
+	if (p == NULL)
+	{
+		b->undo_arena.failed = false;
+		return DD_NO_MEMORY;
+	}
+	b->undo_alloc += bytes;
+	*out = p;
+	return DD_OK;
+}
+
 // A copy of text in the arena. Empty text needs no copy.
 static dd_status undo_copy(txt_buffer* b, const dd_string text, dd_string* out)
 {
@@ -1193,13 +1266,13 @@ static dd_status undo_copy(txt_buffer* b, const dd_string text, dd_string* out)
 		*out = (dd_string){NULL, 0};
 		return DD_OK;
 	}
-	uint8_t* p = dd_arena_alloc_uninit(&b->undo_arena, text.len, 1);
-	if (p == NULL)
+	uint8_t* p = NULL;
+	const dd_status status = undo_alloc_bytes(b, text.len, &p);
+	if (status != DD_OK)
 	{
-		return DD_NO_MEMORY;
+		return status;
 	}
 	memcpy(p, text.p, text.len);
-	b->undo_alloc += text.len;
 	const dd_string copy = {p, text.len};
 	*out = copy;
 	return DD_OK;
@@ -1240,6 +1313,45 @@ static void push_step(txt_buffer* b, const bool insert, const txt_selection sel,
 	step->insert = insert;
 	step->text = text;
 	b->undo_live += step_bytes(step);
+}
+
+// Drops the oldest groups while the history holds more than its limit, but never the newest: a group larger than the
+// limit can still be undone, until the next one. The saved position moves with them, and is lost once it is dropped.
+static void undo_trim(txt_buffer* b)
+{
+	if (b->undo_limit == 0)
+	{
+		return;
+	}
+	size_t drop = 0;
+	size_t live = b->undo_live;
+	while (drop + 1 < b->item_count && live > b->undo_limit)
+	{
+		const txt_item* item = &b->items[drop];
+		for (size_t i = 0; i < item->count; ++i)
+		{
+			live -= step_bytes(&b->steps[item->first + i]);
+		}
+		live -= sizeof(txt_item);
+		++drop;
+	}
+	if (drop == 0)
+	{
+		return;
+	}
+
+	const size_t first = b->items[drop].first;
+	memmove(b->steps, b->steps + first, (b->step_count - first) * sizeof(txt_step));
+	b->step_count -= first;
+	memmove(b->items, b->items + drop, (b->item_count - drop) * sizeof(txt_item));
+	b->item_count -= drop;
+	for (size_t i = 0; i < b->item_count; ++i)
+	{
+		b->items[i].first -= first;
+	}
+	b->undo_pos -= drop;
+	b->saved_undo_pos = b->saved_undo_pos >= drop ? b->saved_undo_pos - drop : SIZE_MAX;
+	b->undo_live = live;
 }
 
 // Gives the history a compact arena when it holds much more than its live entries need. The step and item arrays grow
@@ -1355,6 +1467,7 @@ void txt_group_end(txt_group* g)
 	b->undo_live += sizeof(txt_item);
 	b->undo_pos = b->item_count;
 
+	undo_trim(b);
 	undo_compact(b);
 }
 
@@ -1427,7 +1540,7 @@ dd_status txt_buffer_insert_char(txt_group* g, txt_location at, const uint8_t c,
 		return status;
 	}
 
-	push_step(b, true, sel_make(at, at), copy);
+	push_step(b, true, sel_make(at, result), copy);
 	b->modified = true;
 	*end = result;
 	return DD_OK;
@@ -1488,8 +1601,7 @@ dd_status txt_buffer_delete_before(txt_group* g, txt_location at, txt_location* 
 		if (at.y > 0)
 		{
 			record = true;
-			rec_sel = sel_make(loc_make(line_len(b, (size_t)at.y - 1), at.y - 1),
-			                   loc_make(line_len(b, (size_t)at.y - 1), at.y - 1));
+			rec_sel = sel_make(loc_make(line_len(b, (size_t)at.y - 1), at.y - 1), loc_make(0, at.y));
 			piece = (dd_string){(const uint8_t*)"\n", 1};
 		}
 	}
@@ -1533,6 +1645,159 @@ dd_status txt_buffer_delete_before(txt_group* g, txt_location at, txt_location* 
 	return DD_OK;
 }
 
+// Replaces sel_in with text atomically: checks limits and reserves all document and undo storage before mutating.
+static dd_status replace_range_atomic(txt_group* g, const txt_selection sel_in, const dd_string text,
+                                      txt_selection* result)
+{
+	txt_buffer* b = group_buffer(g);
+	LD_CHECK(result != NULL && !inside_block(b, text));
+	const txt_selection sel = sel_normalize(sel_make(clamp_to_doc(b, sel_in.start), clamp_to_doc(b, sel_in.end)));
+	const bool has_del = !sel_empty(sel);
+	const bool has_ins = text.len != 0;
+	if (!has_del && !has_ins)
+	{
+		*result = sel;
+		return DD_OK;
+	}
+
+	const size_t sy = (size_t)sel.start.y;
+	const size_t ey = (size_t)sel.end.y;
+	const size_t sx = (size_t)sel.start.x;
+	const size_t ex = (size_t)sel.end.x;
+	size_t del_pool_bytes = 0;
+	size_t after_del_len = line_rec_c(b, sy)->len;
+	if (has_del)
+	{
+		if (sy == ey)
+		{
+			after_del_len -= ex - sx;
+		}
+		else
+		{
+			const size_t end_len = line_rec_c(b, ey)->len;
+			if (!dd_add_size(sx, end_len - ex, &after_del_len) || after_del_len > (size_t)INT32_MAX)
+			{
+				return DD_LIMIT;
+			}
+			del_pool_bytes = after_del_len;
+		}
+	}
+
+	size_t ins_feeds = 0;
+	size_t ins_pool_bytes = 0;
+	if (has_ins)
+	{
+		ins_feeds = count_line_feeds(text);
+		if (ins_feeds == 0)
+		{
+			dd_string piece = text;
+			if (piece.len != 0 && piece.p[piece.len - 1] == '\r')
+			{
+				piece.len--;
+			}
+			if (piece.len != 0)
+			{
+				if (!dd_add_size(after_del_len, piece.len, &ins_pool_bytes) || ins_pool_bytes > (size_t)INT32_MAX)
+				{
+					return DD_LIMIT;
+				}
+			}
+		}
+		else
+		{
+			split_state split = {text, 0, false, 0};
+			dd_string first = {NULL, 0};
+			dd_string last = {NULL, 0};
+			size_t middle_bytes = 0;
+			split_next(&split, &first);
+			for (size_t k = 1; k <= ins_feeds; ++k)
+			{
+				dd_string piece = {NULL, 0};
+				split_next(&split, &piece);
+				if (k < ins_feeds)
+				{
+					if (!dd_add_size(middle_bytes, piece.len, &middle_bytes))
+					{
+						return DD_LIMIT;
+					}
+				}
+				else
+				{
+					last = piece;
+				}
+			}
+			const size_t tail = after_del_len - sx;
+			if (!dd_add_size(sx, first.len, &ins_pool_bytes) ||
+			    !dd_add_size(ins_pool_bytes, middle_bytes, &ins_pool_bytes) ||
+			    !dd_add_size(ins_pool_bytes, last.len, &ins_pool_bytes) ||
+			    !dd_add_size(ins_pool_bytes, tail, &ins_pool_bytes) || ins_pool_bytes > (size_t)INT32_MAX)
+			{
+				return DD_LIMIT;
+			}
+			size_t final_lines = 0;
+			if (!dd_add_size(b->line_count - (ey - sy), ins_feeds, &final_lines) || final_lines > (size_t)INT32_MAX)
+			{
+				return DD_LIMIT;
+			}
+		}
+	}
+
+	size_t total_pool_bytes = 0;
+	if (!dd_add_size(del_pool_bytes, ins_pool_bytes, &total_pool_bytes))
+	{
+		return DD_LIMIT;
+	}
+
+	const size_t steps_needed = (has_del ? 1u : 0u) + (has_ins ? 1u : 0u);
+	dd_status status = undo_reserve_steps(b, steps_needed);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	dd_string del_copy = {NULL, 0};
+	if (has_del)
+	{
+		status = undo_range_text(b, sel, (dd_string){(const uint8_t*)"\n", 1}, &del_copy);
+		if (status != DD_OK)
+		{
+			return status;
+		}
+	}
+	dd_string ins_copy = {NULL, 0};
+	if (has_ins)
+	{
+		status = undo_copy(b, text, &ins_copy);
+		if (status != DD_OK)
+		{
+			return status;
+		}
+	}
+	status = doc_reserve(b, ins_feeds, total_pool_bytes);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+
+	txt_location start = sel.start;
+	if (has_del)
+	{
+		status = prim_delete_range(b, sel, &start);
+		LD_CHECK(status == DD_OK);
+		push_step(b, false, sel, del_copy);
+		b->modified = true;
+	}
+	txt_location end = start;
+	if (has_ins)
+	{
+		status = prim_insert_text(b, start, text, &end);
+		LD_CHECK(status == DD_OK);
+		push_step(b, true, sel_make(start, end), ins_copy);
+		b->modified = true;
+	}
+	*result = sel_make(start, end);
+	return DD_OK;
+}
+
 dd_status txt_buffer_replace_text(txt_group* g, txt_selection sel, const dd_string text, txt_selection* result)
 {
 	txt_buffer* b = group_buffer(g);
@@ -1542,21 +1807,7 @@ dd_status txt_buffer_replace_text(txt_group* g, txt_selection sel, const dd_stri
 		*result = sel;
 		return DD_OK;
 	}
-
-	txt_location start = sel.start;
-	dd_status status = txt_buffer_delete_selection(g, sel, &start);
-	if (status != DD_OK)
-	{
-		return status;
-	}
-	txt_location end = start;
-	status = txt_buffer_insert_text(g, start, text, &end);
-	if (status != DD_OK)
-	{
-		return status;
-	}
-	*result = sel_make(start, end);
-	return DD_OK;
+	return replace_range_atomic(g, sel, text, result);
 }
 
 static dd_status undo_range_text(txt_buffer* b, const txt_selection sel, const dd_string sep, dd_string* out)
@@ -1581,19 +1832,23 @@ static dd_status undo_range_text(txt_buffer* b, const txt_selection sel, const d
 		{
 			to = (size_t)i32_clamp(sel.end.x, (int32_t)from, (int32_t)text.len);
 		}
-		total += to >= from ? to - from : 0;
-		if (y != ey)
+		const size_t piece = to >= from ? to - from : 0;
+		if (!dd_add_size(total, piece, &total))
 		{
-			total += sep.len;
+			return DD_LIMIT;
+		}
+		if (y != ey && !dd_add_size(total, sep.len, &total))
+		{
+			return DD_LIMIT;
 		}
 	}
 
-	uint8_t* p = total != 0 ? dd_arena_alloc_uninit(&b->undo_arena, total, 1) : NULL;
-	if (total != 0 && p == NULL)
+	uint8_t* p = NULL;
+	const dd_status status = undo_alloc_bytes(b, total, &p);
+	if (status != DD_OK)
 	{
-		return DD_NO_MEMORY;
+		return status;
 	}
-	b->undo_alloc += total;
 
 	size_t at = 0;
 	for (size_t y = sy; y <= ey; ++y)
@@ -1632,7 +1887,7 @@ dd_status txt_buffer_text(const txt_buffer* b, const txt_selection sel_in, const
                           const dd_slice_u8 out, size_t* len)
 {
 	LD_CHECK(len != NULL);
-	const txt_selection sel = sel_normalize(sel_in);
+	const txt_selection sel = sel_normalize(sel_make(clamp_to_doc(b, sel_in.start), clamp_to_doc(b, sel_in.end)));
 	if (sel_empty(sel))
 	{
 		*len = 0;
@@ -1660,12 +1915,19 @@ dd_status txt_buffer_text(const txt_buffer* b, const txt_selection sel_in, const
 		{
 			to = (size_t)i32_clamp(sel.end.x, (int32_t)from, (int32_t)text.len);
 		}
-		total += to - from;
+		if (!dd_add_size(total, to - from, &total))
+		{
+			return DD_LIMIT;
+		}
 		++pieces;
 	}
 	if (pieces > 1)
 	{
-		total += (pieces - 1) * separator.len;
+		size_t sep_bytes = 0;
+		if (!dd_mul_size(pieces - 1, separator.len, &sep_bytes) || !dd_add_size(total, sep_bytes, &total))
+		{
+			return DD_LIMIT;
+		}
 	}
 
 	*len = total;
@@ -1751,28 +2013,116 @@ static dd_status apply_redo_step(txt_buffer* b, const txt_step* step, txt_locati
 	return prim_delete_range(b, step->selection, at);
 }
 
-// The room an item needs, bounded above before any of it is applied: each step grows the longest line by at most its
-// own text, and a line may gain a line break per line feed in its text.
-static dd_status reserve_for_item(txt_buffer* b, const txt_item* item)
+// What an item's steps append to the pool when applied in the given direction with no relocation between them: an edit
+// that lengthens the line last in the pool grows it where it is, and any other that lengthens a line, or joins lines,
+// appends a copy of the result. A line's length is known while the steps have not touched it or moved the lines; after
+// that it is bounded by the line last in the pool, by what the steps have inserted, or by the live bytes.
+typedef struct reserve_model
 {
-	const size_t max_len = b->longest;
+	size_t live;     /* the live bytes, never lowered by a deletion */
+	size_t inserted; /* the bytes the steps so far inserted */
+	size_t lo;       /* the lines the steps so far lengthened, before any moved */
+	size_t hi;
+	bool shifted;   /* a step changed the line count */
+	bool have_tail; /* tail is the line last in the pool, of tail_len bytes at most */
+	size_t tail;
+	size_t tail_len;
+} reserve_model;
 
-	size_t text_total = 0;
-	size_t feeds = 0;
-	for (size_t i = item->first; i < item->first + item->count; ++i)
+static size_t model_line_len(const txt_buffer* b, const reserve_model* m, const size_t y)
+{
+	if (m->have_tail && y == m->tail)
 	{
-		text_total += b->steps[i].text.len;
-		feeds += count_line_feeds(b->steps[i].text);
+		return m->tail_len;
+	}
+	if (m->shifted)
+	{
+		return m->live;
+	}
+	const size_t len = line_rec_c(b, y)->len;
+	return y < m->lo || y > m->hi ? len : len + m->inserted;
+}
+
+static dd_status reserve_for_item(txt_buffer* b, const txt_item* item, const bool undo)
+{
+	if (item->count == 0 || b->line_count == 0)
+	{
+		return DD_OK;
 	}
 
-	size_t bytes = 0;
-	size_t lines = 0;
-	if (!dd_add_size(max_len, text_total, &bytes) || !dd_mul_size(bytes, item->count, &bytes) ||
-	    !dd_add_size(feeds, item->count, &lines))
+	const int32_t last_doc_line = (int32_t)b->line_count - 1;
+	reserve_model m = {0, 0, SIZE_MAX, 0, false, false, 0, 0};
+	for (size_t i = 0; i < b->line_count; ++i)
 	{
-		return DD_LIMIT;
+		m.live += line_rec_c(b, i)->len;
 	}
-	return doc_reserve(b, lines, bytes);
+
+	size_t feeds_total = 0;
+	size_t total = 0;
+	for (size_t k = 0; k < item->count; ++k)
+	{
+		const size_t idx = undo ? item->first + item->count - 1 - k : item->first + k;
+		const txt_step* step = &b->steps[idx];
+		const bool is_insert = undo ? !step->insert : step->insert;
+		const txt_selection norm = sel_normalize(step->selection);
+		const size_t sy = (size_t)i32_clamp(norm.start.y, 0, last_doc_line);
+		const size_t ey = (size_t)i32_clamp(norm.end.y, 0, last_doc_line);
+
+		size_t appended = 0;
+		if (is_insert && step->text.len == 1 && step->text.p[0] == '\r')
+		{
+			// A lone CR is dropped: the line does not change.
+		}
+		else if (is_insert)
+		{
+			const size_t feeds = count_line_feeds(step->text);
+			const bool grows_in_place = feeds == 0 && m.have_tail && sy == m.tail;
+			if (!grows_in_place && !dd_add_size(model_line_len(b, &m, sy), step->text.len, &appended))
+			{
+				return DD_LIMIT;
+			}
+			if (grows_in_place)
+			{
+				appended = step->text.len;
+			}
+			if (!dd_add_size(feeds_total, feeds, &feeds_total) || !dd_add_size(m.live, step->text.len, &m.live) ||
+			    !dd_add_size(m.inserted, step->text.len, &m.inserted) ||
+			    !dd_add_size(grows_in_place ? m.tail_len : 0, appended, &m.tail_len))
+			{
+				return DD_LIMIT;
+			}
+			if (feeds == 0)
+			{
+				m.have_tail = true;
+				m.tail = sy;
+				m.lo = sy < m.lo ? sy : m.lo;
+				m.hi = sy > m.hi ? sy : m.hi;
+			}
+			else
+			{
+				m.shifted = true;
+				m.have_tail = false;
+			}
+		}
+		else if (norm.start.y != norm.end.y)
+		{
+			if (!dd_add_size(model_line_len(b, &m, sy), model_line_len(b, &m, ey), &appended))
+			{
+				return DD_LIMIT;
+			}
+			appended = appended < m.live ? appended : m.live;
+			m.shifted = true;
+			m.have_tail = true;
+			m.tail = sy;
+			m.tail_len = appended;
+		}
+		if (!dd_add_size(total, appended, &total))
+		{
+			return DD_LIMIT;
+		}
+	}
+
+	return total == 0 && feeds_total == 0 ? DD_OK : doc_reserve(b, feeds_total, total);
 }
 
 static dd_status apply_item(txt_buffer* b, const txt_item* item, const bool undo, txt_location* at)
@@ -1815,7 +2165,7 @@ dd_status txt_buffer_undo(txt_buffer* b, txt_location* at)
 {
 	LD_CHECK(txt_buffer_can_undo(b) && at != NULL && !b->group_open);
 	const txt_item item = b->items[b->undo_pos - 1];
-	const dd_status reserved = reserve_for_item(b, &item);
+	const dd_status reserved = reserve_for_item(b, &item, true);
 	if (reserved != DD_OK)
 	{
 		return reserved;
@@ -1834,7 +2184,7 @@ dd_status txt_buffer_redo(txt_buffer* b, txt_location* at)
 {
 	LD_CHECK(txt_buffer_can_redo(b) && at != NULL && !b->group_open);
 	const txt_item item = b->items[b->undo_pos];
-	const dd_status reserved = reserve_for_item(b, &item);
+	const dd_status reserved = reserve_for_item(b, &item, false);
 	if (reserved != DD_OK)
 	{
 		return reserved;
@@ -1872,16 +2222,11 @@ dd_status txt_buffer_edit_paste(txt_buffer* b, const dd_string text)
 		return status;
 	}
 
-	txt_location pos = b->selection.start;
-	status = txt_buffer_delete_selection(&g, sel_normalize(b->selection), &pos);
+	txt_selection replaced = sel_normalize(b->selection);
+	status = replace_range_atomic(&g, replaced, text, &replaced);
 	if (status == DD_OK)
 	{
-		txt_location end = pos;
-		status = txt_buffer_insert_text(&g, pos, text, &end);
-		if (status == DD_OK)
-		{
-			select_range(b, sel_make(end, end));
-		}
+		select_range(b, sel_make(replaced.end, replaced.end));
 	}
 	txt_group_end(&g);
 	return status;
@@ -1942,16 +2287,7 @@ dd_status txt_buffer_edit_delete(txt_buffer* b)
 		{
 			// Advance past the whole code point.
 			const dd_string text = line_bytes(b, (size_t)sel.end.y);
-			size_t pos = (size_t)sel.end.x;
-			if (pos < text.len)
-			{
-				pos++;
-				while (pos < text.len && txt_utf8_is_continuation(text.p[pos]))
-				{
-					pos++;
-				}
-			}
-			sel.end.x = (int32_t)pos;
+			sel.end.x = (int32_t)txt_utf8_next(text, (size_t)sel.end.x);
 		}
 	}
 
@@ -2034,28 +2370,68 @@ dd_status txt_buffer_edit_tab(txt_buffer* b)
 		return DD_OK;
 	}
 
+	static const uint8_t tab[] = {'\t'};
+	const dd_string tab_str = {tab, 1};
 	txt_selection sel = sel_normalize(b->selection);
 	if (sel.end.y > sel.start.y)
 	{
+		const int32_t plan_first = sel.start.y;
+		const int32_t plan_last = sel.end.x > 0 ? sel.end.y : sel.end.y - 1;
+		const size_t line_n = plan_last >= plan_first ? (size_t)(plan_last - plan_first + 1) : 0;
+		size_t pool_bytes = 0;
+		for (int32_t i = plan_first; i <= plan_last; ++i)
+		{
+			size_t next_len = 0;
+			if (!dd_add_size(line_rec_c(b, (size_t)i)->len, 1, &next_len) || next_len > (size_t)INT32_MAX ||
+			    !dd_add_size(pool_bytes, next_len, &pool_bytes))
+			{
+				return DD_LIMIT;
+			}
+		}
+
 		txt_group g;
 		dd_status status = txt_group_begin(b, &g);
 		if (status != DD_OK)
 		{
 			return status;
 		}
+		status = undo_reserve_steps(b, line_n);
+		uint8_t* tab_buf = NULL;
+		if (status == DD_OK)
+		{
+			status = undo_alloc_bytes(b, line_n, &tab_buf);
+		}
+		if (status == DD_OK)
+		{
+			status = doc_reserve(b, 0, pool_bytes);
+		}
+		if (status != DD_OK)
+		{
+			txt_group_end(&g);
+			return status;
+		}
+		if (line_n != 0)
+		{
+			memset(tab_buf, '\t', line_n);
+		}
 
 		int32_t first = 0;
 		int32_t last = 0;
 		prepare_block(b, &sel, &first, &last);
-		static const uint8_t tab[] = {'\t'};
-		for (int32_t i = first; i <= last && status == DD_OK; ++i)
+		size_t step_idx = 0;
+		for (int32_t i = first; i <= last; ++i)
 		{
-			txt_location end = loc_make(0, i);
-			status = txt_buffer_insert_text(&g, loc_make(0, i), (dd_string){tab, 1}, &end);
+			const txt_location at = loc_make(0, i);
+			txt_location end = at;
+			status = prim_insert_text(b, at, tab_str, &end);
+			LD_CHECK(status == DD_OK);
+			push_step(b, true, sel_make(at, end), (dd_string){tab_buf + step_idx, 1});
+			++step_idx;
+			b->modified = true;
 		}
 		report_flag(b, TXT_EVENT_INVALIDATE_SCROLLBAR);
 		txt_group_end(&g);
-		return status;
+		return DD_OK;
 	}
 
 	txt_group g;
@@ -2064,19 +2440,40 @@ dd_status txt_buffer_edit_tab(txt_buffer* b)
 	{
 		return status;
 	}
-	txt_location pos = sel.start;
-	status = txt_buffer_delete_selection(&g, sel, &pos);
+	txt_selection replaced = sel;
+	status = replace_range_atomic(&g, sel, tab_str, &replaced);
 	if (status == DD_OK)
 	{
-		txt_location end = pos;
-		status = txt_buffer_insert_char(&g, pos, '\t', &end);
-		if (status == DD_OK)
-		{
-			select_range(b, sel_make(end, end));
-		}
+		select_range(b, sel_make(replaced.end, replaced.end));
 	}
 	txt_group_end(&g);
 	return status;
+}
+
+static size_t untab_prefix_len(const dd_string text, const int32_t tab_size)
+{
+	size_t pos = 0;
+	int32_t offset = 0;
+	while (pos < text.len)
+	{
+		if (text.p[pos] == ' ')
+		{
+			pos++;
+			if (++offset >= tab_size)
+			{
+				break;
+			}
+		}
+		else
+		{
+			if (text.p[pos] == '\t')
+			{
+				pos++;
+			}
+			break;
+		}
+	}
+	return pos;
 }
 
 dd_status txt_buffer_edit_untab(txt_buffer* b)
@@ -2089,56 +2486,65 @@ dd_status txt_buffer_edit_untab(txt_buffer* b)
 	txt_selection sel = sel_normalize(b->selection);
 	if (sel.end.y > sel.start.y)
 	{
+		const int32_t plan_first = sel.start.y;
+		const int32_t plan_last = sel.end.x > 0 ? sel.end.y : sel.end.y - 1;
+		size_t del_steps = 0;
+		size_t del_bytes = 0;
+		for (int32_t i = plan_first; i <= plan_last; ++i)
+		{
+			const size_t pos = untab_prefix_len(line_bytes(b, (size_t)i), b->tab_size);
+			if (pos > 0)
+			{
+				del_steps++;
+				if (!dd_add_size(del_bytes, pos, &del_bytes))
+				{
+					return DD_LIMIT;
+				}
+			}
+		}
+
 		txt_group g;
 		dd_status status = txt_group_begin(b, &g);
 		if (status != DD_OK)
 		{
 			return status;
 		}
+		status = undo_reserve_steps(b, del_steps);
+		uint8_t* del_buf = NULL;
+		if (status == DD_OK)
+		{
+			status = undo_alloc_bytes(b, del_bytes, &del_buf);
+		}
+		if (status != DD_OK)
+		{
+			txt_group_end(&g);
+			return status;
+		}
 
 		int32_t first = 0;
 		int32_t last = 0;
 		prepare_block(b, &sel, &first, &last);
-		for (int32_t i = first; i <= last && status == DD_OK; ++i)
+		size_t copied = 0;
+		for (int32_t i = first; i <= last; ++i)
 		{
 			const dd_string text = line_bytes(b, (size_t)i);
-			if (text.len == 0)
-			{
-				continue;
-			}
-
-			size_t pos = 0;
-			int32_t offset = 0;
-			while (pos < text.len)
-			{
-				if (text.p[pos] == ' ')
-				{
-					pos++;
-					if (++offset >= b->tab_size)
-					{
-						break;
-					}
-				}
-				else
-				{
-					if (text.p[pos] == '\t')
-					{
-						pos++;
-					}
-					break;
-				}
-			}
-
+			const size_t pos = untab_prefix_len(text, b->tab_size);
 			if (pos > 0)
 			{
+				memcpy(del_buf + copied, text.p, pos);
+				const dd_string copy = {del_buf + copied, pos};
+				copied += pos;
 				const txt_selection cut = sel_make(loc_make(0, i), loc_make((int32_t)pos, i));
 				txt_location where = cut.start;
-				status = txt_buffer_delete_selection(&g, cut, &where);
+				status = prim_delete_range(b, cut, &where);
+				LD_CHECK(status == DD_OK);
+				push_step(b, false, cut, copy);
+				b->modified = true;
 			}
 		}
 		report_flag(b, TXT_EVENT_INVALIDATE_SCROLLBAR);
 		txt_group_end(&g);
-		return status;
+		return DD_OK;
 	}
 
 	txt_location at = b->cursor;
@@ -2222,7 +2628,7 @@ uint64_t txt_buffer_revision(const txt_buffer* b)
 
 bool txt_buffer_is_empty(const txt_buffer* b)
 {
-	return b->line_count == 0;
+	return b->line_count == 0 || (b->line_count == 1 && line_len(b, 0) == 0);
 }
 
 dd_string txt_buffer_line(const txt_buffer* b, const size_t index)
@@ -2279,38 +2685,27 @@ dd_status txt_buffer_expand(const txt_buffer* b, const dd_string text, const siz
 		return DD_OK;
 	}
 
-	// The column the chars start at, counted from the start of the text.
-	int32_t actual_offset = 0;
-	for (size_t i = 0; i < offset; ++i)
+	// The column the chars start at, counted from the start of the text, and the first character that starts among them:
+	// the bytes before it end a character the column already counts.
+	const size_t end = offset + count;
+	int32_t start = 0;
+	size_t first = 0;
+	while (first < offset)
 	{
-		if (text.p[i] == '\t')
-		{
-			actual_offset += b->tab_size - actual_offset % b->tab_size;
-		}
-		else if (!txt_utf8_is_continuation(text.p[i]))
-		{
-			actual_offset++;
-		}
+		start = column_after(b, text, first, start);
+		first = txt_utf8_step(text, first);
 	}
+	first = first < end ? first : end;
 
-	size_t total = 0;
-	int32_t column = 0;
-	for (size_t i = 0; i < count; ++i)
+	size_t total = first - offset;
+	int32_t column = start;
+	for (size_t i = first; i < end;)
 	{
-		if (chars[i] == '\t')
-		{
-			const int32_t spaces = b->tab_size - (actual_offset + column) % b->tab_size;
-			total += (size_t)spaces;
-			column += spaces;
-		}
-		else
-		{
-			total++;
-			if (!txt_utf8_is_continuation(chars[i]))
-			{
-				column++;
-			}
-		}
+		const size_t next = txt_utf8_step(text, i);
+		const int32_t after = column_after(b, text, i, column);
+		total += text.p[i] == '\t' ? (size_t)(after - column) : (next < end ? next : end) - i;
+		column = after;
+		i = next;
 	}
 
 	*len = total;
@@ -2319,25 +2714,26 @@ dd_status txt_buffer_expand(const txt_buffer* b, const dd_string text, const siz
 		return DD_TOO_SMALL;
 	}
 	uint8_t* p = out.p;
-	size_t at = 0;
-	column = 0;
-	for (size_t i = 0; i < count; ++i)
+	memcpy(p, chars, first - offset);
+	size_t at = first - offset;
+	column = start;
+	for (size_t i = first; i < end;)
 	{
-		if (chars[i] == '\t')
+		const size_t next = txt_utf8_step(text, i);
+		const int32_t after = column_after(b, text, i, column);
+		if (text.p[i] == '\t')
 		{
-			const int32_t spaces = b->tab_size - (actual_offset + column) % b->tab_size;
-			memset(p + at, ' ', (size_t)spaces);
-			at += (size_t)spaces;
-			column += spaces;
+			memset(p + at, ' ', (size_t)(after - column));
+			at += (size_t)(after - column);
 		}
 		else
 		{
-			p[at++] = chars[i];
-			if (!txt_utf8_is_continuation(chars[i]))
-			{
-				column++;
-			}
+			const size_t stop = next < end ? next : end;
+			memcpy(p + at, text.p + i, stop - i);
+			at += stop - i;
 		}
+		column = after;
+		i = next;
 	}
 	LD_CHECK(at == total);
 	return DD_OK;
@@ -2365,29 +2761,24 @@ bool txt_buffer_has_selection(const txt_buffer* b)
 
 void txt_buffer_set_anchor(txt_buffer* b, const txt_location at)
 {
-	b->anchor = at;
+	b->anchor = clamp_to_doc(b, at);
 }
 
 void txt_buffer_set_cursor(txt_buffer* b, const txt_location at)
 {
-	set_cursor(b, at);
+	set_cursor(b, clamp_to_doc(b, at));
 }
 
 void txt_buffer_select(txt_buffer* b, const txt_selection sel)
 {
-	select_range(b, sel);
+	select_range(b, sel_make(clamp_to_doc(b, sel.start), clamp_to_doc(b, sel.end)));
 }
 
 // ---- Movement -------------------------------------------------------------------------------------------------------
 
 void txt_buffer_move_to(txt_buffer* b, txt_location at, const bool selecting)
 {
-	const int32_t limit = line_len(b, (size_t)at.y);
-	if (at.x > limit)
-	{
-		at.x = limit;
-	}
-
+	at = clamp_to_doc(b, at);
 	b->cursor = at;
 	if (!selecting)
 	{

@@ -6,7 +6,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: the Windows settings stores (settings.h). The application's own store is the registry key Software\<name> where
-// it exists, so an existing user keeps the settings there, and otherwise the profile INI <stem>.ini in the data folder. The
+// it exists, so an existing user keeps the settings there; otherwise <stem>.ini in the data folder, through the profile
+// API where an earlier version wrote it as UTF-16, and the portable INI store (settings.c) for a new user. The
 // registry keeps each value by type (REG_DWORD, REG_QWORD, REG_SZ, REG_BINARY), a section as a subkey. The profile API keeps
 // text, which an INI value is written as quoted and escaped, so a line break is DLE and a letter.
 
@@ -19,7 +20,9 @@
 enum
 {
 	SYS_SETTINGS_WIN_BOM_LEN = 2,
-	SYS_SETTINGS_TEXT_MAX = 8192,
+	SYS_SETTINGS_STACK_WCHARS = 2048,
+	SYS_SETTINGS_STACK_BYTES = 4096,
+	SYS_SETTINGS_MAX_WCHARS = 1024 * 1024,
 	// The escape a line break is written with, and the default that tells an absent value: DLE, which text does not hold.
 	SYS_SETTINGS_DLE = 0x10,
 	SYS_SETTINGS_ABSENT = 0x10
@@ -121,36 +124,90 @@ static dd_status registry_get(const sys_settings* s, dd_string section, dd_strin
 	{
 		if (want == REG_SZ)
 		{
-			// The text is read whole into a bounded buffer, then converted to UTF-8 into storage.
-			wchar_t wide[SYS_SETTINGS_TEXT_MAX / 2];
-			if (bytes > sizeof wide)
+			// Small values read on the stack; larger values allocate from s->alloc, or without one read into the end of
+			// the caller's storage and are converted to its front, which then needs room for both.
+			wchar_t stack_wide[SYS_SETTINGS_STACK_WCHARS];
+			wchar_t* heap_wide = NULL;
+			size_t heap_bytes = 0;
+			for (int attempt = 0; attempt < 4; ++attempt)
 			{
-				*len = bytes;
-				result = DD_TOO_SMALL;
-			}
-			else
-			{
-				status = RegQueryValueExW(key, value_name, NULL, &kind, (LPBYTE)wide, &bytes);
-				if (status == ERROR_SUCCESS)
+				wchar_t* target = stack_wide;
+				DWORD query_bytes = bytes;
+				bool in_storage = false;
+				if (query_bytes > sizeof stack_wide && s->alloc == NULL)
 				{
-					const size_t units = bytes / sizeof(wchar_t);
-					const size_t n = units != 0 && wide[units - 1] == 0 ? units - 1 : units;
-					const int needed = WideCharToMultiByte(CP_UTF8, 0, wide, (int)n, NULL, 0, NULL, NULL);
+					const size_t room = (size_t)query_bytes + sizeof(wchar_t);
+					if (storage.p == NULL || storage.len < room)
+					{
+						// The text is no more than three bytes for each unit.
+						*len = room + (size_t)query_bytes / sizeof(wchar_t) * 3;
+						result = DD_TOO_SMALL;
+						break;
+					}
+					uintptr_t at = (uintptr_t)(storage.p + storage.len - query_bytes);
+					at &= ~(uintptr_t)(sizeof(wchar_t) - 1);
+					target = (wchar_t*)at;
+					in_storage = true;
+				}
+				else if (query_bytes > sizeof stack_wide)
+				{
+					if (heap_wide != NULL)
+					{
+						dd_free(s->alloc, heap_wide, heap_bytes);
+						heap_wide = NULL;
+						heap_bytes = 0;
+					}
+					heap_bytes = (size_t)query_bytes + sizeof(wchar_t);
+					heap_wide = (wchar_t*)dd_alloc(s->alloc, heap_bytes);
+					if (heap_wide == NULL)
+					{
+						result = DD_NO_MEMORY;
+						break;
+					}
+					target = heap_wide;
+				}
+				status = RegQueryValueExW(key, value_name, NULL, &kind, (LPBYTE)target, &query_bytes);
+				if (status == ERROR_MORE_DATA && kind == want)
+				{
+					bytes = query_bytes;
+					continue;
+				}
+				if (status == ERROR_SUCCESS && kind == want)
+				{
+					const size_t units = query_bytes / sizeof(wchar_t);
+					const size_t n = units != 0 && target[units - 1] == 0 ? units - 1 : units;
+					if (n > (size_t)INT32_MAX)
+					{
+						result = DD_TOO_LARGE;
+						break;
+					}
+					const int needed = n != 0 ? WideCharToMultiByte(CP_UTF8, 0, target, (int)n, NULL, 0, NULL, NULL)
+					                          : 0;
 					*len = needed > 0 ? (size_t)needed : 0;
+					const size_t before = in_storage ? (size_t)((uint8_t*)target - storage.p) : storage.len;
 					if (needed < 0)
 					{
 						result = DD_NOT_FOUND;
 					}
-					else if (*len > storage.len)
+					else if (*len > before)
 					{
+						if (in_storage)
+						{
+							*len += (size_t)query_bytes + sizeof(wchar_t);
+						}
 						result = DD_TOO_SMALL;
 					}
-					else if (needed == 0 || WideCharToMultiByte(CP_UTF8, 0, wide, (int)n, (LPSTR)storage.p, needed,
+					else if (needed == 0 || WideCharToMultiByte(CP_UTF8, 0, target, (int)n, (LPSTR)storage.p, needed,
 					                                            NULL, NULL) == needed)
 					{
 						result = DD_OK;
 					}
 				}
+				break;
+			}
+			if (heap_wide != NULL)
+			{
+				dd_free(s->alloc, heap_wide, heap_bytes);
 			}
 		}
 		else
@@ -194,13 +251,35 @@ static bool registry_set(sys_settings* s, dd_string section, dd_string name, sys
 	{
 		if (type == SYS_SETTINGS_TYPE_TEXT)
 		{
-			// The text is written as UTF-16 with its terminator, in a buffer of its own.
-			wchar_t wide[SYS_SETTINGS_TEXT_MAX / 2];
-			if (app_win_wide(data.p != NULL ? (dd_string){data.p, data.len} : (dd_string){NULL, 0}, wide,
-			                 sizeof wide / sizeof wide[0]))
+			// Small values convert on the stack; larger values allocate dynamically from s->alloc.
+			const dd_string text = data.p != NULL ? (dd_string){data.p, data.len} : (dd_string){NULL, 0};
+			wchar_t stack_wide[SYS_SETTINGS_STACK_WCHARS];
+			if (text.len < SYS_SETTINGS_STACK_WCHARS && app_win_wide(text, stack_wide, SYS_SETTINGS_STACK_WCHARS))
 			{
-				ok = RegSetValueExW(key, value_name, 0, REG_SZ, (const BYTE*)wide,
-				                    (DWORD)(wcslen(wide) + 1) * sizeof(wchar_t)) == ERROR_SUCCESS;
+				ok = RegSetValueExW(key, value_name, 0, REG_SZ, (const BYTE*)stack_wide,
+				                    (DWORD)(wcslen(stack_wide) + 1) * sizeof(wchar_t)) == ERROR_SUCCESS;
+			}
+			else if (s->alloc != NULL && text.len <= (size_t)INT32_MAX)
+			{
+				const int units = text.len != 0 ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)text.p,
+				                                                      (int)text.len, NULL, 0)
+				                                : 0;
+				if (units > 0 || text.len == 0)
+				{
+					const size_t alloc_bytes = ((size_t)units + 1) * sizeof(wchar_t);
+					wchar_t* heap_wide = (wchar_t*)dd_alloc(s->alloc, alloc_bytes);
+					if (heap_wide != NULL)
+					{
+						if (units == 0 || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)text.p,
+						                                      (int)text.len, heap_wide, units) == units)
+						{
+							heap_wide[units] = 0;
+							ok = RegSetValueExW(key, value_name, 0, REG_SZ, (const BYTE*)heap_wide,
+							                    (DWORD)((size_t)units + 1) * sizeof(wchar_t)) == ERROR_SUCCESS;
+						}
+						dd_free(s->alloc, heap_wide, alloc_bytes);
+					}
+				}
 			}
 		}
 		else
@@ -226,9 +305,8 @@ static bool profile_path(const sys_settings* s, wchar_t* out, size_t cap)
 	return wide_text(sys_settings_path(s), out, cap);
 }
 
-// The text a profile holds for a value, as UTF-8 in buf (of cap bytes), unescaped. False when the value is absent.
-static bool profile_read(const sys_settings* s, dd_string section, dd_string name, uint8_t* buf, size_t cap,
-                         size_t* len)
+// The text a profile holds for a value, as UTF-8 in scratch. False when the value is absent or cannot be read.
+static bool profile_read(const sys_settings* s, dd_string section, dd_string name, dd_arena* scratch, dd_slice_u8* out)
 {
 	wchar_t path[1024];
 	wchar_t section_w[512];
@@ -240,24 +318,56 @@ static bool profile_read(const sys_settings* s, dd_string section, dd_string nam
 	}
 
 	static const wchar_t absent[] = {SYS_SETTINGS_ABSENT, 0};
-	wchar_t value[SYS_SETTINGS_TEXT_MAX / 2];
-	const DWORD got = GetPrivateProfileStringW(section_w, name_w, absent, value, SYS_SETTINGS_TEXT_MAX / 2, path);
-	if (got == 1 && value[0] == SYS_SETTINGS_ABSENT)
+	wchar_t stack_value[SYS_SETTINGS_STACK_WCHARS];
+	wchar_t* heap_value = NULL;
+	size_t heap_bytes = 0;
+	const wchar_t* value = stack_value;
+	DWORD got = GetPrivateProfileStringW(section_w, name_w, absent, stack_value, SYS_SETTINGS_STACK_WCHARS, path);
+	size_t cap_units = SYS_SETTINGS_STACK_WCHARS;
+	while (got == cap_units - 1 && s->alloc != NULL && cap_units < SYS_SETTINGS_MAX_WCHARS)
 	{
-		return false;
+		const size_t next_units = cap_units * 2 <= SYS_SETTINGS_MAX_WCHARS ? cap_units * 2 : SYS_SETTINGS_MAX_WCHARS;
+		const size_t next_bytes = next_units * sizeof(wchar_t);
+		wchar_t* next_buf = (wchar_t*)dd_alloc(s->alloc, next_bytes);
+		if (next_buf == NULL)
+		{
+			if (heap_value != NULL)
+			{
+				dd_free(s->alloc, heap_value, heap_bytes);
+			}
+			return false;
+		}
+		if (heap_value != NULL)
+		{
+			dd_free(s->alloc, heap_value, heap_bytes);
+		}
+		heap_value = next_buf;
+		heap_bytes = next_bytes;
+		cap_units = next_units;
+		value = heap_value;
+		got = GetPrivateProfileStringW(section_w, name_w, absent, heap_value, (DWORD)cap_units, path);
 	}
 
-	const int needed = WideCharToMultiByte(CP_UTF8, 0, value, (int)got, NULL, 0, NULL, NULL);
-	if (needed < 0 || (size_t)needed > cap)
+	bool ok = false;
+	if (!(got == 1 && value[0] == SYS_SETTINGS_ABSENT))
 	{
-		return false;
+		const int needed = got != 0 ? WideCharToMultiByte(CP_UTF8, 0, value, (int)got, NULL, 0, NULL, NULL) : 0;
+		if (needed >= 0)
+		{
+			uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(scratch, needed != 0 ? (size_t)needed : 1, 1);
+			if (buf != NULL && (needed == 0 || WideCharToMultiByte(CP_UTF8, 0, value, (int)got, (LPSTR)buf, needed,
+			                                                       NULL, NULL) == needed))
+			{
+				*out = dd_slice_u8_make(buf, (size_t)needed);
+				ok = true;
+			}
+		}
 	}
-	if (needed != 0 && WideCharToMultiByte(CP_UTF8, 0, value, (int)got, (LPSTR)buf, needed, NULL, NULL) != needed)
+	if (heap_value != NULL)
 	{
-		return false;
+		dd_free(s->alloc, heap_value, heap_bytes);
 	}
-	*len = (size_t)needed;
-	return true;
+	return ok;
 }
 
 // The profile's text, unescaped in place: the escape of a line break and DLE that the application's INI files hold.
@@ -355,20 +465,34 @@ static bool profile_write(const sys_settings* s, dd_string section, dd_string na
 	}
 
 	// The value is written quoted and escaped, as the application's INI files hold it; the API strips the quotes on
-	// reading. Its UTF-8 must fit the buffer a read takes it back into.
-	if (escaped_length(text) + 2 >= SYS_SETTINGS_TEXT_MAX)
+	// reading. Small values format on the stack; larger ones allocate dynamically from s->alloc.
+	const size_t need_units = escaped_length(text) + 3;
+	wchar_t stack_value[SYS_SETTINGS_STACK_WCHARS];
+	if (need_units <= SYS_SETTINGS_STACK_WCHARS)
+	{
+		if (!profile_quoted(text, stack_value, SYS_SETTINGS_STACK_WCHARS))
+		{
+			return false;
+		}
+		return WritePrivateProfileStringW(section_w, name_w, stack_value, path) != 0;
+	}
+	if (s->alloc == NULL || need_units > SYS_SETTINGS_MAX_WCHARS)
 	{
 		return false;
 	}
-	wchar_t value[SYS_SETTINGS_TEXT_MAX / 2];
-	if (!profile_quoted(text, value, sizeof value / sizeof value[0]))
+	const size_t alloc_bytes = need_units * sizeof(wchar_t);
+	wchar_t* heap_value = (wchar_t*)dd_alloc(s->alloc, alloc_bytes);
+	if (heap_value == NULL)
 	{
 		return false;
 	}
-	return WritePrivateProfileStringW(section_w, name_w, value, path) != 0;
+	const bool ok = profile_quoted(text, heap_value, need_units) &&
+	                WritePrivateProfileStringW(section_w, name_w, heap_value, path) != 0;
+	dd_free(s->alloc, heap_value, alloc_bytes);
+	return ok;
 }
 
-// A number the profile holds as text: its digits, or a minus sign and digits.
+// A number the profile holds as text: its digits, or a minus sign and digits. False on overflow or invalid syntax.
 static bool text_to_uint64(const uint8_t* text, size_t len, uint64_t* out, bool* negative)
 {
 	if (len == 0 || len > 21)
@@ -392,7 +516,12 @@ static bool text_to_uint64(const uint8_t* text, size_t len, uint64_t* out, bool*
 		{
 			return false;
 		}
-		value = value * 10 + (text[i] - '0');
+		const uint64_t digit = (uint64_t)(text[i] - '0');
+		if (value > (UINT64_MAX - digit) / 10)
+		{
+			return false;
+		}
+		value = value * 10 + digit;
 	}
 	*out = value;
 	return true;
@@ -401,61 +530,110 @@ static bool text_to_uint64(const uint8_t* text, size_t len, uint64_t* out, bool*
 static dd_status profile_get(const sys_settings* s, dd_string section, dd_string name, sys_settings_type type,
                              dd_slice_u8 storage, size_t* len)
 {
-	uint8_t text[SYS_SETTINGS_TEXT_MAX];
-	size_t n = 0;
-	if (!profile_read(s, section, name, text, sizeof text, &n))
+	uint8_t stack_text[SYS_SETTINGS_STACK_BYTES];
+	dd_arena scratch;
+	if (s->alloc != NULL)
 	{
+		dd_arena_init_growable(&scratch, s->alloc, SYS_SETTINGS_STACK_BYTES);
+	}
+	else
+	{
+		dd_arena_init(&scratch, dd_slice_of(stack_text, sizeof stack_text));
+	}
+
+	dd_slice_u8 text = {NULL, 0};
+	if (!profile_read(s, section, name, &scratch, &text))
+	{
+		dd_arena_free(&scratch);
 		return DD_NOT_FOUND;
 	}
-	n = unescape(text, n);
+	const size_t n = unescape(text.p, text.len);
+	dd_status status = DD_OK;
 
 	if (type == SYS_SETTINGS_TYPE_U32 || type == SYS_SETTINGS_TYPE_U64)
 	{
 		uint64_t value = 0;
 		bool negative = false;
-		if (!text_to_uint64(text, n, &value, &negative))
+		if (!text_to_uint64(text.p, n, &value, &negative))
 		{
-			return DD_NOT_FOUND;
+			status = DD_NOT_FOUND;
 		}
-		if (negative)
+		else if (type == SYS_SETTINGS_TYPE_U32)
 		{
-			value = 0 - value;
+			if (negative)
+			{
+				if (value > UINT64_C(0x80000000))
+				{
+					status = DD_NOT_FOUND;
+				}
+				else
+				{
+					value = (uint64_t)(0u - (uint32_t)value);
+				}
+			}
+			else if (value > UINT32_MAX)
+			{
+				status = DD_NOT_FOUND;
+			}
 		}
-		const size_t width = type == SYS_SETTINGS_TYPE_U32 ? 4 : 8;
-		*len = width;
-		if (storage.len < width)
+		else if (negative)
 		{
-			return DD_TOO_SMALL;
+			if (value > UINT64_C(0x8000000000000000))
+			{
+				status = DD_NOT_FOUND;
+			}
+			else
+			{
+				value = 0 - value;
+			}
 		}
-		for (size_t i = 0; i < width; ++i)
+
+		if (status == DD_OK)
 		{
-			storage.p[i] = (uint8_t)(value >> (8 * i));
+			const size_t width = type == SYS_SETTINGS_TYPE_U32 ? 4 : 8;
+			*len = width;
+			if (storage.len < width)
+			{
+				status = DD_TOO_SMALL;
+			}
+			else
+			{
+				for (size_t i = 0; i < width; ++i)
+				{
+					storage.p[i] = (uint8_t)(value >> (8 * i));
+				}
+			}
 		}
-		return DD_OK;
 	}
-	if (type == SYS_SETTINGS_TYPE_BYTES)
+	else if (type == SYS_SETTINGS_TYPE_BYTES)
 	{
 		// Bytes are kept as base64 text.
-		const size_t need = sys_settings_base64_decode((dd_string){text, n}, NULL, 0, true);
+		const size_t need = sys_settings_base64_decode((dd_string){text.p, n}, NULL, 0, true);
 		*len = need;
 		if (need > storage.len)
 		{
-			return DD_TOO_SMALL;
+			status = DD_TOO_SMALL;
 		}
-		(void)sys_settings_base64_decode((dd_string){text, n}, storage.p, storage.len, false);
-		return DD_OK;
+		else
+		{
+			(void)sys_settings_base64_decode((dd_string){text.p, n}, storage.p, storage.len, false);
+		}
+	}
+	else
+	{
+		*len = n;
+		if (n > storage.len)
+		{
+			status = DD_TOO_SMALL;
+		}
+		else if (n != 0)
+		{
+			memcpy(storage.p, text.p, n);
+		}
 	}
 
-	*len = n;
-	if (n > storage.len)
-	{
-		return DD_TOO_SMALL;
-	}
-	if (n != 0)
-	{
-		memcpy(storage.p, text, n);
-	}
-	return DD_OK;
+	dd_arena_free(&scratch);
+	return status;
 }
 
 // ---- The store's operations ------------------------------------------------------------------------------------------
@@ -501,33 +679,61 @@ bool sys_settings_native_set(sys_settings* s, dd_string section, dd_string name,
 	}
 	if (type == SYS_SETTINGS_TYPE_BYTES)
 	{
-		uint8_t encoded[SYS_SETTINGS_TEXT_MAX];
 		const size_t n = sys_settings_base64_size(data.len);
-		if (n > sizeof encoded)
+		if (n == 0)
+		{
+			return profile_write(s, section, name, (dd_string){NULL, 0});
+		}
+		uint8_t stack_encoded[SYS_SETTINGS_STACK_BYTES];
+		if (n <= sizeof stack_encoded)
+		{
+			sys_settings_base64_encode(data.p, data.len, stack_encoded);
+			return profile_write(s, section, name, (dd_string){stack_encoded, n});
+		}
+		if (s->alloc == NULL)
 		{
 			return false;
 		}
-		sys_settings_base64_encode(data.p, data.len, encoded);
-		return profile_write(s, section, name, (dd_string){encoded, n});
+		uint8_t* heap_encoded = (uint8_t*)dd_alloc(s->alloc, n);
+		if (heap_encoded == NULL)
+		{
+			return false;
+		}
+		sys_settings_base64_encode(data.p, data.len, heap_encoded);
+		const bool ok = profile_write(s, section, name, (dd_string){heap_encoded, n});
+		dd_free(s->alloc, heap_encoded, n);
+		return ok;
 	}
 	return profile_write(s, section, name, (dd_string){data.p, data.len});
 }
 
 // The profile file's first line: UTF-16 with a byte order mark, which an earlier build wrote for every new file.
-static bool create_profile_file(const wchar_t* path, bool* created)
+static bool create_profile_file(const wchar_t* path, bool* created, DWORD* err_out)
 {
 	HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_NEW,
 	                          FILE_ATTRIBUTE_NORMAL, NULL);
 	*created = file != INVALID_HANDLE_VALUE;
 	if (file == INVALID_HANDLE_VALUE)
 	{
-		return GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS;
+		const DWORD code = GetLastError();
+		if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS)
+		{
+			return true;
+		}
+		*err_out = code;
+		return false;
 	}
 	const uint8_t bom[SYS_SETTINGS_WIN_BOM_LEN] = {0xff, 0xfe};
 	DWORD written = 0;
 	const BOOL ok = WriteFile(file, bom, sizeof bom, &written, NULL);
+	const DWORD write_err = ok ? ERROR_SUCCESS : GetLastError();
 	CloseHandle(file);
-	return ok && written == sizeof bom;
+	if (!ok || written != sizeof bom)
+	{
+		*err_out = write_err != ERROR_SUCCESS ? write_err : ERROR_WRITE_FAULT;
+		return false;
+	}
+	return true;
 }
 
 dd_status sys_settings_open_native(dd_slice_u8 block, const sys_settings_config* config, uint32_t kind, dd_string path,
@@ -560,9 +766,10 @@ dd_status sys_settings_open_native(dd_slice_u8 block, const sys_settings_config*
 		return DD_INVALID_ARGUMENT;
 	}
 	bool created = false;
-	if (!create_profile_file(wide, &created))
+	DWORD file_err = ERROR_SUCCESS;
+	if (!create_profile_file(wide, &created, &file_err))
 	{
-		return app_win_fail(GetLastError(), error);
+		return app_win_fail(file_err, error);
 	}
 	sys_settings* s = NULL;
 	const dd_status status = sys_settings_make(block, config, kind, path, &s);
@@ -575,7 +782,30 @@ dd_status sys_settings_open_native(dd_slice_u8 block, const sys_settings_config*
 	return DD_OK;
 }
 
-// The application's own store: the registry where the application's key exists, else the profile INI in the folder.
+// Whether the file at path is a profile the profile API wrote: UTF-16 behind its byte order mark.
+static bool profile_is_wide(dd_string path)
+{
+	wchar_t wide[1024];
+	if (!app_win_wide(path, wide, sizeof wide / sizeof wide[0]))
+	{
+		return false;
+	}
+	const HANDLE h = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+	{
+		return false;
+	}
+	uint8_t bom[SYS_SETTINGS_WIN_BOM_LEN] = {0, 0};
+	DWORD got = 0;
+	const bool read = ReadFile(h, bom, sizeof bom, &got, NULL) != FALSE;
+	CloseHandle(h);
+	return read && got == sizeof bom && bom[0] == 0xFF && bom[1] == 0xFE;
+}
+
+// The application's own store: the registry where the application's key exists; else <stem>.ini in the folder, read by
+// the profile API where an earlier version wrote it so, and otherwise kept by the portable store, which caches it and
+// replaces it atomically (settings.c). Without an allocator for the portable store's scratch, the profile API keeps it.
 dd_status sys_settings_platform_open(dd_slice_u8 block, const sys_settings_config* config, const sys_app* app,
                                      dd_string folder, sys_settings** out, dd_error* error)
 {
@@ -611,5 +841,10 @@ dd_status sys_settings_platform_open(dd_slice_u8 block, const sys_settings_confi
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	return sys_settings_open_native(block, config, SYS_SETTINGS_PROFILE, ld_string_buf_text(&path), out, error);
+	const dd_string ini = ld_string_buf_text(&path);
+	if (config->alloc != NULL && !profile_is_wide(ini))
+	{
+		return sys_settings_open_ini(block, config, ini, out, error);
+	}
+	return sys_settings_open_native(block, config, SYS_SETTINGS_PROFILE, ini, out, error);
 }

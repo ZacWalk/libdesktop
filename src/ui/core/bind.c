@@ -77,16 +77,12 @@ dd_status ui_core_bind(ui_view* view, uint32_t id, const ui_bound* bound)
 	}
 	if (w != NULL)
 	{
-		const ui_host* h = w->config.host;
 		if (changed)
 		{
 			ui_control* control = (ui_control*)state;
 			control->live |= (uint16_t)(UI_DIRTY | UI_RELAYOUT);
-			ui_core_relayout(w, view);
-			if (h->access != NULL)
-			{
-				h->access(h->ctx, w, (uint32_t)UI_ACCESS_STRUCTURE, view->index, id, 0);
-			}
+			ui_core_relayout_control(w, view, row);
+			ui_core_access(w, view, (uint32_t)UI_ACCESS_STRUCTURE, id);
 		}
 		ui_core_end(w);
 	}
@@ -239,7 +235,15 @@ bool ui_binding_live(const ui_binding* b)
 	return true;
 }
 
+static dd_status binding_check(const ui_binding* b, bool order);
+
 dd_status ui_binding_check(const ui_binding* b)
+{
+	return binding_check(b, true);
+}
+
+/* Checks b, its order only where order is true. */
+static dd_status binding_check(const ui_binding* b, bool order)
 {
 	uint32_t i;
 	uint32_t positions;
@@ -291,7 +295,7 @@ dd_status ui_binding_check(const ui_binding* b)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	if (b->order != NULL)
+	if (b->order != NULL && order)
 	{
 		for (i = 0; i < b->order_count; ++i)
 		{
@@ -353,15 +357,8 @@ dd_status ui_binding_check(const ui_binding* b)
 
 /* ---- Positions, records and fields ---------------------------------------------------------------------------- */
 
-uint32_t ui_binding_count(const ui_binding* b)
+static uint32_t binding_record_unchecked(const ui_binding* b, uint32_t position)
 {
-	LD_CHECK(ui_binding_live(b));
-	return b->order != NULL ? b->order_count : b->count;
-}
-
-uint32_t ui_binding_record(const ui_binding* b, uint32_t position)
-{
-	LD_CHECK(ui_binding_live(b));
 	if (b->order != NULL)
 	{
 		return position < b->order_count ? b->order[position] : UINT32_MAX;
@@ -369,10 +366,9 @@ uint32_t ui_binding_record(const ui_binding* b, uint32_t position)
 	return position < b->count ? position : UINT32_MAX;
 }
 
-uint8_t* ui_binding_at(const ui_binding* b, uint32_t record)
+static uint8_t* binding_at_unchecked(const ui_binding* b, uint32_t record)
 {
 	uint64_t at;
-	LD_CHECK(ui_binding_live(b));
 	if (record >= b->count || b->records == NULL)
 	{
 		return NULL;
@@ -384,6 +380,24 @@ uint8_t* ui_binding_at(const ui_binding* b, uint32_t record)
 		at -= b->count;
 	}
 	return (uint8_t*)b->records + at * b->stride;
+}
+
+uint32_t ui_binding_count(const ui_binding* b)
+{
+	LD_CHECK(ui_binding_live(b));
+	return b->order != NULL ? b->order_count : b->count;
+}
+
+uint32_t ui_binding_record(const ui_binding* b, uint32_t position)
+{
+	LD_CHECK(ui_binding_live(b));
+	return binding_record_unchecked(b, position);
+}
+
+uint8_t* ui_binding_at(const ui_binding* b, uint32_t record)
+{
+	LD_CHECK(ui_binding_live(b));
+	return binding_at_unchecked(b, record);
 }
 
 const ui_field* ui_binding_field(const ui_binding* b, uint32_t use, uint32_t n)
@@ -598,13 +612,14 @@ uint32_t ui_binding_find(const ui_binding* b, uint64_t key, uint32_t hint)
 	{
 		return UINT32_MAX;
 	}
-	/* Outward from the hint, a step each way in turn: a record near where it was is found at once. */
+	/* Outward from the hint, a step each way in turn: a record near where it was is found at once.
+	   ui_binding_count above has already verified ui_binding_live(b) once for this call. */
 	for (d = 0; (uint64_t)from + d < n || d <= from; ++d)
 	{
 		const uint8_t* r;
 		if ((uint64_t)from + d < n)
 		{
-			r = ui_binding_at(b, ui_binding_record(b, from + d));
+			r = binding_at_unchecked(b, binding_record_unchecked(b, from + d));
 			if (r != NULL && ui_field_u64(f, r) == key)
 			{
 				return from + d;
@@ -612,7 +627,7 @@ uint32_t ui_binding_find(const ui_binding* b, uint64_t key, uint32_t hint)
 		}
 		if (d != 0 && d <= from)
 		{
-			r = ui_binding_at(b, ui_binding_record(b, from - d));
+			r = binding_at_unchecked(b, binding_record_unchecked(b, from - d));
 			if (r != NULL && ui_field_u64(f, r) == key)
 			{
 				return from - d;
@@ -620,6 +635,46 @@ uint32_t ui_binding_find(const ui_binding* b, uint64_t key, uint32_t hint)
 		}
 	}
 	return UINT32_MAX;
+}
+
+ui_binding_reader ui_binding_read(const ui_binding* b)
+{
+	ui_binding_reader r;
+	LD_CHECK(ui_binding_live(b));
+	r.binding = b;
+	r.key = ui_binding_field(b, UI_USE_KEY, 0);
+	r.state = ui_binding_field(b, UI_USE_STATE, 0);
+	r.count = b->records != NULL ? b->count : 0;
+	r.positions = b->records == NULL ? 0 : b->order != NULL ? b->order_count : b->count;
+	return r;
+}
+
+uint8_t* ui_reader_at(const ui_binding_reader* r, uint32_t position)
+{
+	return binding_at_unchecked(r->binding, binding_record_unchecked(r->binding, position));
+}
+
+uint8_t* ui_reader_record(const ui_binding_reader* r, uint32_t record)
+{
+	return binding_at_unchecked(r->binding, record);
+}
+
+uint64_t ui_reader_key(const ui_binding_reader* r, const uint8_t* record)
+{
+	return r->key != NULL && record != NULL ? ui_field_u64(r->key, record) : 0;
+}
+
+uint8_t ui_reader_state(const ui_binding_reader* r, const uint8_t* record)
+{
+	return r->state != NULL && record != NULL ? record[r->state->at] : 0;
+}
+
+void ui_reader_set_state(const ui_binding_reader* r, uint8_t* record, uint8_t state)
+{
+	if (r->state != NULL && record != NULL)
+	{
+		record[r->state->at] = state;
+	}
 }
 
 uint32_t ui_binding_section(const ui_binding* b, uint32_t position)
@@ -754,6 +809,38 @@ static dd_status refused(ui_view* view, uint32_t id, dd_status st)
 	return st;
 }
 
+static ui_order_checked order_seen(const ui_binding* b)
+{
+	ui_order_checked seen;
+	memset(&seen, 0, sizeof seen);
+	seen.order = b->order;
+	seen.tag_at = b->tags[1].at;
+	seen.tag = b->tags[1].value;
+	seen.order_count = b->order_count;
+	seen.count = b->count;
+	return seen;
+}
+
+/* Whether w checked the same order lately: a video's or a log's records bound again each frame, under the order they
+   had, are not walked each time. */
+static bool order_checked(const ui_window* w, const ui_order_checked* seen)
+{
+	if (w == NULL || seen->order == NULL)
+	{
+		return false;
+	}
+	for (uint32_t i = 0; i < UI_ORDERS_CHECKED; ++i)
+	{
+		const ui_order_checked* o = &w->orders_checked[i];
+		if (o->order == seen->order && o->tag_at == seen->tag_at && o->tag == seen->tag &&
+		    o->order_count == seen->order_count && o->count == seen->count)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 dd_status ui_bind(ui_view* view, uint32_t id, ui_binding binding)
 {
 	ui_bound bound;
@@ -762,10 +849,18 @@ dd_status ui_bind(ui_view* view, uint32_t id, ui_binding binding)
 	{
 		return DD_NOT_FOUND;
 	}
-	st = ui_binding_check(&binding);
+	const ui_order_checked seen = order_seen(&binding);
+	const bool check_order = !order_checked(view->window, &seen);
+	st = binding_check(&binding, check_order);
 	if (st != DD_OK)
 	{
 		return refused(view, id, st);
+	}
+	if (check_order && view->window != NULL && seen.order != NULL)
+	{
+		ui_window* w = view->window;
+		w->orders_checked[w->orders_checked_next] = seen;
+		w->orders_checked_next = (w->orders_checked_next + 1) % UI_ORDERS_CHECKED;
 	}
 	memset(&bound, 0, sizeof bound);
 	bound.kind = UI_BOUND_RECORDS;
@@ -806,6 +901,41 @@ void ui_changed(ui_view* view, uint32_t id, uint64_t key)
 		ui_ctx c;
 		ui_core_ctx(w, view, row, ui_core_block(view), 0, &c);
 		ops->changed(&c, d, control, key);
+	}
+	control->live |= (uint16_t)UI_DIRTY;
+	ui_core_dirty(w, view);
+	ui_core_end(w);
+}
+
+void ui_changed_selection(ui_view* view, uint32_t id)
+{
+	uint32_t row = ui_core_find(view, id);
+	ui_window* w = view->window;
+	const ui_def* d;
+	ui_kind kind;
+	const ui_kind_ops* ops;
+	ui_control* control;
+	if (row >= view->count || w == NULL)
+	{
+		return;
+	}
+	d = &view->def[row];
+	control = ui_core_control((uint8_t*)view, d);
+	if (!ui_kind_from_u16(d->kind, &kind) || control == NULL)
+	{
+		return;
+	}
+	ops = ui_kind_ops_of(kind);
+	if (ops == NULL || ops->selection == NULL)
+	{
+		ui_changed(view, id, 0);
+		return;
+	}
+	ui_core_begin(w);
+	{
+		ui_ctx c;
+		ui_core_ctx(w, view, row, ui_core_block(view), 0, &c);
+		ops->selection(&c, d, control);
 	}
 	control->live |= (uint16_t)UI_DIRTY;
 	ui_core_dirty(w, view);
@@ -897,9 +1027,19 @@ dd_status ui_bind_cells(ui_view* view, uint32_t id, ui_cells cells)
 dd_status ui_bind_pixels(ui_view* view, uint32_t id, ui_pixels pixels)
 {
 	ui_bound bound;
+	size_t min_stride = 0;
+	size_t total_size = 0;
 	if (ui_core_find(view, id) >= view->count)
 	{
 		return DD_NOT_FOUND;
+	}
+	if (pixels.image.pixels == NULL || (uint32_t)pixels.image.format >= (uint32_t)DD_PIXEL_FORMAT_COUNT ||
+	    !dd_image_layout(pixels.image.format, pixels.image.width, pixels.image.height, &min_stride, &total_size) ||
+	    pixels.image.stride < (ptrdiff_t)min_stride ||
+	    (dd_pixel_is_planar(pixels.image.format) && pixels.image.chroma != NULL &&
+	     pixels.image.chroma_stride < (ptrdiff_t)min_stride))
+	{
+		return refused(view, id, DD_INVALID_ARGUMENT);
 	}
 	memset(&bound, 0, sizeof bound);
 	bound.kind = UI_BOUND_PIXELS;

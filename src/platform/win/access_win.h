@@ -60,14 +60,19 @@ void uia_release(uia_tree* t);
 HWND uia_window(const uia_tree* t);
 /* Asks the window's ui to do an action, from any thread: pf_access_post copies it. */
 dd_status uia_post(const uia_tree* t, const ui_action* action);
-/* The root element, made on the first ask and kept by the tree while it is attached: borrowed, null once detached. */
+/* The root element, made on the first ask and kept by the tree while it is attached: returns an owned reference that
+   the caller releases, or null once detached. */
 uia_el* uia_root_el(uia_tree* t);
 
 bool uia_alive(const uia_tree* t);
 const uia_node* uia_find(const uia_tree* t, uia_id id);
 uia_id uia_root_child(const uia_tree* t, bool last);
+/* The node under a point in the window's client pixels: the deepest, the last in tree order; 0 for none. */
 uia_id uia_hit(const uia_tree* t, ld_point at);
 uia_id uia_focused(const uia_tree* t);
+/* The generations the windows' trees have made, to which a snapshot that changes nothing a client sees adds none: a
+   test's count. The loop's thread. */
+uint32_t win_access_generations(void);
 /* Whether a node has the keyboard. */
 bool uia_has_focus(const uia_tree* t, const uia_node* n);
 

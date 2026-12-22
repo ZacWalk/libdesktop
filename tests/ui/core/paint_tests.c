@@ -340,6 +340,50 @@ static void test_curves(dd_test* t)
 	DD_EXPECT_NEAR(t, 0.5, (double)(ui_curve(UI_CURVE_EASE_IN_OUT, 0.5f)), 0.0001);
 }
 
+static const ui_def fading_def[] = {
+	{.kind = UI_COLUMN, .children = 2, .pad = 8, .gap = 8, .state = offsetof(core_view, root)},
+	{.kind = UI_LABEL,
+     .id = ID_ONE,
+     .state = offsetof(core_view, label),
+     .buffer = offsetof(core_view, text),
+     .capacity = sizeof(((core_view*)0)->text[0])},
+	{.kind = UI_LABEL,
+     .id = ID_TWO,
+     .motion = UI_MOTION_FADE,
+     .duration = 100,
+     .state = offsetof(core_view, label) + 1 * sizeof(ui_label_state),
+     .buffer = offsetof(core_view, text) + 1 * sizeof(((core_view*)0)->text[0]),
+     .capacity = sizeof(((core_view*)0)->text[1])},
+};
+
+/* A control that fades is ticked from the window's list of what animates until it is done; then nothing more is drawn. */
+static void test_fade_ticks_until_done(dd_test* t)
+{
+	core_view v;
+	ui_test_fixture* fx;
+	uint32_t frames = 0;
+	core_view_init(&v, ui_def_list_make(fading_def, 3), "fade");
+	(void)snprintf(v.text[0], sizeof v.text[0], "One");
+	(void)snprintf(v.text[1], sizeof v.text[1], "Two");
+	fx = core_begin(t, NULL, &v.view, 320, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_test_advance(&fx->window, 0.01);
+	ui_show(&v.view, ID_TWO, false);
+	DD_EXPECT(t, fx->window.w->animating_count == 1);
+	while (frames < 32 && ui_test_frame(&fx->window))
+	{
+		ui_test_advance(&fx->window, 0.02);
+		frames += 1;
+	}
+	DD_EXPECT(t, frames >= 3 && frames < 32);
+	DD_EXPECT_EQ_U64(t, 0, fx->window.w->animating_count);
+	DD_EXPECT(t, ui_test_rect(&v.view, ID_TWO).width <= 0.0f);
+	ui_test_end(fx);
+}
+
 static void test_golden_basic(dd_test* t)
 {
 	core_view v;
@@ -363,6 +407,7 @@ static const dd_test_case paint_cases[] = {
 	{"refused_frame_waits", test_refused_frame_waits},
 	{"fit_rect", test_fit_rect},
 	{"curves", test_curves},
+	{"fade_ticks_until_done", test_fade_ticks_until_done},
 	{"golden_basic", test_golden_basic},
 };
 

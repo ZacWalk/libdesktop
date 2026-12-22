@@ -35,12 +35,6 @@ dd_status web_fail(dd_error* error, const dd_status status, const char* text)
 	return status;
 }
 
-// The two statuses are numbered alike, and a test holds them equal, so the value converts as it is.
-dd_status web_status_of(const dd_status status)
-{
-	return (dd_status)status;
-}
-
 uint64_t web_now_ns(void)
 {
 	return sys_monotonic_ns();
@@ -273,7 +267,13 @@ dd_status web_buf_put_string(web_buf* b, const dd_string text)
 
 dd_status web_buf_put_byte(web_buf* b, const uint8_t c)
 {
-	const dd_status status = web_buf_reserve(b, b->len + 1);
+	size_t need = 0;
+	if (!dd_add_size(b->len, 1, &need))
+	{
+		b->status = DD_NO_MEMORY;
+		return DD_NO_MEMORY;
+	}
+	const dd_status status = web_buf_reserve(b, need);
 	if (status != DD_OK)
 	{
 		return status;
@@ -282,17 +282,22 @@ dd_status web_buf_put_byte(web_buf* b, const uint8_t c)
 	return DD_OK;
 }
 
-dd_string web_buf_string(web_buf* b)
+dd_status web_buf_finish(web_buf* b, dd_string* out)
 {
-	dd_string text = {NULL, 0};
-	if (web_buf_reserve(b, b->len + 1) != DD_OK)
+	size_t need = 0;
+	if (!dd_add_size(b->len, 1, &need))
 	{
-		return text;
+		b->status = DD_NO_MEMORY;
+		return DD_NO_MEMORY;
+	}
+	const dd_status status = web_buf_reserve(b, need);
+	if (status != DD_OK)
+	{
+		return status;
 	}
 	b->p[b->len] = 0;
-	text.p = b->p;
-	text.len = b->len;
-	return text;
+	*out = ld_string_make(b->p, b->len);
+	return DD_OK;
 }
 
 // ---- Hosts --------------------------------------------------------------------------------------------------------
@@ -348,6 +353,11 @@ bool web_is_loopback(const dd_string name)
 	return fields == 4 && first == 127;
 }
 
+static bool is_hex_digit(const uint8_t c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
 dd_status web_host_check(const dd_string name, const uint16_t port)
 {
 	(void)port;
@@ -355,12 +365,33 @@ dd_status web_host_check(const dd_string name, const uint16_t port)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
+	size_t colons = 0;
 	for (size_t i = 0; i < name.len; ++i)
 	{
 		const uint8_t c = name.p[i];
-		if (c <= 32 || c == 127 || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@')
+		if (c <= 32 || c == 127 || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' || c == '[' || c == ']')
 		{
 			return DD_INVALID_ARGUMENT;
+		}
+		if (c == ':')
+		{
+			++colons;
+		}
+	}
+	if (colons != 0)
+	{
+		// Only unbracketed IPv6 literals may carry ':'; reject single-colon host:port forms and non-IPv6 characters.
+		if (colons < 2)
+		{
+			return DD_INVALID_ARGUMENT;
+		}
+		for (size_t i = 0; i < name.len; ++i)
+		{
+			const uint8_t c = name.p[i];
+			if (!is_hex_digit(c) && c != ':' && c != '.')
+			{
+				return DD_INVALID_ARGUMENT;
+			}
 		}
 	}
 	return DD_OK;
@@ -384,7 +415,10 @@ size_t web_host_size(const web_host_config* config)
 
 	const dd_string agent = agent_of(config->user_agent);
 	size_t size = align8(sizeof(web_host));
-	if (!dd_add_size(size, config->name.len + 1, &size) || !dd_add_size(size, agent.len + 1, &size))
+	size_t name_bytes = 0;
+	size_t agent_bytes = 0;
+	if (!dd_add_size(config->name.len, 1, &name_bytes) || !dd_add_size(agent.len, 1, &agent_bytes) ||
+	    !dd_add_size(size, name_bytes, &size) || !dd_add_size(size, agent_bytes, &size) || size > SIZE_MAX - 7)
 	{
 		return 0;
 	}
@@ -538,8 +572,8 @@ dd_status web_request_target(const web_request* request, dd_arena* arena, dd_str
 
 	// What a request line may not carry: a space or control, a fragment, a backslash, or a second slash to the front,
 	// which names another host. Checked before the query is added, which is encoded and so carries none of them.
-	const dd_string path = web_buf_string(&b);
-	if (b.status != DD_OK)
+	dd_string path = {NULL, 0};
+	if (web_buf_finish(&b, &path) != DD_OK)
 	{
 		return b.status;
 	}
@@ -583,8 +617,17 @@ dd_status web_request_target(const web_request* request, dd_arena* arena, dd_str
 		}
 	}
 
-	*target = web_buf_string(&b);
-	return b.status;
+	dd_string full = {NULL, 0};
+	if (web_buf_finish(&b, &full) != DD_OK)
+	{
+		return b.status;
+	}
+	if (full.len >= INT32_MAX)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	*target = full;
+	return DD_OK;
 }
 
 dd_status web_request_headers(const web_request* request, dd_arena* arena, dd_string* lines)
@@ -623,13 +666,26 @@ dd_status web_request_headers(const web_request* request, dd_arena* arena, dd_st
 		}
 	}
 
-	*lines = web_buf_string(&b);
-	return b.status;
+	return web_buf_finish(&b, lines);
 }
 
 uint32_t web_request_timeout(const web_request* request)
 {
 	return request != NULL && request->timeout_ms != 0 ? request->timeout_ms : WEB_DEFAULT_TIMEOUT_MS;
+}
+
+uint64_t web_total_deadline(const uint64_t started_ns, const web_request* request)
+{
+	if (request == NULL || request->total_timeout_ms == 0)
+	{
+		return 0;
+	}
+	return started_ns + (uint64_t)request->total_timeout_ms * 1000000u;
+}
+
+uint64_t web_within_total(const uint64_t deadline_ns, const uint64_t total_ns)
+{
+	return total_ns != 0 && total_ns < deadline_ns ? total_ns : deadline_ns;
 }
 
 // ---- URLs ---------------------------------------------------------------------------------------------------------
@@ -735,6 +791,10 @@ dd_status web_url_parse(const dd_string url, dd_arena* arena, web_url* out)
 	for (size_t i = end; i < rest.len; ++i)
 	{
 		const uint8_t c = rest.p[i];
+		if (c == '\\')
+		{
+			return DD_INVALID_ARGUMENT;
+		}
 		if (c <= 0x20 || c >= 0x7F)
 		{
 			if (web_buf_put_byte(&target, '%') != DD_OK ||
@@ -749,10 +809,14 @@ dd_status web_url_parse(const dd_string url, dd_arena* arena, web_url* out)
 			return target.status;
 		}
 	}
-	const dd_string target_text = web_buf_string(&target);
-	if (target.status != DD_OK)
+	dd_string target_text = {NULL, 0};
+	if (web_buf_finish(&target, &target_text) != DD_OK)
 	{
 		return target.status;
+	}
+	if (target_text.len >= INT32_MAX || (target_text.len >= 2 && target_text.p[0] == '/' && target_text.p[1] == '/'))
+	{
+		return DD_INVALID_ARGUMENT;
 	}
 
 	// The whole URL, as libcurl is given it: a bracketed IPv6 authority, and the port only where one was given.
@@ -789,12 +853,17 @@ dd_status web_url_parse(const dd_string url, dd_arena* arena, web_url* out)
 		return whole.status;
 	}
 
+	dd_string whole_text = {NULL, 0};
+	if (web_buf_finish(&whole, &whole_text) != DD_OK)
+	{
+		return whole.status;
+	}
 	out->secure = secure;
 	out->host = host;
 	out->port = port;
 	out->target = target_text;
-	out->url = web_buf_string(&whole);
-	return whole.status;
+	out->url = whole_text;
+	return DD_OK;
 }
 
 // ---- One transfer's draft -----------------------------------------------------------------------------------------
@@ -899,9 +968,16 @@ dd_status web_xfer_header(web_xfer* x, const dd_view_u8 bytes)
 {
 	// A line that begins HTTP/ starts the response's block: a redirect's headers, and an interim answer, are not the
 	// response's, so the block is begun again.
-	if (bytes.len >= 5 && memcmp(bytes.p, "HTTP/", 5) == 0)
+	if (web_ieq_prefix(ld_string_make(bytes.p, bytes.len), "HTTP/"))
 	{
 		x->response_headers.len = 0;
+	}
+
+	const size_t max = x->request->max_header_bytes;
+	if (max != 0 && (x->response_headers.len > max || bytes.len > max - x->response_headers.len))
+	{
+		x->failure = DD_LIMIT;
+		return DD_LIMIT;
 	}
 
 	const dd_status status = web_buf_put(&x->response_headers, bytes);
@@ -909,13 +985,6 @@ dd_status web_xfer_header(web_xfer* x, const dd_view_u8 bytes)
 	{
 		x->failure = status;
 		return status;
-	}
-
-	const size_t max = x->request->max_header_bytes;
-	if (max != 0 && x->response_headers.len > max)
-	{
-		x->failure = DD_LIMIT;
-		return DD_LIMIT;
 	}
 
 	// A blank line after a final status ends the block; the last such line is when the headers came.
@@ -1124,29 +1193,39 @@ web_sink web_sink_into(web_buffer_sink* into)
 }
 
 // The URL a host's request goes to for target, for a backend that is not given the one it reached.
-dd_string web_host_url(const web_host* host, const dd_string target, dd_arena* arena)
+dd_status web_host_url(const web_host* host, const dd_string target, dd_arena* arena, dd_string* out)
 {
 	web_buf b;
 	web_buf_init(&b, arena);
-	web_buf_put_string(&b, dd_string_cstr(host->plain_http ? "http://" : "https://"));
+	dd_status status = web_buf_put_string(&b, dd_string_cstr(host->plain_http ? "http://" : "https://"));
 	const bool bracket = memchr(host->name.p, ':', host->name.len) != NULL;
-	if (bracket)
+	if (status == DD_OK && bracket)
 	{
-		web_buf_put_byte(&b, '[');
+		status = web_buf_put_byte(&b, '[');
 	}
-	web_buf_put_string(&b, host->name);
-	if (bracket)
+	if (status == DD_OK)
 	{
-		web_buf_put_byte(&b, ']');
+		status = web_buf_put_string(&b, host->name);
 	}
-	if (host->port != 0)
+	if (status == DD_OK && bracket)
+	{
+		status = web_buf_put_byte(&b, ']');
+	}
+	if (status == DD_OK && host->port != 0)
 	{
 		char digits[8];
 		snprintf(digits, sizeof digits, ":%" PRIu32, (uint32_t)host->port);
-		web_buf_put_string(&b, dd_string_cstr(digits));
+		status = web_buf_put_string(&b, dd_string_cstr(digits));
 	}
-	web_buf_put_string(&b, target);
-	return web_buf_string(&b);
+	if (status == DD_OK)
+	{
+		status = web_buf_put_string(&b, target);
+	}
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	return web_buf_finish(&b, out);
 }
 
 // ---- Sending ------------------------------------------------------------------------------------------------------
@@ -1185,8 +1264,8 @@ dd_status web_send(web_host* host, const web_request* request, dd_arena* scratch
 	}
 	if (status != DD_OK)
 	{
-		web_fail(error, DD_INVALID_ARGUMENT, "the request cannot be sent safely");
-		status = DD_INVALID_ARGUMENT;
+		web_fail(error, status,
+		         status == DD_NO_MEMORY ? "no memory for the request" : "the request cannot be sent safely");
 	}
 	else
 	{
@@ -1223,20 +1302,36 @@ dd_status web_send(web_host* host, const web_request* request, dd_arena* scratch
 
 	if (status == DD_OK)
 	{
-		web_block_info info;
-		const dd_string headers = web_buf_string(&x.response_headers);
-		web_scan_block(headers, &info);
+		dd_string headers = {NULL, 0};
+		status = web_buf_finish(&x.response_headers, &headers);
+		if (status != DD_OK)
+		{
+			web_fail(error, status, "no memory for the response headers");
+		}
+		else if (x.url.p == NULL)
+		{
+			status = web_host_url(host, x.target, arena, &x.url);
+			if (status != DD_OK)
+			{
+				web_fail(error, status, "no memory for the response URL");
+			}
+		}
+		if (status == DD_OK)
+		{
+			web_block_info info;
+			web_scan_block(headers, &info);
 
-		web_response_draft draft;
-		draft.status = x.status;
-		draft.headers_ns = x.headers_ns;
-		draft.elapsed_ns = web_now_ns() - x.started_ns;
-		draft.headers = headers;
-		draft.content_type = info.content_type.p != NULL ? info.content_type : dd_string_cstr("");
-		draft.url = x.url.p != NULL ? x.url : web_host_url(host, x.target, arena);
-		draft.body = dd_string_bytes(ld_string_make(x.response_body.p, x.response_body.len));
+			web_response_draft draft;
+			draft.status = x.status;
+			draft.headers_ns = x.headers_ns;
+			draft.elapsed_ns = web_now_ns() - x.started_ns;
+			draft.headers = headers;
+			draft.content_type = info.content_type.p != NULL ? info.content_type : dd_string_cstr("");
+			draft.url = x.url;
+			draft.body = dd_string_bytes(ld_string_make(x.response_body.p, x.response_body.len));
 
-		status = web_pack_response(&draft, pack, out, error);
+			status = web_pack_response(&draft, pack, out, error);
+		}
 	}
 
 	dd_arena_restore(arena, mark);
@@ -1268,7 +1363,12 @@ dd_status web_fetch(const dd_string url, const web_request* request, dd_arena* s
 		status = web_data_url_decode(url, arena, &data);
 		if (status != DD_OK)
 		{
-			web_fail(error, DD_INVALID_ARGUMENT, "the data: URL cannot be read");
+			web_fail(error, status,
+			         status == DD_NO_MEMORY ? "no memory for the data: URL" : "the data: URL cannot be read");
+		}
+		else if (request->max_response_bytes != 0 && data.data.len > request->max_response_bytes)
+		{
+			status = web_fail(error, DD_LIMIT, "the response passed a limit the request set");
 		}
 		else
 		{
@@ -1289,7 +1389,8 @@ dd_status web_fetch(const dd_string url, const web_request* request, dd_arena* s
 		status = web_url_parse(url, arena, &parsed);
 		if (status != DD_OK)
 		{
-			web_fail(error, DD_INVALID_ARGUMENT, "not an http or https URL with a host");
+			web_fail(error, status,
+			         status == DD_NO_MEMORY ? "no memory for the URL" : "not an http or https URL with a host");
 		}
 		else
 		{
@@ -1536,7 +1637,11 @@ static dd_status normalise_media_type(const dd_string text, web_buf* out, bool* 
 				return lower.status;
 			}
 		}
-		const dd_string name = web_buf_string(&lower);
+		dd_string name = {NULL, 0};
+		if (web_buf_finish(&lower, &name) != DD_OK)
+		{
+			return lower.status;
+		}
 		if (name_listed(ld_string_make(names.p, names.len), name))
 		{
 			continue;
@@ -1637,10 +1742,16 @@ dd_status web_data_url_decode(const dd_string url, dd_arena* arena, web_data_url
 	{
 		return DD_NO_MEMORY;
 	}
-	out->media_type = parsed ? web_buf_string(&normal) : dd_string_cstr("text/plain;charset=US-ASCII");
-	if (normal.status != DD_OK)
+	if (parsed)
 	{
-		return DD_NO_MEMORY;
+		if (web_buf_finish(&normal, &out->media_type) != DD_OK)
+		{
+			return DD_NO_MEMORY;
+		}
+	}
+	else
+	{
+		out->media_type = dd_string_cstr("text/plain;charset=US-ASCII");
 	}
 	out->data = data;
 	return DD_OK;
@@ -1804,7 +1915,7 @@ dd_status web_form_encode(const web_form* form, const dd_slice_u8 out, web_form_
 	(void)form_build(form, &measure);
 	if (measure.len > UINT32_MAX)
 	{
-		return DD_INVALID_ARGUMENT;
+		return DD_TOO_LARGE;
 	}
 	*len = measure.len;
 	if (measure.len > out.len)

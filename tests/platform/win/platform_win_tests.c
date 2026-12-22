@@ -17,6 +17,7 @@
 
 #include "platform_win.h"
 
+#include "audio_win.h"
 #include "clipboard_formats_win.h"
 #include "pf_internal.h"
 #include "win_internal.h"
@@ -955,6 +956,38 @@ static void test_cf_hdrop_is_written_and_read(dd_test* t)
 	DD_EXPECT_STATUS(t, DD_IO, win_decode_hdrop(dd_view_u8_make(bytes.p, bytes.len - 2), &arena, &none));
 }
 
+/* A list longer than 65,536 files, as the platform writes one, is read back whole: its arena is the only limit. */
+static void test_a_long_cf_hdrop_is_read_whole(dd_test* t)
+{
+	enum
+	{
+		FILES = 70000
+	};
+	static uint8_t bytes[sizeof(DROPFILES) + (FILES * 2 + 1) * sizeof(wchar_t)];
+	static uint8_t storage[4u << 20];
+	DROPFILES header;
+	memset(&header, 0, sizeof header);
+	header.pFiles = sizeof header;
+	header.fWide = TRUE;
+	memcpy(bytes, &header, sizeof header);
+	wchar_t* list = (wchar_t*)(void*)(bytes + sizeof header);
+	for (size_t i = 0; i < FILES; ++i)
+	{
+		list[2 * i] = (wchar_t)(L'a' + i % 26);
+		list[2 * i + 1] = 0;
+	}
+	list[2 * FILES] = 0;
+	dd_arena arena;
+	dd_arena_init(&arena, dd_slice_u8_make(storage, sizeof storage));
+	dd_view_string back;
+	if (DD_EXPECT_OK(t, win_decode_hdrop(dd_view_u8_make(bytes, sizeof bytes), &arena, &back)) &&
+	    DD_EXPECT_EQ_U64(t, FILES, back.len))
+	{
+		DD_EXPECT_STR(t, "a", back.p[0]);
+		DD_EXPECT_STR(t, "h", back.p[FILES - 1]); /* 69,999 % 26 == 7 */
+	}
+}
+
 static void test_the_drop_effect_is_written_and_read(dd_test* t)
 {
 	static uint8_t storage[256];
@@ -1386,6 +1419,86 @@ static void test_a_cancelled_file_dialog_says_so(dd_test* t)
 	(void)pt_end(&f);
 }
 
+static bool answers_heard(pt_fixture* f, void* ctx)
+{
+	return ((const dialog_answer*)f->user)->heard >= *(const uint32_t*)ctx;
+}
+
+/* The run's end closes a dialog still showing rather than waiting on the user. */
+static void test_the_end_closes_a_dialog_still_showing(dd_test* t)
+{
+	if (!dialogs_allowed(t))
+	{
+		return;
+	}
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(320, 200)));
+	pt_view* v = pt_view_of(&f, PT_MAIN);
+	pf_file_dialog dialog;
+	memset(&dialog, 0, sizeof dialog);
+	dialog.kind = PF_DIALOG_OPEN;
+	dialog.window = PT_MAIN;
+	dialog.view = &v->view;
+	dialog.token = 4350;
+	dialog.generation = v->view.generation;
+	dialog.title = dd_string_cstr("Closed by the run's end");
+	DD_EXPECT_OK(t, pf_file_dialog_show(&dialog));
+	pt_pump_for(&f, 500);
+	const uint64_t start = sys_monotonic_ns();
+	(void)pt_end(&f);
+	DD_EXPECT(t, sys_monotonic_ns() - start < 3000000000ull);
+}
+
+/* A dialog over one window does not keep another window from showing one; a second over the same window waits. */
+static void test_each_window_shows_a_dialog_of_its_own(dd_test* t)
+{
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	dialog_answer answer;
+	memset(&answer, 0, sizeof answer);
+	f.user = &answer;
+	f.on_event = read_the_answer;
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(320, 200)));
+	DD_EXPECT_OK(t, pt_open(&f, 2, 0, size_of(320, 200)));
+	pt_view* v = pt_view_of(&f, PT_MAIN);
+	const dd_string path = dd_string_cstr("C:\\pictures\\one.png");
+	win_dialogs_set_stand_in(true, dd_view_string_make(&path, 1), 0);
+	pf_file_dialog dialog;
+	memset(&dialog, 0, sizeof dialog);
+	dialog.kind = PF_DIALOG_OPEN;
+	dialog.window = PT_MAIN;
+	dialog.view = &v->view;
+	dialog.token = 4300;
+	dialog.generation = v->view.generation;
+	DD_EXPECT_OK(t, pf_file_dialog_show(&dialog));
+	pf_file_dialog again = dialog;
+	again.token = 4301;
+	DD_EXPECT_STATUS(t, DD_LIMIT, pf_file_dialog_show(&again));
+	pf_file_dialog other = dialog;
+	other.window = 2;
+	other.token = 4302;
+	DD_EXPECT_OK(t, pf_file_dialog_show(&other));
+	uint32_t want = 2;
+	DD_EXPECT(t, pt_pump_until(&f, answers_heard, &want, PT_PATIENCE_MS));
+	DD_EXPECT_EQ_U64(t, 2, answer.heard);
+	DD_EXPECT_EQ_U64(t, 1, answer.count);
+	/* Its answer handed over, the window may show another. */
+	DD_EXPECT_OK(t, pf_file_dialog_show(&again));
+	want = 3;
+	DD_EXPECT(t, pt_pump_until(&f, answers_heard, &want, PT_PATIENCE_MS));
+	win_dialogs_set_stand_in(false, dd_view_string_make(NULL, 0), 0);
+	DD_EXPECT_OK(t, pf_window_close(2));
+	DD_EXPECT_OK(t, pf_window_close(PT_MAIN));
+	(void)pt_end(&f);
+}
+
 /* ---- Drops ------------------------------------------------------------------------------------------------------ */
 
 /* A data object of the shell's holding words, as a program that drags text offers them. */
@@ -1481,7 +1594,86 @@ static void test_oles_drags_are_answered_by_the_ui(dd_test* t)
 	(void)pt_end(&f);
 }
 
-/* A drag completes in a platform pass even when no native window messages are dispatched. */
+/* A target asks for the media it takes as a mask: one that takes HGLOBAL among others is answered in HGLOBAL, and one
+   that takes no HGLOBAL is refused. */
+static void test_a_drag_answers_a_mask_of_media(dd_test* t)
+{
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	if ((pf_capabilities() & PF_CAP_DRAG_OUT) == 0)
+	{
+		dd_test_skip(t, "OLE is not up, so no window starts drags");
+		(void)pt_end(&f);
+		return;
+	}
+	pf_clip_data data = {0};
+	data.text = dd_string_cstr("dragged words");
+	IDataObject* object = (IDataObject*)win_drag_test_object(&data);
+	if (DD_EXPECT(t, object != NULL))
+	{
+		FORMATETC format = {CF_UNICODETEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL | TYMED_ISTREAM | TYMED_FILE};
+		DD_EXPECT_EQ_U64(t, (uint64_t)S_OK, (uint64_t)IDataObject_QueryGetData(object, &format));
+		STGMEDIUM medium;
+		memset(&medium, 0, sizeof medium);
+		if (DD_EXPECT(t, SUCCEEDED(IDataObject_GetData(object, &format, &medium))))
+		{
+			DD_EXPECT_EQ_U64(t, TYMED_HGLOBAL, medium.tymed);
+			const wchar_t* words = (const wchar_t*)GlobalLock(medium.hGlobal);
+			DD_EXPECT(t, words != NULL && wcscmp(words, L"dragged words") == 0);
+			(void)GlobalUnlock(medium.hGlobal);
+			ReleaseStgMedium(&medium);
+		}
+		format.tymed = TYMED_ISTREAM;
+		DD_EXPECT(t, IDataObject_QueryGetData(object, &format) != S_OK);
+		IDataObject_Release(object);
+	}
+	(void)pt_end(&f);
+}
+
+/* A picture set on the clipboard is rendered when asked, from the platform's own copy: the caller's pixels may change
+   or go once the set returns, and what is rendered is still the picture that was set. */
+static void test_a_clipboard_picture_is_rendered_from_its_own_copy(dd_test* t)
+{
+	pt_fixture f;
+	if (!begin(t, &f))
+	{
+		return;
+	}
+	pf_clip_data data = {0};
+	data.image = clip_picture();
+	uint32_t saved[15];
+	memcpy(saved, clip_pixels, sizeof saved);
+	HGLOBAL memory = (HGLOBAL)win_clipboard_test_render(&data, WIN_CLIP_DIBV5);
+	memset(clip_pixels, 0, sizeof clip_pixels);
+	DD_EXPECT(t, win_clipboard_test_render(&data, WIN_CLIP_TEXT) == NULL);
+	if (DD_EXPECT(t, memory != NULL))
+	{
+		static uint8_t storage[8192];
+		dd_arena arena;
+		dd_arena_init(&arena, dd_slice_u8_make(storage, sizeof storage));
+		const uint8_t* bytes = (const uint8_t*)GlobalLock(memory);
+		dd_image_slice back;
+		if (DD_EXPECT_OK(t, win_decode_dib(dd_view_u8_make(bytes, GlobalSize(memory)), &arena, &back)) &&
+		    DD_EXPECT_EQ_U64(t, 5, back.width))
+		{
+			uint32_t wrong = 0;
+			for (int32_t i = 0; i < 15; ++i)
+			{
+				wrong += slice_pixel(&back, i % 5, i / 5) != saved[i] ? 1u : 0u;
+			}
+			DD_EXPECT_EQ_U64(t, 0, wrong);
+		}
+		(void)GlobalUnlock(memory);
+		GlobalFree(memory);
+	}
+	(void)pt_end(&f);
+}
+
+/* A drag runs on the loop's thread from a posted message and completes in a later pass, with no window message of its
+   own; while it is pending a second start is refused. */
 static void test_drag_completion_needs_no_window_message(dd_test* t)
 {
 	pt_fixture f;
@@ -1503,15 +1695,61 @@ static void test_drag_completion_needs_no_window_message(dd_test* t)
 		if (DD_EXPECT_OK(t, pf_drag_start(PT_MAIN, &data, PF_DROP_COPY)))
 		{
 			DD_EXPECT_STATUS(t, DD_EXISTS, pf_drag_start(PT_MAIN, &data, PF_DROP_COPY));
-			if (DD_EXPECT_EQ_U64(t, WAIT_OBJECT_0, WaitForSingleObject(win_drag_wait_handle(), 5000)))
-			{
-				pf_core_iterate();
-				DD_EXPECT_OK(t, pf_drag_start(PT_MAIN, &data, PF_DROP_COPY));
-			}
+			pf_core_iterate();
+			DD_EXPECT_OK(t, pf_drag_start(PT_MAIN, &data, PF_DROP_COPY));
+			pf_core_iterate();
 		}
 		win_drag_test_stand_in(false);
 	}
 	(void)pt_end(&f);
+}
+
+static void test_an_open_the_system_keeps_waiting_times_out(dd_test* t)
+{
+	/* The render thread stays out longer than the open waits: the open answers at its wait, not the thread's. */
+	win_audio_test_connect(1000, 20);
+	pf_audio_output out;
+	memset(&out, 0, sizeof out);
+	const uint64_t start = sys_monotonic_ns();
+	const dd_status status = pf_audio_output_open(dd_string_make(NULL, 0), 0.0, t->alloc, &out);
+	const double seconds = (double)(sys_monotonic_ns() - start) / 1e9;
+	win_audio_test_connect(0, 0);
+	DD_EXPECT_STATUS(t, DD_TIMEOUT, status);
+	DD_EXPECT_EQ_U64(t, 0, out.native);
+	DD_EXPECT(t, seconds < 0.5);
+}
+
+static void test_an_output_follows_the_default_device(dd_test* t)
+{
+	pf_audio_output out;
+	memset(&out, 0, sizeof out);
+	if (pf_audio_output_open(dd_string_make(NULL, 0), 0.0, t->alloc, &out) != DD_OK)
+	{
+		dd_test_skip(t, "no playback endpoint opens here");
+		return;
+	}
+	/* Named again as the default, the device the output plays on is kept. */
+	pf_audio_device devices[8];
+	pf_audio_device_slice slice = {devices, sizeof devices / sizeof devices[0]};
+	size_t count = 0;
+	const dd_status listed = pf_audio_devices(slice, &count);
+	wchar_t id[128];
+	if ((listed == DD_OK || listed == DD_TOO_SMALL) && count > 0 && devices[0].current &&
+	    MultiByteToWideChar(CP_UTF8, 0, devices[0].id, -1, id, 128) > 0)
+	{
+		win_audio_default_changed(&out, id);
+		Sleep(150);
+		DD_EXPECT(t, !pf_audio_output_lost(&out));
+	}
+	/* Another device named the default: the output is lost, for its owner to open the default again. */
+	win_audio_default_changed(&out, L"{0.0.0.00000000}.{not-a-device}");
+	const uint64_t start = sys_monotonic_ns();
+	while (!pf_audio_output_lost(&out) && sys_monotonic_ns() - start < 2000000000ull)
+	{
+		Sleep(5);
+	}
+	DD_EXPECT(t, pf_audio_output_lost(&out));
+	pf_audio_output_close(&out);
 }
 
 static const dd_test_case cases[] = {
@@ -1538,6 +1776,7 @@ static const dd_test_case cases[] = {
 	{"accessibility_first", test_an_assistive_technology_is_told_the_tree},
 	{"clipboard_html_bytes", test_cf_html_is_written_and_read},
 	{"clipboard_file_list_bytes", test_cf_hdrop_is_written_and_read},
+	{"clipboard_long_file_list", test_a_long_cf_hdrop_is_read_whole},
 	{"clipboard_drop_effect_bytes", test_the_drop_effect_is_written_and_read},
 	{"clipboard_picture_bytes", test_a_dib_is_written_and_read},
 	{"clipboard_png_bytes", test_a_png_is_written_and_read},
@@ -1545,8 +1784,14 @@ static const dd_test_case cases[] = {
 	{"clipboard_dib", test_the_clipboards_bitmaps_are_read},
 	{"dialog_chosen", test_a_file_dialog_answers_a_choice},
 	{"dialog_cancelled", test_a_cancelled_file_dialog_says_so},
+	{"dialog_each_window", test_each_window_shows_a_dialog_of_its_own},
+	{"dialog_closed_at_end", test_the_end_closes_a_dialog_still_showing},
 	{"ole_drop", test_oles_drags_are_answered_by_the_ui},
 	{"drag_completion", test_drag_completion_needs_no_window_message},
+	{"drag_tymed_mask", test_a_drag_answers_a_mask_of_media},
+	{"clipboard_late_picture", test_a_clipboard_picture_is_rendered_from_its_own_copy},
+	{"audio_open_times_out", test_an_open_the_system_keeps_waiting_times_out},
+	{"audio_follows_default", test_an_output_follows_the_default_device},
 };
 
 const dd_test_suite pt_backend_suite = {"platform_win", cases, sizeof cases / sizeof cases[0]};

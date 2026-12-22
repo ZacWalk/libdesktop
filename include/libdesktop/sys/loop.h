@@ -36,7 +36,7 @@ struct sys_loop
 	sys_event stop; // manual: stays set, so every wait ends
 	sys_loop_fn fn;
 	void* ctx;
-	uint64_t thread_id; // the loop's thread, for stop to recognise a call from the loop itself
+	uintptr_t thread_id; // the loop's thread ID, stored atomically so stop recognises a call from the loop itself
 	bool started;
 };
 

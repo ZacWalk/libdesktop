@@ -72,10 +72,6 @@ static dd_status sys_watch_add(sys_watch* watch, dd_string folder, uint32_t root
 	sys_watch_entry entry;
 	sys_posix_path buf;
 	sys_watch_entry* entries;
-	if (watch->entry_count >= SYS_WATCH_MAX_WATCHES)
-	{
-		return DD_LIMIT;
-	}
 	if (sys_posix_path_make(folder, &buf, NULL) != DD_OK)
 	{
 		return DD_INVALID_ARGUMENT;
@@ -84,6 +80,21 @@ static dd_status sys_watch_add(sys_watch* watch, dd_string folder, uint32_t root
 	if (entry.wd < 0)
 	{
 		return DD_IO;
+	}
+	// If inotify returned an existing watch descriptor (e.g. after a rename), update it in place.
+	for (size_t i = 0; i < watch->entry_count; ++i)
+	{
+		if (watch->entries[i].wd == entry.wd)
+		{
+			watch->entries[i].root = root;
+			watch->entries[i].path = folder;
+			return DD_OK;
+		}
+	}
+	if (watch->entry_count >= SYS_WATCH_MAX_WATCHES)
+	{
+		(void)inotify_rm_watch(watch->fd, entry.wd);
+		return DD_LIMIT;
 	}
 	entry.root = root;
 	entry.path = folder;
@@ -330,12 +341,39 @@ static dd_status sys_watch_pend(sys_watch_names* names, dd_string folder)
 static dd_status sys_watch_pend_roots(sys_watch* watch, sys_watch_names* names)
 {
 	dd_status status = DD_OK;
-	for (size_t i = 0; status == DD_OK && i < watch->root_count; ++i)
+	for (size_t i = 0; i < watch->root_count; ++i)
 	{
 		watch->roots[i].reported = true;
-		status = sys_watch_pend(names, watch->roots[i].path);
+		if (status == DD_OK)
+		{
+			status = sys_watch_pend(names, watch->roots[i].path);
+		}
 	}
 	return status;
+}
+
+// Marks an event's root(s) as reported after an earlier OOM so the next take reports them as lost.
+static void sys_watch_mark_lost_event(sys_watch* watch, const struct inotify_event* ev)
+{
+	if ((ev->mask & IN_Q_OVERFLOW) != 0)
+	{
+		for (size_t i = 0; i < watch->root_count; ++i)
+		{
+			watch->roots[i].reported = true;
+		}
+		return;
+	}
+	const sys_watch_entry* entry = sys_watch_find(watch, ev->wd);
+	if (entry == NULL)
+	{
+		return;
+	}
+	if ((ev->mask & IN_IGNORED) != 0)
+	{
+		sys_watch_forget(watch, ev->wd);
+		return;
+	}
+	watch->roots[entry->root].reported = true;
 }
 
 // One event: the folder it is in is reported, and a folder made under a recursive root is watched as the others are.
@@ -385,17 +423,28 @@ static dd_status sys_watch_drain(sys_watch* watch, sys_watch_names* names)
 	while (status == DD_OK)
 	{
 		uint64_t buffer[512];
-		const ssize_t got = read(watch->fd, buffer, sizeof buffer);
+		ssize_t got;
 		size_t at = 0;
+		do
+		{
+			got = read(watch->fd, buffer, sizeof buffer);
+		} while (got < 0 && errno == EINTR);
 		if (got <= 0)
 		{
 			break;
 		}
-		while (status == DD_OK && at < (size_t)got)
+		while (at < (size_t)got)
 		{
 			const struct inotify_event* ev = (const struct inotify_event*)((const uint8_t*)buffer + at);
 			at += sizeof *ev + ev->len;
-			status = sys_watch_event(watch, ev, names);
+			if (status == DD_OK)
+			{
+				status = sys_watch_event(watch, ev, names);
+			}
+			else
+			{
+				sys_watch_mark_lost_event(watch, ev);
+			}
 		}
 	}
 	return status;

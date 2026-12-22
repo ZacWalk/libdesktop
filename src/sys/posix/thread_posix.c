@@ -6,21 +6,89 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: POSIX threads - starting one that runs a function with its context, joining it, naming the calling thread,
-// and sleeping or yielding.
+// and sleeping or yielding. Each thread started here has an alternate signal stack of its own for its life, so that a
+// crash report (crash_posix.c) can be written for a thread whose stack overflowed: a signal stack is per thread, and the
+// one the crash install sets covers its own thread alone. A thread sys did not start has none unless its owner set one.
 
 #include "sys_posix.h"
 
 #include "seams.h"
 
+#include "libdesktop/sys/memory.h"
 #include "libdesktop/sys/thread.h"
 
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
+
+enum
+{
+	SYS_POSIX_ALTSTACK_BYTES = 64 * 1024
+};
+
+// Sets an alternate signal stack for the calling thread, where it has none: a page with no access below it, so that a
+// handler that overflows it faults rather than writes past it. *pages is the reservation, empty where none was set.
+static void sys_posix_altstack_set(dd_slice_u8* pages)
+{
+	stack_t existing;
+	*pages = (dd_slice_u8){NULL, 0};
+	if (sigaltstack(NULL, &existing) != 0 || (existing.ss_flags & SS_DISABLE) == 0)
+	{
+		return;
+	}
+	const size_t guard = sys_page_size();
+	dd_slice_u8 reserved;
+	if (sys_pages_reserve(SYS_POSIX_ALTSTACK_BYTES + guard, &reserved, NULL) != DD_OK)
+	{
+		return;
+	}
+	const dd_slice_u8 usable = {reserved.p + guard, reserved.len - guard};
+	if (sys_pages_commit(usable, SYS_PAGE_READ_WRITE, NULL) != DD_OK)
+	{
+		(void)sys_pages_release(reserved, NULL);
+		return;
+	}
+	stack_t altstack;
+	memset(&altstack, 0, sizeof altstack);
+	altstack.ss_sp = usable.p;
+	altstack.ss_size = usable.len;
+	if (sigaltstack(&altstack, NULL) != 0)
+	{
+		(void)sys_pages_release(reserved, NULL);
+		return;
+	}
+	*pages = reserved;
+}
+
+// Takes the thread's alternate stack away and frees it, where it is still the one sys_posix_altstack_set gave it.
+static void sys_posix_altstack_clear(const dd_slice_u8 pages)
+{
+	stack_t current;
+	if (pages.p == NULL)
+	{
+		return;
+	}
+	if (sigaltstack(NULL, &current) == 0 && (uint8_t*)current.ss_sp > pages.p &&
+	    (uint8_t*)current.ss_sp < pages.p + pages.len)
+	{
+		stack_t disabled;
+		memset(&disabled, 0, sizeof disabled);
+		disabled.ss_flags = SS_DISABLE;
+		if (sigaltstack(&disabled, NULL) != 0)
+		{
+			return; // still in use: kept, not freed under it
+		}
+	}
+	(void)sys_pages_release(pages, NULL);
+}
 
 static void* sys_posix_thread_main(void* context)
 {
 	const sys_thread* thread = context;
+	dd_slice_u8 altstack;
+	sys_posix_altstack_set(&altstack);
 	thread->fn(thread->ctx);
+	sys_posix_altstack_clear(altstack);
 	return NULL;
 }
 

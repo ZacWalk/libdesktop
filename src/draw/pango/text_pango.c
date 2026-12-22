@@ -675,7 +675,7 @@ static dd_status draw_pango_rasterise(draw_pango_face* face, const uint32_t glyp
 				best = i;
 			}
 		}
-		if (FT_Select_Size(ft, best) != 0)
+		if (FT_Select_Size(ft, best) != 0 || ft->available_sizes[best].y_ppem <= 0)
 		{
 			return DD_OK;
 		}
@@ -725,10 +725,15 @@ static dd_status draw_pango_rasterise(draw_pango_face* face, const uint32_t glyp
 		out->left = (int32_t)lround(slot->bitmap_left * scale);
 		out->top = (int32_t)lround(slot->bitmap_top * scale);
 	}
+	if (dw > INT32_MAX || dh > INT32_MAX)
+	{
+		return DD_LIMIT;
+	}
 	out->width = (int32_t)dw;
 	out->height = (int32_t)dh;
 
-	if (out->pixels.len < (size_t)(dw * dh))
+	size_t need = 0;
+	if (!dd_mul_size((size_t)dw, (size_t)dh, &need) || out->pixels.len < need)
 	{
 		return DD_TOO_SMALL;
 	}
@@ -895,7 +900,10 @@ static dd_status draw_pango_walk(draw_pango_pass* pass, PangoLayout* layout)
 static draw_face draw_pango_face_open(void* ctx, const draw_face_desc* desc)
 {
 	draw_pango_state* st = ctx;
-	LD_CHECK(desc != NULL);
+	if (st == NULL || desc == NULL || (desc->family.len != 0 && desc->family.p == NULL))
+	{
+		return 0;
+	}
 
 	uint8_t family[DRAW_PANGO_MAX_FAMILY];
 	if (!draw_pango_family_list(desc->family, (dd_slice_u8){family, sizeof family}))
@@ -963,24 +971,35 @@ static draw_face draw_pango_face_open(void* ctx, const draw_face_desc* desc)
 static dd_status draw_pango_face_metrics(void* ctx, const draw_face face, draw_face_metrics* out)
 {
 	draw_pango_state* st = ctx;
-	LD_CHECK(out != NULL);
+	if (st == NULL || out == NULL || face == 0 || face > st->face_count)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 	const draw_pango_face* f = draw_pango_face_at(st, face);
 	out->line_height = f->line_height;
 	out->baseline = f->baseline;
 	return DD_OK;
 }
 
-// The spans cover the text in order, from its first byte to its end, without gaps; anything else is a caller's bug.
-static void draw_pango_check_spans(const draw_text_request* request)
+// The spans cover the text in order, from its first byte to its end, without gaps, each naming an opened face.
+static bool draw_pango_spans_valid(const draw_pango_state* st, const draw_text_request* request)
 {
+	if (request->spans.len == 0 || request->spans.p == NULL)
+	{
+		return false;
+	}
 	uint32_t at = 0;
 	for (size_t i = 0; i < request->spans.len; ++i)
 	{
 		const draw_text_span* span = &request->spans.p[i];
-		LD_CHECK(span->begin == at && span->begin <= span->end && span->face != 0);
+		if (span->begin != at || span->begin > span->end || span->face == 0 || span->face > st->face_count ||
+		    st->faces[span->face - 1].desc == NULL)
+		{
+			return false;
+		}
 		at = span->end;
 	}
-	LD_CHECK((size_t)at == request->text.len);
+	return (size_t)at == request->text.len;
 }
 
 static PangoFontDescription* draw_pango_desc(const draw_pango_face* face)
@@ -1012,16 +1031,19 @@ static void draw_pango_set_spans(draw_pango_state* st, PangoLayout* layout, cons
 static dd_status draw_pango_layout(void* ctx, const draw_text_request* request, draw_layout_out* out)
 {
 	draw_pango_state* st = ctx;
-	LD_CHECK(request != NULL && out != NULL);
-	if (request->text.len > INT_MAX || !draw_pango_valid_utf8(request->text))
+	if (st == NULL || request == NULL || out == NULL)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	if (request->spans.len == 0)
+	if ((request->text.len != 0 && request->text.p == NULL) || request->text.len > INT_MAX ||
+	    !draw_pango_valid_utf8(request->text))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	draw_pango_check_spans(request);
+	if (!draw_pango_spans_valid(st, request))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 
 	const draw_face base = request->spans.p[0].face;
 	PangoContext* context = st->context;
@@ -1040,7 +1062,9 @@ static dd_status draw_pango_layout(void* ctx, const draw_text_request* request, 
 	pango_layout_set_text(layout, request->text.len != 0 ? (const char*)request->text.p : "", (int)request->text.len);
 	draw_pango_set_spans(st, layout, request->spans, base);
 
-	const bool wraps = request->wrap && request->width > 0 && request->width <= DRAW_PANGO_MAX_PIXELS;
+	const bool has_width = request->width > 0 && request->width != INT32_MAX;
+	const bool has_height = request->height > 0 && request->height != INT32_MAX;
+	const bool wraps = request->wrap && has_width && request->width <= DRAW_PANGO_MAX_PIXELS;
 	pango_layout_set_width(layout, wraps ? request->width * PANGO_SCALE : -1);
 
 	PangoRectangle logical;
@@ -1049,10 +1073,10 @@ static dd_status draw_pango_layout(void* ctx, const draw_text_request* request, 
 	                        (int32_t)ceil((double)logical.height / PANGO_SCALE)};
 
 	draw_pango_geometry geometry;
-	geometry.box_w = request->width > 0 ? (int64_t)request->width * PANGO_SCALE : 0;
-	geometry.box_h = request->height > 0 ? (int64_t)request->height * PANGO_SCALE : 0;
-	geometry.overflows = request->height > 0 && logical.height > geometry.box_h;
-	geometry.top = request->height > 0 && !geometry.overflows ? (geometry.box_h - logical.height) / 2 : 0;
+	geometry.box_w = has_width ? (int64_t)request->width * PANGO_SCALE : 0;
+	geometry.box_h = has_height ? (int64_t)request->height * PANGO_SCALE : 0;
+	geometry.overflows = has_height && logical.height > geometry.box_h;
+	geometry.top = has_height && !geometry.overflows ? (geometry.box_h - logical.height) / 2 : 0;
 	geometry.align = request->align;
 
 	draw_pango_pass count = {st, &geometry, out, false, 0, 0};
@@ -1093,8 +1117,11 @@ static size_t draw_pango_char_count(const dd_string text)
 static dd_status draw_pango_breaks(void* ctx, const dd_string text, const dd_slice_u32 out, size_t* count)
 {
 	draw_pango_state* st = ctx;
-	LD_CHECK(count != NULL);
-	if (text.len > INT_MAX || !draw_pango_valid_utf8(text))
+	if (st == NULL || count == NULL || (text.len != 0 && text.p == NULL) || (out.len != 0 && out.p == NULL))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	if (text.len > (size_t)(INT_MAX - 1) || !draw_pango_valid_utf8(text))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
@@ -1153,7 +1180,10 @@ static dd_status draw_pango_breaks(void* ctx, const dd_string text, const dd_sli
 static dd_status draw_pango_glyph(void* ctx, const draw_face face, const uint32_t glyph, draw_glyph_raster* out)
 {
 	draw_pango_state* st = ctx;
-	LD_CHECK(out != NULL);
+	if (st == NULL || out == NULL || face == 0 || face > st->face_count)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 	draw_pango_face* f = draw_pango_face_at(st, face);
 	out->left = 0;
 	out->top = 0;
@@ -1227,7 +1257,10 @@ static dd_status draw_pango_match_installed(const char* name, const dd_slice_u8 
 static dd_status draw_pango_installed_family(void* ctx, const dd_string name, const dd_slice_u8 out, size_t* len)
 {
 	draw_pango_state* st = ctx;
-	LD_CHECK(len != NULL);
+	if (st == NULL || len == NULL || (name.len != 0 && name.p == NULL) || (out.len != 0 && out.p == NULL))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 	*len = 0;
 	if (name.len == 0)
 	{
@@ -1265,7 +1298,10 @@ static const char* draw_pango_generic_name(const dd_string generic)
 static dd_status draw_pango_generic_family(void* ctx, const dd_string generic, const dd_slice_u8 out, size_t* len)
 {
 	(void)ctx;
-	LD_CHECK(len != NULL);
+	if (len == NULL || (generic.len != 0 && generic.p == NULL) || (out.len != 0 && out.p == NULL))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 	*len = 0;
 	const char* name = draw_pango_generic_name(generic);
 	if (name == NULL)
@@ -1452,6 +1488,10 @@ static dd_status draw_pango_icon_font(void* ctx, const dd_view_u8 bytes, const d
 {
 	draw_pango_state* st = ctx;
 	uint8_t name[DRAW_PANGO_MAX_FAMILY];
+	if (st == NULL || (family.len != 0 && family.p == NULL))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 	if (family.len != 0 && !draw_pango_c_string(family, (dd_slice_u8){name, sizeof name}))
 	{
 		return DD_INVALID_ARGUMENT;
@@ -1464,7 +1504,11 @@ static dd_status draw_pango_icon_font(void* ctx, const dd_view_u8 bytes, const d
 			return DD_INVALID_ARGUMENT;
 		}
 		size_t installed = 0;
-		draw_pango_installed_family(ctx, family, (dd_slice_u8){NULL, 0}, &installed);
+		const dd_status status = draw_pango_installed_family(ctx, family, (dd_slice_u8){NULL, 0}, &installed);
+		if (status != DD_OK && status != DD_TOO_SMALL)
+		{
+			return status;
+		}
 		return installed != 0 ? DD_OK : DD_NOT_FOUND;
 	}
 	if (bytes.p == NULL || bytes.len > LONG_MAX)
@@ -1559,7 +1603,10 @@ static void draw_pango_state_free(draw_pango_state* st)
 
 dd_status draw_pango_host_create(const dd_allocator* alloc, draw_text_host* host)
 {
-	LD_CHECK(alloc != NULL && host != NULL);
+	if (alloc == NULL || host == NULL)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
 	draw_pango_state* st = (draw_pango_state*)dd_alloc(alloc, sizeof *st);
 	if (st == NULL)
 	{
@@ -1603,8 +1650,7 @@ dd_status draw_pango_host_create(const dd_allocator* alloc, draw_text_host* host
 
 void draw_pango_host_destroy(draw_text_host* host, const dd_allocator* alloc)
 {
-	LD_CHECK(host != NULL);
-	if (host->ctx == NULL)
+	if (host == NULL || host->ctx == NULL)
 	{
 		return;
 	}

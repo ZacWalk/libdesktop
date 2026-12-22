@@ -42,10 +42,13 @@ dd_status web_cache_root(dd_arena* arena, dd_string* root, dd_error* error)
 	{
 		put = web_buf_put_string(&b, dd_string_cstr("/Library/Caches"));
 	}
+	if (put == DD_OK)
+	{
+		put = web_buf_finish(&b, root);
+	}
 	if (put != DD_OK)
 	{
 		return web_fail(error, DD_NO_MEMORY, "no memory for the folder");
 	}
-	*root = web_buf_string(&b);
 	return DD_OK;
 }

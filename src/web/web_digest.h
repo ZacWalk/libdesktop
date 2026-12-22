@@ -12,6 +12,7 @@
 #define LIBDESKTOP_WEB_DIGEST_H
 
 #include "libdesktop/base.h"
+#include "libdesktop/sys/file.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -43,6 +44,8 @@ void web_sha256_finish(const web_sha256* hash, uint8_t out[WEB_SHA256_BYTES]);
 
 // The SHA-256 of the file at path, read in pieces. DD_IO where the file cannot be read.
 dd_status web_file_sha256(dd_string path, uint8_t out[WEB_SHA256_BYTES]);
+// The SHA-256 of the whole of an open file, read in pieces through it. DD_IO where it cannot be read.
+dd_status web_open_file_sha256(const sys_file* file, uint8_t out[WEB_SHA256_BYTES]);
 
 #ifdef __cplusplus
 }

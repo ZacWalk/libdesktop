@@ -69,9 +69,9 @@ static void the_rfc_4648_vectors_encode_and_decode(dd_test* t)
 	                b64_decode(t, (dd_string)DD_STR("Zm8"), dd_slice_u8_make(out, sizeof out)));
 }
 
-/* Decoding reads the characters before the first '=' or byte outside the alphabet, in groups of four; a group of two
-   or three gives one or two bytes, and a lone character none. */
-static void a_corpus_of_valid_and_invalid_text_decodes_to_its_bytes(dd_test* t)
+/* Decoding reads both alphabets in groups of four, passing over white space; a last group of two or three gives one or
+   two bytes, and may be padded. */
+static void a_corpus_of_valid_text_decodes_to_its_bytes(dd_test* t)
 {
 	static const struct
 	{
@@ -83,25 +83,17 @@ static void a_corpus_of_valid_and_invalid_text_decodes_to_its_bytes(dd_test* t)
 		{DD_STR("Zm8="), DD_STR("fo")},
 		{DD_STR("Zm9vYmF"), DD_STR("fooba")},
 		{DD_STR("Zm9vYm"), DD_STR("foob")},
-		{DD_STR("Z"), DD_STR("")},
-		{DD_STR("ZZZZZ"), DD_STR("\x65\x96\x59")},
-		{DD_STR("Zm9v="), DD_STR("foo")},
-		{DD_STR("Zm9=v"), DD_STR("fo")},
-		{DD_STR("="), DD_STR("")},
-		{DD_STR("=="), DD_STR("")},
-		{DD_STR("a=b"), DD_STR("")},
-		{DD_STR("Zm9v!"), DD_STR("foo")},
-		{DD_STR("Zm 9v"), DD_STR("f")},
+		{DD_STR("Zm 9v"), DD_STR("foo")},
 		{DD_STR("Zm9v\n"), DD_STR("foo")},
-		{DD_STR("Zm9v\xFF"), DD_STR("foo")},
-		{DD_STR("Zm9v\x80YmFy"), DD_STR("foo")},
-		{DD_STR("Zm9v\0YmFy"), DD_STR("foo")},
-		{DD_STR("\0"), DD_STR("")},
+		{DD_STR("Zm9v\r\nYmFy\r\n"), DD_STR("foobar")},
+		{DD_STR("\tZg = =\n"), DD_STR("f")},
+		{DD_STR("   "), DD_STR("")},
 		{DD_STR("+/=="), DD_STR("\xFB")},
 		{DD_STR("+/+/"), DD_STR("\xFB\xFF\xBF")},
-		{DD_STR("----"), DD_STR("")},
-		{DD_STR("____"), DD_STR("")},
-		{DD_STR("\xC3\xBF\xC3\xBF"), DD_STR("")},
+		{DD_STR("-_-_"), DD_STR("\xFB\xFF\xBF")},
+		{DD_STR("----"), DD_STR("\xFB\xEF\xBE")},
+		{DD_STR("____"), DD_STR("\xFF\xFF\xFF")},
+		{DD_STR("Zh=="), DD_STR("f")},
 		{DD_STR("Zm9vYmFyYmF6cXV4"), DD_STR("foobarbazqux")},
 		{DD_STR("Zm9vYmFyYmF6cXV"), DD_STR("foobarbazqu")},
 	};
@@ -111,6 +103,41 @@ static void a_corpus_of_valid_and_invalid_text_decodes_to_its_bytes(dd_test* t)
 		DD_EXPECT_EQ_U64(t, cases[i].bytes.len, txt_base64_decoded_size(cases[i].text));
 		DD_EXPECT_BYTES(t, dd_string_bytes(cases[i].bytes),
 		                b64_decode(t, cases[i].text, dd_slice_u8_make(out, sizeof out)));
+	}
+}
+
+/* Text that is not base64 is refused whole, not decoded up to the fault. */
+static void text_that_is_not_base64_is_refused(dd_test* t)
+{
+	static const dd_string cases[] = {
+		DD_STR("Z"),
+		DD_STR("ZZZZZ"),
+		DD_STR("Zm9v="),
+		DD_STR("Zm9=v"),
+		DD_STR("="),
+		DD_STR("=="),
+		DD_STR("a=b"),
+		DD_STR("Zm9v!"),
+		DD_STR("Zm9v\xFF"),
+		DD_STR("Zm9v\x80YmFy"),
+		DD_STR("Zm9v\0YmFy"),
+		DD_STR("\0"),
+		DD_STR("\xC3\xBF\xC3\xBF"),
+		DD_STR("Zg==="),
+		DD_STR("Zm8=="),
+		DD_STR("Zg==Zg=="),
+		DD_STR("Zg\v=="),
+		DD_STR("Zm9v.YmFy"),
+	};
+	uint8_t out[64];
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		memset(out, 0xAA, sizeof out);
+		size_t written = 0x5EED;
+		DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
+		                 txt_base64_decode(cases[i], dd_slice_u8_make(out, sizeof out), &written));
+		DD_EXPECT_EQ_U64(t, 0, written);
+		DD_EXPECT_EQ_U64(t, 0xAA, out[0]);
 	}
 }
 
@@ -177,8 +204,8 @@ static void a_too_small_output_writes_nothing_and_says_what_it_needs(dd_test* t)
 
 static const dd_test_case base64_cases[] = {
 	{"the_rfc_4648_vectors_encode_and_decode", the_rfc_4648_vectors_encode_and_decode},
-	{"a_corpus_of_valid_and_invalid_text_decodes_to_its_bytes",
-     a_corpus_of_valid_and_invalid_text_decodes_to_its_bytes},
+	{"a_corpus_of_valid_text_decodes_to_its_bytes", a_corpus_of_valid_text_decodes_to_its_bytes},
+	{"text_that_is_not_base64_is_refused", text_that_is_not_base64_is_refused},
 	{"every_length_and_random_bytes_round_trip", every_length_and_random_bytes_round_trip},
 	{"a_too_small_output_writes_nothing_and_says_what_it_needs",
      a_too_small_output_writes_nothing_and_says_what_it_needs},

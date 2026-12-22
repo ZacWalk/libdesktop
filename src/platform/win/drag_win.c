@@ -10,10 +10,10 @@
 // effects its source allows and the keys held, the effect the window's ui answers being what OLE shows; and its drop as
 // one PF_EV_DROP, which the loop packs and hands to the window's ui, whose answer - what the ui says the drop did - the
 // source is told. A drag that carries none of those, or whose source allows no effect, is refused, and the ui never
-// hears of it. A drag the application starts runs on a thread of its own, since DoDragDrop waits for the user: its data
-// is a copy the drag owns, and the loop's thread reads the finished job and reports its result as
-// PF_EV_DRAG_DONE. The COM objects are built from their C interfaces; nothing here waits for the user on the loop's
-// thread. Their memory is the process heap's, not the run's: OLE decides when they go - a target may hold a drag's data
+// hears of it. A drag the application starts runs DoDragDrop on the loop's thread, which holds the press's capture: it is
+// posted to the sink and run when the loop dispatches it, outside any pass, and a timer runs passes while OLE's loop waits
+// for the user, as a system move loop does. Its data is a copy the drag owns; its result is reported on the next pass as
+// PF_EV_DRAG_DONE. The COM objects are built from their C interfaces. Their memory is the process heap's, not the run's: OLE decides when they go - a target may hold a drag's data
 // after the drag, and after the run. It is fenced: it calls the system.
 
 #define COBJMACROS
@@ -106,22 +106,38 @@ typedef struct win_drop_target
 	const IDropTargetVtbl* lpVtbl;
 	LONG refs;
 	HWND hwnd;
+	dd_view_string items; /* the shared read's, while the drag is over this window */
+	uint32_t kind;
+} win_drop_target;
+
+/* What one drag carries, read once and shared by every window it passes over: a list of 100,000 files is not parsed
+   again at each window's edge. It is keyed on the data object, which it holds until a drop, a drag of other data, or
+   the run's end. */
+static struct
+{
+	IDataObject* data;
 	dd_arena payload;
 	dd_view_string items;
 	uint32_t kind;
-} win_drop_target;
+} drop_read;
+
+static void drop_read_forget(void)
+{
+	if (drop_read.data != NULL)
+	{
+		dd_arena_free(&drop_read.payload);
+		IDataObject_Release(drop_read.data);
+	}
+	memset(&drop_read, 0, sizeof drop_read);
+}
 
 /* The window property a window's drop target is kept under, for the test seam at the end of this section. */
 static const wchar_t drop_target_property[] = L"libdesktop.dropTarget";
 
 static void drop_target_release_data(win_drop_target* target)
 {
-	if (target->kind != 0)
-	{
-		dd_arena_free(&target->payload);
-		target->items = (dd_view_string){0};
-		target->kind = 0;
-	}
+	target->items = (dd_view_string){0};
+	target->kind = 0;
 }
 
 /* A single item of text, copied into arena. */
@@ -247,11 +263,23 @@ static DWORD report_drag(const win_drop_target* target, const uint32_t kind, con
 
 static void read_target_data(win_drop_target* target, IDataObject* data)
 {
-	win_arena(&target->payload, 4096);
-	if (!read_items(data, &target->payload, &target->kind, &target->items))
+	if (drop_read.data != data)
 	{
-		dd_arena_free(&target->payload);
+		drop_read_forget();
+		dd_arena_init_growable(&drop_read.payload, &ole_heap, 4096);
+		if (!read_items(data, &drop_read.payload, &drop_read.kind, &drop_read.items))
+		{
+			dd_arena_free(&drop_read.payload);
+			memset(&drop_read, 0, sizeof drop_read);
+		}
+		else
+		{
+			drop_read.data = data;
+			IDataObject_AddRef(data);
+		}
 	}
+	target->items = drop_read.items;
+	target->kind = drop_read.kind;
 }
 
 static HRESULT STDMETHODCALLTYPE target_query_interface(IDropTarget* self, REFIID iid, void** object)
@@ -349,6 +377,7 @@ static HRESULT STDMETHODCALLTYPE target_drop(IDropTarget* self, IDataObject* dat
 		*effect = done;
 	}
 	drop_target_release_data(target);
+	drop_read_forget();
 	return S_OK;
 }
 
@@ -395,7 +424,11 @@ void win_drag_detach(pf_native* native)
 		return;
 	}
 	forget_drag_window(native->hwnd);
-	(void)RemovePropW(native->hwnd, drop_target_property);
+	win_drop_target* target = (win_drop_target*)RemovePropW(native->hwnd, drop_target_property);
+	if (target != NULL)
+	{
+		drop_target_release_data(target);
+	}
 	(void)RevokeDragDrop(native->hwnd);
 }
 
@@ -481,7 +514,8 @@ static HRESULT STDMETHODCALLTYPE object_get_data(IDataObject* self, FORMATETC* f
 		return E_POINTER;
 	}
 	memset(medium, 0, sizeof *medium);
-	if (format->tymed != TYMED_HGLOBAL || format->dwAspect != DVASPECT_CONTENT)
+	/* tymed is a mask of the media a target takes: any that includes HGLOBAL is answered in HGLOBAL. */
+	if ((format->tymed & TYMED_HGLOBAL) == 0 || format->dwAspect != DVASPECT_CONTENT)
 	{
 		return DV_E_FORMATETC;
 	}
@@ -521,7 +555,8 @@ static HRESULT STDMETHODCALLTYPE object_query_get_data(IDataObject* self, FORMAT
 	{
 		return E_POINTER;
 	}
-	if (format->tymed != TYMED_HGLOBAL || format->dwAspect != DVASPECT_CONTENT)
+	/* tymed is a mask of the media a target takes: any that includes HGLOBAL is answered in HGLOBAL. */
+	if ((format->tymed & TYMED_HGLOBAL) == 0 || format->dwAspect != DVASPECT_CONTENT)
 	{
 		return DV_E_FORMATETC;
 	}
@@ -832,21 +867,19 @@ typedef struct win_drag_job
 	HWND window;
 	DWORD effects;
 	bool show_badge;
-	bool stand_in;
-	HRESULT ole;
 	HRESULT result;
 	uint32_t performed;
 } win_drag_job;
 
 enum
 {
-	DRAG_RUNNING,
-	DRAG_FINISHED,
-	DRAG_ABANDONED
+	DRAG_POSTED,   /* waiting for the sink's message, dispatched outside any pass */
+	DRAG_RUNNING,  /* DoDragDrop is on the loop's stack */
+	DRAG_FINISHED, /* the next pass reports it */
+	DRAG_ABANDONED /* the run ended under DoDragDrop: the drag's own frame frees the job */
 };
 
 static win_drag_job* active_drag;
-static HANDLE active_thread;
 static bool drag_stand_in;
 
 static void forget_drag_window(HWND hwnd)
@@ -857,67 +890,77 @@ static void forget_drag_window(HWND hwnd)
 	}
 }
 
-static DWORD WINAPI drag_thread(LPVOID parameter)
+static void finish(win_drag_job* job, DWORD performed)
 {
-	win_drag_job* job = (win_drag_job*)parameter;
-	DWORD performed = DROPEFFECT_NONE;
-	job->result = DRAGDROP_S_CANCEL;
-	if (!job->stand_in)
-	{
-		job->ole = OleInitialize(NULL);
-		if (SUCCEEDED(job->ole))
-		{
-			win_drag_source source = {{&drag_source_vtbl}, NULL, 0};
-			if (job->show_badge)
-			{
-				source_make_badge(&source, &job->object->data);
-			}
-			job->result = DoDragDrop((IDataObject*)job->object, &source.iface, job->effects, &performed);
-			if (source.badge != NULL)
-			{
-				DestroyWindow(source.badge);
-			}
-			OleUninitialize();
-		}
-	}
 	/* The target may have kept the data a little longer: the object is freed by the last release. */
 	IDataObject_Release((IDataObject*)job->object);
+	job->object = NULL;
 	job->performed = job->result == DRAGDROP_S_DROP ? pf_effect_of(performed) : 0;
-	/* The loop takes a finished job. If it ended first, the worker still owns the job and frees it here. */
-	uint32_t running = DRAG_RUNNING;
-	if (!sys_atomic_compare_exchange_u32(&job->state, &running, DRAG_FINISHED))
-	{
-		dd_free(&ole_heap, job, sizeof *job);
-	}
-	return 0;
+	job->state = DRAG_FINISHED;
 }
 
-HANDLE win_drag_wait_handle(void)
-{
-	return active_thread;
-}
-
-static win_drag_job* take_drag(void)
+/* DoDragDrop runs on the loop's thread, where the press's capture is, from the sink's message - outside any pass, so
+   the timer it leaves keeps passes running while OLE's own loop waits for the user, as a system move loop does. */
+static void run_drag(void)
 {
 	win_drag_job* job = active_drag;
-	active_drag = NULL;
-	CloseHandle(active_thread);
-	active_thread = NULL;
-	return job;
+	if (job == NULL || job->state != DRAG_POSTED)
+	{
+		return;
+	}
+	job->state = DRAG_RUNNING;
+	DWORD performed = DROPEFFECT_NONE;
+	win_drag_source source = {{&drag_source_vtbl}, NULL, 0};
+	if (job->show_badge)
+	{
+		source_make_badge(&source, &job->object->data);
+	}
+	const bool ticking = SetTimer(win.sink, WIN_TIMER_ITERATE, WIN_ITERATE_MS, NULL) != 0;
+	job->result = DoDragDrop((IDataObject*)job->object, &source.iface, job->effects, &performed);
+	if (ticking)
+	{
+		KillTimer(win.sink, WIN_TIMER_ITERATE);
+	}
+	if (source.badge != NULL)
+	{
+		DestroyWindow(source.badge);
+	}
+	if (job->state == DRAG_ABANDONED)
+	{
+		IDataObject_Release((IDataObject*)job->object);
+		dd_free(&ole_heap, job, sizeof *job);
+		return;
+	}
+	finish(job, performed);
+}
+
+bool win_drag_message(UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result)
+{
+	(void)lparam;
+	if (message == WIN_WM_DRAG)
+	{
+		run_drag();
+		*result = 0;
+		return true;
+	}
+	if (message == WM_TIMER && wparam == WIN_TIMER_ITERATE)
+	{
+		pf_core_iterate();
+		*result = 0;
+		return true;
+	}
+	return false;
 }
 
 void win_drag_pass(void)
 {
-	if (active_drag == NULL || sys_atomic_load_u32(&active_drag->state) != DRAG_FINISHED)
+	if (active_drag == NULL || active_drag->state != DRAG_FINISHED)
 	{
 		return;
 	}
-	win_drag_job* job = take_drag();
-	if (FAILED(job->ole))
-	{
-		win_log_failure("pf_drag_start", "OleInitialize", (DWORD)job->ole);
-	}
-	else if (FAILED(job->result))
+	win_drag_job* job = active_drag;
+	active_drag = NULL;
+	if (FAILED(job->result))
 	{
 		win_log_failure("pf_drag_start", "DoDragDrop", (DWORD)job->result);
 	}
@@ -940,15 +983,27 @@ void win_drag_pass(void)
 
 void win_drag_end(void)
 {
-	if (active_drag != NULL)
+	drop_read_forget();
+	win_drag_job* job = active_drag;
+	active_drag = NULL;
+	if (job == NULL)
 	{
-		win_drag_job* job = take_drag();
-		uint32_t running = DRAG_RUNNING;
-		if (!sys_atomic_compare_exchange_u32(&job->state, &running, DRAG_ABANDONED))
-		{
-			dd_free(&ole_heap, job, sizeof *job);
-		}
+		return;
 	}
+	if (job->state == DRAG_RUNNING)
+	{
+		job->state = DRAG_ABANDONED;
+		return;
+	}
+	if (job->object != NULL)
+	{
+		IDataObject_Release((IDataObject*)job->object);
+	}
+	dd_free(&ole_heap, job, sizeof *job);
+}
+void* win_drag_test_object(const pf_clip_data* data)
+{
+	return object_make(data);
 }
 
 void win_drag_test_stand_in(bool on)
@@ -1005,7 +1060,6 @@ dd_status pf_drag_start(uint64_t window, const pf_clip_data* data, uint32_t effe
 	job->object = object;
 	job->window = (HWND)pf_window_native(window);
 	job->show_badge = IsWindowVisible(job->window) != FALSE;
-	job->stand_in = drag_stand_in;
 	if ((effects & PF_DROP_COPY) != 0)
 	{
 		job->effects |= DROPEFFECT_COPY;
@@ -1022,15 +1076,20 @@ dd_status pf_drag_start(uint64_t window, const pf_clip_data* data, uint32_t effe
 	{
 		job->effects = DROPEFFECT_COPY;
 	}
-	HANDLE thread = CreateThread(NULL, 0, drag_thread, job, 0, NULL);
-	if (thread == NULL)
+	active_drag = job;
+	if (drag_stand_in)
 	{
-		win_log_failure("pf_drag_start", "CreateThread", GetLastError());
+		job->result = DRAGDROP_S_CANCEL;
+		finish(job, DROPEFFECT_NONE);
+		return DD_OK;
+	}
+	if (!PostMessageW(win.sink, WIN_WM_DRAG, 0, 0))
+	{
+		win_log_failure("pf_drag_start", "PostMessageW", GetLastError());
+		active_drag = NULL;
 		IDataObject_Release((IDataObject*)object);
 		dd_free(&ole_heap, job, sizeof *job);
 		return DD_IO;
 	}
-	active_drag = job;
-	active_thread = thread;
 	return DD_OK;
 }

@@ -159,7 +159,8 @@ static void test_start_failure(dd_test* t)
 	f.on_start = start_fails;
 	DD_EXPECT_STATUS(t, DD_NO_MEMORY, pt_begin(&f, NULL));
 	DD_EXPECT(t, !pf_is_running());
-	DD_EXPECT_EQ_U64(t, 0, f.stops);
+	/* A start that fails is stopped, as any start is, so it can let go of what it made before it failed. */
+	DD_EXPECT_EQ_U64(t, 1, f.stops);
 	f.on_start = NULL;
 	DD_EXPECT_OK(t, pt_begin(&f, NULL));
 	DD_EXPECT(t, pf_is_running());
@@ -172,6 +173,12 @@ static void test_no_allocator(dd_test* t)
 	pt_init(&f, t);
 	pf_config config;
 	memset(&config, 0, sizeof config);
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, pf_begin(&config, &f.app));
+	DD_EXPECT(t, !pf_is_running());
+	DD_EXPECT_EQ_U64(t, 0, f.starts);
+	/* A step rate past a billion a second is refused before anything is made. */
+	config = pt_config(&f);
+	config.steps_per_second = 2000000000u;
 	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, pf_begin(&config, &f.app));
 	DD_EXPECT(t, !pf_is_running());
 	DD_EXPECT_EQ_U64(t, 0, f.starts);
@@ -449,6 +456,41 @@ static void test_the_step_rate_changes_while_it_runs(dd_test* t)
 	(void)pt_end(&f);
 }
 
+static void end_on_the_third_step(pt_fixture* f)
+{
+	if (f->steps == 3)
+	{
+		(void)pf_end();
+	}
+}
+
+/* pf_end from a step only asks the run to end: the step's pass finishes with the run whole, and pf_end after the loop
+   ends it. */
+static void test_an_end_inside_a_pass_is_deferred(dd_test* t)
+{
+	pt_fixture f;
+	pt_init(&f, t);
+	pf_config config = pt_config(&f);
+	config.steps_per_second = 200;
+	DD_EXPECT_OK(t, pt_begin(&f, &config));
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(320, 200)));
+	f.steps = 0;
+	f.on_step = end_on_the_third_step;
+	bool going = true;
+	const uint64_t start = sys_monotonic_ns();
+	while (going && (sys_monotonic_ns() - start) / 1000000u < PT_PATIENCE_MS)
+	{
+		going = pf_pump(10);
+	}
+	DD_EXPECT(t, !going);
+	DD_EXPECT(t, pf_is_running());
+	DD_EXPECT(t, pf_window_exists(PT_MAIN));
+	DD_EXPECT_EQ_U64(t, 0, f.stops);
+	(void)pt_end(&f);
+	DD_EXPECT(t, !pf_is_running());
+	DD_EXPECT_EQ_U64(t, 1, f.stops);
+}
+
 /* ---- What the system says --------------------------------------------------------------------------------------- */
 
 static void test_system_reports(dd_test* t)
@@ -478,7 +520,12 @@ static void test_system_reports(dd_test* t)
 	size_t again = 0;
 	DD_EXPECT_STATUS(t, DD_TOO_SMALL, pf_monitors(slice, &again));
 	DD_EXPECT_EQ_U64(t, count, again);
-	DD_EXPECT(t, pf_display_hz() >= 24);
+	DD_EXPECT(t, pf_display_hz(PF_NO_WINDOW) >= 24);
+	/* A window's rate is its screen's; one not open is the primary's. */
+	DD_EXPECT_OK(t, pt_open(&f, PT_MAIN, 0, size_of(320, 200)));
+	DD_EXPECT(t, pf_display_hz(PT_MAIN) >= 24);
+	DD_EXPECT_EQ_U64(t, pf_display_hz(PF_NO_WINDOW), pf_display_hz(99));
+	DD_EXPECT_OK(t, pf_window_close(PT_MAIN));
 	const pf_appearance appearance = pf_system_appearance();
 	(void)appearance;
 	DD_EXPECT_EQ_U64(t, 0xFF000000u, pf_system_color_value(PF_COLOR_WINDOW) & 0xFF000000u);
@@ -1529,6 +1576,7 @@ static const dd_test_case cases[] = {
 	{"close_request", test_close_request_asks_the_views},
 	{"steps", test_steps_at_a_fixed_rate},
 	{"step_rate", test_the_step_rate_changes_while_it_runs},
+	{"end_inside_a_pass", test_an_end_inside_a_pass_is_deferred},
 	{"system_reports", test_system_reports},
 	{"idle", test_idle_seconds},
 	{"system_listener", test_the_system_is_listened_to},

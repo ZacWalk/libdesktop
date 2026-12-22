@@ -7,8 +7,10 @@
 
 // Purpose: sys's worker pool, the design of libllmcpu's gemv pool made portable: a dispatch publishes a ticket, the
 // workers and the caller take tasks from one counter, each worker reports its completion in a counter of its own, and
-// the dispatch returns once every worker has reported. Workers spin for about two milliseconds, then park on an event
-// that the next dispatch or a stop sets. Dispatches are serialised by the pool's mutex. The pool is also dd.h's
+// the dispatch returns once every worker has reported. Workers spin for a while that adapts to how soon dispatches
+// follow one another - from SYS_POOL_SPIN_MIN_NS to SYS_POOL_SPIN_MAX_NS - then park on an event that the next dispatch
+// or a stop sets. One dispatch uses the workers at a time: a dispatch that finds them taken, by another thread or by
+// the dispatch whose task it is running, runs its tasks on its own thread instead of waiting. The pool is also dd.h's
 // dd_dispatch, for the libraries an application wires to it.
 
 #include "sys_internal.h"
@@ -16,8 +18,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// How long an idle worker spins before it parks.
-static const uint64_t SYS_POOL_SPIN_NS = UINT64_C(2000000);
+// How long an idle worker spins before it parks: it doubles when a dispatch came while spinning or soon after parking,
+// and halves when a spin ran out, so a worker spins long only while dispatches come back to back.
+static const uint64_t SYS_POOL_SPIN_MIN_NS = UINT64_C(16000);
+static const uint64_t SYS_POOL_SPIN_MAX_NS = UINT64_C(1000000);
 
 static void sys_pool_stop_locked(sys_pool* pool);
 
@@ -45,39 +49,73 @@ static void sys_pool_worker_main(void* ctx)
 	sys_pool_worker* self = (sys_pool_worker*)ctx;
 	sys_pool* pool = self->owner;
 	uint32_t last = self->seen;
+	uint64_t spin_ns = SYS_POOL_SPIN_MIN_NS;
 
 	for (;;)
 	{
-		// Spin on the ticket for SYS_POOL_SPIN_NS, reading the clock every 1024 spins, then park until a dispatch or a
-		// stop sets the event. A set event stays set until a wait consumes it, so a dispatch that sees the flag before the
-		// wait begins is not lost; a stale signal only sends the worker round this loop once more.
+		// Spin on the ticket for spin_ns, reading the clock every 64 spins, then park until a dispatch or a stop sets
+		// the event. An even ticket is idle and an odd ticket is an active dispatch. A set event stays set until a wait
+		// consumes it, so a dispatch that sees the flag before the wait begins is not lost; a stale signal only sends
+		// the worker round this loop once more.
 		uint32_t ticket = sys_atomic_load_u32(&pool->ticket);
 		const uint64_t spin_start = sys_monotonic_ns();
-		for (uint32_t spins = 1; ticket == last; ++spins)
+		uint64_t parked_at = 0;
+		bool parked = false;
+		for (uint32_t spins = 1; ((ticket & 1u) == 0 || ticket == last) && sys_atomic_load_u32(&pool->stopping) == 0;
+		     ++spins)
 		{
-			if ((spins & 1023u) != 0 || sys_monotonic_ns() - spin_start < SYS_POOL_SPIN_NS)
+			if (parked)
+			{
+				(void)sys_event_wait(&self->wake, SYS_WAIT_INFINITE);
+			}
+			else if ((spins & 63u) != 0 || sys_monotonic_ns() - spin_start < spin_ns)
 			{
 				sys_cpu_pause();
 			}
 			else
 			{
 				sys_atomic_store_u32(&self->parked, 1);
-				if (sys_atomic_load_u32(&pool->ticket) == last)
+				parked = true;
+				parked_at = sys_monotonic_ns();
+				spin_ns = spin_ns / 2 > SYS_POOL_SPIN_MIN_NS ? spin_ns / 2 : SYS_POOL_SPIN_MIN_NS;
+				ticket = sys_atomic_load_u32(&pool->ticket);
+				if (((ticket & 1u) == 0 || ticket == last) && sys_atomic_load_u32(&pool->stopping) == 0)
 				{
 					(void)sys_event_wait(&self->wake, SYS_WAIT_INFINITE);
 				}
-				sys_atomic_store_u32(&self->parked, 0);
 			}
 			ticket = sys_atomic_load_u32(&pool->ticket);
 		}
-		last = ticket;
-
+		if (parked)
+		{
+			sys_atomic_store_u32(&self->parked, 0);
+		}
+		if (!parked || sys_monotonic_ns() - parked_at < SYS_POOL_SPIN_MAX_NS)
+		{
+			spin_ns = spin_ns * 2 < SYS_POOL_SPIN_MAX_NS ? spin_ns * 2 : SYS_POOL_SPIN_MAX_NS;
+		}
 		if (sys_atomic_load_u32(&pool->stopping) != 0)
 		{
 			return;
 		}
-		sys_pool_take_tasks(pool, pool->ctx, pool->fn, pool->tasks, self->index);
-		(void)sys_atomic_add_u32(&self->done, 1);
+		last = ticket;
+
+		// Only workers with index <= active participate in this dispatch. Re-checking the ticket after loading active
+		// ensures a non-participating worker that woke late cannot observe a later dispatch's active count under this
+		// ticket.
+		const uint32_t active = sys_atomic_load_u32(&pool->active);
+		if (self->index <= active && sys_atomic_load_u32(&pool->ticket) == ticket)
+		{
+			sys_pool_take_tasks(pool, pool->ctx, pool->fn, pool->tasks, self->index);
+			(void)sys_atomic_add_u32(&self->done, 1);
+			if (sys_atomic_add_u32(&pool->remaining, UINT32_MAX) == 1)
+			{
+				if (sys_atomic_load_u32(&pool->caller_waiting) != 0)
+				{
+					sys_event_set(&pool->done_event);
+				}
+			}
+		}
 	}
 }
 
@@ -96,6 +134,15 @@ dd_status sys_pool_start(sys_pool* pool, const uint32_t participants, dd_error* 
 	sys_pool_stop_locked(pool);
 
 	sys_atomic_store_u32(&pool->participants, 1);
+	if (participants > 1)
+	{
+		const dd_status done_status = sys_event_init(&pool->done_event, false, false, error);
+		if (done_status != DD_OK)
+		{
+			sys_mutex_unlock_exclusive(&pool->dispatch);
+			return done_status;
+		}
+	}
 	for (uint32_t i = 0; i + 1 < participants; ++i)
 	{
 		sys_pool_worker* worker = &pool->workers[i];
@@ -116,7 +163,14 @@ dd_status sys_pool_start(sys_pool* pool, const uint32_t participants, dd_error* 
 		}
 		if (status != DD_OK)
 		{
-			sys_pool_stop_locked(pool);
+			if (sys_pool_started(pool) == 0)
+			{
+				sys_event_destroy(&pool->done_event);
+			}
+			else
+			{
+				sys_pool_stop_locked(pool);
+			}
 			sys_mutex_unlock_exclusive(&pool->dispatch);
 			return status;
 		}
@@ -137,7 +191,7 @@ static void sys_pool_stop_locked(sys_pool* pool)
 	}
 
 	sys_atomic_store_u32(&pool->stopping, 1);
-	(void)sys_atomic_add_u32(&pool->ticket, 1);
+	(void)sys_atomic_add_u32(&pool->ticket, 2);
 	for (uint32_t i = 0; i < started; ++i)
 	{
 		sys_event_set(&pool->workers[i].wake);
@@ -147,6 +201,7 @@ static void sys_pool_stop_locked(sys_pool* pool)
 		sys_thread_join(&pool->workers[i].thread);
 		sys_event_destroy(&pool->workers[i].wake);
 	}
+	sys_event_destroy(&pool->done_event);
 
 	sys_atomic_store_u32(&pool->stopping, 0);
 	sys_atomic_store_u32(&pool->participants, 1);
@@ -167,16 +222,25 @@ uint32_t sys_pool_participants(const sys_pool* pool)
 
 void sys_pool_run(sys_pool* pool, dd_task_fn* fn, void* ctx, size_t tasks)
 {
-	uint32_t baseline[SYS_POOL_MAX_PARTICIPANTS - 1];
 	uint32_t started;
 	if (tasks == 0)
 	{
 		return;
 	}
 
-	sys_mutex_lock_exclusive(&pool->dispatch);
+	// The workers serve one dispatch at a time. A dispatch that finds them taken - by another thread's dispatch, or by
+	// the dispatch whose task makes this one - runs its tasks here rather than wait, which for a nested dispatch would
+	// never end.
+	if (!sys_mutex_try_lock_exclusive(&pool->dispatch))
+	{
+		for (size_t task = 0; task < tasks; ++task)
+		{
+			fn(ctx, task, 0);
+		}
+		return;
+	}
 	started = sys_pool_started(pool);
-	if (started == 0)
+	if (started == 0 || tasks == 1)
 	{
 		for (size_t task = 0; task < tasks; ++task)
 		{
@@ -186,20 +250,18 @@ void sys_pool_run(sys_pool* pool, dd_task_fn* fn, void* ctx, size_t tasks)
 		return;
 	}
 
+	const uint32_t use = tasks - 1 < (size_t)started ? (uint32_t)(tasks - 1) : started;
 	pool->fn = fn;
 	pool->ctx = ctx;
 	pool->tasks = tasks;
+	sys_atomic_store_u32(&pool->active, use);
 	sys_atomic_store_uptr(&pool->next, 0);
+	sys_atomic_store_u32(&pool->remaining, use);
+	sys_atomic_store_u32(&pool->caller_waiting, 0);
 
-	// Every worker reports once per dispatch, so the dispatch waits for each counter to move past its baseline.
-	for (uint32_t i = 0; i < started; ++i)
-	{
-		baseline[i] = sys_atomic_load_u32(&pool->workers[i].done);
-	}
-
-	// The ticket is what a worker waits for: the task fields above are published before it moves.
+	// The ticket moves from even (idle) to odd (active): the task fields above are published before it moves.
 	(void)sys_atomic_add_u32(&pool->ticket, 1);
-	for (uint32_t i = 0; i < started; ++i)
+	for (uint32_t i = 0; i < use; ++i)
 	{
 		if (sys_atomic_load_u32(&pool->workers[i].parked) != 0)
 		{
@@ -209,13 +271,24 @@ void sys_pool_run(sys_pool* pool, dd_task_fn* fn, void* ctx, size_t tasks)
 
 	sys_pool_take_tasks(pool, ctx, fn, tasks, 0);
 
-	for (uint32_t i = 0; i < started; ++i)
+	// Spin briefly for the participating workers, then park on done_event so a slow task does not burn a core.
+	for (uint32_t spins = 0; sys_atomic_load_u32(&pool->remaining) != 0; ++spins)
 	{
-		while (sys_atomic_load_u32(&pool->workers[i].done) == baseline[i])
+		if (spins < 1024u)
 		{
 			sys_cpu_pause();
+			continue;
 		}
+		sys_atomic_store_u32(&pool->caller_waiting, 1);
+		if (sys_atomic_load_u32(&pool->remaining) != 0)
+		{
+			(void)sys_event_wait(&pool->done_event, SYS_WAIT_INFINITE);
+		}
+		sys_atomic_store_u32(&pool->caller_waiting, 0);
 	}
+
+	// Mark the dispatch idle (even ticket) before releasing the dispatch lock.
+	(void)sys_atomic_add_u32(&pool->ticket, 1);
 	sys_mutex_unlock_exclusive(&pool->dispatch);
 }
 

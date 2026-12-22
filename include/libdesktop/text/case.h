@@ -6,9 +6,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: case mapping. txt_to_lower and txt_to_upper map one code point: ASCII by rule, the Basic Multilingual Plane
-// by a table of the Unicode simple case mappings, less the code points the host's C runtime keeps unchanged, and
-// anything above U+FFFF unchanged, so text compares and sorts as the system it runs on compares it. The text forms map
-// every code point of a UTF-8 text into the caller's slice. Nothing here allocates. C17 that also compiles as C++.
+// by a table of the Unicode simple case mappings, and anything above U+FFFF unchanged. The mappings are libdesktop's
+// own, not the C runtime's, so text compares, sorts and hashes alike on every system. The text forms map every code
+// point of a UTF-8 text into the caller's slice, malformed bytes as U+FFFD (utf.h). Nothing here allocates. C17 that
+// also compiles as C++.
 
 #ifndef LIBDESKTOP_TEXT_CASE_H
 #define LIBDESKTOP_TEXT_CASE_H

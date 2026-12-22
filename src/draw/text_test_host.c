@@ -301,7 +301,7 @@ static dd_status test_layout(void* ctx, const draw_text_request* request, draw_l
 
 	// Pass two places them. The lines sit centred in a taller box; within a finite width they are aligned, and a line
 	// that does not wrap drops the glyphs past its trailing edge, as the paint path does.
-	if (request->height > height)
+	if (request->height > height && request->height != INT32_MAX)
 	{
 		top_offset = ((float)request->height - (float)height) * 0.5f;
 	}
@@ -360,6 +360,7 @@ static dd_status test_layout(void* ctx, const draw_text_request* request, draw_l
 		line_top += (float)(ascent + descent);
 		start = end;
 	}
+	out->glyph_count = glyph_at;
 	return DD_OK;
 }
 
@@ -374,16 +375,28 @@ static dd_status test_breaks(void* ctx, const dd_string text, const dd_slice_u32
 		const uint32_t cp = test_decode(text, at, &next);
 		if (test_break_before(text, at, cp))
 		{
-			if (n < out.len)
-			{
-				out.p[n] = (uint32_t)at;
-			}
 			++n;
 		}
 		at = next;
 	}
 	*count = n;
-	return n > out.len ? DD_TOO_SMALL : DD_OK;
+	if (n > out.len)
+	{
+		return DD_TOO_SMALL;
+	}
+	n = 0;
+	at = 0;
+	while (at < text.len)
+	{
+		size_t next = at;
+		const uint32_t cp = test_decode(text, at, &next);
+		if (test_break_before(text, at, cp))
+		{
+			out.p[n++] = (uint32_t)at;
+		}
+		at = next;
+	}
+	return DD_OK;
 }
 
 static draw_face test_face_open(void* ctx, const draw_face_desc* desc)

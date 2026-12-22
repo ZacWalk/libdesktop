@@ -12,7 +12,7 @@
 // (docs/zoom.md): a ladder of scales with Fit as its floor, every change of scale anchored at a point, and a centre in
 // the picture's pixels held to what shows, so that panning back from an edge moves the picture at once.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include <math.h>
 
@@ -62,16 +62,11 @@ typedef struct viewer_picture
 	uint32_t orientation; /* a dd_orientation */
 } viewer_picture;
 
-static bool viewer_has_pixels(const ui_viewer_state* v)
-{
-	return v->pixels.image.pixels != NULL && v->pixels.image.width > 0 && v->pixels.image.height > 0;
-}
-
 /* The picture shown: pixels bound to the viewer stand in place of the application's texture. */
 static viewer_picture viewer_picture_of(const ui_viewer_state* v)
 {
 	viewer_picture pic;
-	if (viewer_has_pixels(v))
+	if (ui_ctrl_pixels_has(&v->pixels))
 	{
 		pic.texture = v->bound;
 		pic.size.width = v->pixels.image.width;
@@ -307,6 +302,23 @@ static float viewer_split_of(const ui_viewer_state* v)
 	return v->split > 0.0f && v->split < 1.0f ? v->split : 0.5f;
 }
 
+static float viewer_side_gap(const ui_ctx* c)
+{
+	const ui_def* d = &c->defs[c->row];
+	return d->gap > 0 ? (float)d->gap : viewer_gap;
+}
+
+static ld_rectf viewer_side_rail(const ui_ctx* c, const ui_viewer_state* v)
+{
+	const ld_rectf b = v->control.bounds;
+	const float gap = (float)c->defs[c->row].gap;
+	if (!v->overlay || v->compare != UI_COMPARE_SIDE || gap <= 0.0f || b.width <= gap)
+	{
+		return (ld_rectf){0};
+	}
+	return ui_rectf(b.x + (b.width - gap) * 0.5f, b.y, gap, b.height);
+}
+
 static bool viewer_inspecting(const ui_viewer_state* v)
 {
 	return v->dragging == VIEWER_DRAG_INSPECT || v->dragging == VIEWER_DRAG_INSPECT_MOVED;
@@ -316,6 +328,14 @@ static bool viewer_inspecting(const ui_viewer_state* v)
 static bool viewer_holds(const ui_ctx* c, const ui_viewer_state* v, ld_pointf at)
 {
 	const ui_control* control = ui_ctx_control(c);
+	ld_rectf rail = viewer_side_rail(c, v);
+	if (rail.width > 0.0f)
+	{
+		/* Leave a little tolerance on both sides of the visible rail. */
+		rail.x -= 4.0f;
+		rail.width += 8.0f;
+		return ld_rectf_contains(rail, at);
+	}
 	return v->hold.width > 0.0f && v->hold.height > 0.0f &&
 	       ld_rectf_contains(v->hold, ui_pointf(at.x - control->bounds.x, at.y - control->bounds.y));
 }
@@ -357,10 +377,17 @@ static ld_pointf viewer_inspect_from(const ui_ctx* c, const ui_viewer_state* v)
 	return ui_pointf(v->inspect_at.x - c->view->bounds.x, v->inspect_at.y - c->view->bounds.y);
 }
 
-/* An inspect's pane. Its scale is the wheel's once turned, else a pixel to a pixel - twice Fit where Fit is that
-   already. The picture's point pressed lies under the press, and the pointer crosses the picture from there as fast as
-   it would cross it at Fit, so that what lies under the pointer is what lay under it at Fit: from and to, the press and
-   the pointer, in the pane's pixels. */
+/* A larger pane can leave the press far off centre. Reach either edge in at most four fifths of the
+   pointer travel available in that direction, without slowing down on a letterboxed axis. */
+static float viewer_inspect_axis(float point, float shown, float port, float from, float to, float fit)
+{
+	const float start = point * shown;
+	const float remaining = to < from ? start : shown - start;
+	const float room = to < from ? from : port - from;
+	const float speed = ui_maxf(1.0f / fit, remaining / ui_maxf(1.0f, 0.8f * room));
+	return start + (to - from) * speed;
+}
+
 static viewer_pane viewer_inspect_pane(const ui_viewer_state* v, ld_rectf port, ld_sizef shown, ld_pointf from,
                                        ld_pointf to)
 {
@@ -369,8 +396,10 @@ static viewer_pane viewer_inspect_pane(const ui_viewer_state* v, ld_rectf port, 
 	                    : fit < 1.0f - viewer_tolerance ? 1.0f
 	                                                    : 2.0f * fit;
 	const ld_pointf mid = ui_pointf(port.x + port.width * 0.5f, port.y + port.height * 0.5f);
-	const ld_pointf under = ui_pointf(v->inspect_point.x * shown.width + (to.x - from.x) / fit,
-	                                  v->inspect_point.y * shown.height + (to.y - from.y) / fit);
+	const ld_pointf under = ui_pointf(viewer_inspect_axis(v->inspect_point.x, shown.width, port.width, from.x - port.x,
+	                                                      to.x - port.x, fit),
+	                                  viewer_inspect_axis(v->inspect_point.y, shown.height, port.height,
+	                                                      from.y - port.y, to.y - port.y, fit));
 	ld_pointf centre = ui_pointf(under.x - (to.x - mid.x) / scale, under.y - (to.y - mid.y) / scale);
 	/* Held to what shows before the pane sees it: a centre of zero would be the picture's middle. */
 	centre.x = viewer_clamp_axis(centre.x, shown.width, port.width, scale);
@@ -394,7 +423,7 @@ static viewer_layout viewer_lay_out(const ui_ctx* c, const ui_viewer_state* v)
 	other_port = l.bounds;
 	if (l.compared && v->compare == (uint32_t)UI_COMPARE_SIDE)
 	{
-		const float half = ui_maxf(0.0f, (l.bounds.width - ui_px(c, viewer_gap)) * 0.5f);
+		const float half = ui_maxf(0.0f, (l.bounds.width - ui_px(c, viewer_side_gap(c))) * 0.5f);
 		main_port.width = half;
 		other_port.x = l.bounds.x + l.bounds.width - half;
 		other_port.width = half;
@@ -708,7 +737,7 @@ static bool viewer_fov_step(float* fov, int32_t direction)
 				return true;
 			}
 		}
-		return true;
+		return false;
 	}
 	for (i = count; i > 0; --i)
 	{
@@ -733,9 +762,13 @@ static bool viewer_zoom(const ui_ctx* c, ui_viewer_state* v, int32_t direction, 
 		viewer_camera cam = viewer_camera_now(v);
 		if (!viewer_fov_step(&cam.fov, direction))
 		{
-			v->projection = (uint32_t)UI_PROJECT_FLAT;
-			v->fit = (uint32_t)UI_VIEWER_FIT;
-			return true;
+			if (direction < 0)
+			{
+				v->projection = (uint32_t)UI_PROJECT_FLAT;
+				v->fit = (uint32_t)UI_VIEWER_FIT;
+				return true;
+			}
+			return false;
 		}
 		viewer_set_camera(v, cam);
 		return true;
@@ -767,20 +800,7 @@ static uint64_t viewer_texture_key(const ui_viewer_state* v)
 /* The bound picture as a texture of the host's, uploaded again when its generation moves. */
 static void viewer_upload(ui_ctx* c, ui_viewer_state* v)
 {
-	draw_texture_ref ref;
-	if (!viewer_has_pixels(v) || (v->bound.generation != 0 && v->uploaded == v->pixels.generation) || c->host == NULL ||
-	    c->host->texture_put == NULL)
-	{
-		return;
-	}
-	memset(&ref, 0, sizeof ref);
-	if (c->host->texture_put(c->host->ctx, c->window, viewer_texture_key(v), &v->pixels.image, &ref) != DD_OK)
-	{
-		return;
-	}
-	v->bound = ref;
-	v->uploaded = v->pixels.generation;
-	v->uploads += 1;
+	ui_ctrl_pixels_upload(c, viewer_texture_key(v), &v->pixels, &v->bound, &v->uploaded, &v->uploads, &v->upload_due);
 }
 
 static void viewer_drop(ui_ctx* c, ui_viewer_state* v)
@@ -791,6 +811,7 @@ static void viewer_drop(ui_ctx* c, ui_viewer_state* v)
 	}
 	memset(&v->bound, 0, sizeof v->bound);
 	v->uploaded = 0;
+	v->upload_due = 0;
 }
 
 /* ---- Drawing -------------------------------------------------------------------------------------------------- */
@@ -915,6 +936,11 @@ static void viewer_paint(ui_paint* p, const ui_def* d, void* state)
 		{
 			viewer_draw_clipped(rec, v, pic.texture, &l.main, pic.orientation, true, l.main.port);
 			viewer_draw_clipped(rec, v, v->other, &l.other, v->other_orientation, false, l.other.port);
+			const ld_rectf rail = viewer_side_rail(c, v);
+			if (rail.width > 0.0f)
+			{
+				ui_core_paint_rail(p, rail, rail, false, v->hold_hot);
+			}
 			viewer_overlay(p, c, v, l.bounds);
 			return;
 		}
@@ -993,7 +1019,7 @@ static bool viewer_press(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_viewer
 	{
 		return false;
 	}
-	if ((ui_ctx_control(c)->flags & (uint32_t)UI_FOCUSABLE) != 0)
+	if ((ui_ctx_control(c)->flags & UI_FOCUSABLE) != 0)
 	{
 		ui_input_focus(ic);
 	}
@@ -1011,7 +1037,7 @@ static bool viewer_press(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_viewer
 	const bool split = viewer_near_divider(c, v, &l, at);
 	const bool click_zoom = (d->style & UI_VIEWER_CLICK_ZOOM) != 0 && v->projection != UI_PROJECT_PANORAMA &&
 	                        viewer_over_picture(&l, v, at) &&
-	                        (in->mods & (UI_MOD_CTRL | UI_MOD_SHIFT | UI_MOD_ALT)) == 0;
+	                        (in->mods & (UI_MOD_CTRL | UI_MOD_SHIFT | UI_MOD_ALT | UI_MOD_META)) == 0;
 	if (!split && in->clicks >= 2)
 	{
 		v->dragging = (uint8_t)VIEWER_DRAG_NONE;
@@ -1216,7 +1242,7 @@ static bool viewer_wheel(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_viewer
 	}
 	const bool inspect = viewer_inspecting(v);
 	const bool wheel_zoom = (d->style & UI_VIEWER_WHEEL_ZOOM) != 0 && in->delta.y != 0.0f;
-	if (inspect || wheel_zoom || (in->mods & (uint16_t)UI_MOD_CTRL) != 0)
+	if (inspect || wheel_zoom || ui_ctrl_has_primary_mod(in->mods))
 	{
 		bool changed = false;
 		v->wheel = ui_clampf(v->wheel - in->delta.y / viewer_notch, -8.0f, 8.0f);
@@ -1373,6 +1399,10 @@ static bool viewer_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_viewer_state* v = state;
+	if (ui_ctx_disabled(c) && in->kind != UI_IN_CAPTURE_LOST)
+	{
+		return false;
+	}
 	switch (in->kind)
 	{
 	case UI_IN_POINTER_DOWN: return viewer_press(ic, c, d, v, in);
@@ -1538,6 +1568,7 @@ static void viewer_init(ui_ctx* c, const ui_def* d, void* state)
 	/* A view shown anew has nothing of the host's: what it bound is uploaded at its first frame. */
 	memset(&v->bound, 0, sizeof v->bound);
 	v->uploaded = 0;
+	v->upload_due = 0;
 	viewer_settle(v);
 }
 
@@ -1566,7 +1597,7 @@ static void viewer_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef 
 	}
 	if (v->compare == (uint32_t)UI_COMPARE_SIDE && v->other.generation != 0 && want.width > 0.0f)
 	{
-		want.width = want.width * 2.0f + viewer_gap;
+		want.width = want.width * 2.0f + viewer_side_gap(c);
 	}
 	if (want.width > avail.width && want.width > 0.0f)
 	{
@@ -1589,19 +1620,32 @@ static dd_status viewer_bind(ui_ctx* c, const ui_def* d, void* state, const ui_b
 	switch (bound->kind)
 	{
 	case UI_BOUND_NONE:
+		if (v->dragging != (uint8_t)VIEWER_DRAG_NONE)
+		{
+			v->dragging = (uint8_t)VIEWER_DRAG_NONE;
+			ui_ctx_release_capture(c);
+		}
+		v->hold_hot = false;
+		v->wheel = 0.0f;
 		viewer_drop(c, v);
 		memset(&v->pixels, 0, sizeof v->pixels);
 		ui_ctx_relayout(c);
 		ui_ctx_dirty(c);
 		return DD_OK;
 	case UI_BOUND_PIXELS:
-		if (bound->as.pixels.image.pixels == NULL || bound->as.pixels.image.width <= 0 ||
-		    bound->as.pixels.image.height <= 0)
+		if (!ui_ctrl_pixels_valid(&bound->as.pixels))
 		{
 			return DD_INVALID_ARGUMENT;
 		}
+		if (v->dragging != (uint8_t)VIEWER_DRAG_NONE)
+		{
+			v->dragging = (uint8_t)VIEWER_DRAG_NONE;
+			ui_ctx_release_capture(c);
+		}
+		v->hold_hot = false;
+		v->wheel = 0.0f;
 		v->pixels = bound->as.pixels;
-		v->uploaded = v->pixels.generation + 1u;
+		v->upload_due = 1;
 		viewer_settle(v);
 		ui_ctx_relayout(c);
 		ui_ctx_dirty(c);
@@ -1623,9 +1667,9 @@ static void viewer_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t key
 	ui_viewer_state* v = state;
 	(void)d;
 	(void)key;
-	if (viewer_has_pixels(v))
+	if (ui_ctrl_pixels_has(&v->pixels))
 	{
-		v->uploaded = v->pixels.generation + 1u;
+		v->upload_due = 1;
 	}
 	ui_ctx_dirty(c);
 }

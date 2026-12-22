@@ -323,12 +323,15 @@ const uint16_t* ui_core_command_keys(const ui_app_def* tables, uint32_t id)
 	return command->keys;
 }
 
+_Static_assert((UI_CMD_LAST - UI_CMD_FIRST) < 32, "builtin command override bitmask fits in uint32_t");
+
 /* The command a chord runs: an application's first, then ui's own; 0 for none. A chord's first key is answered with
    UI_CHORD_FIRST in *first, its second awaited. */
 uint32_t ui_core_command_for_key(const ui_app_def* tables, uint16_t chord, uint16_t pending, bool* first)
 {
 	uint32_t i;
 	size_t b;
+	uint32_t builtin_overridden = 0;
 	*first = false;
 	if (tables != NULL && tables->commands != NULL)
 	{
@@ -337,6 +340,14 @@ uint32_t ui_core_command_for_key(const ui_app_def* tables, uint16_t chord, uint1
 			const ui_command* command = &tables->commands[i];
 			size_t k;
 			uint8_t state = tables->command_states != NULL ? tables->command_states[i] : 0;
+			if (command->id >= (uint32_t)UI_CMD_FIRST && command->id <= (uint32_t)UI_CMD_LAST)
+			{
+				if ((state & (UI_COMMAND_DISABLED | UI_COMMAND_HIDDEN)) != 0 || command->keys[0] != 0 ||
+				    command->chord != 0)
+				{
+					builtin_overridden |= 1u << (command->id - (uint32_t)UI_CMD_FIRST);
+				}
+			}
 			if ((state & (UI_COMMAND_DISABLED | UI_COMMAND_HIDDEN)) != 0)
 			{
 				continue;
@@ -373,16 +384,14 @@ uint32_t ui_core_command_for_key(const ui_app_def* tables, uint16_t chord, uint1
 	for (b = 0; b < sizeof builtin_commands / sizeof builtin_commands[0]; ++b)
 	{
 		const ui_command* own = &builtin_commands[b];
-		const uint16_t* keys = ui_core_command_keys(tables, own->id);
 		size_t k;
-		uint8_t state = ui_app_command_state(tables, own->id);
-		if (keys == NULL || (state & (UI_COMMAND_DISABLED | UI_COMMAND_HIDDEN)) != 0)
+		if ((builtin_overridden & (1u << (own->id - (uint32_t)UI_CMD_FIRST))) != 0)
 		{
 			continue;
 		}
-		for (k = 0; k < UI_COMMAND_KEYS && keys[k] != 0; ++k)
+		for (k = 0; k < UI_COMMAND_KEYS && own->keys[k] != 0; ++k)
 		{
-			if (keys[k] == chord)
+			if (own->keys[k] == chord)
 			{
 				return own->id;
 			}
@@ -482,12 +491,14 @@ dd_string ui_core_key_name(uint16_t key, dd_slice_u8 storage)
 	if (k >= UI_KEY_F1 && k <= UI_KEY_F12)
 	{
 		int n = snprintf((char*)storage.p, storage.len, "f%d", (int)(k - UI_KEY_F1 + 1));
-		return dd_string_make(storage.p, n > 0 ? (size_t)n : 0);
+		size_t len = n > 0 ? ((size_t)n < storage.len ? (size_t)n : storage.len - 1) : 0;
+		return dd_string_make(storage.p, len);
 	}
 	if (k >= UI_KEY_NUMPAD_0 && k <= UI_KEY_NUMPAD_0 + 9)
 	{
 		int n = snprintf((char*)storage.p, storage.len, "numpad%d", (int)(k - UI_KEY_NUMPAD_0));
-		return dd_string_make(storage.p, n > 0 ? (size_t)n : 0);
+		size_t len = n > 0 ? ((size_t)n < storage.len ? (size_t)n : storage.len - 1) : 0;
+		return dd_string_make(storage.p, len);
 	}
 	for (i = 0; i < sizeof key_names / sizeof key_names[0]; ++i)
 	{

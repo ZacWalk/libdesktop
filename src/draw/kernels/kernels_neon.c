@@ -106,7 +106,7 @@ static uint8x16_t neon_each_coverage(const uint8x8_t m)
 	return vcombine_u8(each.val[0], each.val[1]);
 }
 
-static void neon_blend_solid_n(uint32_t* dst, size_t count, const draw_solid* c, uint32_t a)
+static void neon_blend_solid_n(uint32_t* restrict dst, size_t count, const draw_solid* restrict c, uint32_t a)
 {
 	const int16x8_t s6 = neon_solid_lanes(c);
 	const int16x8_t av = vdupq_n_s16((int16_t)a);
@@ -115,11 +115,15 @@ static void neon_blend_solid_n(uint32_t* dst, size_t count, const draw_solid* c,
 	{
 		neon_put(dst + i, neon_blend_quad(neon_bytes(dst + i), s6, s6, av, av));
 	}
-	draw_kernels_plain()->blend_solid(ld_slice_u32_make(dst + i, count - i), c, a);
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_solid(ld_slice_u32_make(dst + i, count - i), c, a);
+	}
 }
 
 // A row of bytes under coverage: four pixels a step, the plain set for the rest.
-static void neon_mask_row(uint8_t* dst, const uint8_t* coverage, size_t count, const draw_solid* c)
+static void neon_mask_row(uint8_t* restrict dst, const uint8_t* restrict coverage, size_t count,
+                          const draw_solid* restrict c)
 {
 	const int16x8_t s6 = neon_solid_lanes(c);
 	const uint8x16_t whole = vreinterpretq_u8_u32(vdupq_n_u32(c->pixel));
@@ -161,13 +165,14 @@ static void neon_mask_row(uint8_t* dst, const uint8_t* coverage, size_t count, c
 	}
 }
 
-static void neon_blend_mask_n(uint32_t* dst, const uint8_t* coverage, size_t count, const draw_solid* c)
+static void neon_blend_mask_n(uint32_t* restrict dst, const uint8_t* restrict coverage, size_t count,
+                              const draw_solid* restrict c)
 {
 	neon_mask_row((uint8_t*)dst, coverage, count, c);
 }
 
-static void neon_blend_mask_rect_n(uint8_t* dst, ptrdiff_t dst_stride, const uint8_t* coverage,
-                                   ptrdiff_t coverage_stride, size_t count, size_t rows, const draw_solid* c)
+static void neon_blend_mask_rect_n(uint8_t* restrict dst, ptrdiff_t dst_stride, const uint8_t* restrict coverage,
+                                   ptrdiff_t coverage_stride, size_t count, size_t rows, const draw_solid* restrict c)
 {
 	for (size_t y = 0; y < rows; ++y)
 	{
@@ -176,7 +181,8 @@ static void neon_blend_mask_rect_n(uint8_t* dst, ptrdiff_t dst_stride, const uin
 }
 
 // Four alphas: the pixels at 32768 as a full mask, and the rest spread for the blend.
-static void neon_blend_alpha_n(uint32_t* dst, const uint16_t* alpha, size_t count, const draw_solid* c)
+static void neon_blend_alpha_n(uint32_t* restrict dst, const uint16_t* restrict alpha, size_t count,
+                               const draw_solid* restrict c)
 {
 	const int16x8_t s6 = neon_solid_lanes(c);
 	const uint8x16_t whole = vreinterpretq_u8_u32(vdupq_n_u32(c->pixel));
@@ -197,10 +203,15 @@ static void neon_blend_alpha_n(uint32_t* dst, const uint16_t* alpha, size_t coun
 		         vbslq_u8(full, whole, neon_keep_zero_alpha(d, s.lo, s.hi, neon_blend_quad(d, s6, s6, s.lo, s.hi))));
 	}
 
-	draw_kernels_plain()->blend_alpha(ld_slice_u32_make(dst + i, count - i), ld_view_u16_make(alpha + i, count - i), c);
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_alpha(ld_slice_u32_make(dst + i, count - i), ld_view_u16_make(alpha + i, count - i),
+		                                  c);
+	}
 }
 
-static void neon_blend_pixels_n(uint32_t* dst, const uint32_t* src, const uint16_t* alpha, size_t count)
+static void neon_blend_pixels_n(uint32_t* restrict dst, const uint32_t* restrict src, const uint16_t* restrict alpha,
+                                size_t count)
 {
 	const uint8x16_t opaque = vreinterpretq_u8_u32(vdupq_n_u32(0xff000000u));
 	size_t i = 0;
@@ -224,17 +235,26 @@ static void neon_blend_pixels_n(uint32_t* dst, const uint32_t* src, const uint16
 		neon_put(dst + i, vbslq_u8(full, vorrq_u8(s, opaque), blended));
 	}
 
-	draw_kernels_plain()->blend_pixels(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i),
-	                                   ld_view_u16_make(alpha + i, count - i));
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_pixels(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i),
+		                                   ld_view_u16_make(alpha + i, count - i));
+	}
 }
 
-static void neon_blend_image_n(uint32_t* dst, const uint32_t* src, size_t count, uint32_t a, bool has_alpha)
+static void neon_blend_image_n(uint32_t* restrict dst, const uint32_t* restrict src, size_t count, uint32_t a,
+                               bool has_alpha)
 {
 	const int16x8_t av = vdupq_n_s16((int16_t)a);
 	size_t i = 0;
 
 	if (!has_alpha && a >= (uint32_t)DRAW_ALPHA_ONE)
 	{
+		const uint8x16_t opaque = vreinterpretq_u8_u32(vdupq_n_u32(0xff000000u));
+		for (; i + 4 <= count; i += 4)
+		{
+			neon_put(dst + i, vorrq_u8(neon_bytes(src + i), opaque));
+		}
 		for (; i < count; ++i)
 		{
 			dst[i] = src[i] | 0xff000000u;
@@ -270,8 +290,11 @@ static void neon_blend_image_n(uint32_t* dst, const uint32_t* src, size_t count,
 		neon_put(dst + i, result);
 	}
 
-	draw_kernels_plain()->blend_image(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i), a,
-	                                  has_alpha);
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_image(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i),
+		                                  a, has_alpha);
+	}
 }
 
 // One pixel's four bytes as four floats.
@@ -281,10 +304,11 @@ static float32x4_t neon_load_pixel(const uint8_t* p)
 	return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes))));
 }
 
-static void neon_filter_row_n(float* out, const uint8_t* row, size_t row_len, const int32_t* offsets,
-                              const float* weights, int32_t taps, size_t count)
+static void neon_filter_row_n(float* restrict out, const uint8_t* restrict row, size_t row_len,
+                              const int32_t* restrict offsets, const float* restrict weights, int32_t taps,
+                              size_t count)
 {
-	(void)row_len; // every offset lies in the row, as the table's caller checks
+	(void)row_len; // every offset lies in the row, as neon_filter_row checks
 	for (size_t i = 0; i < count; ++i)
 	{
 		float32x4_t acc = vdupq_n_f32(0.0f);
@@ -297,8 +321,8 @@ static void neon_filter_row_n(float* out, const uint8_t* row, size_t row_len, co
 	}
 }
 
-static void neon_filter_column_n(uint32_t* out, uint16_t* alpha, const float* const* rows, const float* weights,
-                                 int32_t taps, size_t count, float scale, bool has_alpha)
+static void neon_filter_column_n(uint32_t* restrict out, uint16_t* restrict alpha, const float* const* restrict rows,
+                                 const float* restrict weights, int32_t taps, size_t count, float scale, bool has_alpha)
 {
 	const float32x4_t zero = vdupq_n_f32(0.0f);
 	const float32x4_t top = vdupq_n_f32(255.0f);
@@ -368,8 +392,8 @@ static void neon_yuv8(uint32_t* dst, const uint32x4_t y_lo, const uint32x4_t y_h
 	vst4_u8((uint8_t*)dst, pixels);
 }
 
-static void neon_nv12_row_n(uint32_t* dst, const uint8_t* luma, const uint8_t* chroma, size_t count, const float* m,
-                            float norm)
+static void neon_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma, const uint8_t* restrict chroma,
+                            size_t count, const float* restrict m, float norm)
 {
 	const size_t octets = count / 8;
 
@@ -383,13 +407,16 @@ static void neon_nv12_row_n(uint32_t* dst, const uint8_t* luma, const uint8_t* c
 	}
 
 	const size_t done = octets * 8;
-	draw_kernels_plain()->nv12_row(ld_slice_u32_make(dst + done, count - done),
-	                               ld_view_u8_make(luma + done, count - done),
-	                               ld_view_u8_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+	if (done < count)
+	{
+		draw_kernels_plain()->nv12_row(ld_slice_u32_make(dst + done, count - done),
+		                               ld_view_u8_make(luma + done, count - done),
+		                               ld_view_u8_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+	}
 }
 
-static void neon_p010_row_n(uint32_t* dst, const uint16_t* luma, const uint16_t* chroma, size_t count, const float* m,
-                            float norm)
+static void neon_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict luma, const uint16_t* restrict chroma,
+                            size_t count, const float* restrict m, float norm)
 {
 	const size_t octets = count / 8;
 
@@ -403,9 +430,12 @@ static void neon_p010_row_n(uint32_t* dst, const uint16_t* luma, const uint16_t*
 	}
 
 	const size_t done = octets * 8;
-	draw_kernels_plain()->p010_row(ld_slice_u32_make(dst + done, count - done),
-	                               ld_view_u16_make(luma + done, count - done),
-	                               ld_view_u16_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+	if (done < count)
+	{
+		draw_kernels_plain()->p010_row(ld_slice_u32_make(dst + done, count - done),
+		                               ld_view_u16_make(luma + done, count - done),
+		                               ld_view_u16_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+	}
 }
 
 // The weighted sum of two pixels' channels in sixteen bits, rounded and shifted down, as the plain set takes it.
@@ -416,8 +446,8 @@ static uint16x8_t neon_interpolate_words(const uint16x8_t a, const uint16x8_t b,
 	return vshrq_n_u16(sum, 8);
 }
 
-static void neon_interpolate_n(uint32_t* destination, const uint32_t* first, const uint32_t* second, size_t count,
-                               uint32_t fraction)
+static void neon_interpolate_n(uint32_t* restrict destination, const uint32_t* first, const uint32_t* second,
+                               size_t count, uint32_t fraction)
 {
 	LD_CHECK(fraction <= 256);
 	const uint16x8_t first_weight = vdupq_n_u16((uint16_t)(256 - fraction));
@@ -436,9 +466,12 @@ static void neon_interpolate_n(uint32_t* destination, const uint32_t* first, con
 		neon_put(destination + i, vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)));
 	}
 
-	draw_kernels_plain()->interpolate(ld_slice_u32_make(destination + i, count - i),
-	                                  ld_view_u32_make(first + i, count - i), ld_view_u32_make(second + i, count - i),
-	                                  fraction);
+	if (i < count)
+	{
+		draw_kernels_plain()->interpolate(ld_slice_u32_make(destination + i, count - i),
+		                                  ld_view_u32_make(first + i, count - i),
+		                                  ld_view_u32_make(second + i, count - i), fraction);
+	}
 }
 
 // x / 255 for every sum a blend makes, which is at most 65152: exact on that range.
@@ -447,7 +480,7 @@ static uint16x8_t neon_divide_by_255(const uint16x8_t value)
 	return vshrq_n_u16(vaddq_u16(vaddq_u16(value, vdupq_n_u16(1)), vshrq_n_u16(value, 8)), 8);
 }
 
-static void neon_blend_constant_n(uint32_t* pixels, size_t count, uint32_t foreground)
+static void neon_blend_constant_n(uint32_t* restrict pixels, size_t count, uint32_t foreground)
 {
 	const uint32_t alpha = foreground >> 24;
 	if (alpha == 0)
@@ -480,7 +513,150 @@ static void neon_blend_constant_n(uint32_t* pixels, size_t count, uint32_t foreg
 		neon_put(pixels + i, vorrq_u8(packed, opaque));
 	}
 
-	draw_kernels_plain()->blend_constant(ld_slice_u32_make(pixels + i, count - i), foreground);
+	if (i < count)
+	{
+		draw_kernels_plain()->blend_constant(ld_slice_u32_make(pixels + i, count - i), foreground);
+	}
+}
+
+// ---- Over a translucent canvas: four pixels' channels a vector each, in float ----------------------------------------
+
+// Four lanes of draw_to_byte: v times 255, and a half, held to 0 to 255 - a NaN to 0, which NEON's max would keep - and
+// truncated.
+static uint32x4_t neon_to_byte(const float32x4_t v)
+{
+	const float32x4_t x = vaddq_f32(vmulq_f32(v, vdupq_n_f32(255.0f)), vdupq_n_f32(0.5f));
+	const float32x4_t held = vbslq_f32(vcgtq_f32(x, vdupq_n_f32(0.0f)), x, vdupq_n_f32(0.0f));
+	return vcvtq_u32_f32(vminq_f32(held, vdupq_n_f32(255.0f)));
+}
+
+static float32x4_t neon_channel(const uint32x4_t pixels, const int shift)
+{
+	return vcvtq_f32_u32(vandq_u32(vshlq_u32(pixels, vdupq_n_s32(-shift)), vdupq_n_u32(0xff)));
+}
+
+// Four pixels of the plain set's plain_over: each lane the same float operations in the same order.
+static uint32x4_t neon_over4(const uint32x4_t d, const float32x4_t sb, const float32x4_t sg, const float32x4_t sr,
+                             const float32x4_t sa, const uint32x4_t whole, const bool bytes)
+{
+	const float32x4_t k255 = vdupq_n_f32(255.0f);
+	const float32x4_t da = vdivq_f32(vcvtq_f32_u32(vshrq_n_u32(d, 24)), k255);
+	const float32x4_t inv = vmulq_f32(da, vsubq_f32(vdupq_n_f32(1.0f), sa));
+	const float32x4_t out_a = vaddq_f32(sa, inv);
+	float32x4_t db = neon_channel(d, 0);
+	float32x4_t dg = neon_channel(d, 8);
+	float32x4_t dr = neon_channel(d, 16);
+	if (!bytes)
+	{
+		db = vdivq_f32(db, k255);
+		dg = vdivq_f32(dg, k255);
+		dr = vdivq_f32(dr, k255);
+	}
+	float32x4_t b = vdivq_f32(vaddq_f32(vmulq_f32(sb, sa), vmulq_f32(db, inv)), out_a);
+	float32x4_t g = vdivq_f32(vaddq_f32(vmulq_f32(sg, sa), vmulq_f32(dg, inv)), out_a);
+	float32x4_t r = vdivq_f32(vaddq_f32(vmulq_f32(sr, sa), vmulq_f32(dr, inv)), out_a);
+	if (bytes)
+	{
+		b = vdivq_f32(b, k255);
+		g = vdivq_f32(g, k255);
+		r = vdivq_f32(r, k255);
+	}
+	uint32x4_t blended = vorrq_u32(vorrq_u32(neon_to_byte(b), vshlq_n_u32(neon_to_byte(g), 8)),
+	                               vorrq_u32(vshlq_n_u32(neon_to_byte(r), 16), vshlq_n_u32(neon_to_byte(out_a), 24)));
+	blended = vbicq_u32(blended, vcleq_f32(out_a, vdupq_n_f32(0.0001f)));
+	const uint32x4_t full = vcgeq_f32(sa, vdupq_n_f32(1.0f));
+	const uint32x4_t some = vcgtq_f32(sa, vdupq_n_f32(0.0f));
+	return vbslq_u32(some, vbslq_u32(full, whole, blended), d);
+}
+
+static bool neon_none_over(const float32x4_t sa)
+{
+	return vmaxvq_u32(vcgtq_f32(sa, vdupq_n_f32(0.0f))) == 0;
+}
+
+static void neon_over_colour_n(uint32_t* restrict dst, const uint8_t* restrict coverage, size_t count,
+                               const draw_color* restrict c)
+{
+	const uint32_t whole_pixel = (uint32_t)draw_to_byte(c->b) | (uint32_t)draw_to_byte(c->g) << 8 |
+	                             (uint32_t)draw_to_byte(c->r) << 16 | 0xff000000u;
+	const uint32x4_t whole = vdupq_n_u32(whole_pixel);
+	const float32x4_t cb = vdupq_n_f32(c->b);
+	const float32x4_t cg = vdupq_n_f32(c->g);
+	const float32x4_t cr = vdupq_n_f32(c->r);
+	const float32x4_t ca = vdupq_n_f32(c->a);
+	size_t i = 0;
+	for (; i + 4 <= count; i += 4)
+	{
+		float32x4_t sa = ca;
+		if (coverage != NULL)
+		{
+			const uint16x8_t m16 = vmovl_u8(vcreate_u8((uint64_t)neon_load32(coverage + i)));
+			const uint32x4_t m = vmovl_u16(vget_low_u16(m16));
+			sa = vmulq_f32(ca, vdivq_f32(vcvtq_f32_u32(m), vdupq_n_f32(255.0f)));
+		}
+		if (neon_none_over(sa))
+		{
+			continue;
+		}
+		vst1q_u32(dst + i, neon_over4(vld1q_u32(dst + i), cb, cg, cr, sa, whole, false));
+	}
+	if (i < count)
+	{
+		draw_kernels_plain()->over_colour(ld_slice_u32_make(dst + i, count - i),
+		                                  coverage != NULL ? ld_view_u8_make(coverage + i, count - i)
+		                                                   : ld_view_u8_make(NULL, 0),
+		                                  c);
+	}
+}
+
+static void neon_over_image_n(uint32_t* restrict dst, const uint32_t* restrict src, size_t count, float a,
+                              bool has_alpha)
+{
+	const float32x4_t av = vdupq_n_f32(a);
+	const uint32x4_t opaque = vdupq_n_u32(0xff000000u);
+	size_t i = 0;
+	for (; i + 4 <= count; i += 4)
+	{
+		const uint32x4_t s = vld1q_u32(src + i);
+		const float32x4_t sa = has_alpha
+		                           ? vmulq_f32(vdivq_f32(vcvtq_f32_u32(vshrq_n_u32(s, 24)), vdupq_n_f32(255.0f)), av)
+		                           : av;
+		if (neon_none_over(sa))
+		{
+			continue;
+		}
+		vst1q_u32(dst + i, neon_over4(vld1q_u32(dst + i), neon_channel(s, 0), neon_channel(s, 8), neon_channel(s, 16),
+		                              sa, vorrq_u32(s, opaque), true));
+	}
+	if (i < count)
+	{
+		draw_kernels_plain()->over_image(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i), a,
+		                                 has_alpha);
+	}
+}
+
+static void neon_over_pixels_n(uint32_t* restrict dst, const uint32_t* restrict src, const uint16_t* restrict alpha,
+                               size_t count)
+{
+	const uint32x4_t opaque = vdupq_n_u32(0xff000000u);
+	size_t i = 0;
+	for (; i + 4 <= count; i += 4)
+	{
+		const float32x4_t sa = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vld1_u16(alpha + i))),
+		                                 vdupq_n_f32((float)DRAW_ALPHA_ONE));
+		if (neon_none_over(sa))
+		{
+			continue;
+		}
+		const uint32x4_t s = vld1q_u32(src + i);
+		vst1q_u32(dst + i, neon_over4(vld1q_u32(dst + i), neon_channel(s, 0), neon_channel(s, 8), neon_channel(s, 16),
+		                              sa, vorrq_u32(s, opaque), true));
+	}
+	if (i < count)
+	{
+		draw_kernels_plain()->over_pixels(ld_slice_u32_make(dst + i, count - i), ld_view_u32_make(src + i, count - i),
+		                                  ld_view_u16_make(alpha + i, count - i));
+	}
 }
 
 // The table's kernels: each takes its rows as slices and views, checks they hold what it reads and writes, and runs the
@@ -524,7 +700,7 @@ static void neon_blend_image(dd_slice_u32 dst, dd_view_u32 src, uint32_t a, bool
 
 static void neon_filter_row(dd_slice_f32 out, dd_view_u8 row, dd_view_i32 offsets, dd_view_f32 weights, int32_t taps)
 {
-	draw_kernels_check_filter_row(out.len, offsets.len, weights.len, taps);
+	draw_kernels_check_filter_row(out.len, offsets, weights.len, row.len, taps);
 	neon_filter_row_n(out.p, row.p, row.len, offsets.p, weights.p, taps, out.len / 4);
 }
 
@@ -558,6 +734,24 @@ static void neon_blend_constant(dd_slice_u32 pixels, uint32_t foreground)
 	neon_blend_constant_n(pixels.p, pixels.len, foreground);
 }
 
+static void neon_over_colour(dd_slice_u32 dst, dd_view_u8 coverage, const draw_color* c)
+{
+	LD_CHECK(coverage.p == NULL || coverage.len >= dst.len);
+	neon_over_colour_n(dst.p, coverage.p, dst.len, c);
+}
+
+static void neon_over_image(dd_slice_u32 dst, dd_view_u32 src, float a, bool has_alpha)
+{
+	LD_CHECK(src.len >= dst.len);
+	neon_over_image_n(dst.p, src.p, dst.len, a, has_alpha);
+}
+
+static void neon_over_pixels(dd_slice_u32 dst, dd_view_u32 src, dd_view_u16 alpha)
+{
+	LD_CHECK(src.len >= dst.len && alpha.len >= dst.len);
+	neon_over_pixels_n(dst.p, src.p, alpha.p, dst.len);
+}
+
 static const draw_kernels neon_kernels = {
 	.name = "NEON",
 	.blend_solid = neon_blend_solid,
@@ -572,6 +766,9 @@ static const draw_kernels neon_kernels = {
 	.p010_row = neon_p010_row,
 	.interpolate = neon_interpolate,
 	.blend_constant = neon_blend_constant,
+	.over_colour = neon_over_colour,
+	.over_image = neon_over_image,
+	.over_pixels = neon_over_pixels,
 };
 
 const draw_kernels* draw_kernels_neon(void)

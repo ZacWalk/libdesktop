@@ -13,6 +13,8 @@
 
 #include "canvas.h"
 
+#include "libdesktop/draw/panorama.h"
+
 enum
 {
 	DRAW_PANORAMA_LEVELS = 31
@@ -33,7 +35,11 @@ dd_status draw_panorama_view_ok(dd_image_view view);
    refuses. */
 dd_status draw_panorama_prepare(dd_image_view source, dd_arena* pixels, dd_arena* scratch, draw_panorama_levels* out);
 
-/* Paints the projection op describes from levels, within the painter's clip. */
-void draw_panorama_paint(const draw_painter* painter, const draw_panorama_levels* levels, const draw_panorama_op* op);
+/* The levels a source holds: its picture, then each reduction. */
+const draw_panorama_levels* draw_panorama_source_levels(const draw_panorama_source* source);
+
+/* Paints the projection op describes, through the camera in params, from levels, within the painter's clip. */
+void draw_panorama_paint(const draw_painter* painter, const draw_panorama_levels* levels, const draw_panorama_op* op,
+                         const draw_panorama_params* params);
 
 #endif

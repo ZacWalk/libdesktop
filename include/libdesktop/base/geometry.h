@@ -21,7 +21,9 @@ extern "C"
 #endif
 
 /* The integer set. ld_rect holds edges: right and bottom are the coordinates of its far edges, not a size, so its width
-   is right - left and it is empty when left >= right or top >= bottom. */
+   is right - left and it is empty when left >= right or top >= bottom. Both sets are half-open: a rectangle holds its
+   left and top edges and not its right and bottom, and a size or rectangle with no area is empty. The integer
+   operations saturate at INT32_MIN and INT32_MAX rather than overflow. */
 typedef struct ld_point
 {
 	int32_t x;
@@ -64,27 +66,41 @@ typedef struct ld_rectf
 	float height;
 } ld_rectf;
 
+/* a + b, held at INT32_MIN or INT32_MAX where it would pass them. */
+static inline int32_t ld_i32_add_sat(int32_t a, int32_t b)
+{
+	const int64_t sum = (int64_t)a + (int64_t)b;
+	return sum > INT32_MAX ? INT32_MAX : sum < INT32_MIN ? INT32_MIN : (int32_t)sum;
+}
+
+/* a - b, held at INT32_MIN or INT32_MAX where it would pass them. */
+static inline int32_t ld_i32_sub_sat(int32_t a, int32_t b)
+{
+	const int64_t diff = (int64_t)a - (int64_t)b;
+	return diff > INT32_MAX ? INT32_MAX : diff < INT32_MIN ? INT32_MIN : (int32_t)diff;
+}
+
 /* p moved by by. */
 static inline ld_point ld_point_offset(ld_point p, ld_size by)
 {
 	ld_point r;
-	r.x = p.x + by.width;
-	r.y = p.y + by.height;
+	r.x = ld_i32_add_sat(p.x, by.width);
+	r.y = ld_i32_add_sat(p.y, by.height);
 	return r;
 }
 
-/* Whether either side is zero. */
+/* Whether s has no area: either side is zero or less. */
 static inline bool ld_size_is_empty(ld_size s)
 {
-	return s.width == 0 || s.height == 0;
+	return s.width <= 0 || s.height <= 0;
 }
 
 /* s with n added to each side. */
 static inline ld_size ld_size_inflate(ld_size s, int32_t n)
 {
 	ld_size r;
-	r.width = s.width + n;
-	r.height = s.height + n;
+	r.width = ld_i32_add_sat(s.width, n);
+	r.height = ld_i32_add_sat(s.height, n);
 	return r;
 }
 
@@ -92,10 +108,10 @@ static inline ld_size ld_size_inflate(ld_size s, int32_t n)
 static inline ld_rect ld_rect_offset(ld_rect r, ld_point by)
 {
 	ld_rect o;
-	o.left = r.left + by.x;
-	o.top = r.top + by.y;
-	o.right = r.right + by.x;
-	o.bottom = r.bottom + by.y;
+	o.left = ld_i32_add_sat(r.left, by.x);
+	o.top = ld_i32_add_sat(r.top, by.y);
+	o.right = ld_i32_add_sat(r.right, by.x);
+	o.bottom = ld_i32_add_sat(r.bottom, by.y);
 	return o;
 }
 
@@ -103,10 +119,10 @@ static inline ld_rect ld_rect_offset(ld_rect r, ld_point by)
 static inline ld_rect ld_rect_inflate(ld_rect r, ld_size by)
 {
 	ld_rect o;
-	o.left = r.left - by.width;
-	o.top = r.top - by.height;
-	o.right = r.right + by.width;
-	o.bottom = r.bottom + by.height;
+	o.left = ld_i32_sub_sat(r.left, by.width);
+	o.top = ld_i32_sub_sat(r.top, by.height);
+	o.right = ld_i32_add_sat(r.right, by.width);
+	o.bottom = ld_i32_add_sat(r.bottom, by.height);
 	return o;
 }
 
@@ -116,16 +132,17 @@ static inline bool ld_rect_is_empty(ld_rect r)
 	return r.left >= r.right || r.top >= r.bottom;
 }
 
-/* Whether p lies in r, its edges included. */
+/* Whether p lies in r: the left and top edges are in it, the right and bottom are not. */
 static inline bool ld_rect_contains(ld_rect r, ld_point p)
 {
-	return r.left <= p.x && r.right >= p.x && r.top <= p.y && r.bottom >= p.y;
+	return r.left <= p.x && p.x < r.right && r.top <= p.y && p.y < r.bottom;
 }
 
 /* Whether a and b share some area; rectangles that only touch do not. */
 static inline bool ld_rect_intersects(ld_rect a, ld_rect b)
 {
-	return a.left < b.right && a.top < b.bottom && a.right > b.left && a.bottom > b.top;
+	return !ld_rect_is_empty(a) && !ld_rect_is_empty(b) && a.left < b.right && a.top < b.bottom && a.right > b.left &&
+	       a.bottom > b.top;
 }
 
 /* The area a and b share, or the zero rectangle when they share none. */
@@ -175,10 +192,10 @@ static inline ld_pointf ld_pointf_offset(ld_pointf p, ld_sizef by)
 	return r;
 }
 
-/* Whether both sides are zero, where ld_size_is_empty needs only one. */
+/* Whether s has no area: either side is zero, less or NaN, as ld_size_is_empty. */
 static inline bool ld_sizef_is_empty(ld_sizef s)
 {
-	return s.width == 0.0f && s.height == 0.0f;
+	return !(s.width > 0.0f) || !(s.height > 0.0f);
 }
 
 /* r moved by by. */
@@ -203,10 +220,10 @@ static inline ld_rectf ld_rectf_inflate(ld_rectf r, ld_sizef by)
 	return o;
 }
 
-/* Whether either extent is zero, to within FLT_EPSILON. */
+/* Whether r has no area: either extent is zero, negative or NaN. */
 static inline bool ld_rectf_is_empty(ld_rectf r)
 {
-	return (r.width <= FLT_EPSILON && r.width >= -FLT_EPSILON) || (r.height <= FLT_EPSILON && r.height >= -FLT_EPSILON);
+	return !(r.width > 0.0f) || !(r.height > 0.0f);
 }
 
 /* Whether p lies in r: the left and top edges are in it, the right and bottom are not. */
@@ -225,7 +242,8 @@ static inline bool ld_rectf_contains_rect(ld_rectf r, ld_rectf other)
 /* Whether a and b share some area; rectangles that only touch do not. */
 static inline bool ld_rectf_intersects(ld_rectf a, ld_rectf b)
 {
-	return a.x < b.x + b.width && a.y < b.y + b.height && a.x + a.width > b.x && a.y + a.height > b.y;
+	return a.width > 0.0f && a.height > 0.0f && b.width > 0.0f && b.height > 0.0f && a.x < b.x + b.width &&
+	       a.y < b.y + b.height && a.x + a.width > b.x && a.y + a.height > b.y;
 }
 
 /* The area a and b share, or the zero rectangle when they share none. */

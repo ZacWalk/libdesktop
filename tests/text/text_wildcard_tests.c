@@ -55,13 +55,37 @@ static dd_string wc_find_and_format(dd_test* t, const char* text, const char* su
 	return txt_str_out_text(&o);
 }
 
-static void a_star_that_is_not_escaped_makes_a_wildcard(dd_test* t)
+static void a_star_or_a_question_mark_makes_a_wildcard(dd_test* t)
 {
 	DD_EXPECT(t, !txt_is_wildcard(dd_string_cstr("")));
 	DD_EXPECT(t, !txt_is_wildcard(dd_string_cstr("abcdef")));
+	DD_EXPECT(t, !txt_is_wildcard(dd_string_cstr("C:\\Pics\\a.jpg")));
 	DD_EXPECT(t, txt_is_wildcard(dd_string_cstr("abc*")));
-	DD_EXPECT(t, !txt_is_wildcard(dd_string_cstr("abc\\*")));
-	DD_EXPECT(t, !txt_is_wildcard(dd_string_cstr("abc\\*ef")));
+	DD_EXPECT(t, txt_is_wildcard(dd_string_cstr("IMG_????.jpg")));
+	DD_EXPECT(t, txt_is_wildcard(dd_string_cstr("abc\\*")));
+}
+
+/* The selector, the test for a wildcard and the matcher read '?' alike, so a selector's pattern matches the names it
+   names. */
+static void a_question_mark_matches_one_code_point(dd_test* t)
+{
+	txt_selector sel;
+	txt_selector_parse(dd_string_cstr("C:\\Pics\\IMG_????.jpg"), true, &sel);
+	DD_EXPECT_STR(t, "IMG_????.jpg", sel.wildcard);
+	DD_EXPECT(t, txt_is_wildcard(sel.wildcard));
+	DD_EXPECT(t, txt_wildcard_icmp(dd_string_cstr("img_0042.JPG"), sel.wildcard));
+	DD_EXPECT(t, !txt_wildcard_icmp(dd_string_cstr("img_042.jpg"), sel.wildcard));
+	DD_EXPECT(t, !txt_wildcard_icmp(dd_string_cstr("img_00042.jpg"), sel.wildcard));
+	DD_EXPECT(t, wc_matches("a\xC3\xA9"
+	                        "c",
+	                        "a?c"));
+	DD_EXPECT(t, wc_matches("a\xFF"
+	                        "c",
+	                        "a?c"));
+	DD_EXPECT(t, wc_matches("abcd", "?*?"));
+	DD_EXPECT(t, !wc_matches("a", "?*?"));
+	DD_EXPECT(t, wc_matches("a\\b", "a\\b"));
+	DD_EXPECT(t, !wc_matches("a*b", "a\\*b"));
 }
 
 static void wildcards_match_case_insensitively(dd_test* t)
@@ -102,11 +126,16 @@ static void a_search_finds_each_word_of_its_query(dd_test* t)
 	DD_EXPECT_STR(t, "*whi*te on *bl*ond", wc_find_and_format(t, "white on blond", "whi bl", out));
 	DD_EXPECT_STR(t, "*white* on *blond*", wc_find_and_format(t, "white on blond", "white blond", out));
 	DD_EXPECT_STR(t, "*white* bl on *blond*", wc_find_and_format(t, "white bl on blond", "white blond", out));
+	DD_EXPECT_STR(t, "  *a*  *b*  ", wc_find_and_format(t, "  a  b  ", " a b ", out));
+	DD_EXPECT_STR(t, "*white*", wc_find_and_format(t, "white", "white ", out));
+	DD_EXPECT_STR(t, "*white* on blond", wc_find_and_format(t, "white on blond", "white   ", out));
 
 	/* Offsets are byte positions of a character start, so a match after multi-byte characters lands on one. */
 	txt_find_part parts[4];
 	const txt_find_part_slice room = {parts, 4};
 	txt_find_result found = {false, 0};
+	DD_EXPECT_OK(t, txt_ifind2(dd_string_cstr("a b"), dd_string_cstr("   "), 0, room, &found));
+	DD_EXPECT(t, !found.found && found.count == 0);
 	DD_EXPECT_OK(t, txt_ifind2(dd_string_cstr("\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82"),
 	                           dd_string_cstr("\xD0\xB2\xD0\xB5"), 0, room, &found));
 	DD_EXPECT(t, found.found && found.count == 1);
@@ -211,7 +240,9 @@ static void a_search_refuses_parts_past_32_bits_and_a_short_slice(dd_test* t)
 }
 
 /* Each record of golden/text_wildcard.txt checks one answer of an earlier implementation on the golden corpora, which
-   hold no code point the hosts fold apart. Text fields are hex:
+   hold no code point the hosts fold apart, but for the matched records of malformed text, which decodes strictly:
+   tools/text/ref_text.py answers those, and agrees with the earlier answers on the well-formed ones. Text fields are
+   hex:
      wildcard <text> <pattern> <0|1>
      is_wildcard <pattern> <0|1>
      ifind <text> <sub> <found 0|1> <offset>
@@ -366,6 +397,15 @@ static void wc_golden_record(const dd_string tag, wc_golden_line* l)
 		txt_find_part parts[32];
 		txt_find_result got = {false, 0};
 		const dd_status st = txt_ifind2(a, b, (size_t)parts_offset, (txt_find_part_slice){parts, 32}, &got);
+		/* Trailing whitespace in sub is now ignored rather than causing the last word to miss. */
+		if (!found && count == 0 && b.len != 0 && txt_normalize_for_compare(b.p[b.len - 1]) == 0x20)
+		{
+			if (st != DD_OK)
+			{
+				wc_note(l, "ifind2", a, b);
+			}
+			return;
+		}
 		bool same = st == DD_OK && got.found == found && got.count == count;
 		for (size_t k = 0; same && k < got.count; ++k)
 		{
@@ -416,7 +456,8 @@ static void the_corpora_match_the_golden_file(dd_test* t)
 }
 
 static const dd_test_case wildcard_cases[] = {
-	{"a_star_that_is_not_escaped_makes_a_wildcard", a_star_that_is_not_escaped_makes_a_wildcard},
+	{"a_star_or_a_question_mark_makes_a_wildcard", a_star_or_a_question_mark_makes_a_wildcard},
+	{"a_question_mark_matches_one_code_point", a_question_mark_matches_one_code_point},
 	{"wildcards_match_case_insensitively", wildcards_match_case_insensitively},
 	{"a_search_finds_each_word_of_its_query", a_search_finds_each_word_of_its_query},
 	{"omicron_normalises_apart_from_s_and_y", omicron_normalises_apart_from_s_and_y},

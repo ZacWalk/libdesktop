@@ -520,6 +520,21 @@ static ld_size pixels_of(ld_size logical, double scale)
 	return size;
 }
 
+void sdl_apply_min_size(pf_native* n)
+{
+	if (!n->managed || n->handle == NULL)
+	{
+		return;
+	}
+	if (n->min_logical.width <= 0 && n->min_logical.height <= 0)
+	{
+		return;
+	}
+	const ld_size least = pixels_of(n->min_logical, n->scale);
+	(void)SDL_SetWindowMinimumSize(n->handle, n->min_logical.width > 0 ? points_of(least.width, n->density) : 0,
+	                               n->min_logical.height > 0 ? points_of(least.height, n->density) : 0);
+}
+
 /* The least a saved place may be, in logical units, to be a window's. */
 enum
 {
@@ -814,12 +829,7 @@ dd_status pf_native_window_create(const pf_native_desc* desc, dd_slice_u8 block,
 	}
 
 	/* The least the user may resize it to: a window the system does not keep is no one's to resize. */
-	if (n->managed && (desc->min_size.width > 0 || desc->min_size.height > 0))
-	{
-		const ld_size least = pixels_of(desc->min_size, scale);
-		(void)SDL_SetWindowMinimumSize(window, desc->min_size.width > 0 ? points_of(least.width, n->density) : 0,
-		                               desc->min_size.height > 0 ? points_of(least.height, n->density) : 0);
-	}
+	sdl_apply_min_size(n);
 	if (n->layered && n->alpha != 255)
 	{
 		(void)SDL_SetWindowOpacity(window, (float)n->alpha / 255.0f);

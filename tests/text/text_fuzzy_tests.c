@@ -196,6 +196,33 @@ static void case_folds_beyond_ascii(dd_test* t)
 	DD_EXPECT(t, !txt_fuzzy_starts_with_folded(dd_string_cstr(anger), dd_string_cstr("\xC3\xA4rgs")));
 }
 
+/* Each byte that starts no well-formed sequence is U+FFFD: malformed text scores as the text with U+FFFD written in its
+   place, and matches the same characters, at the bad byte's one position rather than U+FFFD's three. */
+static void malformed_text_scores_as_its_replacement_characters(dd_test* t)
+{
+	static const char* const cases[][4] = {
+		{"bad\xFF", "bad\xEF\xBF\xBD", "bad", "0 1 2 "},
+		{"trunc\xC3", "trunc\xEF\xBF\xBD", "tc", "0 4 "},
+		{"aa\xFF"
+	     "aa",
+	     "aa\xEF\xBF\xBD"
+	     "aa",
+	     "aaa", "0 1 4 "},
+		{"\xC0\x80", "\xEF\xBF\xBD\xEF\xBF\xBD", "\xFF\xFF", "0 1 "},
+		{"\xED\xA0\x80", "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", "\xC3", "0 "},
+		{"ac\xC3", "ac\xEF\xBF\xBD", "ac\xC3", "0 1 2 "},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		fz_text bad;
+		const int32_t score = fz_score(t, cases[i][0], cases[i][2], &bad);
+		DD_EXPECT(t, score > 0);
+		DD_EXPECT_EQ_I64(t, fz_score(t, cases[i][1], cases[i][2], NULL), score);
+		DD_EXPECT_STR(t, cases[i][3], dd_string_cstr(bad.p));
+	}
+	DD_EXPECT_EQ_I64(t, 0, fz_score(t, "bad\xFF", "bad?", NULL));
+}
+
 static void a_query_splits_at_spaces_and_tabs_into_its_storage(dd_test* t)
 {
 	fz_query q;
@@ -224,8 +251,9 @@ static void a_query_splits_at_spaces_and_tabs_into_its_storage(dd_test* t)
 	}
 	if (fz_prepare(t, dd_string_cstr("\xFF"), &other))
 	{
-		/* A stray byte decodes as '?', which is ASCII. */
-		DD_EXPECT(t, other.q.terms.p[0].ascii);
+		/* A stray byte decodes as U+FFFD, which is not ASCII. */
+		DD_EXPECT(t, !other.q.terms.p[0].ascii);
+		DD_EXPECT_EQ_U64(t, 0xFFFD, other.q.terms.p[0].chars.p[0]);
 	}
 	if (fz_prepare(t, dd_string_cstr("  \t "), &other))
 	{
@@ -347,15 +375,22 @@ static void scoring_leaves_the_scratch_as_it_found_it(dd_test* t)
 	for (size_t i = 0; i < 4; ++i)
 	{
 		int32_t value = 0;
+		int32_t no_pos_value = 0;
 		uint32_t positions[32];
 		size_t count = 0;
 		DD_EXPECT_OK(t, txt_fuzzy_score(dd_string_cstr(texts[i]), &q.q.terms.p[0], &scratch, &value,
 		                                (dd_slice_u32){positions, 32}, &count));
+		DD_EXPECT_OK(t, txt_fuzzy_score(dd_string_cstr(texts[i]), &q.q.terms.p[0], &scratch, &no_pos_value,
+		                                (dd_slice_u32){NULL, 0}, NULL));
+		DD_EXPECT_EQ_I64(t, value, no_pos_value);
 		txt_fuzzy_span label[32];
 		txt_fuzzy_span description[32];
 		txt_fuzzy_item_spans spans = {{label, 32}, {description, 32}, 0, 0};
 		DD_EXPECT_OK(t, txt_fuzzy_score_item(&q.q, dd_string_cstr(texts[i]), dd_string_cstr("src"), '/', &scratch,
 		                                     &value, &spans));
+		DD_EXPECT_OK(t, txt_fuzzy_score_item(&q.q, dd_string_cstr(texts[i]), dd_string_cstr("src"), '/', &scratch,
+		                                     &no_pos_value, NULL));
+		DD_EXPECT_EQ_I64(t, value, no_pos_value);
 		DD_EXPECT(t, scratch.used == used && scratch.base == base && scratch.chunks == chunks && !scratch.failed);
 	}
 	dd_arena_free(&scratch);
@@ -413,9 +448,11 @@ static void scoring_fails_cleanly_whichever_scratch_chunk_is_refused(dd_test* t)
 
 /* ---- The golden digest ------------------------------------------------------------------------------------------ */
 
-/* The golden corpora, less the four entries holding U+0130 or U+01C5, which a host keeps unchanged in lowering and so
-   answers on differently: the queries "\xC4\xB0" and "\xC7\x85", and the texts "\xC7\x85ungla" and "\xC4\xB0stanbul".
-   The long entries are made at run time. */
+/* The golden corpora, less the four entries holding U+0130 or U+01C5, which a host kept unchanged in lowering and so
+   answered on differently: the queries "\xC4\xB0" and "\xC7\x85", and the texts "\xC7\x85ungla" and "\xC4\xB0stanbul";
+   and less the malformed ones, which decode strictly and are checked by hand in
+   malformed_text_scores_as_its_replacement_characters: the queries "ac\xC3", "\xC3" and "\xFF", and the texts "bad\xFF",
+   "trunc\xC3", "\xED\xA0\x80", "\xC0\x80", "aa\xFFaa" and "ac\xC3". The long entries are made at run time. */
 static const dd_string fz_golden_queries[] = {
 	DD_STR("ac"),
 	DD_STR("ca"),
@@ -450,9 +487,6 @@ static const dd_string fz_golden_queries[] = {
 	DD_STR("ss"),
 	DD_STR("i"),
 	DD_STR("x y z"),
-	DD_STR("ac\xC3"),
-	DD_STR("\xC3"),
-	DD_STR("\xFF"),
 	DD_STR("a\tb"),
 	DD_STR("http"),
 	DD_STR("HTTP"),
@@ -495,26 +529,19 @@ static const dd_string fz_golden_texts[] = {
 	DD_STR("NPE"),
 	DD_STR("HTTPServer"),
 	DD_STR("net/HTTP"),
-	DD_STR("bad\xFF"),
-	DD_STR("trunc\xC3"),
 	DD_STR("\xF0\x9F\x98\x80.txt"),
 	DD_STR("\xC3\x84rger.txt"),
 	DD_STR("\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82.md"),
 	DD_STR("\xC3\x84RGER"),
 	DD_STR("\xC5\xBF-long"),
 	DD_STR("\xC4\xB1"),
-	DD_STR("\xED\xA0\x80"),
-	DD_STR("\xC0\x80"),
 	DD_STR("a\tb"),
-	DD_STR("aa\xFF"
-           "aa"),
 	DD_STR("/"),
 	DD_STR("\\"),
 	DD_STR("//"),
 	DD_STR("a/b\\c"),
 	DD_STR("\xC3\x9F"),
 	DD_STR("ss"),
-	DD_STR("ac\xC3"),
 	DD_STR("\xC3\xA9"),
 };
 
@@ -741,6 +768,7 @@ static const dd_test_case fuzzy_cases[] = {
 	{"names_rank_over_their_folders", names_rank_over_their_folders},
 	{"every_term_of_a_query_must_match", every_term_of_a_query_must_match},
 	{"case_folds_beyond_ascii", case_folds_beyond_ascii},
+	{"malformed_text_scores_as_its_replacement_characters", malformed_text_scores_as_its_replacement_characters},
 	{"a_query_splits_at_spaces_and_tabs_into_its_storage", a_query_splits_at_spaces_and_tabs_into_its_storage},
 	{"a_query_refuses_storage_too_small_or_unaligned", a_query_refuses_storage_too_small_or_unaligned},
 	{"short_position_and_span_slices_are_refused_with_the_room_needed",

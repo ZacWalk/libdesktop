@@ -60,12 +60,33 @@ static ta_geo ta_geometry(ui_ctx* c, const ui_def* d, ui_text_area_state* st, ld
 	const float line = ui_text_line_height(c, UI_FACE_BODY);
 	float width = ui_maxf(1.0f, bounds.width - 2.0f * px);
 	const float height = ui_maxf(0.0f, bounds.height - 2.0f * py);
-	ld_sizef content = ui_line_measure(c, &st->line, buffer, UI_FACE_BODY, flags, width);
+	const float bar = (float)c->theme->metrics.scroll_bar;
+	ld_sizef content;
 	ta_geo g;
-	if (content.height > height)
+	/* Measured again only where the text, its revision, the room or the face changed: not for a pointer's move. */
+	uint64_t key = ui_hash_bytes(st->text_hash, dd_view_of(&width, sizeof width));
+	key = ui_hash_bytes(key, dd_view_of(&height, sizeof height));
+	key = ui_hash_bytes(key, dd_view_of(&bar, sizeof bar));
 	{
-		width = ui_maxf(1.0f, width - (float)c->theme->metrics.scroll_bar);
+		const uint64_t more[4] = {st->line.revision, st->line.len, ui_font(c, UI_FACE_BODY), flags};
+		key = ui_hash_bytes(key, dd_view_of(more, sizeof more)) | 1u;
+	}
+	if (st->laid_key == key)
+	{
+		width = st->laid_width;
+		content = ui_sizef(width, st->laid_content);
+	}
+	else
+	{
 		content = ui_line_measure(c, &st->line, buffer, UI_FACE_BODY, flags, width);
+		if (content.height > height)
+		{
+			width = ui_maxf(1.0f, width - bar);
+			content = ui_line_measure(c, &st->line, buffer, UI_FACE_BODY, flags, width);
+		}
+		st->laid_key = key;
+		st->laid_width = width;
+		st->laid_content = content.height;
 	}
 	g.viewport = ui_rectf(bounds.x + px, bounds.y + py, width, height);
 	g.content = content.height;
@@ -74,7 +95,7 @@ static ta_geo ta_geometry(ui_ctx* c, const ui_def* d, ui_text_area_state* st, ld
 		ui_scroller_set(&st->scroll, ui_sizef(width, content.height), ui_sizef(width, height), (uint8_t)UI_AXIS_Y);
 		st->lines = line > 0.0f ? (uint32_t)(content.height / line + 0.5f) : 0;
 	}
-	g.box = ui_rectf(g.viewport.x, g.viewport.y - st->scroll.offset.y, width, ui_maxf(content.height, height));
+	g.box = ui_rectf(g.viewport.x, g.viewport.y - (float)st->scroll.offset.y, width, ui_maxf(content.height, height));
 	return g;
 }
 
@@ -100,14 +121,16 @@ static ld_rectf ta_caret(ui_ctx* c, const ui_text_area_state* st, dd_slice_u8 bu
 	return ui_rectf(0.0f, ui_maxf(0.0f, (text.len != 0 ? content : line) - line), 1.0f, line);
 }
 
-static void ta_reveal_caret(ui_ctx* c, const ui_def* d, ui_text_area_state* st)
+static bool ta_reveal_caret(ui_ctx* c, const ui_def* d, ui_text_area_state* st)
 {
 	const ta_geo g = ta_geometry(c, d, st, st->control.bounds, true);
 	const ld_rectf caret = ta_caret(c, st, ui_def_buffer(c, d), g.viewport.width, g.content);
 	if (ui_scroller_reveal(&st->scroll, caret))
 	{
 		ui_ctx_dirty(c);
+		return true;
 	}
+	return false;
 }
 
 static void ta_commit(ui_input_ctx* ic, const ui_def* d, ui_text_area_state* st)
@@ -132,7 +155,11 @@ static bool ta_after(ui_input_ctx* ic, const ui_def* d, ui_text_area_state* st, 
 	if ((did & ((uint32_t)UI_LINE_CHANGED | (uint32_t)UI_LINE_MOVED)) != 0)
 	{
 		st->line.blink = c->now;
-		ta_reveal_caret(c, d, st);
+		if (ta_reveal_caret(c, d, st) && (ta_flags(c) & (uint32_t)UI_LINE_READ_ONLY) == 0)
+		{
+			const ta_geo g = ta_geometry(c, d, st, st->control.bounds, false);
+			ui_line_ime(ic, &st->line, ui_def_buffer(c, d), g.box, UI_FACE_BODY, ta_flags(c));
+		}
 		ui_ctx_dirty(c);
 	}
 	if ((did & (uint32_t)UI_LINE_COMMIT) != 0)
@@ -249,14 +276,25 @@ static bool ta_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_in
 			ui_input_focus(ic);
 		}
 		break;
+	case UI_IN_CAPTURE_LOST:
+		if (ui_scroller_input(ic, &st->scroll, bars, in))
+		{
+			ui_ctx_dirty(c);
+		}
+		break;
 	case UI_IN_FOCUS:
 		if (in->value == 0 && st->line.modified != 0)
 		{
 			ta_commit(ic, d, st);
 		}
-		if (in->value != 0 && (ta_flags(c) & UI_LINE_READ_ONLY) == 0)
+		if (in->value != 0)
 		{
-			ui_line_ime(ic, &st->line, ui_def_buffer(c, d), g.box, UI_FACE_BODY, ta_flags(c));
+			(void)ta_reveal_caret(c, d, st);
+			if ((ta_flags(c) & (uint32_t)UI_LINE_READ_ONLY) == 0)
+			{
+				const ta_geo revealed = ta_geometry(c, d, st, st->control.bounds, false);
+				ui_line_ime(ic, &st->line, ui_def_buffer(c, d), revealed.box, UI_FACE_BODY, ta_flags(c));
+			}
 		}
 		st->line.blink = c->now;
 		ui_ctx_dirty(c);
@@ -302,7 +340,7 @@ static void ta_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 {
 	ui_text_area_state* st = (ui_text_area_state*)state;
 	(void)key;
-	ta_reveal_caret(c, d, st);
+	(void)ta_reveal_caret(c, d, st);
 }
 
 static void ta_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_snapshot_entry* node)
@@ -320,7 +358,7 @@ static void ta_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_sna
 	{
 		node->state |= (uint64_t)UI_STATE_REQUIRED;
 	}
-	if (st->scroll.content.height > st->scroll.viewport.height)
+	if (st->scroll.content.height > (double)st->scroll.viewport.height)
 	{
 		node->state |= (uint64_t)UI_STATE_SCROLLABLE;
 		node->actions |= (uint64_t)UI_CAN_SCROLL;

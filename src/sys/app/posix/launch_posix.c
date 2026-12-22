@@ -16,9 +16,12 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#if !defined(POSIX_SPAWN_SETSID)
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 // Whether posix_spawn can start the program in another folder: macOS 10.15 and glibc 2.29 name the call.
@@ -37,8 +40,6 @@
 #define SYS_APP_POSIX_CLOSE_FROM 1
 #endif
 #endif
-
-extern char** environ;
 
 static bool has_nul(dd_string text)
 {
@@ -82,9 +83,11 @@ static char* opener_name(void)
 	return name;
 }
 
+#if defined(POSIX_SPAWN_SETSID)
+
 // The file actions and attributes of a detached start: its streams on the null device, its folder, no descriptor but its
-// streams where the system can close the rest, and the signals reset to their defaults with an empty mask, which an
-// application that ignores SIGPIPE would otherwise pass on. Returns the errno of the first call that fails, or 0.
+// streams where the system can close the rest, a new session, and the signals reset to their defaults with an empty mask,
+// which an application that ignores SIGPIPE would otherwise pass on. Returns the errno of the first call that fails, or 0.
 static int configure_spawn(posix_spawn_file_actions_t* actions, posix_spawnattr_t* attributes, const char* folder)
 {
 	int code = posix_spawn_file_actions_addopen(actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
@@ -107,6 +110,8 @@ static int configure_spawn(posix_spawn_file_actions_t* actions, posix_spawnattr_
 	{
 		code = posix_spawn_file_actions_addchdir_np(actions, folder);
 	}
+#else
+	(void)folder;
 #endif
 
 	sigset_t none;
@@ -121,87 +126,23 @@ static int configure_spawn(posix_spawn_file_actions_t* actions, posix_spawnattr_
 	{
 		code = posix_spawnattr_setsigdefault(attributes, &all);
 	}
-	short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+	int flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID;
 #if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
 	flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
 	if (code == 0)
 	{
-		code = posix_spawnattr_setflags(attributes, flags);
+		code = posix_spawnattr_setflags(attributes, (short)flags);
 	}
 	return code;
 }
 
-// Starts the program from a first child that is a fork of this process, and ends once the program has started or failed to.
-// The program's failure to start is written to the pipe, which the first child keeps open until then. Nothing the first child
-// calls allocates: argv and the actions were made before the fork.
-static dd_status start_program(char* const argv[], const posix_spawn_file_actions_t* actions,
-                               const posix_spawnattr_t* attributes, dd_error* error)
-{
-	int fds[2];
-	if (app_posix_pipe(fds) != 0)
-	{
-		return app_posix_fail(errno, error);
-	}
-
-	const pid_t first = fork();
-	if (first < 0)
-	{
-		const int code = errno;
-		(void)close(fds[0]);
-		(void)close(fds[1]);
-		return app_posix_fail(code, error);
-	}
-	if (first == 0)
-	{
-		(void)close(fds[0]);
-		(void)setsid();
-		pid_t program = 0;
-		const int code = posix_spawnp(&program, argv[0], actions, attributes, argv, environ);
-		if (code == 0)
-		{
-			_exit(0);
-		}
-
-		// The parent reads the failure; a pipe that takes none of it ends the first child with a status the parent reads.
-		const ssize_t wrote = write(fds[1], &code, sizeof code);
-		_exit(wrote == (ssize_t)sizeof code ? 0 : 1);
-	}
-
-	(void)close(fds[1]);
-	int status = 0;
-	while (waitpid(first, &status, 0) < 0 && errno == EINTR)
-	{
-	}
-
-	// The first child has ended, so the pipe's write end is held only by the program, which has started, and the read
-	// cannot wait for it.
-	int code = 0;
-	ssize_t got = 0;
-	do
-	{
-		got = read(fds[0], &code, sizeof code);
-	} while (got < 0 && errno == EINTR);
-	(void)close(fds[0]);
-
-	if (got == (ssize_t)sizeof code)
-	{
-		return app_posix_fail(code, error);
-	}
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-	{
-		(void)dd_fail(error, DD_IO, dd_string_cstr("the program could not be started"));
-		return DD_IO;
-	}
-	return DD_OK;
-}
-
-// Starts argv detached in folder (null for the caller's): the spawn's actions and attributes, then the first child.
+// Starts argv detached in folder (null for the caller's) directly via posix_spawnp with POSIX_SPAWN_SETSID, avoiding
+// fork() in a multithreaded process.
 static dd_status start_argv(char* const argv[], const char* folder, dd_error* error)
 {
 	posix_spawn_file_actions_t actions;
 	posix_spawnattr_t attributes;
-	dd_status status;
 	int code = posix_spawn_file_actions_init(&actions);
 	if (code != 0)
 	{
@@ -214,11 +155,157 @@ static dd_status start_argv(char* const argv[], const char* folder, dd_error* er
 		return app_posix_fail(code, error);
 	}
 	code = configure_spawn(&actions, &attributes, folder);
-	status = code != 0 ? app_posix_fail(code, error) : start_program(argv, &actions, &attributes, error);
+	if (code == 0)
+	{
+		pid_t program = 0;
+		code = posix_spawnp(&program, argv[0], &actions, &attributes, argv, sys_posix_environ());
+	}
 	(void)posix_spawnattr_destroy(&attributes);
 	(void)posix_spawn_file_actions_destroy(&actions);
-	return status;
+	return code != 0 ? app_posix_fail(code, error) : DD_OK;
 }
+
+#else
+
+// Resolves name against PATH before fork(), so the child only invokes async-signal-safe execve().
+static bool resolve_program_path(const char* name, char* out, size_t cap)
+{
+	const size_t name_len = strlen(name);
+	if (name_len == 0)
+	{
+		return false;
+	}
+	if (strchr(name, '/') != NULL)
+	{
+		if (name_len >= cap)
+		{
+			return false;
+		}
+		memcpy(out, name, name_len + 1);
+		return true;
+	}
+	const char* path_env = getenv("PATH");
+	if (path_env == NULL || path_env[0] == '\0')
+	{
+		path_env = "/bin:/usr/bin";
+	}
+	const char* cursor = path_env;
+	for (;;)
+	{
+		const char* sep = strchr(cursor, ':');
+		const size_t dir_len = sep != NULL ? (size_t)(sep - cursor) : strlen(cursor);
+		const size_t need = (dir_len != 0 ? dir_len : 1) + 1 + name_len + 1;
+		if (need <= cap)
+		{
+			size_t pos = 0;
+			if (dir_len == 0)
+			{
+				out[pos++] = '.';
+			}
+			else
+			{
+				memcpy(out, cursor, dir_len);
+				pos = dir_len;
+			}
+			if (out[pos - 1] != '/')
+			{
+				out[pos++] = '/';
+			}
+			memcpy(out + pos, name, name_len + 1);
+			struct stat st;
+			if (stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, X_OK) == 0)
+			{
+				return true;
+			}
+		}
+		if (sep == NULL)
+		{
+			return false;
+		}
+		cursor = sep + 1;
+	}
+}
+
+// Fallback when POSIX_SPAWN_SETSID is unavailable: resolve the executable before fork() and call only
+// async-signal-safe primitives (setsid, chdir, open, dup2, sigprocmask, sigaction, execve, _exit) in the child.
+static dd_status start_argv(char* const argv[], const char* folder, dd_error* error)
+{
+	char exec_path[SYS_APP_POSIX_PATH_MAX];
+	if (!resolve_program_path(argv[0], exec_path, sizeof exec_path))
+	{
+		return app_posix_fail(ENOENT, error);
+	}
+	char* const* envp = sys_posix_environ();
+	int fds[2];
+	if (app_posix_pipe(fds) != 0)
+	{
+		return app_posix_fail(errno, error);
+	}
+
+	const pid_t child = fork();
+	if (child < 0)
+	{
+		const int code = errno;
+		(void)close(fds[0]);
+		(void)close(fds[1]);
+		return app_posix_fail(code, error);
+	}
+	if (child == 0)
+	{
+		(void)close(fds[0]);
+		(void)setsid();
+		if (folder != NULL && chdir(folder) != 0)
+		{
+			const int code = errno;
+			(void)write(fds[1], &code, sizeof code);
+			_exit(1);
+		}
+		const int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0)
+		{
+			(void)dup2(devnull, STDIN_FILENO);
+			(void)dup2(devnull, STDOUT_FILENO);
+			(void)dup2(devnull, STDERR_FILENO);
+			if (devnull > STDERR_FILENO)
+			{
+				(void)close(devnull);
+			}
+		}
+		sigset_t none;
+		(void)sigemptyset(&none);
+		(void)sigprocmask(SIG_SETMASK, &none, NULL);
+		struct sigaction dfl;
+		memset(&dfl, 0, sizeof dfl);
+		dfl.sa_handler = SIG_DFL;
+		(void)sigaction(SIGPIPE, &dfl, NULL);
+
+		(void)execve(exec_path, argv, envp);
+		const int code = errno;
+		(void)write(fds[1], &code, sizeof code);
+		_exit(1);
+	}
+
+	(void)close(fds[1]);
+	int code = 0;
+	ssize_t got = 0;
+	do
+	{
+		got = read(fds[0], &code, sizeof code);
+	} while (got < 0 && errno == EINTR);
+	(void)close(fds[0]);
+
+	if (got == (ssize_t)sizeof code)
+	{
+		int status = 0;
+		while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+		{
+		}
+		return app_posix_fail(code, error);
+	}
+	return DD_OK;
+}
+
+#endif
 
 dd_status app_posix_start(dd_string program, dd_view_string args, dd_string working_dir, dd_arena* scratch,
                           dd_error* error)
@@ -245,7 +332,7 @@ dd_status app_posix_start(dd_string program, dd_view_string args, dd_string work
 		(void)dd_fail(error, DD_INVALID_ARGUMENT, dd_string_cstr("an argument holds a NUL, which no program can take"));
 		return DD_INVALID_ARGUMENT;
 	}
-#if !defined(SYS_APP_POSIX_CHDIR)
+#if defined(POSIX_SPAWN_SETSID) && !defined(SYS_APP_POSIX_CHDIR)
 	if (working_dir.len != 0)
 	{
 		(void)dd_fail(error, DD_UNSUPPORTED, dd_string_cstr("this C library cannot start a program in a folder"));
@@ -428,6 +515,24 @@ dd_status sys_reveal_path(dd_string path, dd_error* error)
 dd_status sys_launch(dd_string program, dd_view_string args, dd_string working_dir, dd_arena* scratch, dd_error* error)
 {
 	return app_posix_start(program, args, working_dir, scratch, error);
+}
+
+dd_status sys_launch_command_line(dd_string program, dd_string tail, dd_string working_dir, dd_arena* scratch,
+                                  dd_error* error)
+{
+	dd_view_string args = {NULL, 0};
+	if (scratch == NULL)
+	{
+		return sys_no_scratch(error);
+	}
+	const dd_arena_mark mark = dd_arena_save(scratch);
+	dd_status status = sys_split_command_args(tail, scratch, &args);
+	if (status == DD_OK)
+	{
+		status = app_posix_start(program, args, working_dir, scratch, error);
+	}
+	dd_arena_restore(scratch, mark);
+	return status;
 }
 
 sys_host sys_launch_system_host(void)

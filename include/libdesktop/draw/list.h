@@ -184,11 +184,11 @@ typedef struct draw_panorama_params
 	bool wraps; /* the panorama is a whole turn: it decides the addressing, not the arithmetic */
 } draw_panorama_params;
 
+/* A panorama's camera is in the list's panoramas, at the command's first, so the camera does not size every command. */
 typedef struct draw_panorama_op
 {
 	draw_texture_ref texture;
 	ld_rect dst;
-	draw_panorama_params params;
 	float alpha;
 } draw_panorama_op;
 
@@ -242,7 +242,7 @@ typedef struct draw_cmd
 	uint8_t op;      /* a draw_op */
 	uint8_t sampler; /* a draw_sampler, for the image commands and a layer */
 	uint16_t reserved;
-	uint32_t first; /* where its side array starts: points, highlights, or the quad */
+	uint32_t first; /* where its side array starts: points, highlights, the quad, or the panorama's camera */
 	uint32_t count; /* how many elements it has; for a push, the index of its pop */
 	draw_payload p;
 } draw_cmd;
@@ -350,6 +350,18 @@ typedef struct draw_transform_slice
 	size_t len;
 } draw_transform_slice;
 
+typedef struct draw_panorama_params_view
+{
+	const draw_panorama_params* p;
+	size_t len;
+} draw_panorama_params_view;
+
+typedef struct draw_panorama_params_slice
+{
+	draw_panorama_params* p;
+	size_t len;
+} draw_panorama_params_slice;
+
 typedef struct draw_coloured_rect_view
 {
 	const draw_coloured_rect* p;
@@ -368,6 +380,7 @@ typedef struct draw_list
 	draw_polygon_style_view polygons;
 	draw_quad_view quads;
 	draw_transform_view transforms;
+	draw_panorama_params_view panoramas;
 	draw_text_layouts texts;
 	/* The recording failed - an append refused, or a nesting past its depth - and the list is incomplete. */
 	bool failed;
@@ -389,6 +402,7 @@ typedef struct draw_recorder
 	draw_polygon_style_slice polygons;
 	draw_quad_slice quads;
 	draw_transform_slice transforms;
+	draw_panorama_params_slice panoramas;
 	uint32_t clip_depth;
 	uint32_t clip_open[DRAW_CLIP_DEPTH];
 	/* Layers: the depth, each open layer's push index (or the refused marker), and the clip depth it was pushed at,
@@ -399,8 +413,8 @@ typedef struct draw_recorder
 } draw_recorder;
 
 /* Starts a recording into list, out of arena, which must outlive the list. The list is emptied and its text table
-   cleared, so its generation rises: refs from the last recording are stale. The arena is the caller's, to restore when
-   the frame is done. */
+   cleared, so its generation rises: refs from the last recording are stale. Nothing else of the list is read, so it
+   may be new. The arena is the caller's, to restore when the frame is done. */
 draw_recorder draw_list_begin(draw_list* list, dd_arena* arena);
 
 /* Stamps the commands that follow with owner. Each call opens a new span, even for the same owner. */
@@ -447,7 +461,8 @@ void draw_list_image_quad(draw_recorder* rec, draw_texture_ref texture, const dr
 /* As draw_list_image_quad, through transform, which is copied. */
 void draw_list_image_graded(draw_recorder* rec, draw_texture_ref texture, const draw_quad* quad, ld_rect src,
                             float alpha, draw_sampler sampler, const draw_transform* transform);
-/* An upright packed or wide equirectangular texture drawn into dst through the camera in params, at alpha. */
+/* An upright packed or wide equirectangular texture drawn into dst through the camera in params, which is copied, at
+   alpha. */
 void draw_list_panorama(draw_recorder* rec, draw_texture_ref texture, ld_rect dst, const draw_panorama_params* params,
                         float alpha);
 
@@ -488,13 +503,14 @@ draw_span_view draw_list_spans(const draw_list* list);
 
 /* A command's side arrays, for a backend that draws the list: each traps for a command of another op or one whose
    array lies outside the list. The points of a POLYLINE or POLYGON; the highlights of a TEXT; the style of a POLYGON;
-   the quad of an IMAGE_QUAD or IMAGE_GRADED; the transform of an IMAGE_GRADED; the layout of a TEXT, null when its ref
-   is stale. Each lives as long as the list. */
+   the quad of an IMAGE_QUAD or IMAGE_GRADED; the transform of an IMAGE_GRADED; the camera of a PANORAMA; the layout of
+   a TEXT, null when its ref is stale. Each lives as long as the list. */
 draw_pointf_view draw_list_points(const draw_list* list, const draw_cmd* cmd);
 draw_highlight_view draw_list_highlights(const draw_list* list, const draw_cmd* cmd);
 const draw_polygon_style* draw_list_polygon_style(const draw_list* list, const draw_cmd* cmd);
 const draw_quad* draw_list_quad(const draw_list* list, const draw_cmd* cmd);
 const draw_transform* draw_list_transform(const draw_list* list, const draw_cmd* cmd);
+const draw_panorama_params* draw_list_panorama_params(const draw_list* list, const draw_cmd* cmd);
 const draw_text_layout* draw_list_layout(const draw_list* list, const draw_cmd* cmd);
 
 /* Whether span a of list_a and span b of list_b hold the same commands: the same count and, command by command, the

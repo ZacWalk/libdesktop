@@ -166,9 +166,10 @@ enum
    writing nothing, when it is shorter than the cut text. storage must not overlap text. */
 dd_status txt_fit_text(const txt_measure* measure, dd_string text, int32_t width, dd_slice_u8 storage, dd_string* out);
 /* Text broken into lines at its spaces, as many words to a line as fit width, the words of a line joined by one space;
-   no lines when a word is wider than width. The lines' text is written into storage, which needs text.len bytes, and
-   the lines, views of it, into lines, which needs text.len + 1 entries: DD_TOO_SMALL, writing nothing, when either is
-   shorter. storage must not overlap text. */
+   no lines when a word is wider than width. The lines' text is written into storage, which needs text.len bytes
+   (DD_TOO_SMALL, *count untouched, when it is shorter), and the lines, views of it, into lines, one entry each: when
+   lines is shorter, DD_TOO_SMALL with *count the entries needed and lines untouched. (text.len + 1) / 2 entries always
+   suffice. storage is working space and must not overlap text. */
 dd_status txt_wrap_words(const txt_measure* measure, dd_string text, int32_t width, dd_slice_u8 storage,
                          dd_slice_string lines, size_t* count);
 /* How wide the widest word of text is. */

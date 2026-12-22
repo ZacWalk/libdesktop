@@ -10,7 +10,7 @@
 // and held to its range and step, the dropdown, whose choices are its rows or a binding's records, and the colour,
 // picked by its hue, saturation, brightness and alpha in a picker of its own, a popup below its swatch.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include "libdesktop/text/case.h"
 #include "libdesktop/text/number.h"
@@ -40,13 +40,6 @@ static dd_string entry_empty(void)
 	return dd_string_make(NULL, 0);
 }
 
-static ui_color entry_fade(ui_color c, float f)
-{
-	float a = (float)(c >> 24) * f;
-	uint32_t alpha = a <= 0.0f ? 0u : (a >= 255.0f ? 255u : (uint32_t)(a + 0.5f));
-	return (c & 0x00FFFFFFu) | (alpha << 24);
-}
-
 static void entry_live(ui_control* control, uint32_t bits, bool on)
 {
 	uint32_t live = control->live;
@@ -55,10 +48,9 @@ static void entry_live(ui_control* control, uint32_t bits, bool on)
 }
 
 /* An entry's ground and border: the accent's where it has the keyboard, the error's where its value was refused. */
-static void entry_frame(ui_paint* p, ld_rectf b, bool ground_of_button)
+static void entry_frame_theme(ui_paint* p, const ui_theme* t, ld_rectf b, bool ground_of_button)
 {
 	ui_ctx* c = ui_paint_base(p);
-	const ui_theme* t = c->theme;
 	const ui_control* control = ui_ctx_control(c);
 	bool disabled = ui_ctx_disabled(c);
 	bool focused = ui_ctx_focused(c);
@@ -79,14 +71,19 @@ static void entry_frame(ui_paint* p, ld_rectf b, bool ground_of_button)
 	{
 		border = t->border_hover;
 	}
-	ui_paint_round(p, b, radius, disabled ? entry_fade(ground, 0.5f) : ground);
-	ui_paint_border(p, b, (float)t->metrics.border, radius, disabled ? entry_fade(border, 0.5f) : border);
+	ui_paint_round(p, b, radius, disabled ? ui_ctrl_color_fade(ground, 0.5f) : ground);
+	ui_paint_border(p, b, (float)t->metrics.border, radius, disabled ? ui_ctrl_color_fade(border, 0.5f) : border);
 	if ((focused || invalid) && !disabled)
 	{
 		float line = 2.0f * (float)t->metrics.border;
 		ui_paint_rect(p, ui_rectf(b.x + radius, b.y + b.height - line, ui_maxf(0.0f, b.width - 2.0f * radius), line),
 		              border);
 	}
+}
+
+static void entry_frame(ui_paint* p, ld_rectf b, bool ground_of_button)
+{
+	entry_frame_theme(p, ui_paint_base(p)->theme, b, ground_of_button);
 }
 
 /* One line of the body face's height, centred across b between left and right. */
@@ -200,10 +197,189 @@ static const char* edit_check(const ui_check* k)
 	return NULL;
 }
 
+static uint32_t edit_text_hash(dd_string text)
+{
+	const uint64_t h = ui_hash_bytes(0, dd_string_bytes(text));
+	return (uint32_t)(h ^ (h >> 32));
+}
+
+static void edit_remember_text(const ui_ctx* c, const ui_def* d, ui_edit_state* s)
+{
+	s->text_hash = edit_text_hash(edit_text(c, d, s));
+}
+
+static uint32_t edit_shown_offset(dd_string raw, uint32_t byte_offset, uint32_t flags)
+{
+	if ((flags & UI_LINE_PASSWORD) == 0)
+	{
+		return byte_offset < raw.len ? byte_offset : (uint32_t)raw.len;
+	}
+	const size_t limit = byte_offset < raw.len ? byte_offset : raw.len;
+	size_t at = 0;
+	uint32_t chars = 0;
+	while (at < limit)
+	{
+		const size_t next = txt_utf8_next(raw, at);
+		at = next > at ? next : at + 1u;
+		++chars;
+	}
+	return chars * 3u;
+}
+
+static dd_string edit_shown_text(const ui_ctx* c, dd_string raw, uint32_t flags)
+{
+	if ((flags & UI_LINE_PASSWORD) == 0 || raw.len == 0)
+	{
+		return raw;
+	}
+	const uint32_t shown_len = edit_shown_offset(raw, (uint32_t)raw.len, flags);
+	uint8_t* out = (uint8_t*)dd_arena_alloc(c->scratch, shown_len, 1);
+	if (out == NULL)
+	{
+		return entry_empty();
+	}
+	for (uint32_t i = 0; i < shown_len; i += 3u)
+	{
+		out[i] = 0xE2u;
+		out[i + 1u] = 0x80u;
+		out[i + 2u] = 0xA2u;
+	}
+	return dd_string_make(out, shown_len);
+}
+
+/* Paints a single-line UI_EDIT using an explicit theme (for UI_EDIT_LIGHT) without mutating c->theme. */
+static void edit_paint_line_theme(ui_paint* p, const ui_theme* t, ui_line* line, dd_slice_u8 buffer, ld_rectf box,
+                                  uint32_t flags, ui_color color, dd_string cue)
+{
+	ui_ctx* c = ui_paint_base(p);
+	const float scale = c->scale > 0.0f ? c->scale : 1.0f;
+	const bool focused = ui_ctx_focused(c) && ui_ctx_window_active(c);
+	const float caret_w = (float)(t->metrics.caret != 0 ? t->metrics.caret : 1);
+	const float line_h = ui_text_line_height(c, UI_FACE_BODY);
+	const uint32_t cap = buffer.len > 0 ? (uint32_t)(buffer.len - 1u) : 0u;
+	if (line->len > cap)
+	{
+		ui_line_reset(line, buffer);
+	}
+	const bool clip = ui_paint_clip_push(p, box);
+	const dd_string raw = ui_line_text(line, buffer);
+	const dd_string shown = edit_shown_text(c, raw, flags);
+	const draw_text_layout* layout = shown.len != 0 ? ui_text_layout(c, UI_FACE_BODY, shown, INFINITY, box.height,
+	                                                                 UI_JUSTIFY_START, false)
+	                                                : NULL;
+	float cx = 0.0f;
+	float ct = 0.0f;
+	float ch = line_h;
+	if (layout != NULL)
+	{
+		float px = 0.0f;
+		float pt = 0.0f;
+		float ph = 0.0f;
+		if (ui_text_caret(layout, edit_shown_offset(raw, line->caret, flags), &px, &pt, &ph))
+		{
+			cx = px / scale;
+			ct = pt / scale;
+			ch = ph / scale;
+		}
+	}
+	{
+		const float content = layout != NULL ? (float)layout->extent.width / scale : 0.0f;
+		if (content + caret_w <= box.width)
+		{
+			line->scroll = 0.0f;
+		}
+		else
+		{
+			if (cx - line->scroll > box.width - caret_w)
+			{
+				line->scroll = cx - box.width + caret_w;
+			}
+			if (cx < line->scroll)
+			{
+				line->scroll = cx;
+			}
+			if (line->scroll < 0.0f)
+			{
+				line->scroll = 0.0f;
+			}
+		}
+	}
+	const ld_pointf origin = ui_pointf(box.x - line->scroll, box.y);
+	if (shown.len == 0)
+	{
+		if (cue.len != 0)
+		{
+			(void)ui_paint_text(p, ui_rectf(origin.x, origin.y, ui_maxf(1.0f, box.width), line_h), UI_FACE_BODY, cue,
+			                    t->placeholder, UI_JUSTIFY_START, false);
+		}
+	}
+	else if (layout != NULL)
+	{
+		draw_text_highlight highlight;
+		draw_highlight_view highlights = {NULL, 0};
+		if (line->caret != line->anchor)
+		{
+			const uint32_t sel_lo = line->caret < line->anchor ? line->caret : line->anchor;
+			const uint32_t sel_hi = line->caret < line->anchor ? line->anchor : line->caret;
+			const uint32_t from = edit_shown_offset(raw, sel_lo, flags);
+			const uint32_t to = edit_shown_offset(raw, sel_hi, flags);
+			float xa = 0.0f;
+			float xb = (float)layout->extent.width;
+			float top = 0.0f;
+			float h = line_h * scale;
+			(void)ui_text_caret(layout, from, &xa, &top, &h);
+			(void)ui_text_caret(layout, to, &xb, &top, &h);
+			ui_paint_rect(p,
+			              ui_rectf(origin.x + xa / scale, origin.y + top / scale, ui_maxf(0.0f, (xb - xa) / scale),
+			                       h / scale),
+			              focused ? t->selection : t->selection_inactive);
+			if (focused && t->selection_text != 0)
+			{
+				highlight.offset = from;
+				highlight.length = to - from;
+				highlight.colour = ui_color_draw(t->selection_text);
+				highlights.p = &highlight;
+				highlights.len = 1;
+			}
+		}
+		ui_paint_layout(p, layout, origin, color, highlights);
+		if (line->compose_len != 0)
+		{
+			float xa = 0.0f;
+			float xb = 0.0f;
+			float top = 0.0f;
+			float h = line_h * scale;
+			(void)ui_text_caret(layout, edit_shown_offset(raw, line->compose, flags), &xa, &top, &h);
+			(void)ui_text_caret(layout, edit_shown_offset(raw, line->compose + line->compose_len, flags), &xb, &top,
+			                    &h);
+			const float y = origin.y + (top + h) / scale - 1.0f;
+			ui_paint_line(p, ui_pointf(origin.x + xa / scale, y), ui_pointf(origin.x + xb / scale, y), 1.0f, color);
+		}
+	}
+	if (focused)
+	{
+		double next_at = 0.0;
+		const bool visible = ui_ctrl_caret_blink(c, line->blink, &next_at);
+		if (next_at > 0.0)
+		{
+			ui_paint_want(p, next_at);
+		}
+		if (visible)
+		{
+			ui_paint_rect(p, ui_rectf(origin.x + cx, origin.y + ct, caret_w, ch > 0.0f ? ch : line_h), t->caret);
+		}
+	}
+	if (clip)
+	{
+		ui_paint_clip_pop(p);
+	}
+}
+
 static void edit_init(ui_ctx* c, const ui_def* d, void* state)
 {
 	ui_edit_state* s = (ui_edit_state*)state;
 	ui_line_reset(&s->line, ui_def_buffer(c, d));
+	edit_remember_text(c, d, s);
 	s->completion = 0;
 	ui_ctx_dirty(c);
 }
@@ -211,7 +387,12 @@ static void edit_init(ui_ctx* c, const ui_def* d, void* state)
 static void edit_update(ui_ctx* c, const ui_def* d, void* state)
 {
 	ui_edit_state* s = (ui_edit_state*)state;
-	ui_line_reset(&s->line, ui_def_buffer(c, d));
+	const dd_string current = ui_def_text(c, d);
+	if (current.len != s->line.len || edit_text_hash(current) != s->text_hash)
+	{
+		ui_line_reset(&s->line, ui_def_buffer(c, d));
+		edit_remember_text(c, d, s);
+	}
 	entry_live(&s->control, UI_INVALID, false);
 	ui_ctx_dirty(c);
 }
@@ -229,19 +410,20 @@ static void edit_paint(ui_paint* p, const ui_def* d, void* state)
 {
 	ui_ctx* c = ui_paint_base(p);
 	const ui_theme* theme = c->theme;
+	const ui_theme* t = theme;
 	ui_theme light;
-	if ((d->flags & UI_EDIT_LIGHT) != 0 && theme->dark != 0)
+	const bool force_light = (d->flags & UI_EDIT_LIGHT) != 0 && theme->dark != 0;
+	if (force_light)
 	{
 		ui_theme_defaults(false, &light);
 		light.metrics = theme->metrics;
-		c->theme = &light;
+		t = &light;
 	}
-	const ui_theme* t = c->theme;
 	ui_edit_state* s = (ui_edit_state*)state;
 	ld_rectf b = s->control.bounds;
 	bool disabled = ui_ctx_disabled(c);
 	ui_color ink = disabled ? t->text_disabled : t->edit_text;
-	entry_frame(p, b, false);
+	entry_frame_theme(p, t, b, false);
 	if (d->style == UI_EDIT_SEARCH)
 	{
 		ld_rectf glass = edit_magnifier(c, b);
@@ -263,9 +445,16 @@ static void edit_paint(ui_paint* p, const ui_def* d, void* state)
 			ui_paint_cross(p, ui_rectf_inset(edit_clear(c, b), (float)t->metrics.unit), muted);
 		}
 	}
-	ui_line_paint(p, &s->line, ui_def_buffer(c, d), edit_box(c, d, s), UI_FACE_BODY, edit_line_flags(&s->control), ink,
-	              ui_def_label(c, d));
-	c->theme = theme;
+	if (force_light)
+	{
+		edit_paint_line_theme(p, t, &s->line, ui_def_buffer(c, d), edit_box(c, d, s), edit_line_flags(&s->control), ink,
+		                      ui_def_label(c, d));
+	}
+	else
+	{
+		ui_line_paint(p, &s->line, ui_def_buffer(c, d), edit_box(c, d, s), UI_FACE_BODY, edit_line_flags(&s->control),
+		              ink, ui_def_label(c, d));
+	}
 }
 
 /* Whether the view takes text: not where it is required and empty, nor where UI_Q_VALIDATE refuses it. */
@@ -373,6 +562,7 @@ static void edit_replace(ui_input_ctx* ic, const ui_def* d, ui_edit_state* s, dd
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_line_set(&s->line, ui_def_buffer(c, d), ui_def_extra(c, d), text);
+	edit_remember_text(c, d, s);
 	s->line.modified = 1;
 	edit_changed(ic, d, s);
 }
@@ -474,6 +664,7 @@ static bool edit_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 	                    in);
 	if ((did & UI_LINE_CHANGED) != 0)
 	{
+		edit_remember_text(c, d, s);
 		s->line.modified = 1;
 		edit_changed(ic, d, s);
 	}
@@ -510,6 +701,7 @@ static bool edit_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32_
 	{
 		if ((did & UI_LINE_CHANGED) != 0)
 		{
+			edit_remember_text(c, d, s);
 			s->line.modified = 1;
 			edit_changed(ic, d, s);
 		}
@@ -535,6 +727,7 @@ static void edit_popup(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t 
 			break;
 		}
 		ui_line_set(&s->line, ui_def_buffer(c, d), ui_def_extra(c, d), choice->text);
+		edit_remember_text(c, d, s);
 		s->line.modified = 1;
 		ui_ctx_dirty(c);
 		(void)ui_emit_text(ic, UI_EV_CHANGE, 0, edit_text(c, d, s));
@@ -560,7 +753,7 @@ static void edit_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_
 {
 	ui_ctx* c = ui_snapshot_base(sc);
 	const ui_edit_state* s = (const ui_edit_state*)state;
-	uint32_t flags = s->control.flags;
+	const uint64_t flags = s->control.flags;
 	if ((flags & UI_PASSWORD) != 0)
 	{
 		node->state |= UI_STATE_PASSWORD;
@@ -612,6 +805,10 @@ static dd_status edit_act(ui_input_ctx* ic, const ui_def* d, void* state, const 
 	if ((s->control.flags & UI_READ_ONLY) != 0 || ui_ctx_disabled(c))
 	{
 		return DD_ACCESS_DENIED;
+	}
+	if (!txt_utf8_valid(action->text))
+	{
+		return DD_INVALID_ARGUMENT;
 	}
 	edit_replace(ic, d, s, action->text);
 	return edit_commit(ic, d, s) ? DD_OK : DD_INVALID_ARGUMENT;
@@ -759,6 +956,10 @@ static const char* number_check(const ui_check* k)
 	{
 		return "a number's style is UI_NUMBER_SPIN or UI_NUMBER_PLAIN";
 	}
+	if (!isfinite(d->min) || !isfinite(d->max) || !isfinite(d->step))
+	{
+		return "a number's min, max and step are finite";
+	}
 	if ((d->min != 0.0 || d->max != 0.0) && !(d->max > d->min))
 	{
 		return "a number's max is above its min";
@@ -872,6 +1073,15 @@ static bool number_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 	bool read_only = (s->control.flags & UI_READ_ONLY) != 0;
 	uint32_t flags = UI_LINE_NUMERIC | (read_only ? (uint32_t)UI_LINE_READ_ONLY : 0u);
 	uint32_t did;
+	if (in->kind == UI_IN_CAPTURE_LOST)
+	{
+		if (s->spinning != 0)
+		{
+			s->spinning = 0;
+			number_set(ic, d, s, s->value, true);
+		}
+		return true;
+	}
 	if (ui_ctx_disabled(c))
 	{
 		return false;
@@ -935,7 +1145,7 @@ static bool number_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 		break;
 	}
 	case UI_IN_POINTER_UP:
-		if (s->spinning != 0)
+		if (in->button == UI_POINTER_LEFT && s->spinning != 0)
 		{
 			s->spinning = 0;
 			ui_input_release(ic);
@@ -943,13 +1153,7 @@ static bool number_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 			return true;
 		}
 		break;
-	case UI_IN_CAPTURE_LOST:
-		if (s->spinning != 0)
-		{
-			s->spinning = 0;
-			number_set(ic, d, s, s->value, true);
-		}
-		return true;
+	case UI_IN_CAPTURE_LOST: return true;
 	case UI_IN_WHEEL:
 		if (!ui_ctx_focused(c) || read_only || in->delta.y == 0.0f)
 		{
@@ -1029,6 +1233,12 @@ static bool number_tick(ui_ctx* c, const ui_def* d, void* state, double now)
 	{
 		return false;
 	}
+	if (ui_ctx_disabled(c) || (s->control.flags & UI_READ_ONLY) != 0)
+	{
+		s->spinning = 0;
+		ui_ctx_dirty(c);
+		return false;
+	}
 	if (now >= s->repeat_at)
 	{
 		double was = s->value;
@@ -1098,7 +1308,7 @@ static dd_status number_act(ui_input_ctx* ic, const ui_def* d, void* state, cons
 	{
 		value = action->number;
 	}
-	if (isnan(value))
+	if (!isfinite(value))
 	{
 		return DD_INVALID_ARGUMENT;
 	}
@@ -1133,7 +1343,7 @@ const ui_kind_ops* ui_ops_number(void)
 
 static bool dropdown_bound(const ui_dropdown_state* s)
 {
-	return s->binding.records != NULL && s->binding.fields != NULL;
+	return s->bound != 0 || (s->binding.records != NULL && s->binding.fields != NULL);
 }
 
 static uint32_t dropdown_count(const ui_def* d, const ui_dropdown_state* s)
@@ -1379,21 +1589,34 @@ static void dropdown_type(ui_input_ctx* ic, const ui_def* d, ui_dropdown_state* 
 	uint32_t from = dropdown_index(c, d, s);
 	uint8_t storage[ENTRY_LABEL];
 	dd_string typed;
+	bool single_char;
+	if (n == 0)
+	{
+		return;
+	}
 	if (c->now - s->typed_at > (double)c->theme->metrics.type_ahead / 1000.0)
 	{
 		s->typed_len = 0;
 	}
 	s->typed_at = c->now;
-	for (size_t i = 0; i < text.len && s->typed_len < sizeof s->typed; ++i)
+	for (size_t at = 0; at < text.len;)
 	{
-		s->typed[s->typed_len] = text.p[i];
-		s->typed_len = (uint8_t)(s->typed_len + 1u);
+		const size_t next = txt_utf8_next(text, at);
+		const size_t step = next > at ? next - at : 1u;
+		if ((size_t)s->typed_len + step > sizeof s->typed)
+		{
+			break;
+		}
+		memcpy(s->typed + s->typed_len, text.p + at, step);
+		s->typed_len = (uint8_t)(s->typed_len + (uint8_t)step);
+		at += step;
 	}
 	typed = dd_string_make(s->typed, s->typed_len);
+	single_char = typed.len != 0 && txt_utf8_next(typed, 0) == typed.len;
 	for (uint32_t k = 0; k < n; ++k)
 	{
 		/* The first letter alone moves on from the choice held; more letters look from it. */
-		uint32_t i = (from < n ? from : 0) + k + (s->typed_len == 1 ? 1u : 0u);
+		uint32_t i = (from < n ? from : 0) + k + (single_char ? 1u : 0u);
 		uint64_t key;
 		bool enabled;
 		dd_string choice;
@@ -1555,6 +1778,7 @@ static dd_status dropdown_bind(ui_ctx* c, const ui_def* d, void* state, const ui
 	{
 	case UI_BOUND_NONE:
 		memset(&s->binding, 0, sizeof s->binding);
+		s->bound = 0;
 		s->key = 0;
 		break;
 	case UI_BOUND_RECORDS:
@@ -1565,6 +1789,7 @@ static dd_status dropdown_bind(ui_ctx* c, const ui_def* d, void* state, const ui
 			return DD_INVALID_ARGUMENT;
 		}
 		s->binding = bound->as.records;
+		s->bound = 1;
 		at = ui_binding_find(&s->binding, s->key, s->value);
 		if (at == UINT32_MAX)
 		{
@@ -1858,73 +2083,31 @@ static void color_sync(ui_color_state* s)
 /* #RRGGBB, with AA after it where the colour is not opaque, written into out (at least 9 bytes). */
 static dd_string color_hex(ui_color v, dd_slice_u8 out)
 {
-	static const char digits[] = "0123456789ABCDEF";
-	uint32_t bytes[4];
-	uint32_t count = color_channel(v, 24) == 255u ? 3u : 4u;
-	size_t n = 0;
-	if (out.len < 9)
-	{
-		return entry_empty();
-	}
-	bytes[0] = color_channel(v, 0);
-	bytes[1] = color_channel(v, 8);
-	bytes[2] = color_channel(v, 16);
-	bytes[3] = color_channel(v, 24);
-	out.p[n] = (uint8_t)'#';
-	n += 1;
-	for (uint32_t i = 0; i < count; ++i)
-	{
-		out.p[n] = (uint8_t)digits[bytes[i] >> 4];
-		out.p[n + 1] = (uint8_t)digits[bytes[i] & 0x0Fu];
-		n += 2;
-	}
-	return dd_string_make(out.p, n);
+	return ui_ctrl_hex_color_format(v, false, out);
 }
 
 /* #RRGGBB or #RRGGBBAA, the # optional and the digits in either case. */
 static bool color_parse(dd_string text, ui_color* out)
 {
-	uint32_t v = 0;
-	size_t at = 0;
-	size_t n;
-	text = txt_str_trim(text);
-	if (text.len != 0 && text.p[0] == '#')
+	return ui_ctrl_hex_color_parse(text, out);
+}
+
+static void color_popup_size_save(ui_color_state* s, ld_sizef size)
+{
+	s->popup = size;
+}
+
+static ld_sizef color_picker_size(const ui_ctx* c, ld_rectf b);
+
+static ld_sizef color_popup_size_load(const ui_ctx* c, const ui_color_state* s)
+{
+	const float w = s->popup.width;
+	const float h = s->popup.height;
+	if (w > 0.0f && h > 0.0f)
 	{
-		at = 1;
+		return ui_sizef(w, h);
 	}
-	n = text.len - at;
-	if (n != 6 && n != 8)
-	{
-		return false;
-	}
-	for (size_t i = 0; i < n; ++i)
-	{
-		uint8_t ch = text.p[at + i];
-		uint32_t digit;
-		if (ch >= '0' && ch <= '9')
-		{
-			digit = (uint32_t)(ch - '0');
-		}
-		else if (ch >= 'a' && ch <= 'f')
-		{
-			digit = (uint32_t)(ch - 'a') + 10u;
-		}
-		else if (ch >= 'A' && ch <= 'F')
-		{
-			digit = (uint32_t)(ch - 'A') + 10u;
-		}
-		else
-		{
-			return false;
-		}
-		v = (v << 4) | digit;
-	}
-	if (n == 6)
-	{
-		v = (v << 8) | 0xFFu;
-	}
-	*out = ((v >> 24) & 0xFFu) | (((v >> 16) & 0xFFu) << 8) | (((v >> 8) & 0xFFu) << 16) | ((v & 0xFFu) << 24);
-	return true;
+	return color_picker_size(c, s->control.bounds);
 }
 
 static color_parts color_lay(const ui_ctx* c, ld_rectf b)
@@ -2077,10 +2260,11 @@ static void color_paint(ui_paint* p, const ui_def* d, void* state)
 	float radius = (float)t->metrics.radius;
 	uint8_t storage[16];
 	(void)d;
-	ui_paint_round(p, parts.row, radius, disabled ? entry_fade(t->button, 0.5f) : (hot ? t->button_hover : t->button));
+	ui_paint_round(p, parts.row, radius,
+	               disabled ? ui_ctrl_color_fade(t->button, 0.5f) : (hot ? t->button_hover : t->button));
 	ui_paint_border(p, parts.row, (float)t->metrics.border, radius, ui_popup_is_open(c) ? t->accent : t->border);
 	color_checker(p, parts.swatch);
-	ui_paint_rect(p, parts.swatch, disabled ? entry_fade(s->value, 0.5f) : s->value);
+	ui_paint_rect(p, parts.swatch, disabled ? ui_ctrl_color_fade(s->value, 0.5f) : s->value);
 	ui_paint_border(p, parts.swatch, (float)t->metrics.border, 0.0f, t->border);
 	(void)ui_paint_text(p, entry_line_box(c, parts.row, parts.text.x, parts.text.x + parts.text.width), UI_FACE_BODY,
 	                    color_hex(s->value, dd_slice_u8_make(storage, sizeof storage)),
@@ -2094,11 +2278,12 @@ static void color_popup_paint(ui_paint* p, const ui_def* d, void* state, ld_size
 {
 	ui_ctx* c = ui_paint_base(p);
 	const ui_theme* t = c->theme;
-	const ui_color_state* s = (const ui_color_state*)state;
+	ui_color_state* s = (ui_color_state*)state;
 	color_picker k = color_picker_lay(c, size);
 	ld_rectf all = ui_rectf(0.0f, 0.0f, size.width, size.height);
 	float radius = (float)t->metrics.radius;
 	(void)d;
+	color_popup_size_save(s, size);
 	ui_paint_round(p, all, radius, t->popup);
 	ui_paint_border(p, all, (float)t->metrics.border, radius, t->popup_border);
 	{
@@ -2187,7 +2372,11 @@ static void color_open(ui_input_ctx* ic, ui_color_state* s, bool open)
 	}
 	s->before = s->value;
 	color_sync(s);
-	(void)ui_popup_custom(ic, s->control.bounds, color_picker_size(c, s->control.bounds)); /* DD_LIMIT: none shows */
+	{
+		const ld_sizef want = color_picker_size(c, s->control.bounds);
+		color_popup_size_save(s, want);
+		(void)ui_popup_custom(ic, s->control.bounds, want); /* DD_LIMIT: none shows */
+	}
 }
 
 /* A value the application's tables or the agent named: the picker follows it. */
@@ -2310,7 +2499,7 @@ static bool color_popup_input(ui_input_ctx* ic, const ui_def* d, void* state, co
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_color_state* s = (ui_color_state*)state;
-	color_picker k = color_picker_lay(c, color_picker_size(c, s->control.bounds));
+	color_picker k = color_picker_lay(c, color_popup_size_load(c, s));
 	(void)d;
 	switch (in->kind)
 	{
@@ -2333,16 +2522,20 @@ static bool color_popup_input(ui_input_ctx* ic, const ui_def* d, void* state, co
 		}
 		return true;
 	case UI_IN_POINTER_UP:
+		if (in->button != UI_POINTER_LEFT || s->dragging == 0)
+		{
+			return true;
+		}
+		s->dragging = 0;
+		ui_input_release(ic);
+		color_take(ic, s, s->value, true);
+		return true;
 	case UI_IN_CAPTURE_LOST:
 		if (s->dragging == 0)
 		{
 			return true;
 		}
 		s->dragging = 0;
-		if (in->kind == UI_IN_POINTER_UP)
-		{
-			ui_input_release(ic);
-		}
 		color_take(ic, s, s->value, true);
 		return true;
 	default: return false;

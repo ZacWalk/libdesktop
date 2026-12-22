@@ -11,6 +11,7 @@
 #include "libdesktop/text/fuzzy.h"
 #include "libdesktop/text/case.h"
 #include "libdesktop/text/utf.h"
+#include "txt_internal.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -53,31 +54,15 @@ typedef enum txt_fuzzy_prefilter
 
 // ---- Scratch ------------------------------------------------------------------------------------------------------
 
-typedef struct txt_fuzzy_mark
-{
-	dd_arena_mark arena;
-	bool failed;
-} txt_fuzzy_mark;
-
-// Restoring an arena clears its refusal, which a call must not do to an arena that came in refused: the flag is kept.
-static txt_fuzzy_mark txt_fuzzy_save(const dd_arena* arena)
-{
-	txt_fuzzy_mark mark;
-	mark.arena = dd_arena_save(arena);
-	mark.failed = arena->failed;
-	return mark;
-}
-
-static void txt_fuzzy_release(dd_arena* arena, const txt_fuzzy_mark mark)
-{
-	dd_arena_restore(arena, mark.arena);
-	arena->failed = mark.failed;
-}
-
 // Zeroed 32-bit values from arena; null when there are none to take, or when the arena refuses them.
 static uint32_t* txt_fuzzy_u32s(dd_arena* arena, const size_t count)
 {
 	return count == 0 ? NULL : dd_arena_array(arena, count, sizeof(uint32_t), _Alignof(uint32_t));
+}
+
+static int32_t txt_fuzzy_clamp_score(const int64_t value)
+{
+	return value > INT32_MAX ? INT32_MAX : (int32_t)value;
 }
 
 // ---- Characters ----------------------------------------------------------------------------------------------------
@@ -159,14 +144,14 @@ static void txt_fuzzy_decode(const dd_string text, const txt_fuzzy_text* s)
 
 // run is how many characters before this one matched consecutively.
 static int32_t txt_fuzzy_char_score(const uint32_t query_char, const uint32_t lower_query, const txt_fuzzy_text* s,
-                                    const size_t i, const int32_t run)
+                                    const size_t i, const int64_t run)
 {
 	if (!txt_fuzzy_same(lower_query, s->lower[i]))
 	{
 		return 0;
 	}
 
-	int32_t result = 1;
+	int64_t result = 1;
 	if (run > 0)
 	{
 		result += run * 5;
@@ -195,7 +180,7 @@ static int32_t txt_fuzzy_char_score(const uint32_t query_char, const uint32_t lo
 		}
 	}
 
-	return result;
+	return txt_fuzzy_clamp_score(result);
 }
 
 // An ASCII term against the text's bytes, which decides for ASCII text without decoding it. In other text a character
@@ -246,8 +231,8 @@ static int32_t txt_fuzzy_greedy(const txt_fuzzy_term* t, const txt_fuzzy_text* s
                                 size_t* matched_count)
 {
 	const size_t qn = t->lower.len;
-	int32_t total = 0;
-	int32_t run = 0;
+	int64_t total = 0;
+	int64_t run = 0;
 	size_t q = 0;
 	size_t m = 0;
 
@@ -261,6 +246,10 @@ static int32_t txt_fuzzy_greedy(const txt_fuzzy_term* t, const txt_fuzzy_text* s
 		}
 
 		total += value;
+		if (total > INT32_MAX)
+		{
+			total = INT32_MAX;
+		}
 		run += 1;
 		q += 1;
 		if (matched != NULL)
@@ -277,7 +266,44 @@ static int32_t txt_fuzzy_greedy(const txt_fuzzy_term* t, const txt_fuzzy_text* s
 	}
 
 	*matched_count = m;
-	return total;
+	return txt_fuzzy_clamp_score(total);
+}
+
+// Scores using two rolling rows when matched positions are not needed, keeping scratch to O(tn) instead of O(qn * tn).
+static int32_t txt_fuzzy_matrix_score(const txt_fuzzy_term* t, const txt_fuzzy_text* s, int32_t* scores, uint16_t* runs)
+{
+	const size_t qn = t->lower.len;
+	const size_t tn = s->n;
+
+	for (size_t q = 0; q < qn; ++q)
+	{
+		const size_t cur_row = (q & 1u) * tn;
+		const size_t prev_row = ((q ^ 1u) & 1u) * tn;
+
+		for (size_t i = 0; i < tn; ++i)
+		{
+			const int32_t left = i > 0 ? scores[cur_row + i - 1] : 0;
+			const int32_t diagonal = q > 0 && i > 0 ? scores[prev_row + i - 1] : 0;
+			const int32_t run = q > 0 && i > 0 ? (int32_t)runs[prev_row + i - 1] : 0;
+
+			const int32_t value = q > 0 && diagonal == 0
+			                          ? 0
+			                          : txt_fuzzy_char_score(t->chars.p[q], t->lower.p[q], s, i, run);
+
+			if (value > 0 && diagonal + value >= left)
+			{
+				runs[cur_row + i] = (uint16_t)(run + 1);
+				scores[cur_row + i] = diagonal + value;
+			}
+			else
+			{
+				runs[cur_row + i] = 0;
+				scores[cur_row + i] = left;
+			}
+		}
+	}
+
+	return scores[((qn - 1) & 1u) * tn + (tn - 1)];
 }
 
 // Row q holds the best score for the term's first q + 1 characters within each prefix of the text, and how long the
@@ -354,76 +380,19 @@ static int32_t txt_fuzzy_matrix(const txt_fuzzy_term* t, const txt_fuzzy_text* s
 	return result;
 }
 
-// Scores text against t, with its scratch left allocated for the caller to restore. The matched characters are recorded
-// only when positions is set. A refusal of scratch is DD_NO_MEMORY.
-static dd_status txt_fuzzy_run(const dd_string text, const txt_fuzzy_term* t, dd_arena* scratch, const bool positions,
-                               txt_fuzzy_match* out)
+// Decodes text into *s using scratch. Returns false when scratch cannot hold the decoded arrays.
+static bool txt_fuzzy_decode_into(const dd_string text, dd_arena* scratch, txt_fuzzy_text* s)
 {
-	out->score = 0;
-	out->chars = 0;
-	out->offsets = NULL;
-	out->matched = NULL;
-	out->matched_count = 0;
-
-	const size_t qn = t->lower.len;
-	if (qn == 0 || text.len < qn)
+	s->n = txt_fuzzy_count(text);
+	s->chars = txt_fuzzy_u32s(scratch, s->n);
+	s->lower = txt_fuzzy_u32s(scratch, s->n);
+	s->offsets = txt_fuzzy_u32s(scratch, s->n + 1);
+	if (s->chars == NULL || s->lower == NULL || s->offsets == NULL)
 	{
-		return DD_OK;
+		return false;
 	}
-	if (t->ascii && txt_fuzzy_ascii_subsequence(text, t->lower) == TXT_FUZZY_PREFILTER_NO_MATCH)
-	{
-		return DD_OK;
-	}
-
-	txt_fuzzy_text s;
-	s.n = txt_fuzzy_count(text);
-	s.chars = txt_fuzzy_u32s(scratch, s.n);
-	s.lower = txt_fuzzy_u32s(scratch, s.n);
-	s.offsets = txt_fuzzy_u32s(scratch, s.n + 1);
-	if (s.chars == NULL || s.lower == NULL || s.offsets == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-
-	txt_fuzzy_decode(text, &s);
-	out->chars = s.n;
-	if (s.n < qn || !txt_fuzzy_is_subsequence(t->lower, &s))
-	{
-		return DD_OK;
-	}
-
-	uint32_t* matched = NULL;
-	if (positions)
-	{
-		matched = txt_fuzzy_u32s(scratch, s.n);
-		if (matched == NULL)
-		{
-			return DD_NO_MEMORY;
-		}
-	}
-
-	size_t matched_count = 0;
-	int32_t score = 0;
-	if (qn > TXT_FUZZY_MAX_TERM_LENGTH || s.n > TXT_FUZZY_MAX_TEXT_LENGTH)
-	{
-		score = txt_fuzzy_greedy(t, &s, matched, &matched_count);
-	}
-	else
-	{
-		int32_t* scores = dd_arena_array(scratch, qn * s.n, sizeof(int32_t), _Alignof(int32_t));
-		uint16_t* runs = dd_arena_array(scratch, qn * s.n, sizeof(uint16_t), _Alignof(uint16_t));
-		if (scores == NULL || runs == NULL)
-		{
-			return DD_NO_MEMORY;
-		}
-		score = txt_fuzzy_matrix(t, &s, scores, runs, matched, &matched_count);
-	}
-
-	out->score = score;
-	out->offsets = s.offsets;
-	out->matched = matched;
-	out->matched_count = matched_count;
-	return DD_OK;
+	txt_fuzzy_decode(text, s);
+	return true;
 }
 
 // Writes the bytes of every character matched, ascending, to out, and answers how many were written.
@@ -442,30 +411,108 @@ static size_t txt_fuzzy_write_positions(const txt_fuzzy_match* match, uint32_t* 
 	return n;
 }
 
+// Scores an already-decoded text against t, restoring its own DP scratch before returning.
+static dd_status txt_fuzzy_score_decoded(const txt_fuzzy_text* s, const txt_fuzzy_term* t, dd_arena* scratch,
+                                         uint32_t* positions, int32_t* score, size_t* count)
+{
+	*score = 0;
+	*count = 0;
+
+	const size_t qn = t->lower.len;
+	if (qn == 0 || s->n < qn || !txt_fuzzy_is_subsequence(t->lower, s))
+	{
+		return DD_OK;
+	}
+
+	const bool want = positions != NULL;
+	const txt_arena_guard guard = txt_arena_save(scratch);
+
+	uint32_t* matched = NULL;
+	if (want)
+	{
+		matched = txt_fuzzy_u32s(scratch, s->n);
+		if (matched == NULL)
+		{
+			txt_arena_restore(scratch, guard);
+			return DD_NO_MEMORY;
+		}
+	}
+
+	size_t matched_count = 0;
+	int32_t value = 0;
+	if (qn > TXT_FUZZY_MAX_TERM_LENGTH || s->n > TXT_FUZZY_MAX_TEXT_LENGTH)
+	{
+		value = txt_fuzzy_greedy(t, s, matched, &matched_count);
+	}
+	else if (want)
+	{
+		int32_t* scores = dd_arena_array(scratch, qn * s->n, sizeof(int32_t), _Alignof(int32_t));
+		uint16_t* runs = dd_arena_array(scratch, qn * s->n, sizeof(uint16_t), _Alignof(uint16_t));
+		if (scores == NULL || runs == NULL)
+		{
+			txt_arena_restore(scratch, guard);
+			return DD_NO_MEMORY;
+		}
+		value = txt_fuzzy_matrix(t, s, scores, runs, matched, &matched_count);
+	}
+	else
+	{
+		int32_t* scores = dd_arena_array(scratch, 2 * s->n, sizeof(int32_t), _Alignof(int32_t));
+		uint16_t* runs = dd_arena_array(scratch, 2 * s->n, sizeof(uint16_t), _Alignof(uint16_t));
+		if (scores == NULL || runs == NULL)
+		{
+			txt_arena_restore(scratch, guard);
+			return DD_NO_MEMORY;
+		}
+		value = txt_fuzzy_matrix_score(t, s, scores, runs);
+	}
+
+	if (want && value > 0)
+	{
+		const txt_fuzzy_match match = {value, s->n, s->offsets, matched, matched_count};
+		*count = txt_fuzzy_write_positions(&match, positions);
+	}
+	*score = value;
+
+	txt_arena_restore(scratch, guard);
+	return DD_OK;
+}
+
 // Scores text against t, writing its positions to positions when that is not null, which must hold text.len entries.
 // Scratch is restored before it returns, so the caller keeps what it had.
 static dd_status txt_fuzzy_score_into(const dd_string text, const txt_fuzzy_term* t, dd_arena* scratch,
                                       uint32_t* positions, int32_t* score, size_t* chars, size_t* count)
 {
-	const txt_fuzzy_mark mark = txt_fuzzy_save(scratch);
-	txt_fuzzy_match match;
-	const dd_status status = txt_fuzzy_run(text, t, scratch, positions != NULL, &match);
-
-	if (status == DD_OK)
+	*score = 0;
+	*count = 0;
+	if (chars != NULL)
 	{
-		*count = 0;
-		if (positions != NULL && match.score > 0)
-		{
-			*count = txt_fuzzy_write_positions(&match, positions);
-		}
-		*score = match.score;
-		if (chars != NULL)
-		{
-			*chars = match.chars;
-		}
+		*chars = 0;
 	}
 
-	txt_fuzzy_release(scratch, mark);
+	const size_t qn = t->lower.len;
+	if (qn == 0 || text.len < qn)
+	{
+		return DD_OK;
+	}
+	if (t->ascii && txt_fuzzy_ascii_subsequence(text, t->lower) == TXT_FUZZY_PREFILTER_NO_MATCH)
+	{
+		return DD_OK;
+	}
+
+	const txt_arena_guard guard = txt_arena_save(scratch);
+	txt_fuzzy_text s;
+	if (!txt_fuzzy_decode_into(text, scratch, &s))
+	{
+		txt_arena_restore(scratch, guard);
+		return DD_NO_MEMORY;
+	}
+	if (chars != NULL)
+	{
+		*chars = s.n;
+	}
+	const dd_status status = txt_fuzzy_score_decoded(&s, t, scratch, positions, score, count);
+	txt_arena_restore(scratch, guard);
 	return status;
 }
 
@@ -668,7 +715,7 @@ dd_status txt_fuzzy_score(const dd_string text, const txt_fuzzy_term* term, dd_a
 		return DD_INVALID_ARGUMENT;
 	}
 
-	const txt_fuzzy_mark mark = txt_fuzzy_save(scratch);
+	const txt_arena_guard guard = txt_arena_save(scratch);
 	dd_status status = DD_OK;
 	uint32_t* buffer = NULL;
 	if (want && text.len != 0)
@@ -699,7 +746,7 @@ dd_status txt_fuzzy_score(const dd_string text, const txt_fuzzy_term* term, dd_a
 		}
 	}
 
-	txt_fuzzy_release(scratch, mark);
+	txt_arena_restore(scratch, guard);
 	if (status == DD_OK)
 	{
 		*score = value;
@@ -707,14 +754,21 @@ dd_status txt_fuzzy_score(const dd_string text, const txt_fuzzy_term* term, dd_a
 	return status;
 }
 
-// What scoring one item works in, in scratch: the positions of a term's match, the description and label joined, and
-// the bytes of the label and the description that any term matched, as flags, which become the spans.
+// What scoring one item works in, in scratch: the positions of a term's match, the bytes of the label and description
+// that any term matched, and lazily materialised/decoded label and joined path reused across all terms.
 typedef struct txt_fuzzy_item_work
 {
 	uint32_t* positions;
-	dd_slice_u8 joined;
 	dd_slice_u8 label_hits;
 	dd_slice_u8 description_hits;
+	bool label_decoded;
+	txt_fuzzy_text label_text;
+	bool joined_ready;
+	dd_slice_u8 joined;
+	bool joined_decoded;
+	txt_fuzzy_text joined_text;
+	size_t joined_len;
+	uint8_t separator;
 } txt_fuzzy_item_work;
 
 static bool txt_fuzzy_item_scratch(dd_arena* scratch, const dd_string label, const dd_string description,
@@ -723,9 +777,14 @@ static bool txt_fuzzy_item_scratch(dd_arena* scratch, const dd_string label, con
 {
 	bool refused = false;
 	w->positions = NULL;
-	w->joined = dd_slice_u8_make(NULL, 0);
 	w->label_hits = dd_slice_u8_make(NULL, 0);
 	w->description_hits = dd_slice_u8_make(NULL, 0);
+	w->label_decoded = false;
+	w->joined_ready = false;
+	w->joined = dd_slice_u8_make(NULL, 0);
+	w->joined_decoded = false;
+	w->joined_len = joined_len;
+	w->separator = separator;
 	if (want)
 	{
 		w->positions = txt_fuzzy_u32s(scratch, description.len != 0 ? joined_len : label.len);
@@ -737,74 +796,102 @@ static bool txt_fuzzy_item_scratch(dd_arena* scratch, const dd_string label, con
 			refused = refused || w->description_hits.p == NULL;
 		}
 	}
-	if (description.len != 0)
-	{
-		w->joined = dd_arena_bytes(scratch, joined_len);
-		refused = refused || w->joined.p == NULL;
-		if (w->joined.p != NULL)
-		{
-			memcpy(w->joined.p, description.p, description.len);
-			w->joined.p[description.len] = separator;
-			memcpy(w->joined.p + description.len + 1, label.p, label.len);
-		}
-	}
 	return !refused;
 }
 
 // Scores one term against the item: in the label first, unless it names a folder, then across the description and the
 // label. Writes the term's score, 0 when it matched nowhere, and marks the bytes it matched when spans are wanted.
 static dd_status txt_fuzzy_item_term(const txt_fuzzy_term* t, const dd_string label, const dd_string description,
-                                     dd_arena* scratch, const txt_fuzzy_item_work* w, const bool want,
-                                     int32_t* term_score)
+                                     dd_arena* scratch, txt_fuzzy_item_work* w, const bool want, int32_t* term_score)
 {
 	dd_status status = DD_OK;
 	int32_t value = 0;
-	size_t chars = 0;
 	size_t count = 0;
 	*term_score = 0;
 
 	if (!txt_fuzzy_names_folder(t) || description.len == 0)
 	{
-		status = txt_fuzzy_score_into(label, t, scratch, want ? w->positions : NULL, &value, &chars, &count);
-		if (status == DD_OK && value > 0)
+		const bool label_possible = t->lower.len != 0 && label.len >= t->lower.len &&
+		                            (w->label_decoded || !t->ascii ||
+		                             txt_fuzzy_ascii_subsequence(label, t->lower) != TXT_FUZZY_PREFILTER_NO_MATCH);
+		if (label_possible)
 		{
-			// The shorter the name a prefix matches, the closer it is to what was typed: window.ts before
-			// windowActions.ts.
-			const bool prefix = txt_fuzzy_starts_with_folded(label, t->text);
-			const size_t label_chars = chars > 1 ? chars : 1;
-			const double share = (double)t->lower.len / (double)label_chars;
-			const int32_t base = prefix ? TXT_FUZZY_LABEL_PREFIX_SCORE + txt_fuzzy_round(100.0 * share)
-			                            : TXT_FUZZY_LABEL_SCORE;
-			*term_score = base + value;
-			if (want)
+			if (!w->label_decoded)
 			{
-				for (size_t p = 0; p < count; ++p)
+				if (!txt_fuzzy_decode_into(label, scratch, &w->label_text))
 				{
-					w->label_hits.p[w->positions[p]] = 1;
+					return DD_NO_MEMORY;
+				}
+				w->label_decoded = true;
+			}
+			status = txt_fuzzy_score_decoded(&w->label_text, t, scratch, want ? w->positions : NULL, &value, &count);
+			if (status == DD_OK && value > 0)
+			{
+				// The shorter the name a prefix matches, the closer it is to what was typed: window.ts before
+				// windowActions.ts.
+				const bool prefix = txt_fuzzy_starts_with_folded(label, t->text);
+				const size_t label_chars = w->label_text.n > 1 ? w->label_text.n : 1;
+				const double share = (double)t->lower.len / (double)label_chars;
+				const int32_t base = prefix ? TXT_FUZZY_LABEL_PREFIX_SCORE + txt_fuzzy_round(100.0 * share)
+				                            : TXT_FUZZY_LABEL_SCORE;
+				*term_score = txt_fuzzy_clamp_score((int64_t)base + value);
+				if (want)
+				{
+					for (size_t p = 0; p < count; ++p)
+					{
+						w->label_hits.p[w->positions[p]] = 1;
+					}
 				}
 			}
 		}
 	}
 
-	if (status == DD_OK && *term_score == 0 && description.len != 0)
+	if (status == DD_OK && *term_score == 0 && description.len != 0 && t->lower.len != 0 &&
+	    w->joined_len >= t->lower.len)
 	{
-		const dd_string text = ld_string_make(w->joined.p, w->joined.len);
-		status = txt_fuzzy_score_into(text, t, scratch, want ? w->positions : NULL, &value, NULL, &count);
-		if (status == DD_OK && value > 0)
+		if (!w->joined_ready)
 		{
-			*term_score = value;
-			if (want)
+			w->joined = dd_arena_bytes(scratch, w->joined_len);
+			if (w->joined.p == NULL)
 			{
-				const size_t split = description.len;
-				for (size_t p = 0; p < count; ++p)
+				return DD_NO_MEMORY;
+			}
+			memcpy(w->joined.p, description.p, description.len);
+			w->joined.p[description.len] = w->separator;
+			memcpy(w->joined.p + description.len + 1, label.p, label.len);
+			w->joined_ready = true;
+		}
+
+		const dd_string text = ld_string_make(w->joined.p, w->joined.len);
+		const bool joined_possible = w->joined_decoded || !t->ascii ||
+		                             txt_fuzzy_ascii_subsequence(text, t->lower) != TXT_FUZZY_PREFILTER_NO_MATCH;
+		if (joined_possible)
+		{
+			if (!w->joined_decoded)
+			{
+				if (!txt_fuzzy_decode_into(text, scratch, &w->joined_text))
 				{
-					if (w->positions[p] < split)
+					return DD_NO_MEMORY;
+				}
+				w->joined_decoded = true;
+			}
+			status = txt_fuzzy_score_decoded(&w->joined_text, t, scratch, want ? w->positions : NULL, &value, &count);
+			if (status == DD_OK && value > 0)
+			{
+				*term_score = value;
+				if (want)
+				{
+					const size_t split = description.len;
+					for (size_t p = 0; p < count; ++p)
 					{
-						w->description_hits.p[w->positions[p]] = 1;
-					}
-					else if (w->positions[p] > split)
-					{
-						w->label_hits.p[w->positions[p] - split - 1] = 1;
+						if (w->positions[p] < split)
+						{
+							w->description_hits.p[w->positions[p]] = 1;
+						}
+						else if (w->positions[p] > split)
+						{
+							w->label_hits.p[w->positions[p] - split - 1] = 1;
+						}
 					}
 				}
 			}
@@ -865,17 +952,17 @@ dd_status txt_fuzzy_score_item(const txt_fuzzy_query* query, const dd_string lab
 	}
 
 	const bool want = spans != NULL;
-	const txt_fuzzy_mark mark = txt_fuzzy_save(scratch);
+	const txt_arena_guard guard = txt_arena_save(scratch);
 	txt_fuzzy_item_work w;
 	if (!txt_fuzzy_item_scratch(scratch, label, description, separator, joined_len, want, &w))
 	{
-		txt_fuzzy_release(scratch, mark);
+		txt_arena_restore(scratch, guard);
 		return DD_NO_MEMORY;
 	}
 
 	dd_status status = DD_OK;
 	bool all_matched = true;
-	int32_t total = 0;
+	int64_t total = 0;
 	for (size_t k = 0; k < query->terms.len && all_matched && status == DD_OK; ++k)
 	{
 		int32_t term_score = 0;
@@ -885,6 +972,10 @@ dd_status txt_fuzzy_score_item(const txt_fuzzy_query* query, const dd_string lab
 			all_matched = false;
 		}
 		total += term_score;
+		if (total > INT32_MAX)
+		{
+			total = INT32_MAX;
+		}
 	}
 
 	if (status == DD_OK && !all_matched)
@@ -897,10 +988,10 @@ dd_status txt_fuzzy_score_item(const txt_fuzzy_query* query, const dd_string lab
 		status = txt_fuzzy_item_spans_out(&w, label, description, spans);
 	}
 
-	txt_fuzzy_release(scratch, mark);
+	txt_arena_restore(scratch, guard);
 	if (status == DD_OK)
 	{
-		*score = total;
+		*score = txt_fuzzy_clamp_score(total);
 	}
 	return status;
 }

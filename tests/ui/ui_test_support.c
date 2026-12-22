@@ -723,12 +723,21 @@ bool ui_test_frame(ui_test_window* tw)
 	drew = ui_window_frame(tw->w, &tw->frame, &tw->last);
 	tw->drew = drew;
 	tw->frames += 1;
-	for (i = 0; i < tw->last.released_count; ++i)
+	if (drew && tw->last.serial != 0)
 	{
-		ui_test_layer* l = layer_find(tw, tw->last.released[i], false);
-		if (l != NULL)
+		/* As the platform does: a layer the frame no longer lists has gone with its view. */
+		for (i = 0; i < UI_TEST_LAYERS; ++i)
 		{
-			layer_free(tw, l);
+			size_t k;
+			bool listed = false;
+			for (k = 0; k < tw->last.layer_count && !listed; ++k)
+			{
+				listed = tw->last.layers[k].key == tw->layers[i].key;
+			}
+			if (tw->layers[i].key != 0 && !listed)
+			{
+				layer_free(tw, &tw->layers[i]);
+			}
 		}
 	}
 	draw_atlas_frame_begin(tw->host->atlas);

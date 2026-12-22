@@ -20,7 +20,8 @@
 enum
 {
 	DRAW_SCALE_DENOM = 100000,
-	DRAW_SURFACE_ROW_ALIGN = 16
+	DRAW_SURFACE_ROW_ALIGN = 16,
+	DRAW_SURFACE_TILE = 32
 };
 
 // Whether pixels of width by height in format, rows stride bytes apart, hold a surface: a size of one or more, a
@@ -30,11 +31,17 @@ static bool rows_ok(const uint8_t* pixels, ptrdiff_t stride, int32_t width, int3
 {
 	const size_t bpp = draw_pixel_size(format);
 	size_t bytes;
+	size_t span;
 	if (pixels == NULL || width < 1 || height < 1 || bpp == 0 || !dd_mul_size((size_t)width, bpp, &bytes))
 	{
 		return false;
 	}
 	if (stride < 0 || (size_t)stride < bytes)
+	{
+		return false;
+	}
+	if (!dd_mul_size((size_t)(height - 1), (size_t)stride, &span) || !dd_add_size(span, bytes, &span) ||
+	    span > (size_t)PTRDIFF_MAX)
 	{
 		return false;
 	}
@@ -219,53 +226,26 @@ dd_status draw_surface_draw(dd_image_slice dst, dd_image_view src, ld_point at, 
 		return DD_INVALID_ARGUMENT;
 	}
 	const size_t copy = (size_t)w * bytes;
-	for (int32_t y = 0; y < h; ++y)
+	const uintptr_t dst_start = (uintptr_t)(slice_row(&dst, at.y) + (size_t)at.x * bytes);
+	const uintptr_t src_start = (uintptr_t)(view_row(&src, src_rect.top) + (size_t)src_rect.left * bytes);
+	const uintptr_t src_end = (uintptr_t)(view_row(&src, src_rect.top + h - 1) + (size_t)src_rect.left * bytes) + copy;
+	if (dst_start > src_start && dst_start < src_end)
 	{
-		memmove(slice_row(&dst, at.y + y) + (size_t)at.x * bytes,
-		        view_row(&src, src_rect.top + y) + (size_t)src_rect.left * bytes, copy);
+		for (int32_t y = h - 1; y >= 0; --y)
+		{
+			memmove(slice_row(&dst, at.y + y) + (size_t)at.x * bytes,
+			        view_row(&src, src_rect.top + y) + (size_t)src_rect.left * bytes, copy);
+		}
+	}
+	else
+	{
+		for (int32_t y = 0; y < h; ++y)
+		{
+			memmove(slice_row(&dst, at.y + y) + (size_t)at.x * bytes,
+			        view_row(&src, src_rect.top + y) + (size_t)src_rect.left * bytes, copy);
+		}
 	}
 	return DD_OK;
-}
-
-// The source pixel that lands at (x, y) of a picture turned by t, where cx by cy is the size before the turn.
-static void turned_source(draw_simple_transform t, int32_t cx, int32_t cy, int32_t x, int32_t y, int32_t* sx,
-                          int32_t* sy)
-{
-	switch (t)
-	{
-	case DRAW_SIMPLE_NONE:
-		*sx = x;
-		*sy = y;
-		break;
-	case DRAW_SIMPLE_FLIP_H:
-		*sx = cx - 1 - x;
-		*sy = y;
-		break;
-	case DRAW_SIMPLE_ROT_180:
-		*sx = cx - 1 - x;
-		*sy = cy - 1 - y;
-		break;
-	case DRAW_SIMPLE_FLIP_V:
-		*sx = x;
-		*sy = cy - 1 - y;
-		break;
-	case DRAW_SIMPLE_TRANSPOSE:
-		*sx = y;
-		*sy = x;
-		break;
-	case DRAW_SIMPLE_ROT_90:
-		*sx = cx - 1 - y;
-		*sy = x;
-		break;
-	case DRAW_SIMPLE_TRANSVERSE:
-		*sx = cx - 1 - y;
-		*sy = cy - 1 - x;
-		break;
-	case DRAW_SIMPLE_ROT_270:
-		*sx = y;
-		*sy = cy - 1 - x;
-		break;
-	}
 }
 
 dd_status draw_surface_transform(dd_image_view src, draw_simple_transform t, dd_image_slice dst)
@@ -286,16 +266,58 @@ dd_status draw_surface_transform(dd_image_view src, draw_simple_transform t, dd_
 		return DD_INVALID_ARGUMENT;
 	}
 	const size_t bytes = draw_pixel_size(src.format);
-	for (int32_t y = 0; y < dst.height; ++y)
+	if (!quarter)
 	{
-		uint8_t* const to_row = slice_row(&dst, y);
-		for (int32_t x = 0; x < dst.width; ++x)
+		if (t == DRAW_SIMPLE_FLIP_V)
 		{
-			int32_t sx = 0;
-			int32_t sy = 0;
-			turned_source(t, src.width, src.height, x, y, &sx, &sy);
-			memcpy(to_row + (size_t)x * bytes, view_row(&src, sy) + (size_t)sx * bytes, bytes);
+			for (int32_t y = 0; y < dst.height; ++y)
+			{
+				memcpy(slice_row(&dst, y), view_row(&src, src.height - 1 - y), dst_row);
+			}
+			return DD_OK;
 		}
+		const bool flip_y = t == DRAW_SIMPLE_ROT_180;
+		for (int32_t y = 0; y < dst.height; ++y)
+		{
+			uint8_t* const to_row = slice_row(&dst, y);
+			const uint8_t* const from_row = view_row(&src, flip_y ? src.height - 1 - y : y);
+			for (int32_t x = 0; x < dst.width; ++x)
+			{
+				memcpy(to_row + (size_t)x * bytes, from_row + (size_t)(src.width - 1 - x) * bytes, bytes);
+			}
+		}
+		return DD_OK;
+	}
+	const bool flip_sx = t == DRAW_SIMPLE_ROT_90 || t == DRAW_SIMPLE_TRANSVERSE;
+	const bool flip_sy = t == DRAW_SIMPLE_ROT_270 || t == DRAW_SIMPLE_TRANSVERSE;
+	for (int32_t ty = 0; ty < dst.height;)
+	{
+		const int32_t y_end = dst.height - ty < DRAW_SURFACE_TILE ? dst.height : ty + DRAW_SURFACE_TILE;
+		for (int32_t tx = 0; tx < dst.width;)
+		{
+			const int32_t x_end = dst.width - tx < DRAW_SURFACE_TILE ? dst.width : tx + DRAW_SURFACE_TILE;
+			for (int32_t y = ty; y < y_end; ++y)
+			{
+				uint8_t* const to_row = slice_row(&dst, y);
+				const size_t sx_off = (size_t)(flip_sx ? src.width - 1 - y : y) * bytes;
+				if (!flip_sy)
+				{
+					for (int32_t x = tx; x < x_end; ++x)
+					{
+						memcpy(to_row + (size_t)x * bytes, view_row(&src, x) + sx_off, bytes);
+					}
+				}
+				else
+				{
+					for (int32_t x = tx; x < x_end; ++x)
+					{
+						memcpy(to_row + (size_t)x * bytes, view_row(&src, src.height - 1 - x) + sx_off, bytes);
+					}
+				}
+			}
+			tx = x_end;
+		}
+		ty = y_end;
 	}
 	return DD_OK;
 }
@@ -374,17 +396,25 @@ dd_status draw_surface_clear(dd_image_slice s, uint32_t colour)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	const bool wide = draw_pixel_is_wide(s.format);
-	for (int32_t y = 0; y < s.height; ++y)
+	if (draw_pixel_is_wide(s.format))
 	{
-		uint8_t* line = slice_row(&s, y);
-		for (int32_t x = 0; x < s.width; ++x)
+		uint8_t px[8];
+		store_wide(px, s.format, colour);
+		for (int32_t y = 0; y < s.height; ++y)
 		{
-			if (wide)
+			uint8_t* line = slice_row(&s, y);
+			for (int32_t x = 0; x < s.width; ++x)
 			{
-				store_wide(line + (size_t)x * 8, s.format, colour);
+				memcpy(line + (size_t)x * 8, px, sizeof px);
 			}
-			else
+		}
+	}
+	else
+	{
+		for (int32_t y = 0; y < s.height; ++y)
+		{
+			uint8_t* line = slice_row(&s, y);
+			for (int32_t x = 0; x < s.width; ++x)
 			{
 				store32(line + (size_t)x * 4, colour);
 			}
@@ -483,13 +513,16 @@ static dd_status reduction_axis(dd_arena* arena, int32_t src_n, int32_t dst_n, d
 	for (int32_t i = 0; i < dst_n; ++i)
 	{
 		const double a = (double)i * scale;
-		const double b = (double)(i + 1) * scale;
+		const double b = ((double)i + 1.0) * scale;
 		const int32_t lo = clamp_i32((int32_t)a, 0, src_n - 1);
 		const int32_t hi = clamp_i32((int32_t)ceil(b) - 1, lo, src_n - 1);
 		first[i] = lo;
 		count[i] = hi - lo + 1;
 		offset[i] = (int32_t)total;
-		total += (size_t)count[i];
+		if (!dd_add_size(total, (size_t)count[i], &total) || total > (size_t)INT32_MAX)
+		{
+			return DD_NO_MEMORY;
+		}
 	}
 	uint16_t* const weights = dd_arena_array(arena, total, sizeof(uint16_t), _Alignof(uint16_t));
 	if (weights == NULL)
@@ -499,12 +532,12 @@ static dd_status reduction_axis(dd_arena* arena, int32_t src_n, int32_t dst_n, d
 	for (int32_t i = 0; i < dst_n; ++i)
 	{
 		const double a = (double)i * scale;
-		const double b = (double)(i + 1) * scale;
+		const double b = ((double)i + 1.0) * scale;
 		const int32_t last = first[i] + count[i] - 1;
 		int32_t previous = 0;
 		for (int32_t j = first[i]; j <= last; ++j)
 		{
-			const double edge = (double)(j + 1) < b ? (double)(j + 1) : b;
+			const double edge = ((double)j + 1.0) < b ? ((double)j + 1.0) : b;
 			const double covered = clamp_d((edge - a) / (b - a), 0.0, 1.0);
 			// The last edge is forced to the whole, since the span may reach past the last source sample.
 			const int32_t cumulative = j == last ? 256 : clamp_i32((int32_t)round(covered * 256.0), previous, 256);
@@ -603,8 +636,9 @@ static dd_status reduce_nv12(dd_arena* arena, const dd_image_view* src, const dd
 	const ptrdiff_t src_chroma_stride = src->chroma != NULL ? src->chroma_stride : src->stride;
 	uint8_t* const dst_chroma = dst->chroma != NULL ? dst->chroma : dst->pixels + (ptrdiff_t)dst->height * dst->stride;
 	const ptrdiff_t dst_chroma_stride = dst->chroma != NULL ? dst->chroma_stride : dst->stride;
-	return reduce_bytes(arena, src_chroma, src_chroma_stride, (src->width + 1) / 2, (src->height + 1) / 2, 2,
-	                    dst_chroma, dst_chroma_stride, dst->width / 2, dst->height / 2);
+	return reduce_bytes(arena, src_chroma, src_chroma_stride, (int32_t)(((int64_t)src->width + 1) / 2),
+	                    (int32_t)(((int64_t)src->height + 1) / 2), 2, dst_chroma, dst_chroma_stride, dst->width / 2,
+	                    dst->height / 2);
 }
 
 // Whether an NV12 picture's planes are whole: an even size of two or more for the destination, whose chroma pairs
@@ -612,12 +646,27 @@ static dd_status reduce_nv12(dd_arena* arena, const dd_image_view* src, const dd
 static bool nv12_ok(const uint8_t* pixels, ptrdiff_t stride, int32_t width, int32_t height, const uint8_t* chroma,
                     ptrdiff_t chroma_stride)
 {
-	const ptrdiff_t pairs = (ptrdiff_t)((width + 1) / 2) * 2;
-	if (pixels == NULL || width < 2 || height < 2 || stride < width || stride < pairs)
+	size_t pairs;
+	size_t chroma_rows;
+	size_t span;
+	if (pixels == NULL || width < 2 || height < 2 || stride < 0 || (size_t)stride < (size_t)width)
 	{
 		return false;
 	}
-	return chroma == NULL || chroma_stride >= pairs;
+	pairs = (((size_t)width + 1u) / 2u) * 2u;
+	chroma_rows = ((size_t)height + 1u) / 2u;
+	if (!dd_mul_size((size_t)height, (size_t)stride, &span) || span > (size_t)PTRDIFF_MAX)
+	{
+		return false;
+	}
+	if (chroma == NULL)
+	{
+		size_t chroma_span;
+		return (size_t)stride >= pairs && dd_mul_size(chroma_rows, (size_t)stride, &chroma_span) &&
+		       chroma_span <= (size_t)PTRDIFF_MAX;
+	}
+	return chroma_stride >= 0 && (size_t)chroma_stride >= pairs &&
+	       dd_mul_size(chroma_rows, (size_t)chroma_stride, &span) && span <= (size_t)PTRDIFF_MAX;
 }
 
 // A wide reduction: the same passes as the packed one, with 32-bit accumulators, since sixteen bits times a run's 256
@@ -1018,7 +1067,14 @@ dd_status draw_surface_tone_map(const draw_tone_map* map, dd_image_view src, dd_
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	const bool complete = tone_map_complete(map);
+	if (!tone_map_complete(map))
+	{
+		for (int32_t y = 0; y < dst.height; ++y)
+		{
+			memset(slice_row(&dst, y), 0, dst_row);
+		}
+		return DD_OK;
+	}
 	for (int32_t y = 0; y < dst.height; ++y)
 	{
 		const uint8_t* const from = view_row(&src, y);
@@ -1026,8 +1082,7 @@ dd_status draw_surface_tone_map(const draw_tone_map* map, dd_image_view src, dd_
 		for (int32_t x = 0; x < dst.width; ++x)
 		{
 			const uint8_t* const in = from + (size_t)x * 8;
-			const uint32_t pixel = complete ? tone_map_pixel(map, load16(in), load16(in + 2), load16(in + 4)) : 0u;
-			store32(to + (size_t)x * 4, pixel);
+			store32(to + (size_t)x * 4, tone_map_pixel(map, load16(in), load16(in + 2), load16(in + 4)));
 		}
 	}
 	return DD_OK;

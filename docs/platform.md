@@ -57,13 +57,14 @@ copies what it keeps.
 | `fonts`, `data_place`, `data_folder` | The faces ([text](#text)); where the files are kept ([the data folder](#the-log-the-settings-and-the-data-folder)) |
 | `crash_reports`, `crash_notify_only`, `build_id`, `crash_notify`, `crash_ctx` | sys's crash reports, to the data folder or to `crash_notify` alone; none for an agent session or a run with no name |
 
-- **`start`** opens the first window and starts the workers; anything but `DD_OK` ends the run without a loop, and
-  `pf_run` returns 1. `pf_start` carries the command line less the renderer's switches, the name, and `agent`, set for
+- **`start`** opens the first window and starts the workers; anything but `DD_OK` ends the run without a loop - `stop`
+  is called first, so a start that failed part way lets go of what it made - and `pf_run` returns 1. `pf_start` carries the command line less the renderer's switches, the name, and `agent`, set for
   `-mcp` or `-tool:`.
 - **`step`** runs at `steps_per_second`, at most five at once - a stall is dropped, not caught up - and then each canvas
   that wants it hears `UI_EV_STEP`. `pf_step_rate` changes the rate from the loop's thread; 0 stops the steps.
-- **`stop`** is called once as the loop ends, before any window still open is closed, so the application saves what it
-  must - `pf_window_get`'s placement among it - and stops its workers.
+- **`stop`** is called once in every run whose `start` was called, as the loop ends or as a failed start is undone,
+  before any window still open is closed, so the application saves what it must - `pf_window_get`'s placement among
+  it - and stops its workers.
 
 Each is called on the loop's thread, never inside another, and may be null; everything else reaches the application's
 views.
@@ -75,7 +76,8 @@ is SDL's main callbacks, each iteration `pf_pump(0)` and a timer armed for `pf_c
 `pf_pump(PF_WAIT_FOREVER)` until it answers false. The three are public for whatever else owns the thread: a test, a
 tool, a host. One run at a time, on the thread that called `pf_begin`: the loop's thread (`pf_is_ui_thread`).
 
-`pf_begin` refuses a second run (`DD_EXISTS`) and a configuration with no allocator (`DD_INVALID_ARGUMENT`). It reads
+`pf_begin` refuses a second run (`DD_EXISTS`) and a configuration with no allocator or with a `steps_per_second` of
+more than a billion (`DD_INVALID_ARGUMENT`). It reads
 the command line, opens the log and the crash reporter, reads the crash guard, begins the backend, sets the locale
 (`C.UTF-8` off Windows), makes the mailbox, the text engine, the rasteriser's threads (half the processors, at most
 eight), the textures and any agent session, and calls `start`, undoing everything where that fails. Each pass of
@@ -97,13 +99,19 @@ A report goes to its window as the backend takes it (`pf_core_event`) - input to
 unless one of the application's callbacks is running, when it waits for the callback to return. `pf_pump(timeout_ms)`
 returns at once inside a pass or a callback; otherwise it waits on the system for the shorter of `timeout_ms` and
 `pf_core_wait_ms()` - 0 while anything waits or a window wants a pass, else the soonest of the next step, the session's
-tick and each window's wake - then runs a pass. Nothing nests: a dialog is a surface or a thread of its own, and its
+tick and each window's wake - then runs a pass. A window hidden, minimised or covered wants no pass for the frame it
+owes, so a window opened hidden and not shown yet costs no time. Nothing nests: a dialog is a surface or a thread of its own, and its
 answer an event. While Windows runs its own move, size or menu loop, a 16 ms timer (`WIN_TIMER_ITERATE`) runs the passes
 through `pf_core_iterate`.
 
 `pf_quit(code)` ends the loop after the pass it is in, from any thread; so do the system's quit and, unless
 `keep_running`, the last window's closing. `pf_end` calls `stop` while the windows are open, ends the session, closes
-every window, gives back what the run took, clears the GPU's crash marker and closes the log last.
+every window, gives back what the run took, clears the GPU's crash marker and closes the log last. Called inside the
+loop - a callback of a pass, `start` or `stop` - it only asks the run to end, as `pf_quit` does, and the `pf_end` after
+the loop ends it. The locks and the allocator the run lends other threads - the mailbox's, the log's queue's, the
+agent's output - outlive the run's state, so a worker still posting as the run ends finds `DD_NOT_FOUND`, never a lock
+wiped under it. Windows' `WM_ENDSESSION` waits for the session's end (`PF_SYS_SESSION_ENDING`) to be heard, even while a
+callback holds the loop, so the application saves before the system ends the process.
 
 ## Windows
 
@@ -200,12 +208,18 @@ success it did not have.
 
 - **The clipboard** (`clipboard.h`): text, files - copied or cut - PNG, pixels and HTML, read back as packed results or
   into the caller's pixels. A clipboard another program holds answers `DD_ACCESS_DENIED` after a few short retries,
-  never a wait. SDL's offscreen driver keeps a clipboard inside the process.
+  never a wait. SDL's offscreen driver keeps a clipboard inside the process. On Windows a picture's DIBs, and its PNG
+  when the caller gave none, are rendered when a program first asks for them (`WM_RENDERFORMAT`), not as they are
+  set, from a copy of the pixels the platform keeps; the run's end renders what is still owed
+  (`WM_RENDERALLFORMATS`), so a paste after the program has gone still finds them.
 - **File dialogs** (`dialogs.h`): `pf_file_dialog_show` shows an open, save or folder dialog over its window and returns
-  at once, one at a time (`DD_LIMIT`). The answer is posted to the view that asked, with its token and generation, as a
-  `pf_paths_block`: the paths and their filter (`PF_PATHS_FILES`), or `PF_PATHS_CANCELLED`. An answer the mailbox
-  refuses is offered again on the passes after; one refused for good, or on every one of those passes, is dropped and
-  the log says so. `pf_fatal` is the one message box that waits.
+  at once, one at a time over each window on Windows and one at a time on SDL (`DD_LIMIT`). The answer is posted to
+  the view that asked, with its token and generation, as a `pf_paths_block`: the paths and their filter
+  (`PF_PATHS_FILES`), or `PF_PATHS_CANCELLED`. An answer the mailbox refuses is offered again on the passes after; one
+  refused for good, or on every one of those passes, is dropped and the log says so. The run's end closes a Windows
+  dialog still showing, as its Cancel would, waits a second for it, and drops its answer; one still showing on SDL is
+  let go and its answer dropped. Either way the next run's dialogs are not refused for it. `pf_fatal` is the one message
+  box that waits.
 - **The system's prompts**: the message boxes the system shows over the application, listed, asked after and answered
   (`pf_system_prompts`, `pf_system_prompt_shown`, `pf_answer_system_prompt`) through MSAA on Windows, none on SDL;
   `pf_shell_delete_items` deletes or recycles through the shell, so that they can appear.
@@ -214,12 +228,15 @@ success it did not have.
   `ISpellChecker` and macOS's NSSpellChecker.
 - **Audio** (`audio.h`): an output in its device's mix format, with the clock of what it has played; sounds, mixed in
   voices by fixed arithmetic that makes the same samples everywhere; streams of 16-bit blocks. WASAPI on Windows, SDL's
-  audio elsewhere.
+  audio elsewhere. On Windows an output on the default device follows it: when the system names another default, the
+  output is lost and its owner opens it again, while the output that plays sounds and streams opens the new one itself.
+  Its render thread holds no lock a writer waits on while it calls the system, and an open the system keeps waiting
+  answers `DD_TIMEOUT` and leaves the thread to finish on its own.
 - **Images** (`image.h`, any thread): decoding within budgets, to a size or a thumbnail, turned upright, cancellable,
   with progress; probes of the header alone; compound-document previews; the application's icon; PNG encoding. WIC on
   Windows; elsewhere SDL's PNG and BMP, and JPEG through libjpeg-turbo on Linux and ImageIO on macOS.
 - **The system** (`system.h`): the appearance, high contrast, the screens with their work areas and scales, the refresh
-  rate, idle time, the caret's blink, a wall-clock date in the system's short form; the renderer's device for a video
+  rate of a window's screen (`pf_display_hz`), idle time, the caret's blink, a wall-clock date in the system's short form; the renderer's device for a video
   decoder (`pf_gpu_device`, Direct3D 11 on Windows, none on SDL); and the session's reports (`PF_SYS_*`) - sleep, the
   screen locked, the session ending, devices, screens, the appearance, a device lost - to the one listener
   `pf_system_listen` names.
@@ -230,10 +247,21 @@ A window's ui draws each frame as a layer for each view (`ui_window_frame`), whi
 their damage on draw's rasteriser and composes as [drawing](design.md#drawing) says. Each surface - the window and each
 popup - is a short list of its layers' pictures, which the backend shows ([the platforms](design.md#the-platforms))
 through one device for every window, refusing a software one - WARP, llvmpipe, SwiftShader - since the rasteriser is
-faster. On Windows, shaders composite the layers - fills, circles, the glyph atlas's coverage, graded pictures,
-panoramas, planar video - and without a GPU a layered popup is shown by `UpdateLayeredWindowIndirect`. SDL_GPU blits the
-rasteriser's frame, so what is shown is its picture to the bit; without a GPU, as on SDL's offscreen and dummy drivers,
-the rasteriser draws into the window's surface.
+faster. On Windows, Direct3D 11 composites each surface's list - a clear of the ground and one picture for each layer,
+whose fills, text, pictures and video the rasteriser drew - uploading only what changed of each layer's picture; the
+shaders for fills, the glyph atlas's coverage, graded pictures, panoramas and planar video are there for lists that
+carry them, which the platform's composite does not yet make. A list the shaders cannot draw, or a picture past the
+device's largest texture (16384 pixels a side at feature level 11, 8192 below), is drawn by the rasteriser over the
+frame's damage into the window's surface, and only what the back buffer lacks is copied to it. A window whose GPU
+present failed draws on the CPU until it has another size or there is another device; one larger than the device's
+largest texture is never given to it. Without a GPU a layered popup is shown by `UpdateLayeredWindowIndirect`. SDL_GPU
+blits the rasteriser's frame, so what is shown is its picture to the bit; without a GPU, as on SDL's offscreen and dummy
+drivers, the rasteriser draws into the window's surface. Each layer's pixels, SDL's canvas and SDL_GPU's texture grow
+with the window and are kept as it shrinks, until it is less than a quarter of what they hold, so a resize does not
+remake them at each step; SDL_GPU uploads only the damage. A swapchain with no image free does not wait for the
+display: the frame is offered again a few milliseconds later, so one window waiting for its vsync holds up no other.
+Where SDL_GPU fails a window draws on its surface and tries the GPU again one, two, four and eight seconds later, and on
+the CPU for good after a fifth failure or a device lost.
 
 If recording or drawing a frame is refused, the window schedules a delayed retry that records its drawable layers
 whole. Ordinary frames still redraw only changed layers and do not postpone the retry.
@@ -268,11 +296,14 @@ logical units, in its family. A family is a CSS list, resolved once to the first
 ## Accessibility
 
 Once assistive technology asks for a window - UI Automation's `WM_GETOBJECT` on Windows - the loop hands its provider
-the window's snapshot (`ui_window_snapshot`) after each frame and each change the ui reports
-([accessibility and the agent](design.md#accessibility-and-the-agent)), and the provider raises what differs from its
-last generation as UI Automation's events. What a client asks - invoke, toggle, a value, focus - is posted
-(`pf_access_post`) as a `ui_action` and done at the next pass by `ui_window_act`, never inside the call. SDL has no
-provider, and `PF_CAP_ACCESSIBILITY` is clear there.
+the window's snapshot (`ui_window_snapshot`) after each change the ui reports - structure, focus, a name or a value
+([accessibility and the agent](design.md#accessibility-and-the-agent)), not after a frame that changed only pixels - and
+the provider raises what differs from its last generation as UI Automation's events. A snapshot that says what the last
+generation says - the same records, strings, places and focus, a number only where a node holds a range - is dropped and
+the generation kept. A changed one is compared position by position first, and only nodes that moved are matched by
+key; a client's hit test walks the tree pruned by each subtree's bounds rather than every node. What a client asks -
+invoke, toggle, a value, focus - is posted (`pf_access_post`) as a `ui_action` and done at the next pass by
+`ui_window_act`, never inside the call. SDL has no provider, and `PF_CAP_ACCESSIBILITY` is clear there.
 
 ## Agent mode
 
@@ -318,13 +349,15 @@ allocator (`pf_config.alloc`, which `pf_allocator()` lends during the run), whic
 | A posted block | The poster's, then the platform's once posted ([posted work](#posted-work)) |
 | The clipboard's text, HTML, files and PNG; a decoded picture; an encoded PNG | The caller's `dd_pack` - its buffer, then its allocator - with its scratch arena |
 | The clipboard's pixels | The caller's memory, sized by `pf_clipboard_image_size` |
+| A picture set on the clipboard (Windows) | A copy, from the run's allocator, kept until each format is rendered, another program empties the clipboard, or the run ends |
 | The system's prompts; an audio output, sound or stream | One block each, from the allocator the caller passes |
 | The agent's session, its arena, the transport's two line buffers | The run's allocator |
 
-The process heap holds what the system decides the end of, in four fenced files that say why
+The process heap holds what the system decides the end of, in five fenced files that say why
 ([fenced files](../../dd/docs/c.md#the-operating-system-and-fenced-files)): OLE's drag objects (`drag_win.c`), the UI
 Automation elements clients release on threads of their own (`access_win.c`), a file dialog's job, which may be answered
-after the run (`dialogs_win.c`), and the audio probe (`audio_win.c`). No source calls the C runtime's allocator
+after the run (`dialogs_win.c`), an audio output's open, which may be answered after its opener stopped waiting
+(`audio_output_win.c`), and the audio probe (`audio_win.c`). No source calls the C runtime's allocator
 ([the `alloc-sites` check](../../dd/docs/build.md#the-checks)).
 
 A key not open, or a call with no run, answers `DD_NOT_FOUND`; a service the system has not got, `DD_UNSUPPORTED`; a
@@ -336,15 +369,18 @@ packed result too large for the caller's buffer and allocator, the pack's status
 The rules are [threads.md](../../dd/docs/threads.md#the-rules)'s, and [design.md](design.md#threads) lists libdesktop's
 threads and how each hands over its work. The platform is for the loop's thread where a header does not say otherwise,
 and `pf_pump`, `pf_end`, `pf_window_open`, `pf_step_rate` and `pf_system_listen` check it (`LD_CHECK`). Any thread may
-call `pf_quit`, `pf_post`, `pf_post_block`, `pf_access_post`, `pf_log`, `pf_settings`, `pf_app_data_folder` and the
+call `pf_quit`, `pf_post`, `pf_post_owned`, `pf_post_block`, `pf_access_post`, `pf_log`, `pf_settings`, `pf_app_data_folder` and the
 image service; audio's calls are for the thread that opened the handle or feeds the output. Within the platform:
 
-- **A file dialog's answer**: Windows' dialog thread stores it in its job and wakes the loop; SDL's dialog callback
-  stores it likewise. The next pass packs it (`pf_paths_pack`) and posts it with `pf_post_block` (`win_dialogs_pass`,
-  `sdl_dialogs_pass`), and a refused post leaves it for the passes after.
-- **A drag out's end**: Windows runs `DoDragDrop` on its own thread. The loop's wait includes that thread's handle,
-  and the next pass ends the source window's press and reports the result without a posted message. Closing that
-  window discards its result; ending the run leaves any unfinished job to its thread.
+- **A file dialog's answer**: Windows' dialog thread, one for each dialog showing, stores it in its job and wakes the
+  loop; SDL's dialog callback stores it likewise. The next pass packs it (`pf_paths_pack`) and posts it with
+  `pf_post_block` (`win_dialogs_pass`, `sdl_dialogs_pass`), and a refused post leaves it for the passes after. While a
+  Windows dialog shows, the system joins its thread's input to its owner's, so a long pass on the loop's thread slows
+  the dialog's typing and clicks too.
+- **A drag out**: Windows runs `DoDragDrop` on the loop's thread, which holds the press's capture. `pf_drag_start`
+  posts the sink a message, dispatched outside any pass, and while OLE's loop waits for the user a timer runs the
+  platform's passes, as a system move loop's does. The next pass after it returns ends the source window's press and
+  reports the result without a posted message. Closing that window discards its result.
 - **UI Automation's clients** call the provider on threads of their own; it reads its generation of the tree under a
   lock and posts what they ask.
 
@@ -354,6 +390,9 @@ A worker never touches a view's block ([posting](../../dd/docs/threads.md#postin
 says what the result is, and the generation the work is for - the view's `ui_view.generation` when it asked.
 
 - `pf_post(view, token, generation, payload)` copies up to `PF_POST_PAYLOAD` (64) bytes.
+- `pf_post_owned(view, token, generation, payload, discard, ctx)` is `pf_post` for a payload that owns something - a
+  block, a handle, a reference. With `DD_OK` it is handed over exactly once: the view hears it, or `discard(ctx, token,
+  payload)` is called on the loop's thread where no window shows the view or the run ends first.
 - `pf_post_block(view, token, generation, block)` hands over a packed block whole - a listing, a decoded picture - made
   from `pf_allocator()`. With `DD_OK` it is the platform's, given back on the loop's thread whether the view heard it or
   not; with any other status it is still the caller's.
@@ -364,11 +403,12 @@ native dialog holds the loop up, to `PF_MAILBOX_MAX` (1048576) posts and 64 MiB:
 where the growth is refused, `DD_INVALID_ARGUMENT` for a null view or block or a payload too long, `DD_NOT_FOUND` with
 no run.
 
-Each pass takes everything posted (`pf_mailbox_drain`) and hands each post, in the order made, to every window's ui
-(`ui_window_post`). Each ui compares the address with the views it shows: the view shown hears `UI_EV_POSTED` with the
-token, the payload - a block's bytes - for the call, and the generation, which it compares with its own to drop the work
-of a showing since ended; anywhere else the post is dropped, so a view since closed, its block freed, is safe to name. A
-block is given back after, heard or not, and one still waiting when the run ends by `pf_end`.
+Each pass takes everything posted (`pf_mailbox_drain`) and offers each post, in the order made, to the windows' uis in
+turn (`ui_window_post`) until one answers that its view heard it. Each ui compares the address with the views it shows:
+the view shown hears `UI_EV_POSTED` with the token, the payload - a block's bytes - for the call, and the generation,
+which it compares with its own to drop the work of a showing since ended; where no ui shows it the post is dropped, so a
+view since closed, its block freed, is safe to name. A block is given back after, heard or not, and an owned post no
+view heard is discarded; one still waiting when the run ends is given back or discarded by `pf_end`.
 
 ## The backends
 
@@ -532,10 +572,10 @@ child, and `services` and `win` hold CTest's `libdesktop-clipboard` lock.
 | `platform_image` | PNG with alpha and a colour key, BMP's alpha, JPEG turned upright, probes, reductions, damaged files, encoding, the icon, workers, each allocation refused |
 | `platform_agent` | The transport's lines, standard output kept to the protocol, the client's end, one session at a time, a `-tool:` call |
 | `platform_guard` | The marker left set, a decode crash, a run that asks for the CPU, an agent session, the GPU released |
-| `platform_win`, `platform_sdl` | The system's messages or events: input, the hit test, scale, commands, cloaking, the window's icon, the clipboard's bytes, the file dialogs |
+| `platform_win`, `platform_sdl` | The system's messages or events: input, the hit test, scale, commands, cloaking, the window's icon, the clipboard's bytes, the file dialogs, an audio output's open and its default device |
 | `platform_win_gpu`, `platform_sdl_gpu` | The GPU's pictures against the rasteriser, a software device refused, a device lost, Windows' recovery, the guard end to end |
 | `platform_win_image`, `platform_sdl_image` | WIC's TIFF, GIF and compound previews, COM apartments; SDL's refusals, CMYK JPEG, damaged files |
-| `platform_win_uia`, `platform_sdl_access` | UI Automation's tree, its actions, focus and stale elements; SDL's answer that it has no provider |
+| `platform_win_uia`, `platform_sdl_access` | UI Automation's tree, an unchanged frame keeping it, its hit test, its actions, focus and stale elements; SDL's answer that it has no provider |
 
 Beside them, `libdesktop-platform-embed` runs `libdesktop_platform_embed_tests`, a `CONSOLE` program of
 `libdesktop_add_app`'s that reads back what it embeds from `tests/platform/embed/`, and `libdesktop-icon-tools` runs

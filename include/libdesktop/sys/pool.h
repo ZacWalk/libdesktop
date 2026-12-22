@@ -34,7 +34,8 @@ enum
 
 typedef struct sys_pool sys_pool;
 
-// One worker thread and what it waits on. Its fields belong to the pool.
+// One worker thread and what it waits on. Its fields belong to the pool. Padded past a cache line so adjacent workers'
+// atomics do not contend on the same line.
 typedef struct sys_pool_worker
 {
 	sys_thread thread;
@@ -44,20 +45,29 @@ typedef struct sys_pool_worker
 	uint32_t seen;   // the ticket the worker last acted on; set by start before the thread runs
 	uint32_t done;   // advanced by the worker when it has finished a dispatch (atomic)
 	uint32_t parked; // set while the worker waits on wake (atomic)
+	uint8_t pad[64];
 } sys_pool_worker;
 
 // A pool. Zeroed is a stopped pool with the caller alone. It must not move between start and stop, since its workers
-// refer to it. Dispatches from several threads take turns; a task must not dispatch on the pool that runs it.
+// refer to it. The workers serve one dispatch at a time: a dispatch that finds them busy - another thread's, or the one
+// whose task makes it - runs all its tasks on its own thread, as participant 0.
 struct sys_pool
 {
-	sys_mutex dispatch;    // serialises dispatches and starting or stopping the pool
+	sys_mutex dispatch;    // held by the dispatch that has the workers, and by start and stop
+	sys_event done_event;  // set by the last finishing worker when the caller is waiting
 	uint32_t participants; // the caller plus the started workers; 0 is read as 1
 	uint32_t ticket;       // advanced by each dispatch and by stop, which the workers wait for (atomic)
 	uint32_t stopping;     // set by stop (atomic)
-	uintptr_t next;        // the next task to hand out (atomic)
+	uint32_t active;       // workers participating in the current dispatch (read-only during dispatch)
 	size_t tasks;
 	void* ctx;
 	dd_task_fn* fn;
+	uint8_t pad_next[64];
+	uintptr_t next; // the next task to hand out (atomic, isolated from read-only dispatch fields)
+	uint8_t pad_remaining[64];
+	uint32_t remaining;      // workers still running in the current dispatch (atomic)
+	uint32_t caller_waiting; // set while the caller waits on done_event (atomic)
+	uint8_t pad_workers[64];
 	sys_pool_worker workers[SYS_POOL_MAX_PARTICIPANTS - 1];
 };
 

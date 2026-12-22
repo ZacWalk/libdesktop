@@ -38,6 +38,7 @@ dd_status sys_posix_status(const int code)
 	case EFAULT: return DD_INVALID_ARGUMENT;
 	case ENOTSUP:
 	case ENOSYS: return DD_UNSUPPORTED;
+	case ERANGE: return DD_TOO_SMALL;
 	case ETIMEDOUT: return DD_TIMEOUT;
 	default: return DD_IO;
 	}
@@ -203,9 +204,10 @@ dd_status sys_posix_info_at(const int dirfd, const char* name, const int flags, 
 	info.kind = sys_posix_kind(st.st_mode);
 	info.size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
 
-	// A link's attributes are not read: nothing is stored on it, and its target's are not its own.
+	// Only regular files and directories carry extended attributes; opening special files (FIFOs, devices, sockets)
+	// or links is unnecessary and can have side effects.
 	struct timespec birth;
-	if (S_ISLNK(st.st_mode))
+	if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
 	{
 		info.attributes = 0;
 	}

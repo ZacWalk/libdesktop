@@ -143,7 +143,8 @@ dd_status sys_path_delete(const dd_string path, dd_error* error)
 	return DD_OK;
 }
 
-dd_status sys_path_rename(const dd_string from, const dd_string to, dd_error* error)
+// Renames from to to, never over an entry there. *code is errno on a refusal, 0 otherwise.
+static dd_status sys_posix_rename(const dd_string from, const dd_string to, int* code, dd_error* error)
 {
 	sys_posix_path source;
 	sys_posix_path target;
@@ -159,17 +160,15 @@ dd_status sys_path_rename(const dd_string from, const dd_string to, dd_error* er
 	}
 	if (sys_posix_rename_no_replace(source.text, target.text) != 0)
 	{
-		return sys_posix_fail(error, errno);
+		*code = errno;
+		return sys_posix_fail(error, *code);
 	}
 	return DD_OK;
 }
 
-dd_status sys_path_replace(const dd_string from, const dd_string to, dd_error* error)
+// Puts from over to. *code is errno on a refusal, 0 otherwise.
+static dd_status sys_posix_replace(const dd_string from, const dd_string to, int* code, dd_error* error)
 {
-	if (sys_test_atomic_forced(SYS_ATOMIC_TEST_COMMIT))
-	{
-		return sys_test_fail(error, "the test set the atomic publish's commit to fail");
-	}
 	sys_posix_path source;
 	sys_posix_path target;
 	const dd_status made = sys_posix_path_make(from, &source, error);
@@ -189,9 +188,41 @@ dd_status sys_path_replace(const dd_string from, const dd_string to, dd_error* e
 	}
 	if (rename(source.text, target.text) != 0)
 	{
-		return sys_posix_fail(error, errno);
+		*code = errno;
+		return sys_posix_fail(error, *code);
 	}
 	return DD_OK;
+}
+
+dd_status sys_path_rename(const dd_string from, const dd_string to, dd_error* error)
+{
+	int code = 0;
+	return sys_posix_rename(from, to, &code, error);
+}
+
+dd_status sys_path_replace(const dd_string from, const dd_string to, dd_error* error)
+{
+	if (sys_test_atomic_forced(SYS_ATOMIC_TEST_COMMIT))
+	{
+		return sys_test_fail(error, "the test set the atomic publish's commit to fail");
+	}
+	int code = 0;
+	return sys_posix_replace(from, to, &code, error);
+}
+
+dd_status sys_path_move_native(const dd_string from, const dd_string to, const bool replace, bool* cross_volume,
+                               dd_error* error)
+{
+	int code = 0;
+	*cross_volume = false;
+	if (replace && sys_test_atomic_forced(SYS_ATOMIC_TEST_COMMIT))
+	{
+		return sys_test_fail(error, "the test set the atomic publish's commit to fail");
+	}
+	const dd_status status = replace ? sys_posix_replace(from, to, &code, error)
+	                                 : sys_posix_rename(from, to, &code, error);
+	*cross_volume = status != DD_OK && code == EXDEV;
+	return status;
 }
 
 dd_status sys_dir_create(const dd_string path, dd_error* error)
@@ -256,6 +287,23 @@ dd_status sys_dir_open(const dd_string path, sys_dir_iter* it, dd_error* error)
 	return DD_OK;
 }
 
+// Stashed entry in it->state when the caller's name_storage is too small, avoiding per-entry telldir() allocations.
+enum
+{
+	SYS_POSIX_DIR_NAME_MAX = 512
+};
+
+typedef struct sys_posix_dir_saved
+{
+	bool has_pending;
+	size_t name_len;
+	sys_file_info info;
+	char name[SYS_POSIX_DIR_NAME_MAX];
+} sys_posix_dir_saved;
+
+_Static_assert(sizeof(sys_posix_dir_saved) <= sizeof(((sys_dir_iter*)0)->state),
+               "sys_posix_dir_saved must fit inside sys_dir_iter.state");
+
 dd_status sys_dir_next_one(sys_dir_iter* it, const dd_slice_u8 name_storage, sys_dir_entry* entry, bool* found,
                            dd_error* error)
 {
@@ -269,12 +317,27 @@ dd_status sys_dir_next_one(sys_dir_iter* it, const dd_slice_u8 name_storage, sys
 		return DD_OK;
 	}
 
+	sys_posix_dir_saved* saved = (sys_posix_dir_saved*)(void*)it->state;
+	if (saved->has_pending)
+	{
+		dd_string copy;
+		const dd_status put = sys_put_text(name_storage, ld_string_make((const uint8_t*)saved->name, saved->name_len),
+		                                   &copy);
+		if (put != DD_OK)
+		{
+			return put;
+		}
+		saved->has_pending = false;
+		entry->name = copy;
+		entry->info = saved->info;
+		*found = true;
+		return DD_OK;
+	}
+
 	DIR* dir = (DIR*)it->native;
 	for (;;)
 	{
-		// The position before the entry is kept, so an entry whose name does not fit is read again by the next call.
 		errno = 0;
-		const int64_t position = telldir(dir);
 		const struct dirent* item = readdir(dir);
 		if (item == NULL)
 		{
@@ -302,11 +365,18 @@ dd_status sys_dir_next_one(sys_dir_iter* it, const dd_slice_u8 name_storage, sys
 			return described;
 		}
 
+		const size_t name_len = strlen(name);
 		dd_string copy;
-		const dd_status put = sys_put_text(name_storage, ld_string_make((const uint8_t*)name, strlen(name)), &copy);
+		const dd_status put = sys_put_text(name_storage, ld_string_make((const uint8_t*)name, name_len), &copy);
 		if (put == DD_TOO_SMALL)
 		{
-			seekdir(dir, position);
+			if (name_len < sizeof saved->name)
+			{
+				saved->has_pending = true;
+				saved->name_len = name_len;
+				saved->info = info;
+				memcpy(saved->name, name, name_len + 1);
+			}
 			return DD_TOO_SMALL;
 		}
 		if (put != DD_OK)

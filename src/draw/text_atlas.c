@@ -22,7 +22,8 @@ enum
 	ATLAS_DEFAULT_SIDE = 512,
 	ATLAS_MAX_SIDE = 4096,
 	ATLAS_MIN_SIDE = 16,
-	ATLAS_MAX_ENTRIES = 1048576
+	ATLAS_MAX_ENTRIES = 1048576,
+	ATLAS_MAX_HOLD = 64 // the most frame begins a generation is held full before it is retired
 };
 
 typedef struct atlas_entry
@@ -32,7 +33,8 @@ typedef struct atlas_entry
 	int32_t left;
 	int32_t top;
 	draw_glyph_format format;
-	uint32_t draws; // zero for a glyph that draws nothing or that the atlas refuses
+	uint32_t draws;    // zero for a glyph that draws nothing or that the atlas refuses
+	dd_status refused; // DD_OK, or why the atlas will never hold the glyph: it is remembered, not asked for again
 } atlas_entry;
 
 typedef struct atlas_page
@@ -58,6 +60,14 @@ struct draw_atlas
 	uint32_t count[ATLAS_GENERATIONS];
 	uint32_t gen;
 	uint64_t epoch;
+	// A generation that fills in the frame it began, with glyphs that frame still wanted left out, has a working set
+	// larger than itself: retiring it at once would drop the glyphs that frame drew and copy the rest forward every
+	// frame. It is held full instead, for a hold that doubles each time it happens again, up to ATLAS_MAX_HOLD; a frame
+	// begin that finds the generation not full ends the doubling.
+	bool fresh;       // the current generation began at the last frame begin
+	bool short_frame; // since the last frame begin, a glyph found no room in the current generation
+	uint32_t hold;    // frame begins left before a full generation is retired
+	uint32_t backoff; // the hold the next fill of a fresh generation takes
 	atlas_entry* table[ATLAS_GENERATIONS];
 	uint8_t* pixels[ATLAS_FORMATS][ATLAS_GENERATIONS];
 	ptrdiff_t stride[ATLAS_FORMATS];
@@ -150,7 +160,7 @@ static dd_status atlas_check(const draw_atlas_config* config, draw_atlas_config*
 static bool atlas_plan_of(const draw_atlas_config* valid, atlas_plan* plan)
 {
 	const uint32_t colour = valid->colour_max_side;
-	const uint32_t glyph = valid->max_glyph_side > colour ? valid->max_glyph_side : colour;
+	const uint32_t glyph = valid->max_glyph_side;
 	size_t cov = 0;
 	size_t col = 0;
 	size_t scratch_side = 0;
@@ -248,12 +258,14 @@ static void atlas_carve(draw_atlas* a, const atlas_plan* plan, const draw_atlas_
 	{
 		const size_t per_gen = plan->pages[f] / ATLAS_GENERATIONS;
 		const uint32_t bpp = atlas_bytes_per_pixel(f);
-		a->stride[f] = (ptrdiff_t)(valid->max_side != 0 && f == ATLAS_COVERAGE ? valid->max_side
-		                                                                       : valid->colour_max_side) *
-		               (ptrdiff_t)bpp;
+		a->stride[f] = (ptrdiff_t)(f == ATLAS_COVERAGE ? valid->max_side : valid->colour_max_side) * (ptrdiff_t)bpp;
 		for (uint32_t g = 0; g < ATLAS_GENERATIONS; ++g)
 		{
 			a->pixels[f][g] = per_gen != 0 ? ld_slice_u8_sub(block, at + g * per_gen, per_gen).p : NULL;
+			if (a->pixels[f][g] != NULL)
+			{
+				memset(a->pixels[f][g], 0, per_gen);
+			}
 			a->page[f][g].side = (int32_t)a->initial_side[f];
 		}
 		at += plan->pages[f];
@@ -481,6 +493,7 @@ static atlas_entry atlas_entry_of(const uint64_t key, const ld_rect rect, const 
 	e.top = top;
 	e.format = format;
 	e.draws = draws;
+	e.refused = DD_OK;
 	return e;
 }
 
@@ -493,6 +506,20 @@ static draw_atlas_slot atlas_slot_from(const atlas_entry* e, const uint32_t page
 	slot.format = e->format;
 	slot.page = page;
 	return slot;
+}
+
+// Remembers in generation g that the atlas will never hold a glyph, so neither the host nor the frame asks again:
+// find answers it as a glyph that draws nothing, and resolve answers why. Returns why.
+static dd_status atlas_refuse(draw_atlas* a, const uint32_t g, const uint64_t key, const draw_glyph_format format,
+                              const dd_status why, draw_atlas_slot* out)
+{
+	atlas_entry entry = atlas_entry_of(key, (ld_rect){0, 0, 0, 0}, 0, 0, format, 0);
+	entry.refused = why;
+	if (atlas_store(a, g, &entry))
+	{
+		*out = atlas_slot_from(&entry, g);
+	}
+	return why;
 }
 
 dd_status draw_atlas_find(const draw_atlas* atlas, const draw_face face, const uint32_t glyph, draw_atlas_slot* out)
@@ -532,36 +559,41 @@ static dd_status atlas_resolve_missing(draw_atlas* a, const draw_face face, cons
 	ld_rect at;
 	atlas_entry entry;
 	dd_status status = DD_OK;
-	if (a->count[cur] * 4u >= a->entries * 3u)
-	{
-		return DD_LIMIT;
-	}
+	const bool full = (uint64_t)a->count[cur] * 4u >= (uint64_t)a->entries * 3u;
 	if (from != NULL)
 	{
 		const atlas_entry copy = *from;
 		if (copy.draws == 0)
 		{
-			entry = atlas_entry_of(key, (ld_rect){0, 0, 0, 0}, copy.left, copy.top, copy.format, 0);
-			if (!atlas_store(a, cur, &entry))
+			entry = copy;
+			if (!full && atlas_store(a, cur, &entry))
 			{
-				return DD_LIMIT;
+				*out = atlas_slot_from(&entry, cur);
+				return entry.refused;
 			}
-			*out = atlas_slot_from(&entry, cur);
-			return DD_OK;
+			*out = atlas_slot_from(&copy, old);
+			return copy.refused;
 		}
 		index = copy.format == DRAW_GLYPH_COLOUR ? ATLAS_COLOUR : ATLAS_COVERAGE;
-		if (!atlas_pack(a, index, copy.rect.right - copy.rect.left, copy.rect.bottom - copy.rect.top, &at))
+		if (!full && atlas_pack(a, index, copy.rect.right - copy.rect.left, copy.rect.bottom - copy.rect.top, &at))
 		{
-			return DD_LIMIT;
+			atlas_copy(a, index, old, cur, copy.rect, at);
+			entry = atlas_entry_of(key, at, copy.left, copy.top, copy.format, 1);
+			if (atlas_store(a, cur, &entry))
+			{
+				*out = atlas_slot_from(&entry, cur);
+				return DD_OK;
+			}
 		}
-		atlas_copy(a, index, old, cur, copy.rect, at);
-		entry = atlas_entry_of(key, at, copy.left, copy.top, copy.format, 1);
-		if (!atlas_store(a, cur, &entry))
-		{
-			return DD_LIMIT;
-		}
-		*out = atlas_slot_from(&entry, cur);
+		// The current generation has no room: the glyph draws from the older, whose pixels stay until it is retired.
+		a->short_frame = true;
+		*out = atlas_slot_from(&copy, old);
 		return DD_OK;
+	}
+	if (full)
+	{
+		a->short_frame = true;
+		return DD_LIMIT;
 	}
 
 	memset(&raster, 0, sizeof raster);
@@ -569,16 +601,17 @@ static dd_status atlas_resolve_missing(draw_atlas* a, const draw_face face, cons
 	status = a->host->glyph(a->host->ctx, face, glyph, &raster);
 	if (status == DD_TOO_SMALL)
 	{
-		status = DD_LIMIT;
+		status = DD_LIMIT; // larger than the scratch the largest glyph fits
 	}
 	if (status != DD_OK)
 	{
-		return status;
+		// Memory may be found next time; any other failure would happen again.
+		return status == DD_NO_MEMORY ? status : atlas_refuse(a, cur, key, DRAW_GLYPH_COVERAGE, status, out);
 	}
 	index = atlas_format_index(raster.format, &format_ok);
 	if (!format_ok)
 	{
-		return DD_UNSUPPORTED;
+		return atlas_refuse(a, cur, key, DRAW_GLYPH_COVERAGE, DD_UNSUPPORTED, out);
 	}
 	if (raster.width <= 0 || raster.height <= 0)
 	{
@@ -592,24 +625,21 @@ static dd_status atlas_resolve_missing(draw_atlas* a, const draw_face face, cons
 	}
 	if (index == ATLAS_COLOUR && a->max_side[ATLAS_COLOUR] == 0)
 	{
-		entry = atlas_entry_of(key, (ld_rect){0, 0, 0, 0}, raster.left, raster.top, raster.format, 0);
-		if (!atlas_store(a, cur, &entry))
-		{
-			return DD_LIMIT;
-		}
-		return DD_UNSUPPORTED;
+		return atlas_refuse(a, cur, key, raster.format, DD_UNSUPPORTED, out);
 	}
 	{
-		const int32_t limit = index == ATLAS_COLOUR ? (int32_t)a->max_side[ATLAS_COLOUR] : (int32_t)a->max_glyph;
+		const uint32_t max_side = index == ATLAS_COLOUR && a->max_side[ATLAS_COLOUR] < a->max_glyph
+		                              ? a->max_side[ATLAS_COLOUR]
+		                              : a->max_glyph;
+		const int32_t limit = (int32_t)max_side;
 		if (raster.width > limit || raster.height > limit)
 		{
-			entry = atlas_entry_of(key, (ld_rect){0, 0, 0, 0}, raster.left, raster.top, raster.format, 0);
-			(void)atlas_store(a, cur, &entry);
-			return DD_LIMIT;
+			return atlas_refuse(a, cur, key, raster.format, DD_LIMIT, out);
 		}
 	}
 	if (!atlas_pack(a, index, raster.width, raster.height, &at))
 	{
+		a->short_frame = true;
 		return DD_LIMIT;
 	}
 	{
@@ -643,7 +673,7 @@ dd_status draw_atlas_resolve(draw_atlas* atlas, const draw_face face, const uint
 	if (e != NULL)
 	{
 		*out = atlas_slot_from(e, atlas->gen);
-		return DD_OK;
+		return e->refused;
 	}
 	return atlas_resolve_missing(atlas, face, glyph, out);
 }
@@ -690,20 +720,48 @@ ld_rect draw_atlas_take_dirty(draw_atlas* atlas, const draw_glyph_format format,
 	return r;
 }
 
+// The bytes of a page its packing has written: the rows up to the bottom of its current row, at the block's stride.
+static size_t atlas_used_bytes(const draw_atlas* a, const uint32_t f, const atlas_page* page)
+{
+	const int32_t rows = page->cur_y + page->row_h;
+	return (size_t)(rows < page->side ? rows : page->side) * (size_t)a->stride[f];
+}
+
 void draw_atlas_frame_begin(draw_atlas* atlas)
 {
 	bool overflow = false;
+	bool fresh;
+	bool short_frame;
 	uint32_t next = 0;
 	if (atlas == NULL)
 	{
 		return;
 	}
+	fresh = atlas->fresh;
+	short_frame = atlas->short_frame;
+	atlas->fresh = false;
+	atlas->short_frame = false;
 	for (uint32_t f = 0; f < ATLAS_FORMATS; ++f)
 	{
 		overflow = overflow || atlas->page[f][atlas->gen].overflow;
 	}
 	if (!overflow && (uint64_t)atlas->count[atlas->gen] * 4u < (uint64_t)atlas->entries * 3u)
 	{
+		atlas->hold = 0;
+		atlas->backoff = 0;
+		return;
+	}
+	if (atlas->hold > 0)
+	{
+		--atlas->hold;
+		return;
+	}
+	if (fresh && short_frame)
+	{
+		atlas->backoff = atlas->backoff == 0                    ? 1u
+		                 : atlas->backoff * 2u > ATLAS_MAX_HOLD ? (uint32_t)ATLAS_MAX_HOLD
+		                                                        : atlas->backoff * 2u;
+		atlas->hold = atlas->backoff - 1u;
 		return;
 	}
 
@@ -714,6 +772,10 @@ void draw_atlas_frame_begin(draw_atlas* atlas)
 	for (uint32_t f = 0; f < ATLAS_FORMATS; ++f)
 	{
 		atlas_page* page = &atlas->page[f][next];
+		if (atlas->pixels[f][next] != NULL && page->side > 0)
+		{
+			memset(atlas->pixels[f][next], 0, atlas_used_bytes(atlas, f, page));
+		}
 		page->side = (int32_t)atlas->initial_side[f];
 		page->cur_x = 0;
 		page->cur_y = 0;
@@ -722,6 +784,7 @@ void draw_atlas_frame_begin(draw_atlas* atlas)
 		page->dirty = (ld_rect){0, 0, 0, 0};
 	}
 	atlas->gen = next;
+	atlas->fresh = true;
 	++atlas->epoch;
 }
 
@@ -738,6 +801,10 @@ void draw_atlas_forget(draw_atlas* atlas)
 		for (uint32_t f = 0; f < ATLAS_FORMATS; ++f)
 		{
 			atlas_page* page = &atlas->page[f][g];
+			if (atlas->pixels[f][g] != NULL && page->side > 0)
+			{
+				memset(atlas->pixels[f][g], 0, atlas_used_bytes(atlas, f, page));
+			}
 			page->side = (int32_t)atlas->initial_side[f];
 			page->cur_x = 0;
 			page->cur_y = 0;
@@ -746,5 +813,9 @@ void draw_atlas_forget(draw_atlas* atlas)
 			page->dirty = (ld_rect){0, 0, 0, 0};
 		}
 	}
+	atlas->fresh = false;
+	atlas->short_frame = false;
+	atlas->hold = 0;
+	atlas->backoff = 0;
 	++atlas->epoch;
 }

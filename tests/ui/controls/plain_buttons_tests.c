@@ -304,6 +304,45 @@ static ui_test_fixture* buttons_begin(dd_test* t, const ui_app_def* tables, ui_v
 
 /* ---- Buttons -------------------------------------------------------------------------------------------------- */
 
+/* A disabled status command must not disappear when the theme's disabled ink matches the bar. */
+static void test_button_contrast(dd_test* t)
+{
+	static const ui_def defs[] = {
+		{.kind = UI_COLUMN, .children = 1, .flags = UI_CHROME, .state = offsetof(buttons_view, caption)},
+		{.kind = UI_BUTTON,
+	     .id = ID_PUSH,
+	     .style = UI_BUTTON_FLAT,
+	     .flags = UI_DISABLED,
+	     .state = offsetof(buttons_view, push),
+	     .text = DD_STR("Save")},
+	};
+	buttons_view v;
+	buttons_init(&v);
+	v.view.def = defs;
+	v.view.count = 2;
+	ui_test_fixture* fx = buttons_begin(t, NULL, &v.view);
+	if (fx == NULL) return;
+	for (int i = 0; i < 2; ++i)
+	{
+		ui_theme theme;
+		ui_theme_defaults(i == 0, &theme);
+		theme.chrome = theme.text_disabled = i == 0 ? 0xFF202020u : 0xFFE0E0E0u;
+		ui_window_set_theme(fx->window.w, &theme);
+		(void)ui_test_frame(&fx->window);
+		bool visible = false;
+		for (int y = 0; y < (int)v.push.control.bounds.height; ++y)
+		{
+			for (int x = 0; x < 640; ++x)
+			{
+				const uint32_t channel = ui_test_pixel(&fx->window, 0, x, y) & 255u;
+				if (i == 0 ? channel > 96u : channel < 160u) visible = true;
+			}
+		}
+		DD_EXPECT(t, visible);
+	}
+	ui_test_end(fx);
+}
+
 static void test_button_press(dd_test* t)
 {
 	buttons_view v;
@@ -1000,6 +1039,7 @@ static void test_buttons_golden(dd_test* t)
 }
 
 static const dd_test_case buttons_cases[] = {
+	{"button_contrast", test_button_contrast},
 	{"button_press", test_button_press},
 	{"button_press_let_go_outside", test_button_press_let_go_outside},
 	{"button_keys", test_button_keys},

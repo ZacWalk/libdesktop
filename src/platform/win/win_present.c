@@ -135,10 +135,19 @@ static void premultiply_rows(const win_dib* from, win_dib* to, ld_rect r)
 
 static dd_status present_layered(pf_native* n, const pf_frame* frame, ld_rect damage, HDC screen)
 {
+	const bool fresh_display = n->display.bitmap == NULL || n->display.width != n->dib.width ||
+	                           n->display.height != n->dib.height;
 	dd_status status = win_dib_ensure(&n->display, screen, n->dib.width, n->dib.height);
 	if (status != DD_OK)
 	{
 		return status;
+	}
+	if (fresh_display || !n->presented_once)
+	{
+		damage.left = 0;
+		damage.top = 0;
+		damage.right = n->dib.width;
+		damage.bottom = n->dib.height;
 	}
 	premultiply_rows(&n->dib, &n->display, damage);
 	SIZE size;
@@ -176,7 +185,9 @@ static dd_status present_cpu(pf_native* n, const pf_frame* frame, bool* presente
 	const int32_t width = frame->size.width;
 	const int32_t height = frame->size.height;
 	ld_rect damage = frame->damage;
-	const bool fresh = n->dib.bitmap == NULL || n->dib.width != width || n->dib.height != height;
+	const bool fresh_dib = n->dib.bitmap == NULL || n->dib.width != width || n->dib.height != height;
+	const bool fresh_display = n->layered &&
+	                           (n->display.bitmap == NULL || n->display.width != width || n->display.height != height);
 	dd_status status = win_dib_ensure(&n->dib, screen, width, height);
 	if (status != DD_OK)
 	{
@@ -184,7 +195,7 @@ static dd_status present_cpu(pf_native* n, const pf_frame* frame, bool* presente
 		return status;
 	}
 	/* A surface made new holds nothing: the whole frame is drawn into it. */
-	if (fresh)
+	if (fresh_dib || fresh_display || (n->layered && !n->presented_once))
 	{
 		damage.left = 0;
 		damage.top = 0;
@@ -233,6 +244,13 @@ static dd_status present_cpu(pf_native* n, const pf_frame* frame, bool* presente
 	return status;
 }
 
+static void refuse_gpu(pf_native* n, ld_size size)
+{
+	n->gpu_refused = true;
+	n->gpu_refused_size = size;
+	n->gpu_refused_device = win_gpu_generation();
+}
+
 dd_status pf_native_present(pf_native* n, const pf_frame* frame, bool* presented)
 {
 	*presented = false;
@@ -244,18 +262,27 @@ dd_status pf_native_present(pf_native* n, const pf_frame* frame, bool* presented
 	{
 		return DD_OK;
 	}
-	/* Nothing could be seen - minimised, hidden, on another desktop: the loop keeps the damage owed. */
+	/* Nothing could be seen - minimised, hidden, on another desktop: the loop keeps the damage owed, and the textures of
+	   pictures gone are let go now rather than at the next frame shown. */
 	if (!win_can_be_seen(n))
 	{
+		win_gpu_sweep(n, frame->textures);
 		return DD_OK;
 	}
 
+	/* A refusal is tried again once the window has another size or there is another device. */
+	if (n->gpu_refused &&
+	    (frame->size.width != n->gpu_refused_size.width || frame->size.height != n->gpu_refused_size.height ||
+	     win_gpu_generation() != n->gpu_refused_device))
+	{
+		n->gpu_refused = false;
+	}
 	const bool want_gpu = !frame->software && !n->layered && !n->gpu_refused && win.gpu_allowed;
 	if (want_gpu && n->gpu == NULL && win_gpu_usable())
 	{
 		if (!win_gpu_attach(n))
 		{
-			n->gpu_refused = true;
+			refuse_gpu(n, frame->size);
 		}
 	}
 	if (n->gpu != NULL)
@@ -265,10 +292,11 @@ dd_status pf_native_present(pf_native* n, const pf_frame* frame, bool* presented
 		{
 			return DD_OK;
 		}
-		/* The loop will recover a lost device after notifying the app. A window-specific failure is permanent. */
+		/* The loop will recover a lost device after notifying the app. A window-specific failure lasts until the
+		   window's size or the device changes. */
 		if (!win_gpu_loss_pending())
 		{
-			n->gpu_refused = true;
+			refuse_gpu(n, frame->size);
 			win_gpu_detach(n);
 		}
 		n->gpu_ready = false;

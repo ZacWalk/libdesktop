@@ -8,8 +8,10 @@
 // Purpose: sys_process_capture, a child run to its end with its output captured. The child is started by the backend; its
 // two output streams are read by asynchronous reads on the calling thread into the caller's scratch, so that a child
 // writing a lot to one stream cannot block the other, and its input is written by a thread of this file, which closes it
-// when it is written, so that a child that reads its input as it writes cannot block the reads. Everything the streams
-// produce is packed into one block when the child has ended and the streams are done.
+// when it is written, so that a child that reads its input as it writes cannot block the reads. Once the reads are done
+// the writer is stopped and woken (sys_pipe_feed), so input nobody reads - a descendant that inherited it and never reads
+// - cannot hold the capture past its end or its timeout. Everything the streams produce is packed into one block when the
+// child has ended and the streams are done.
 
 #include "sys_internal.h"
 
@@ -36,20 +38,41 @@ typedef struct sys_capture_stream
 	bool open;
 } sys_capture_stream;
 
-// The input the child reads, written by its thread and then closed so the child sees its end.
+// The input the child reads, written by its thread and then closed so the child sees its end. The pipe is closed by the
+// writer when it returns, or by the capture once the writer has been joined, never while a write may be using it.
 typedef struct sys_capture_input
 {
 	sys_file* pipe;
 	dd_view_u8 bytes;
 	sys_thread thread;
+	bool started;
+	uint32_t stop;
+	uint32_t returned;
 } sys_capture_input;
 
 static void sys_capture_write_main(void* ctx)
 {
 	sys_capture_input* input = (sys_capture_input*)ctx;
-	size_t done = 0;
 	// A child that ends before it has read all its input closes the pipe, and the write fails: what it read is its own.
-	(void)sys_pipe_write(input->pipe, input->bytes, &done, NULL);
+	sys_pipe_feed(input->pipe, input->bytes, &input->stop);
+	sys_file_close(input->pipe);
+	sys_atomic_store_u32(&input->returned, 1);
+}
+
+// Stops the writer, waking a write that nobody is reading until the writer has returned, and closes the input.
+static void sys_capture_end_input(sys_capture_input* input)
+{
+	if (input->started)
+	{
+		sys_atomic_store_u32(&input->stop, 1);
+		while (sys_atomic_load_u32(&input->returned) == 0)
+		{
+			sys_pipe_feed_wake(&input->thread);
+			sys_sleep_ms(1);
+		}
+		sys_thread_join(&input->thread);
+		input->started = false;
+	}
 	sys_file_close(input->pipe);
 }
 
@@ -286,15 +309,16 @@ static dd_status sys_capture_run(sys_process* process, dd_view_u8 input, uint32_
 	{
 		status = sys_read_init(&streams[1].read, &process->err, streams[1].buffer, error);
 	}
+	feed.pipe = &process->in;
 	if (status == DD_OK && input.len != 0)
 	{
-		feed.pipe = &process->in;
 		feed.bytes = input;
 		status = sys_thread_start(&feed.thread, sys_capture_write_main, &feed, error);
+		feed.started = status == DD_OK;
 	}
 	if (status == DD_OK && input.len == 0)
 	{
-		sys_file_close(&process->in);
+		sys_file_close(feed.pipe);
 	}
 	if (status == DD_OK)
 	{
@@ -311,8 +335,7 @@ static dd_status sys_capture_run(sys_process* process, dd_view_u8 input, uint32_
 		(void)sys_process_kill(process, NULL);
 		(void)sys_process_wait(process, SYS_WAIT_INFINITE, &code, NULL);
 	}
-	sys_thread_join(&feed.thread);
-	sys_file_close(&process->in);
+	sys_capture_end_input(&feed);
 	sys_read_destroy(&streams[0].read);
 	sys_read_destroy(&streams[1].read);
 	if (status == DD_OK)

@@ -104,7 +104,7 @@ static int64_t diff_last_value(const ui_test_recorder* r, uint16_t type)
 
 static txt_buffer* diff_buffer(dd_test* t, const char* text)
 {
-	txt_buffer_config config;
+	txt_buffer_config config = {.alloc = NULL};
 	txt_buffer* b = NULL;
 	config.alloc = t->alloc;
 	if (!DD_EXPECT_OK(t, txt_buffer_create(&config, t->alloc, &b)))
@@ -303,6 +303,13 @@ static void test_diff_pointer_opens_and_drags(dd_test* t)
 	/* The bar between the sides, at the middle, drags the split. */
 	from.x = r.x + r.width * 0.5f;
 	from.y = r.y + v.diff.row_height * 2.5f;
+	const uint32_t idle = ui_test_pixel(&run.fx->window, 0, 320, 240);
+	(void)ui_test_move(&run.fx->window, from.x, from.y);
+	(void)ui_test_frame(&run.fx->window);
+	DD_EXPECT(t, idle != ui_test_pixel(&run.fx->window, 0, 320, 240));
+	(void)ui_test_move(&run.fx->window, from.x + 12.0f, from.y);
+	(void)ui_test_frame(&run.fx->window);
+	DD_EXPECT_EQ_U64(t, idle, ui_test_pixel(&run.fx->window, 0, 320, 240));
 	to.x = r.x + r.width * 0.25f;
 	to.y = from.y;
 	(void)ui_test_drag(&run.fx->window, from, to, 4);
@@ -374,12 +381,12 @@ static void test_diff_horizontal_bar_reserves_vertical_gutter(dd_test* t)
 		v.diff.unified = mode;
 		ui_update(&v.view, ID_DIFF);
 		(void)ui_test_frame(&run.fx->window);
-		const int32_t height = (int32_t)ceilf(v.diff.scroll.content.height);
+		const int32_t height = (int32_t)ceil(v.diff.scroll.content.height);
 
 		ui_test_resize(&run.fx->window, (ld_size){width, height + bar}, 1.0f);
 		(void)ui_test_frame(&run.fx->window);
-		DD_EXPECT(t, v.diff.scroll.content.width > v.diff.scroll.viewport.width);
-		DD_EXPECT(t, v.diff.scroll.content.height <= v.diff.scroll.viewport.height);
+		DD_EXPECT(t, v.diff.scroll.content.width > (double)v.diff.scroll.viewport.width);
+		DD_EXPECT(t, v.diff.scroll.content.height <= (double)v.diff.scroll.viewport.height);
 		const float full = v.diff.scroll.viewport.width;
 		const diff_node before = diff_find(run.fx, &v.view, UI_ROLE_LIST_ITEM, "changed -2,1 +2,1");
 		DD_EXPECT(t, before.found);
@@ -388,8 +395,8 @@ static void test_diff_horizontal_bar_reserves_vertical_gutter(dd_test* t)
 		/* Only the horizontal bar makes the rows too tall. The hit/snapshot width and text both lose the gutter. */
 		ui_test_resize(&run.fx->window, (ld_size){width, height}, 1.0f);
 		(void)ui_test_frame(&run.fx->window);
-		DD_EXPECT(t, v.diff.scroll.content.height <= (float)height);
-		DD_EXPECT(t, v.diff.scroll.content.height > v.diff.scroll.viewport.height);
+		DD_EXPECT(t, v.diff.scroll.content.height <= (double)height);
+		DD_EXPECT(t, v.diff.scroll.content.height > (double)v.diff.scroll.viewport.height);
 		DD_EXPECT(t, v.diff.scroll.viewport.width < full);
 		const diff_node after = diff_find(run.fx, &v.view, UI_ROLE_LIST_ITEM, "changed -2,1 +2,1");
 		DD_EXPECT(t, after.found);

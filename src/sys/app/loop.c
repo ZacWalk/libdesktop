@@ -13,9 +13,9 @@
 static void loop_main(void* ctx)
 {
 	sys_loop* loop = (sys_loop*)ctx;
-	loop->thread_id = sys_thread_id();
+	sys_atomic_store_uptr(&loop->thread_id, (uintptr_t)sys_thread_id());
 	loop->fn(loop, loop->ctx);
-	loop->thread_id = 0;
+	sys_atomic_store_uptr(&loop->thread_id, 0);
 }
 
 dd_status sys_loop_start(sys_loop* loop, sys_loop_fn fn, void* ctx, dd_error* error)
@@ -35,7 +35,13 @@ dd_status sys_loop_start(sys_loop* loop, sys_loop_fn fn, void* ctx, dd_error* er
 	}
 	if (status == DD_OK)
 	{
+		// Set started before spawning the thread so the loop thread observes started == true immediately.
+		loop->started = true;
 		status = sys_thread_start(&loop->thread, loop_main, loop, error);
+		if (status != DD_OK)
+		{
+			loop->started = false;
+		}
 	}
 	if (status != DD_OK)
 	{
@@ -43,7 +49,6 @@ dd_status sys_loop_start(sys_loop* loop, sys_loop_fn fn, void* ctx, dd_error* er
 		sys_event_destroy(&loop->stop);
 		return status;
 	}
-	loop->started = true;
 	return DD_OK;
 }
 
@@ -92,7 +97,7 @@ void sys_loop_stop(sys_loop* loop)
 	}
 	sys_loop_request_stop(loop);
 	// Called by the loop itself, it cannot join its own thread: it returns, and its owner stops it from elsewhere.
-	if (loop->thread_id == sys_thread_id())
+	if (sys_atomic_load_uptr(&loop->thread_id) == sys_thread_id())
 	{
 		return;
 	}

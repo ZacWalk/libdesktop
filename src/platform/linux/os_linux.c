@@ -528,6 +528,11 @@ bool sdl_os_file_dialogs_available(void)
 
 /* Linux has no spell checker of the system's here: no edit is checked, and PF_CAP_SPELLING stays clear, so ui is given
    no spelling hooks. */
+bool sdl_os_spell_available(void)
+{
+	return false;
+}
+
 dd_status sdl_os_spell_open(dd_string language, uintptr_t* handle)
 {
 	(void)language;
@@ -558,6 +563,14 @@ dd_status sdl_os_spell_add(uintptr_t handle, dd_string word)
 	(void)handle;
 	(void)word;
 	return DD_UNSUPPORTED;
+}
+
+void sdl_os_shell_end(void)
+{
+}
+
+void sdl_os_menu_end(void)
+{
 }
 
 /* Linux has no menu bar of the system's: ui draws its own in the window, and PF_CAP_GLOBAL_MENU stays clear, so the

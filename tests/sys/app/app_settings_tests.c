@@ -12,6 +12,7 @@
 
 #include "app_tests.h"
 
+#include <locale.h>
 #include <stdio.h>
 
 // A settings store with the block it lives in, which comes from alloc, as does the store's scratch.
@@ -281,9 +282,9 @@ static void settings_reads_crlf(dd_test* t)
 	{
 		return;
 	}
-	// An existing file is read, not replaced; trailing spaces are trimmed; a CRLF line's value reads without its return.
+	// An existing file is read, not replaced; trailing spaces in values are preserved; a CRLF line's value reads without its return.
 	DD_EXPECT(t, !sys_settings_root_created(store.settings));
-	DD_EXPECT_STR(t, "Alice",
+	DD_EXPECT_STR(t, "Alice   ",
 	              read_text(t, store.settings, "general", "name", dd_slice_u8_make(storage, sizeof storage)));
 	DD_EXPECT(t, sys_settings_get_u32(store.settings, s_("general"), s_("count"), &count) && count == 7);
 	// A section keeps its spaces; a line without an equals sign is not a setting; ';' and '#' begin comments.
@@ -753,6 +754,171 @@ static void settings_ini_refused(dd_test* t)
 	}
 }
 
+// Values that grow, again and again, take many times the store's bytes over its life: the space each leaves is reclaimed.
+static void settings_values_grow(dd_test* t)
+{
+	static char text[401];
+	uint8_t storage[512];
+	st_path p;
+	const dd_string path = st_path_in(t, &p, "grow.ini");
+	settings_store store;
+	memset(text, 'g', sizeof text - 1);
+	if (!open_ini(t, &store, path, 16))
+	{
+		return;
+	}
+	sys_settings_begin(store.settings);
+	bool all = true;
+	for (size_t n = 1; n < sizeof text; ++n)
+	{
+		all = all &&
+		      sys_settings_set_text(store.settings, s_("grow"), s_("a"), dd_string_make((const uint8_t*)text, n));
+		all = all && sys_settings_set_u32(store.settings, s_("grow"), s_("count"), (uint32_t)n);
+	}
+	DD_EXPECT(t, all);
+	DD_EXPECT_OK(t, sys_settings_commit(store.settings, NULL));
+	store_close(&store);
+	if (open_ini(t, &store, path, 16))
+	{
+		uint32_t count = 0;
+		DD_EXPECT(t, sys_settings_get_u32(store.settings, s_("grow"), s_("count"), &count));
+		DD_EXPECT_EQ_U64(t, sizeof text - 1, count);
+		DD_EXPECT_EQ_U64(t, sizeof text - 1,
+		                 read_text(t, store.settings, "grow", "a", dd_slice_u8_make(storage, sizeof storage)).len);
+		store_close(&store);
+	}
+}
+
+// The changes of a batch are written once, at the outermost commit.
+static void settings_batch(dd_test* t)
+{
+	st_path p;
+	const dd_string path = st_path_in(t, &p, "batch.ini");
+	settings_store store;
+	sys_path_state first;
+	sys_path_state during;
+	sys_path_state after;
+	uint32_t value = 0;
+	if (!open_ini(t, &store, path, 16))
+	{
+		return;
+	}
+	DD_EXPECT(t, sys_settings_set_u32(store.settings, s_("a"), s_("one"), 1));
+	DD_EXPECT_OK(t, sys_path_state_get(path, &first, NULL));
+	sys_settings_begin(store.settings);
+	sys_settings_begin(store.settings);
+	DD_EXPECT(t, sys_settings_set_u32(store.settings, s_("a"), s_("two"), 2));
+	DD_EXPECT(t, sys_settings_set_u32(store.settings, s_("a"), s_("three"), 3));
+	DD_EXPECT_OK(t, sys_settings_commit(store.settings, NULL));
+	DD_EXPECT(t, sys_settings_get_u32(store.settings, s_("a"), s_("three"), &value) && value == 3);
+	DD_EXPECT_OK(t, sys_path_state_get(path, &during, NULL));
+	DD_EXPECT_EQ_U64(t, first.index, during.index);
+	DD_EXPECT_OK(t, sys_settings_commit(store.settings, NULL));
+	DD_EXPECT_OK(t, sys_path_state_get(path, &after, NULL));
+	DD_EXPECT(t, after.index != first.index);
+	// A commit with nothing set writes nothing.
+	sys_settings_begin(store.settings);
+	DD_EXPECT_OK(t, sys_settings_commit(store.settings, NULL));
+	DD_EXPECT_OK(t, sys_path_state_get(path, &during, NULL));
+	DD_EXPECT_EQ_U64(t, after.index, during.index);
+	store_close(&store);
+	if (open_ini(t, &store, path, 16))
+	{
+		DD_EXPECT(t, sys_settings_get_u32(store.settings, s_("a"), s_("two"), &value) && value == 2);
+		DD_EXPECT(t, sys_settings_get_u32(store.settings, s_("a"), s_("three"), &value) && value == 3);
+		store_close(&store);
+	}
+}
+
+// Two stores over one file, as two instances of an application keep: each write keeps what the other wrote, and the
+// value set last wins.
+static void settings_stores_merge(dd_test* t)
+{
+	uint8_t storage[64];
+	st_path p;
+	const dd_string path = st_path_in(t, &p, "shared.ini");
+	settings_store first;
+	settings_store second;
+	settings_store reader;
+	if (!open_ini(t, &first, path, 16))
+	{
+		return;
+	}
+	if (open_ini(t, &second, path, 16))
+	{
+		DD_EXPECT(t, sys_settings_set_text(first.settings, s_("a"), s_("first"), s_("1")));
+		DD_EXPECT(t, sys_settings_set_text(first.settings, s_("a"), s_("both"), s_("first")));
+		DD_EXPECT(t, sys_settings_set_text(second.settings, s_("a"), s_("second"), s_("2")));
+		DD_EXPECT(t, sys_settings_set_text(second.settings, s_("a"), s_("both"), s_("second")));
+		DD_EXPECT(t, sys_settings_set_text(first.settings, s_("a"), s_("later"), s_("3")));
+		if (open_ini(t, &reader, path, 16))
+		{
+			const dd_slice_u8 room = dd_slice_u8_make(storage, sizeof storage);
+			DD_EXPECT_STR(t, "1", read_text(t, reader.settings, "a", "first", room));
+			DD_EXPECT_STR(t, "2", read_text(t, reader.settings, "a", "second", room));
+			DD_EXPECT_STR(t, "3", read_text(t, reader.settings, "a", "later", room));
+			DD_EXPECT_STR(t, "second", read_text(t, reader.settings, "a", "both", room));
+			store_close(&reader);
+		}
+		store_close(&second);
+	}
+	store_close(&first);
+}
+
+// A number is written and read with a point whatever the C locale's decimal separator is.
+static void settings_numbers_any_locale(dd_test* t)
+{
+	static const char* const comma_locales[] = {"de-DE", "de_DE.UTF-8", "de_DE", "fr_FR.UTF-8"};
+	uint8_t file[256];
+	char was[128];
+	st_path p;
+	const dd_string path = st_path_in(t, &p, "locale.ini");
+	settings_store store;
+	double value = 0;
+	const char* current = setlocale(LC_NUMERIC, NULL);
+	(void)snprintf(was, sizeof was, "%s", current != NULL ? current : "C");
+	for (size_t i = 0; i < sizeof comma_locales / sizeof comma_locales[0]; ++i)
+	{
+		if (setlocale(LC_NUMERIC, comma_locales[i]) != NULL)
+		{
+			break;
+		}
+	}
+	if (open_ini(t, &store, path, 16))
+	{
+		DD_EXPECT(t, sys_settings_set_f64(store.settings, s_("n"), s_("half"), 1.5));
+		DD_EXPECT(t, sys_settings_set_text(store.settings, s_("n"), s_("quarter"), s_("2.25")));
+		DD_EXPECT(t, sys_settings_get_f64(store.settings, s_("n"), s_("half"), &value) && value == 1.5);
+		DD_EXPECT(t, sys_settings_get_f64(store.settings, s_("n"), s_("quarter"), &value) && value == 2.25);
+		DD_EXPECT(t, bytes_hold(file_text(t, path, file, sizeof file), "half=1.5"));
+		store_close(&store);
+	}
+	(void)setlocale(LC_NUMERIC, was);
+}
+
+// The stages a crashed write left beside the file are deleted at open; another file that only looks like one is not.
+static void settings_sweeps_stages(dd_test* t)
+{
+	st_path p;
+	st_path stage;
+	st_path other;
+	sys_file_info info;
+	settings_store store;
+	const dd_string path = st_path_in(t, &p, "swept.ini");
+	const dd_string stage_path = st_path_in(t, &stage, ".swept.ini.tmp-0123abcd.tmp");
+	const dd_string other_path = st_path_in(t, &other, ".swept.ini.tmp-0123abcg.tmp");
+	if (!sys_test_temp_write(t, stage_path, st_bytes("half")) || !sys_test_temp_write(t, other_path, st_bytes("keep")))
+	{
+		return;
+	}
+	if (open_ini(t, &store, path, 16))
+	{
+		DD_EXPECT_STATUS(t, DD_NOT_FOUND, sys_path_info(stage_path, &info, NULL));
+		DD_EXPECT_OK(t, sys_path_info(other_path, &info, NULL));
+		store_close(&store);
+	}
+}
+
 static const dd_test_case settings_cases[] = {
 	{"round_trip", settings_round_trip},
 	{"exact_file", settings_exact_file},
@@ -771,6 +937,11 @@ static const dd_test_case settings_cases[] = {
 	{"ini_rejects_partial_load", settings_ini_rejects_partial_load},
 	{"scratch_from_allocator", settings_scratch_from_allocator},
 	{"ini_refused", settings_ini_refused},
+	{"values_grow", settings_values_grow},
+	{"batch", settings_batch},
+	{"stores_merge", settings_stores_merge},
+	{"numbers_any_locale", settings_numbers_any_locale},
+	{"sweeps_stages", settings_sweeps_stages},
 };
 
 const dd_test_suite app_settings_suite = {"settings", settings_cases, sizeof settings_cases / sizeof settings_cases[0]};

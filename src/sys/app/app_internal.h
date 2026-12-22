@@ -25,6 +25,10 @@ dd_status sys_app_read_file(dd_string path, size_t limit, dd_arena* arena, dd_sl
 // Writes data to the file at path, replacing it, through a staged file beside it that is moved into place.
 dd_status sys_app_write_file_atomic(dd_string path, dd_view_u8 data, dd_error* error);
 
+// Deletes the stages sys_app_write_file_atomic left beside path when it stopped part way: a crash, or a power cut. The
+// caller makes sure no write of path is under way, as a stage being written would go too.
+void sys_app_sweep_stages(dd_string path);
+
 // The folder that holds path, without its last name, and that last name. Both separators are understood.
 dd_string sys_app_folder_of(dd_string path);
 dd_string sys_app_name_of(dd_string path);
@@ -71,6 +75,9 @@ typedef struct sys_program_rules
 } sys_program_rules;
 
 const sys_program_rules* sys_program_system_rules(void);
+
+// Whether path names an executable regular file, following symbolic links (app_win.c, app_posix.c).
+bool sys_program_is_file(dd_string path);
 
 // The system a console is planned for: this one (launch_win.c, launch_posix.c).
 sys_host sys_launch_system_host(void);

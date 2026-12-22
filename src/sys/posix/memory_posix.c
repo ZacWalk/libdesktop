@@ -108,11 +108,19 @@ dd_status sys_pages_decommit(const dd_slice_u8 pages, dd_error* error)
 		return DD_INVALID_ARGUMENT;
 	}
 	// The memory behind the pages goes back to the system; the access goes with it, as Windows' decommit takes it.
+	// On macOS, MADV_DONTNEED does not release or zero anonymous pages, so remap the range PROT_NONE with MAP_FIXED.
+#if defined(__APPLE__)
+	if (mmap(pages.p, pages.len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
+	{
+		return sys_posix_fail(error, errno);
+	}
+#else
 	(void)madvise(pages.p, pages.len, MADV_DONTNEED);
 	if (mprotect(pages.p, pages.len, PROT_NONE) != 0)
 	{
 		return sys_posix_fail(error, errno);
 	}
+#endif
 	return DD_OK;
 }
 

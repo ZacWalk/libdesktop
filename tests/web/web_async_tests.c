@@ -51,6 +51,9 @@ typedef struct collector
 	bool finished;
 	// Set before the request starts: the first piece is held this long, to play a consumer slower than the timeout.
 	uint32_t first_data_delay_ms;
+	// How often released was called, and the events before it.
+	uint32_t released;
+	size_t count_at_release;
 } collector;
 
 static void copy_text(char out[TEXT_BYTES], const dd_string text)
@@ -134,6 +137,15 @@ static void on_error(void* ctx, const dd_string message)
 	record(c, EVENT_ERROR);
 }
 
+static void on_released(void* ctx)
+{
+	collector* const c = (collector*)ctx;
+	sys_mutex_lock_exclusive(&c->lock);
+	++c->released;
+	c->count_at_release = c->count;
+	sys_mutex_unlock_exclusive(&c->lock);
+}
+
 typedef bool collector_test(const collector* c);
 
 static bool has_finished(const collector* c)
@@ -144,6 +156,11 @@ static bool has_finished(const collector* c)
 static bool has_data(const collector* c)
 {
 	return c->body_len != 0;
+}
+
+static bool was_released(const collector* c)
+{
+	return c->released != 0;
 }
 
 // Waits, for ms at most, until test holds. True when it did.
@@ -218,12 +235,14 @@ static dd_status start(web_async_session* session, const char* url, const web_re
 	web_request none;
 	memset(&none, 0, sizeof none);
 	web_async_callbacks callbacks;
+	memset(&callbacks, 0, sizeof callbacks);
 	callbacks.ctx = c;
 	callbacks.url = on_url;
 	callbacks.headers = on_headers;
 	callbacks.data = on_data;
 	callbacks.complete = on_complete;
 	callbacks.error = on_error;
+	callbacks.released = on_released;
 	dd_error error;
 	return web_async_get(session, dd_string_cstr(url), options != NULL ? options : &none, &callbacks, id, &error);
 }
@@ -368,6 +387,51 @@ static void a_cancel_stops_the_callbacks(dd_test* t)
 	web_server_stop(s);
 }
 
+// Every request that started is released once, after its last callback, however it ended; one that was refused is not.
+static void every_started_request_is_released_once(dd_test* t)
+{
+	web_server_canned answer = {200, "done", {NULL, 0}, NULL};
+	web_server_script slow = stalled_reply();
+	web_server* s = web_server_start(t);
+	web_async_session* session = s != NULL ? make_session(t, 3) : NULL;
+	if (session != NULL)
+	{
+		web_server_route(s, "/done", web_server_canned_route, &answer);
+		web_server_route(s, "/slow", web_server_scripted_route, &slow);
+		collector done = {0};
+		collector failed = {0};
+		collector cancelled = {0};
+		collector refused = {0};
+		char url[WEB_T_URL_BYTES];
+		uint64_t a = 0;
+		uint64_t b = 0;
+		uint64_t c = 0;
+		uint64_t d = 0;
+		DD_EXPECT_OK(t, start(session, web_t_url(url, web_server_port(s), "/done"), NULL, &done, &a));
+		DD_EXPECT_OK(t, start(session, web_t_url(url, web_server_closed_port(), "/"), NULL, &failed, &b));
+		DD_EXPECT_OK(t, start(session, web_t_url(url, web_server_port(s), "/slow"), NULL, &cancelled, &c));
+		DD_EXPECT_STATUS(t, DD_LIMIT, start(session, web_t_url(url, web_server_port(s), "/done"), NULL, &refused, &d));
+		if (DD_EXPECT(t, wait_until(&cancelled, 5000, has_data)))
+		{
+			web_async_cancel(session, c);
+		}
+		DD_EXPECT(t, wait_until(&done, 5000, was_released));
+		DD_EXPECT(t, wait_until(&failed, 5000, was_released));
+		DD_EXPECT(t, wait_until(&cancelled, 5000, was_released));
+		end_session(t, session);
+		DD_EXPECT_EQ_U64(t, 1, done.released);
+		DD_EXPECT_EQ_U64(t, event_count(&done), done.count_at_release);
+		DD_EXPECT(t, has_event(&done, EVENT_COMPLETE));
+		DD_EXPECT_EQ_U64(t, 1, failed.released);
+		DD_EXPECT_EQ_U64(t, event_count(&failed), failed.count_at_release);
+		DD_EXPECT(t, has_event(&failed, EVENT_ERROR));
+		DD_EXPECT_EQ_U64(t, 1, cancelled.released);
+		DD_EXPECT_EQ_U64(t, event_count(&cancelled), cancelled.count_at_release);
+		DD_EXPECT_EQ_U64(t, 0, refused.released);
+	}
+	web_server_stop(s);
+}
+
 static void a_cancel_frees_the_room_it_held(dd_test* t)
 {
 	web_server_script slow = stalled_reply();
@@ -439,6 +503,8 @@ static void a_stop_cancels_every_request_and_waits(dd_test* t)
 		if (DD_EXPECT(t, wait_until(&first, 5000, has_data)) && DD_EXPECT(t, wait_until(&second, 5000, has_data)))
 		{
 			web_async_stop(session);
+			DD_EXPECT_EQ_U64(t, 1, first.released);
+			DD_EXPECT_EQ_U64(t, 1, second.released);
 			const size_t first_at = event_count(&first);
 			const size_t second_at = event_count(&second);
 			sys_sleep_ms(500);
@@ -482,6 +548,25 @@ static void timeouts_and_limits_are_errors(dd_test* t)
 		DD_EXPECT(t, has_event(&timed, EVENT_ERROR));
 		DD_EXPECT(t, web_t_ms_since(started) < 2500);
 
+		// A server that trickles, moving within each operation's timeout, is given up on at the request's total.
+		web_server_script trickle = {{{"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nab", 0},
+		                              {"cd", 700},
+		                              {"ef", 700},
+		                              {"gh", 700}},
+		                             4};
+		web_server_route(s, "/trickle", web_server_scripted_route, &trickle);
+		collector totalled;
+		memset(&totalled, 0, sizeof totalled);
+		web_request total;
+		memset(&total, 0, sizeof total);
+		total.timeout_ms = 1000;
+		total.total_timeout_ms = 600;
+		const uint64_t trickle_started = sys_monotonic_ns();
+		DD_EXPECT_OK(t, start(session, web_t_url(url, web_server_port(s), "/trickle"), &total, &totalled, &id));
+		DD_EXPECT(t, wait_until(&totalled, 5000, has_finished));
+		DD_EXPECT(t, has_event(&totalled, EVENT_ERROR));
+		DD_EXPECT(t, web_t_ms_since(trickle_started) < 1800);
+
 		collector limited;
 		memset(&limited, 0, sizeof limited);
 		web_request capped;
@@ -491,6 +576,13 @@ static void timeouts_and_limits_are_errors(dd_test* t)
 		DD_EXPECT(t, wait_until(&limited, 5000, has_finished));
 		DD_EXPECT(t, has_event(&limited, EVENT_ERROR));
 		DD_EXPECT(t, !has_event(&limited, EVENT_COMPLETE));
+
+		collector limited_data;
+		memset(&limited_data, 0, sizeof limited_data);
+		DD_EXPECT_OK(t, start(session, "data:,0123456789abcdef", &capped, &limited_data, &id));
+		DD_EXPECT(t, wait_until(&limited_data, 5000, has_finished));
+		DD_EXPECT(t, has_event(&limited_data, EVENT_ERROR));
+		DD_EXPECT(t, !has_event(&limited_data, EVENT_COMPLETE));
 		end_session(t, session);
 	}
 	web_server_stop(s);
@@ -706,6 +798,7 @@ static const dd_test_case async_cases[] = {
 	{"a_get_delivers_url_headers_data_and_complete_in_order", a_get_delivers_url_headers_data_and_complete_in_order},
 	{"a_refused_connection_is_an_error", a_refused_connection_is_an_error},
 	{"a_cancel_stops_the_callbacks", a_cancel_stops_the_callbacks},
+	{"every_started_request_is_released_once", every_started_request_is_released_once},
 	{"a_cancel_frees_the_room_it_held", a_cancel_frees_the_room_it_held},
 	{"a_stop_cancels_every_request_and_waits", a_stop_cancels_every_request_and_waits},
 	{"timeouts_and_limits_are_errors", timeouts_and_limits_are_errors},

@@ -13,6 +13,9 @@
 #include "seams.h"
 
 #include "libdesktop/sys/file.h"
+#include "libdesktop/sys/thread.h"
+
+#include <sys/file.h>
 
 // The most one positional transfer moves, so a length always fits the system's signed size type.
 enum
@@ -265,6 +268,56 @@ dd_status sys_file_flush(const sys_file* file, dd_error* error)
 		return sys_posix_fail(error, errno);
 	}
 	return DD_OK;
+}
+
+// The longest pause between tries of a lock that is held, so a release is seen within it.
+enum
+{
+	SYS_POSIX_LOCK_PAUSE_MS = 50
+};
+
+dd_status sys_file_lock(const sys_file* file, const bool exclusive, const uint32_t wait_ms, dd_error* error)
+{
+	if (file->native == 0)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	const int fd = (int)(file->native - 1);
+	const int kind = exclusive ? LOCK_EX : LOCK_SH;
+	const uint64_t start = sys_monotonic_ns();
+	uint32_t pause = 1;
+	for (;;)
+	{
+		if (flock(fd, wait_ms == SYS_WAIT_INFINITE ? kind : kind | LOCK_NB) == 0)
+		{
+			return DD_OK;
+		}
+		const int code = errno;
+		if (code == EINTR)
+		{
+			continue;
+		}
+		if (code != EWOULDBLOCK)
+		{
+			return sys_posix_fail(error, code);
+		}
+		const uint64_t waited_ms = (sys_monotonic_ns() - start) / 1000000u;
+		if (waited_ms >= wait_ms)
+		{
+			return dd_fail(error, DD_TIMEOUT, dd_string_cstr("another process holds the file's lock"));
+		}
+		const uint64_t left = wait_ms - waited_ms;
+		sys_sleep_ms(pause < left ? pause : (uint32_t)left);
+		pause = pause * 2 < SYS_POSIX_LOCK_PAUSE_MS ? pause * 2 : SYS_POSIX_LOCK_PAUSE_MS;
+	}
+}
+
+void sys_file_unlock(const sys_file* file)
+{
+	if (file->native != 0)
+	{
+		(void)flock((int)(file->native - 1), LOCK_UN);
+	}
 }
 
 dd_status sys_file_position(const sys_file* file, uint64_t* position, dd_error* error)

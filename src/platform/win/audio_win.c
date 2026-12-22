@@ -36,10 +36,10 @@ enum
 };
 
 /* The default output and what it plays. Its voices are the mixer's, under the output's lock; the engine lives while a
-   sound or a stream holds it, and the output is opened for the first one. */
+   sound or a stream holds it, and its memory comes from the process heap so it never depends on a single voice's
+   allocator. */
 typedef struct win_engine
 {
-	dd_allocator alloc; /* the first holder's, which its output's memory comes from */
 	pf_mixer mixer;
 	uint8_t chunk[PF_MIX_CHUNK_FRAMES * WIN_SOURCE_MAX_CHANNELS * 4];
 	win_output* output;
@@ -62,10 +62,9 @@ typedef struct win_stream
 	sys_event wake; /* automatic: pf_audio_stream_wake */
 } win_stream;
 
-/* The one engine of the process, and the lock that makes and ends it. The render thread never takes this lock, so the
-   thread that releases the last holder may end the output. */
+/* The one engine of the process, and the lock that makes and ends it. The render thread never takes this lock, and
+   engine_release drops it before joining the render thread. */
 static win_engine* s_engine;
-static win_engine engine_storage;
 static sys_mutex engine_lock;
 
 /* ---- Helpers ----------------------------------------------------------------------------------------------------- */
@@ -157,18 +156,14 @@ dd_status pf_audio_devices(pf_audio_device_slice out, size_t* count)
 
 	const bool joined = com_join_here();
 	dd_status status = DD_UNSUPPORTED;
-	/* The run's memory where a run is going; outside one, what fits the stack, which holds the endpoints of any
-	   machine. */
-	uint8_t storage[16384];
+	/* The run's memory where a run is going; outside one, the process heap, so the stack frame stays small. */
+	const dd_allocator* arena_alloc = pf_core_alloc();
+	if (arena_alloc == NULL)
+	{
+		arena_alloc = sys_heap_allocator();
+	}
 	dd_arena arena;
-	if (pf_core_alloc() != NULL)
-	{
-		win_arena(&arena, 8192);
-	}
-	else
-	{
-		dd_arena_init(&arena, dd_slice_u8_make(storage, sizeof storage));
-	}
+	dd_arena_init_growable(&arena, arena_alloc, 8192);
 	IMMDeviceEnumerator* enumerator = NULL;
 	IMMDeviceCollection* collection = NULL;
 	UINT reported = 0;
@@ -320,11 +315,15 @@ static void engine_source(void* ctx, win_output* output, uint32_t frames)
 }
 
 /* Under engine_lock. */
-static dd_status engine_open_locked(const dd_allocator* alloc)
+static dd_status engine_open_locked(void)
 {
-	win_engine* e = &engine_storage;
+	const dd_allocator* heap = sys_heap_allocator();
+	win_engine* e = (win_engine*)dd_alloc(heap, sizeof *e);
+	if (e == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
 	memset(e, 0, sizeof *e);
-	e->alloc = *alloc;
 
 	win_output_spec spec;
 	memset(&spec, 0, sizeof spec);
@@ -333,23 +332,24 @@ static dd_status engine_open_locked(const dd_allocator* alloc)
 	spec.reconnect = true;
 	spec.source = engine_source;
 	spec.ctx = e;
-	spec.alloc = &e->alloc;
+	spec.alloc = heap;
 	const dd_status status = win_output_open(&spec, &e->output);
 	if (status != DD_OK)
 	{
+		dd_free(heap, e, sizeof *e);
 		return status;
 	}
 	s_engine = e;
 	return DD_OK;
 }
 
-static dd_status engine_acquire(const dd_allocator* alloc, win_engine** out)
+static dd_status engine_acquire(win_engine** out)
 {
 	sys_mutex_lock_exclusive(&engine_lock);
 	dd_status status = DD_OK;
 	if (s_engine == NULL)
 	{
-		status = engine_open_locked(alloc);
+		status = engine_open_locked();
 	}
 	if (status == DD_OK)
 	{
@@ -360,9 +360,10 @@ static dd_status engine_acquire(const dd_allocator* alloc, win_engine** out)
 	return status;
 }
 
-/* The last holder ends the output: its render thread is joined, and the engine goes with it. */
+/* The last holder ends the output: engine_lock is dropped before joining its render thread. */
 static void engine_release(win_engine* e)
 {
+	win_engine* close_me = NULL;
 	sys_mutex_lock_exclusive(&engine_lock);
 	if (e->holders > 0)
 	{
@@ -371,10 +372,15 @@ static void engine_release(win_engine* e)
 	if (e->holders == 0 && s_engine == e)
 	{
 		s_engine = NULL;
-		win_output_close(e->output);
-		e->output = NULL;
+		close_me = e;
 	}
 	sys_mutex_unlock_exclusive(&engine_lock);
+	if (close_me != NULL)
+	{
+		win_output_close(close_me->output);
+		close_me->output = NULL;
+		dd_free(sys_heap_allocator(), close_me, sizeof *close_me);
+	}
 }
 
 static void* probe_alloc(void* ctx, size_t size)
@@ -444,7 +450,7 @@ dd_status pf_sound_create(dd_view_u8 wav, const dd_allocator* alloc, pf_sound* o
 		return DD_INVALID_ARGUMENT;
 	}
 	win_engine* e = NULL;
-	dd_status status = engine_acquire(alloc, &e);
+	dd_status status = engine_acquire(&e);
 	if (status != DD_OK)
 	{
 		return status;
@@ -613,7 +619,7 @@ dd_status pf_audio_stream_open(uint32_t sample_rate, uint32_t channels, uint32_t
 	}
 
 	win_engine* e = NULL;
-	dd_status status = engine_acquire(alloc, &e);
+	dd_status status = engine_acquire(&e);
 	if (status != DD_OK)
 	{
 		return status;
@@ -768,9 +774,26 @@ bool pf_audio_stream_write(pf_audio_stream* stream, dd_view_u8 block)
 	{
 		return false;
 	}
-	win_output_lock(s->engine->output);
-	const bool taken = pf_mix_stream_write(s->mix, block);
-	win_output_unlock(s->engine->output);
+	pf_mix_ring_buf buf = {NULL, 0};
+	bool taken = false;
+	for (;;)
+	{
+		win_output_lock(s->engine->output);
+		const size_t need = pf_mix_stream_need(s->mix, block);
+		if (need == 0 || buf.cap >= need)
+		{
+			taken = pf_mix_stream_write_locked(s->mix, block, &buf);
+			win_output_unlock(s->engine->output);
+			break;
+		}
+		win_output_unlock(s->engine->output);
+		pf_mix_stream_free_buf(s->mix, &buf);
+		if (!pf_mix_stream_alloc_buf(s->mix, need, &buf))
+		{
+			break;
+		}
+	}
+	pf_mix_stream_free_buf(s->mix, &buf);
 	return taken;
 }
 

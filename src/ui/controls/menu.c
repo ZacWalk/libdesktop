@@ -305,7 +305,7 @@ static ld_rectf menu_inner(const ui_ctx* c, ld_rectf b)
 static bool menu_row_at(ui_ctx* c, const ui_menu_state* s, ld_pointf at, uint32_t* index, menu_row* row, ld_rectf* rect)
 {
 	ld_rectf inner = menu_inner(c, s->control.bounds);
-	float y = inner.y - s->scroll.offset.y;
+	float y = inner.y - (float)s->scroll.offset.y;
 	menu_walk w;
 	if (!ld_rectf_contains(inner, at))
 	{
@@ -330,7 +330,7 @@ static bool menu_row_at(ui_ctx* c, const ui_menu_state* s, ld_pointf at, uint32_
 static bool menu_row_find(ui_ctx* c, const ui_menu_state* s, uint32_t index, menu_row* row, ld_rectf* rect)
 {
 	ld_rectf inner = menu_inner(c, s->control.bounds);
-	float y = inner.y - s->scroll.offset.y;
+	float y = inner.y - (float)s->scroll.offset.y;
 	menu_walk w;
 	menu_walk_begin(&w, c, s);
 	while (menu_walk_next(&w, row))
@@ -382,7 +382,7 @@ static void menu_init(ui_ctx* c, const ui_def* d, void* state)
 	(void)d;
 	s->open = 0;
 	s->hover_at = 0.0;
-	s->scroll.offset = ui_pointf(0.0f, 0.0f);
+	s->scroll.offset = (ui_scroll_point){0.0, 0.0};
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
 }
@@ -511,7 +511,7 @@ static void menu_paint(ui_paint* p, const ui_def* d, void* state)
 	ui_menu_state* s = (ui_menu_state*)state;
 	ld_rectf b = s->control.bounds;
 	ld_rectf inner = menu_inner(c, b);
-	float y = inner.y - s->scroll.offset.y;
+	float y = inner.y - (float)s->scroll.offset.y;
 	menu_walk w;
 	menu_row row;
 	bool clipped;
@@ -556,7 +556,7 @@ static void menu_hot(ui_input_ctx* ic, ui_menu_state* s, uint32_t hot)
 		return;
 	}
 	if (ui_scroller_reveal(&s->scroll,
-	                       ui_rectf(0.0f, rect.y - (menu_inner(c, s->control.bounds).y - s->scroll.offset.y),
+	                       ui_rectf(0.0f, rect.y - (menu_inner(c, s->control.bounds).y - (float)s->scroll.offset.y),
 	                                rect.width, rect.height)))
 	{
 		ui_ctx_dirty(c);
@@ -619,22 +619,69 @@ static void menu_activate(ui_input_ctx* ic, ui_menu_state* s, uint32_t index)
 	menu_choose(ic, s, index, &row);
 }
 
-/* The selectable row step places from hot (+ 1; 0: none), round from one end to the other; 0 for none. */
-static uint32_t menu_step(ui_ctx* c, const ui_menu_state* s, uint32_t hot, int32_t step)
+/* The selectable row delta places from hot (+ 1; 0: none) in one linear walk; wraps when wrap is true. */
+static uint32_t menu_step_by(ui_ctx* c, const ui_menu_state* s, uint32_t hot, int32_t delta, bool wrap)
 {
-	uint32_t n = s->rows;
-	uint32_t at = hot != 0 && hot <= n ? hot - 1 : (step < 0 ? 0 : n - 1);
-	for (uint32_t tries = 0; tries < n; ++tries)
+	menu_walk w;
+	menu_row row;
+	if (delta == 0)
 	{
-		menu_row row;
-		ld_rectf rect;
-		at = step < 0 ? (at == 0 ? n - 1 : at - 1) : (at + 1 >= n ? 0 : at + 1);
-		if (menu_row_find(c, s, at, &row, &rect) && menu_selectable(&row))
-		{
-			return at + 1;
-		}
+		return hot;
 	}
-	return 0;
+	if (delta > 0)
+	{
+		const uint32_t count = (uint32_t)delta;
+		uint32_t first_sel = 0;
+		uint32_t target = 0;
+		uint32_t steps = 0;
+		menu_walk_begin(&w, c, s);
+		while (menu_walk_next(&w, &row))
+		{
+			if (!menu_selectable(&row))
+			{
+				continue;
+			}
+			if (first_sel == 0)
+			{
+				first_sel = w.index;
+			}
+			if (w.index > hot && steps < count)
+			{
+				target = w.index;
+				steps += 1;
+			}
+		}
+		if (target != 0)
+		{
+			return target;
+		}
+		return wrap ? first_sel : hot;
+	}
+	{
+		uint32_t ring[MENU_PAGE];
+		const uint32_t count = (uint32_t)(-delta) > (uint32_t)MENU_PAGE ? (uint32_t)MENU_PAGE : (uint32_t)(-delta);
+		uint32_t seen = 0;
+		uint32_t last_sel = 0;
+		menu_walk_begin(&w, c, s);
+		while (menu_walk_next(&w, &row))
+		{
+			if (!menu_selectable(&row))
+			{
+				continue;
+			}
+			last_sel = w.index;
+			if (hot == 0 || w.index < hot)
+			{
+				ring[seen % count] = w.index;
+				seen += 1;
+			}
+		}
+		if (seen != 0)
+		{
+			return ring[seen >= count ? (seen % count) : 0];
+		}
+		return wrap ? last_sel : hot;
+	}
 }
 
 /* The rows whose mnemonic is key: the one to choose where it is the only one, else the next of them after hot. */
@@ -682,25 +729,13 @@ static bool menu_key(ui_input_ctx* ic, ui_menu_state* s, const ui_input* in)
 	switch (in->key)
 	{
 	case UI_KEY_DOWN:
-	case UI_KEY_UP: menu_hot(ic, s, menu_step(c, s, s->hot, in->key == UI_KEY_DOWN ? 1 : -1)); return true;
+	case UI_KEY_UP: menu_hot(ic, s, menu_step_by(c, s, s->hot, in->key == UI_KEY_DOWN ? 1 : -1, true)); return true;
 	case UI_KEY_PAGE_DOWN:
 	case UI_KEY_PAGE_UP:
-	{
-		uint32_t hot = s->hot;
-		for (uint32_t k = 0; k < MENU_PAGE; ++k)
-		{
-			uint32_t next = menu_step(c, s, hot, in->key == UI_KEY_PAGE_DOWN ? 1 : -1);
-			if (next == 0 || (in->key == UI_KEY_PAGE_DOWN ? next < hot : (hot != 0 && next > hot)))
-			{
-				break;
-			}
-			hot = next;
-		}
-		menu_hot(ic, s, hot);
+		menu_hot(ic, s, menu_step_by(c, s, s->hot, in->key == UI_KEY_PAGE_DOWN ? MENU_PAGE : -MENU_PAGE, false));
 		return true;
-	}
-	case UI_KEY_HOME: menu_hot(ic, s, menu_step(c, s, 0, 1)); return true;
-	case UI_KEY_END: menu_hot(ic, s, menu_step(c, s, 0, -1)); return true;
+	case UI_KEY_HOME: menu_hot(ic, s, menu_step_by(c, s, 0, 1, true)); return true;
+	case UI_KEY_END: menu_hot(ic, s, menu_step_by(c, s, 0, -1, true)); return true;
 	case UI_KEY_ENTER:
 	case UI_KEY_SPACE:
 		if (has_hot && (in->mods & UI_MOD_REPEAT) == 0)
@@ -758,6 +793,11 @@ static bool menu_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 	switch (in->kind)
 	{
 	case UI_IN_POINTER_MOVE:
+		if (ui_scroller_input(ic, &s->scroll, inner, in))
+		{
+			ui_ctx_dirty(c);
+			return true;
+		}
 		if (!menu_row_at(c, s, in->at, &index, &row, &rect) || !menu_selectable(&row))
 		{
 			return true;
@@ -784,12 +824,22 @@ static bool menu_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		ui_ctx_dirty(c);
 		return true;
 	case UI_IN_POINTER_DOWN:
+		if (ui_scroller_input(ic, &s->scroll, inner, in))
+		{
+			ui_ctx_dirty(c);
+			return true;
+		}
 		if (menu_row_at(c, s, in->at, &index, &row, &rect) && row.kind == MENU_ROW_SUBMENU)
 		{
 			menu_open_sub(ic, s, index, &row, rect);
 		}
 		return true;
 	case UI_IN_POINTER_UP:
+		if (ui_scroller_input(ic, &s->scroll, inner, in))
+		{
+			ui_ctx_dirty(c);
+			return true;
+		}
 		if (in->button == UI_POINTER_LEFT || in->button == UI_POINTER_RIGHT)
 		{
 			if (menu_row_at(c, s, in->at, &index, &row, &rect) && row.kind != MENU_ROW_SUBMENU)
@@ -798,6 +848,13 @@ static bool menu_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 			}
 		}
 		return true;
+	case UI_IN_CAPTURE_LOST:
+		if (ui_scroller_input(ic, &s->scroll, inner, in))
+		{
+			ui_ctx_dirty(c);
+			return true;
+		}
+		return false;
 	case UI_IN_WHEEL:
 		if (ui_scroller_input(ic, &s->scroll, inner, in))
 		{
@@ -850,7 +907,7 @@ static void menu_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 	ui_menu_state* s = (ui_menu_state*)state;
 	menu_row row;
 	ld_rectf rect;
-	float top = menu_inner(c, s->control.bounds).y - s->scroll.offset.y;
+	float top = menu_inner(c, s->control.bounds).y - (float)s->scroll.offset.y;
 	(void)d;
 	if (key == 0 || key > s->rows || !menu_row_find(c, s, (uint32_t)key - 1, &row, &rect))
 	{
@@ -867,12 +924,12 @@ static void menu_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_
 	ui_ctx* c = ui_snapshot_base(sc);
 	const ui_menu_state* s = (const ui_menu_state*)state;
 	ld_rectf inner = menu_inner(c, s->control.bounds);
-	float y = inner.y - s->scroll.offset.y;
+	float y = inner.y - (float)s->scroll.offset.y;
 	menu_walk w;
 	menu_row row;
 	(void)d;
 	node->actions |= UI_CAN_DISMISS | UI_CAN_SCROLL;
-	if (s->scroll.content.height > s->scroll.viewport.height)
+	if (s->scroll.content.height > (double)s->scroll.viewport.height)
 	{
 		node->state |= UI_STATE_SCROLLABLE;
 	}
@@ -942,7 +999,7 @@ static bool menu_find(ui_ctx* c, const ui_menu_state* s, const ui_action* action
 	menu_walk w;
 	if (action->key != 0)
 	{
-		if (action->key > s->rows && s->rows != 0)
+		if (action->key > UINT32_MAX || (action->key > s->rows && s->rows != 0))
 		{
 			return false;
 		}

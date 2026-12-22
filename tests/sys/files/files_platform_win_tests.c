@@ -7,10 +7,13 @@
 
 // Purpose: the Recycle Bin as the Trash tests find it on Windows: an item moved there is the $R and $I pair the bin keeps
 // in the folder of the account, on the item's own drive, found by the original path its $I file records, and taken out
-// again. Windows has no file rules of its own to test apart from the system, so its platform suite is empty. Fenced:
-// CMake builds it on Windows alone.
+// again. Its platform suite holds the file rules of Windows' own: a name with a lone surrogate, which NTFS allows, lists
+// as WTF-8 and opens and deletes by that name; and a path's state, however it is asked for, agrees with a handle's.
+// Fenced: CMake builds it on Windows alone.
 
 #include "files_tests.h"
+
+#include <windows.h>
 
 bool files_trash_prepare(dd_test* t)
 {
@@ -181,4 +184,111 @@ bool files_trash_take(dd_test* t, dd_string item, const char* leaf)
 	return DD_EXPECT(t, found);
 }
 
-const dd_test_suite files_platform_suite = {"platform", NULL, 0};
+// A name holding U+D800 alone lists as its WTF-8 bytes, ED A0 80, and that name opens and deletes the file.
+static void platform_lone_surrogate_name_round_trips(dd_test* t)
+{
+	st_path rp;
+	st_path p;
+	const dd_string root = st_dir(t, &rp, "surrogate");
+	if (root.len == 0)
+	{
+		return;
+	}
+	wchar_t wide[1024];
+	const int units = MultiByteToWideChar(CP_UTF8, 0, (LPCCH)root.p, (int)root.len, wide, 1000);
+	if (!DD_EXPECT(t, units > 0))
+	{
+		return;
+	}
+	static const wchar_t leaf[] = {L'\\', L'a', 0xD800, L'b', L'.', L't', L'x', L't', 0};
+	memcpy(wide + units, leaf, sizeof leaf);
+	const HANDLE made = CreateFileW(wide, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (!DD_EXPECT(t, made != INVALID_HANDLE_VALUE))
+	{
+		return;
+	}
+	DWORD wrote = 0;
+	(void)WriteFile(made, "abc", 3, &wrote, NULL);
+	CloseHandle(made);
+
+	static const char name[] = "a\xED\xA0\x80"
+							   "b.txt";
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, t->alloc, 0);
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	const dd_block* listing = NULL;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	if (DD_EXPECT_OK(t, sys_listing_list(root, true, &scratch, &pack, &listing, &error)))
+	{
+		const sys_entry* found = files_find(listing, name);
+		DD_EXPECT(t, found != NULL && found->size == 3);
+		dd_block_free(listing, t->alloc);
+	}
+	dd_arena_free(&scratch);
+
+	const dd_string path = st_join(t, &p, root, name);
+	sys_file file;
+	const sys_open_mode read = {SYS_ACCESS_READ, SYS_OPEN_EXISTING, SYS_SHARE_ALL, 0, false};
+	if (DD_EXPECT_OK(t, sys_file_open(path, read, &file, &error)))
+	{
+		sys_file_close(&file);
+	}
+	DD_EXPECT_OK(t, sys_path_delete(path, &error));
+	DD_EXPECT(t, GetFileAttributesW(wide) == INVALID_FILE_ATTRIBUTES);
+	// A pair spelt as two lone surrogates is not WTF-8: it would be a second spelling of a name UTF-8 already has.
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
+	                 sys_file_open(st_join(t, &p, root, "\xED\xA0\x80\xED\xB0\x80"), read, &file, &error));
+}
+
+// A path's state, which asks GetFileInformationByName where Windows has it, holds what an open handle says of the file.
+static void platform_state_agrees_with_a_handle(dd_test* t)
+{
+	st_path rp;
+	st_path p;
+	const dd_string root = st_dir(t, &rp, "state");
+	if (root.len == 0 || !st_write_text(t, st_join(t, &p, root, "a.txt"), "abcde"))
+	{
+		return;
+	}
+	const dd_string path = st_join(t, &p, root, "a.txt");
+	sys_path_state state;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	if (!DD_EXPECT_OK(t, sys_path_state_get(path, &state, &error)))
+	{
+		return;
+	}
+	wchar_t wide[1024];
+	const int units = MultiByteToWideChar(CP_UTF8, 0, (LPCCH)path.p, (int)path.len, wide, 1023);
+	wide[units > 0 ? units : 0] = 0;
+	const HANDLE handle = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+	                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+	                                  FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	BY_HANDLE_FILE_INFORMATION info;
+	memset(&info, 0, sizeof info);
+	const bool got = handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &info);
+	if (handle != INVALID_HANDLE_VALUE)
+	{
+		CloseHandle(handle);
+	}
+	if (!DD_EXPECT(t, got))
+	{
+		return;
+	}
+	DD_EXPECT(t, state.presence == SYS_PRESENCE_FOUND);
+	DD_EXPECT(t, (state.flags & SYS_STATE_IDENTITY) != 0);
+	DD_EXPECT_EQ_U64(t, 5, state.size);
+	DD_EXPECT_EQ_U64(t, info.dwVolumeSerialNumber, state.volume);
+	DD_EXPECT_EQ_U64(t, ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow, state.index);
+	DD_EXPECT_OK(t, sys_path_state_get(st_join(t, &p, root, "missing.txt"), &state, &error));
+	DD_EXPECT(t, state.presence == SYS_PRESENCE_NOT_FOUND);
+}
+
+static const dd_test_case platform_cases[] = {
+	{"state_agrees_with_a_handle", platform_state_agrees_with_a_handle},
+	{"lone_surrogate_name_round_trips", platform_lone_surrogate_name_round_trips},
+};
+
+const dd_test_suite files_platform_suite = {"platform", platform_cases,
+                                            sizeof platform_cases / sizeof platform_cases[0]};

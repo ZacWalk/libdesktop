@@ -13,10 +13,16 @@ tests for a system.
 `client.h` sends one request to a host and waits for its answer.
 
 - **A request** is a `web_request` by value: the verb, path, query, headers and body, `no_redirects`, the response and
-  header limits, `timeout_ms` for each network operation, a sink and a cancel. Zeroed, it is a GET that follows up to
-  ten redirects, keeps the body in the response, has no limits and takes the host's 30 seconds.
+  header limits, `timeout_ms` for each network operation, `total_timeout_ms` for the whole request, a sink and a
+  cancel. Zeroed, it is a GET that follows up to ten redirects, keeps the body in the response, has no limits and takes
+  the host's 30 seconds for each operation, with no bound on the whole.
+- **The two timeouts.** `timeout_ms` bounds the wait for each operation - a connect, the headers, the next piece - so
+  a server that trickles a byte just inside it keeps a transfer alive. `total_timeout_ms` bounds the whole request,
+  counted from `web_send` or `web_async_get`, however it moves; a request past it fails as a timeout does.
 - **A host** (`web_host_config`: a name, a user agent, a port and `plain_http`; https is the default) holds the
-  connections to one place, shared by the threads that send to it. Making one sends nothing.
+  connections to one place, shared by the threads that send to it. Making one sends nothing. A host recovers from a
+  failed connection by itself, so it is never remade after an error: make it once, and destroy it only when no send
+  through it is in flight, as at shutdown.
 - **`web_send`** answers a packed `web_response`: the status, the last response's headers, the URL the redirects led
   to, the body, and the time to the headers and to the end. An HTTP error status is a response. Otherwise nothing is
   answered: `DD_INVALID_ARGUMENT`, with nothing sent, for a request that cannot be carried safely - a path with a space
@@ -53,8 +59,13 @@ tests for a system.
   that served it: only Windows pins the publisher.
 - **The file is staged** in the folder under a random name that keeps its extension, written through a sink, checked,
   and only then put over `<folder>/<file_name>` (`sys_path_replace`); a download that fails or is cancelled removes
-  it, leaving a file of that name untouched. A failure says why in `error` and in `log`, a line each: `DD_IO` for a
-  failed transfer, a status other than 200 or a refused check. A cancel answers `DD_OK` with an empty path.
+  it, leaving a file of that name untouched. The staged file stays open from its first byte until it is in place,
+  shared for reading and deleting alone, and the digest and the signature are read through that handle, so on Windows
+  nothing can write it between the check and the replace. A failure says why in `error` and in `log`, a line each:
+  `DD_IO` for a failed transfer, a status other than 200 or a refused check. A cancel answers `DD_OK` with an empty
+  path.
+- **Cancelling.** A download of tens of megabytes holds its worker for as long as it takes, so a caller that offers
+  to stop it passes a `cancel` and signals it from the stop; the download then ends wherever it waits.
 - **`web_updates_folder`** gives the updates folder alone, made if it is missing: `%LOCALAPPDATA%\<name>\updates` on
   Windows, `$XDG_CACHE_HOME` or `~/.cache` then `<stem>/updates` on Linux, and `~/Library/Caches/<stem>/updates` on
   macOS. `web_file_verify_sha256` holds a local file to a known digest: a mismatch is `DD_MALFORMED`.
@@ -79,8 +90,8 @@ one's fate, and sends or removes it. It never writes one.
   reached, 408 or 429 - is kept, with every report after it, for the next start. It makes network calls, so a worker
   runs it.
 - **One instance at a time.** Sending holds sys's instance lock `<stem>.crash-reports`; where another instance holds
-  it, nothing is sent and `DD_OK` answers. A stem with anything but letters, digits, '.', '_' and '-' names no lock and
-  is `DD_INVALID_ARGUMENT`.
+  it, nothing is sent and `DD_OK` answers. Spaces become underscores in the lock only. A resulting lock name too long
+  or containing anything but letters, digits, '.', '_' and '-' is `DD_INVALID_ARGUMENT`.
 - **The destination** also carries the system's version (empty takes `sys_os_version`), an optional `deflate` -
   without it the zip's files are stored - a `transport` that stands in for the network in tests, a `log`, and the
   `alloc` the sending grows through, which is required.
@@ -116,18 +127,27 @@ at once (1 to 1024). [threads.md](../../dd/docs/threads.md#callbacks) sets the r
   It reserves a slot under the session's lock, copies the callbacks table, the URL and the headers into it, queues it
   and wakes the worker. The id holds a generation above the slot's number, so an ended request's id names nothing.
 - **Who owns what.** Once `web_async_get` returns, the request is the session's: the caller's URL, options and table
-  may go. The caller keeps `callbacks.ctx`, and what it points to, until the request's last callback, `complete` or
-  `error`. A cancel does not wait, so a cancelled request's context is free only once `web_async_stop` or
-  `web_async_session_fini` returns. The body is never gathered: a `data` callback's bytes last for that call.
+  may go. The caller keeps `callbacks.ctx`, and what it points to, until `released`, which every request that
+  `web_async_get` accepted is given last, once, whether it completed, failed or was cancelled: nothing of the session
+  uses ctx after it, so a cancelled request's context is freed there. A caller without `released` keeps ctx until
+  `web_async_stop` or `web_async_session_fini` returns. The body is never gathered: a `data` callback's bytes last for
+  that call.
 - **The callbacks** come in order: `url` once, `headers` once (the status, the type, the length and the final
   Content-Range, empty when absent or ambiguous), `data` for each piece, then `complete`; or `error`, alone or after
   any of those, which also reports a URL that is not http or https with a host, a data: URL that cannot be read and a
-  request the backend cannot start. One request's callbacks never overlap. They run on the worker, which answers
-  data: URLs itself, or for a network transfer on Windows on WinHTTP's threads - never on the caller's thread or in a
-  UI - so a window application [posts](../../dd/docs/threads.md#posting) what they carry to its own mailbox.
+  request the backend cannot start; then `released`, always. One request's callbacks never overlap. They run on the
+  worker, which answers data: URLs itself, or for a network transfer on Windows on WinHTTP's threads - never on the
+  caller's thread or in a UI - so a window application [posts](../../dd/docs/threads.md#posting) what they carry to its
+  own mailbox.
+- **Callbacks are short.** On Windows different requests' callbacks run at once, on WinHTTP's threads; under libcurl
+  every request's callbacks run in turn on the one worker, so a `data` callback that decodes or writes holds up every
+  other transfer. A callback copies or posts what it is given and returns; code tested on Windows must not rely on
+  either order. The worker's passes visit only the slots up to the highest in use, so their cost follows the requests
+  in flight rather than `config.requests`.
 - **Cancelling.** `web_async_cancel` marks the request, tells the backend and returns: no callback that has not
-  started by then is made, but one already running may finish. An id that names nothing is ignored. WinHTTP's
-  handle-closing callback releases the request on Windows, and the worker elsewhere, freeing its copies.
+  started by then is made but `released`, and one already running may finish. An id that names nothing is ignored.
+  WinHTTP's handle-closing callback releases the request on Windows, and the worker elsewhere, freeing its copies and
+  calling `released`.
 - **Stopping.** `web_async_stop` cancels every request in flight and, off the worker, returns once each is released
   and none of their callbacks is running or to come. On the worker it only cancels, and a callback must not call it:
   on Windows the wait needs WinHTTP's threads free. The session takes requests again afterwards.
@@ -140,8 +160,8 @@ at once (1 to 1024). [threads.md](../../dd/docs/threads.md#callbacks) sets the r
 | --- | --- | --- |
 | `web_send` | WinHTTP's asynchronous mode: each operation is waited for until its deadline, the wait woken every 100 ms for a cancel | an easy handle on a multi handle, driven in a loop that wakes at the deadline, at libcurl's next timer or every 100 ms; a host keeps up to 4 idle easy handles |
 | The session | WinHTTP calls back on its own threads; the worker ends an operation past its deadline | the worker drives one multi handle and calls back from it, ending a transfer past its deadline |
-| The deadline | each operation's own, so the time a callback or a sink takes is never counted | pushed on each time the transfer moves; libcurl's connect timeout and a 1 byte/s low-speed limit apply too |
-| Redirects | `web_send`: WinHTTP's default policy, which refuses https to http; the session: always, https to http included | up to 10, and from an https host to https alone |
+| The deadline | each operation's own, so the time a callback or a sink takes is never counted; never past the request's total | pushed on each time the transfer moves, never past the request's total; libcurl's connect timeout and a 1 byte/s low-speed limit apply too |
+| Redirects | `web_send`: WinHTTP's default policy, which refuses https to http; the session: always, except https to http | up to 10, and from an https host to https alone |
 | TLS | 1.2 or later, with 1.3 and HTTP/2 where the Windows SDK has them | 1.2 or later, the peer and its name checked against the system's authorities |
 | Proxy | the system's, found automatically | the environment's, none for this machine |
 | `web_is_online` | WinINet's connected state | an interface that is up, running, not the loopback and has a routable address; online where the interfaces cannot be listed |

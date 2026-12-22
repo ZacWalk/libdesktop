@@ -20,7 +20,6 @@ set(libdesktop_text_headers
     include/libdesktop/text/buffer.h
     include/libdesktop/text/measure.h
     include/libdesktop/text/table.h
-    include/libdesktop/text/lines.h
 )
 
 set(libdesktop_text_sources
@@ -42,17 +41,11 @@ set(libdesktop_text_sources
     src/text/txt_markdown.c
     src/text/txt_buffer.c
     src/text/txt_table.c
-    src/text/txt_lines.c
 )
-
-# The code points the host's C runtime keeps unchanged where the Unicode case table maps them: data, not system calls,
-# chosen by system so that text compares as the system it runs on compares it.
-set(libdesktop_text_case_kept src/text/txt_case_kept_${LIBDESKTOP_BACKEND}.c)
 
 add_library(libdesktop-text STATIC
     ${libdesktop_text_headers}
-    ${libdesktop_text_sources}
-    ${libdesktop_text_case_kept})
+    ${libdesktop_text_sources})
 add_library(libdesktop::text ALIAS libdesktop-text)
 
 set_target_properties(libdesktop-text PROPERTIES LINKER_LANGUAGE C)

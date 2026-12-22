@@ -20,7 +20,8 @@ static const size_t tbl_columns_per_entry = 25; /* 8 user, 8 before, 4 natural, 
 
 size_t txt_columns_bytes(const size_t capacity)
 {
-	return capacity * tbl_columns_per_entry;
+	size_t total = 0;
+	return dd_mul_size(capacity, tbl_columns_per_entry, &total) ? total : SIZE_MAX;
 }
 
 /* The doubles at offset. The storage is 8-aligned, which txt_columns_init checks, and each of its regions is only ever
@@ -33,7 +34,8 @@ static double* tbl_f64(const dd_slice_u8 storage, const size_t offset)
 
 void txt_columns_init(txt_columns* c, const dd_slice_u8 storage, const size_t capacity)
 {
-	LD_CHECK(c != NULL && storage.len >= txt_columns_bytes(capacity));
+	const size_t need = txt_columns_bytes(capacity);
+	LD_CHECK(c != NULL && need != SIZE_MAX && storage.len >= need);
 	LD_CHECK(capacity == 0 || ((uintptr_t)storage.p % 8) == 0);
 	c->capacity = capacity;
 	c->user = (dd_slice_f64){tbl_f64(storage, 0), capacity};
@@ -52,9 +54,21 @@ void txt_columns_init(txt_columns* c, const dd_slice_u8 storage, const size_t ca
 // Rounds half away from zero, without the C library's math functions.
 static int32_t tbl_round(const double v)
 {
-	const double whole = (double)(int64_t)v;
-	const double fraction = v - whole;
-	int64_t r = (int64_t)whole;
+	if (v >= (double)INT32_MAX)
+	{
+		return INT32_MAX;
+	}
+	if (v <= (double)INT32_MIN)
+	{
+		return INT32_MIN;
+	}
+	if (!(v >= (double)INT32_MIN))
+	{
+		return 0;
+	}
+	const int64_t whole_i = (int64_t)v;
+	const double fraction = v - (double)whole_i;
+	int64_t r = whole_i;
 	if (fraction >= 0.5)
 	{
 		r++;
@@ -62,6 +76,14 @@ static int32_t tbl_round(const double v)
 	else if (fraction <= -0.5)
 	{
 		r--;
+	}
+	if (r > INT32_MAX)
+	{
+		return INT32_MAX;
+	}
+	if (r < INT32_MIN)
+	{
+		return INT32_MIN;
 	}
 	return (int32_t)r;
 }
@@ -314,10 +336,27 @@ ld_rect txt_columns_divider_bounds(const txt_columns* c, const int32_t column, c
 int32_t txt_columns_divider_at(const txt_columns* c, const ld_point point, const ld_rect band, const int32_t gap,
                                const int32_t grip)
 {
+	if (ld_rect_is_empty(band) || !ld_rect_contains(band, point))
+	{
+		return -1;
+	}
 	const int32_t n = (int32_t)c->count;
+	const int32_t half = grip < 1 ? 1 : grip;
+	int64_t sum = 0;
 	for (int32_t i = 0; i < n - 1; ++i)
 	{
-		if (ld_rect_contains(txt_columns_divider_bounds(c, i, band, gap, grip), point))
+		sum += c->widths.p[i];
+		const int64_t x64 = (int64_t)band.left + sum + (int64_t)i * gap + gap / 2;
+		const int64_t lo = x64 - half;
+		const int64_t hi = x64 + half;
+		const ld_rect around = {
+			lo < INT32_MIN ? INT32_MIN : (lo > INT32_MAX ? INT32_MAX : (int32_t)lo),
+			band.top,
+			hi < INT32_MIN ? INT32_MIN : (hi > INT32_MAX ? INT32_MAX : (int32_t)hi),
+			band.bottom,
+		};
+		const ld_rect bounds = ld_rect_intersect(around, band);
+		if (!ld_rect_is_empty(bounds) && ld_rect_contains(bounds, point))
 		{
 			return i;
 		}
@@ -400,12 +439,24 @@ bool txt_resize_cancel(txt_resize* r, txt_columns* c)
 
 size_t txt_table_bytes(const size_t capacity)
 {
-	return capacity * 8 + txt_columns_bytes(capacity);
+	size_t own = 0;
+	size_t total = 0;
+	if (!dd_mul_size(capacity, 8, &own))
+	{
+		return SIZE_MAX;
+	}
+	const size_t cols = txt_columns_bytes(capacity);
+	if (cols == SIZE_MAX || !dd_add_size(own, cols, &total))
+	{
+		return SIZE_MAX;
+	}
+	return total;
 }
 
 void txt_table_init(txt_table* t, const dd_slice_u8 storage, const size_t capacity)
 {
-	LD_CHECK(t != NULL && storage.len >= txt_table_bytes(capacity));
+	const size_t need = txt_table_bytes(capacity);
+	LD_CHECK(t != NULL && need != SIZE_MAX && storage.len >= need);
 	LD_CHECK(capacity == 0 || ((uintptr_t)storage.p % 8) == 0);
 	t->start_line = -1;
 	t->end_line = -1;
@@ -450,11 +501,13 @@ void txt_table_size(txt_table* t, const int32_t available_columns)
 	const dd_status status = txt_cap_col_widths(widths, available_columns, t->order);
 	LD_CHECK(status == DD_OK);
 
-	const int32_t count = (int32_t)t->count;
-	const int32_t rest = available_columns - 1 - count * 3;
+	const int64_t count = (int64_t)t->count;
+	const int64_t rest = (int64_t)available_columns - 1 - count * 3;
+	const int64_t avail64 = count > rest ? count : rest;
+	const int32_t avail = avail64 > INT32_MAX ? INT32_MAX : (int32_t)avail64;
 	const dd_view_i32 natural = {t->col_widths.p, t->count};
 	const dd_view_u8 no_fixed = {NULL, 0};
-	txt_columns_layout(&t->sizing, natural, count > rest ? count : rest, 1, 1.0, true, no_fixed);
+	txt_columns_layout(&t->sizing, natural, avail, 1, 1.0, true, no_fixed);
 
 	const dd_view_i32 laid = txt_columns_widths(&t->sizing);
 	for (size_t i = 0; i < laid.len; ++i)
@@ -478,7 +531,7 @@ ld_rect txt_table_header_band(const txt_table* t, const int32_t left, const int3
 
 int32_t txt_table_divider_at(const txt_table* t, const ld_point point, const ld_rect header, const int32_t char_width)
 {
-	if (char_width <= 0 || !ld_rect_contains(header, point))
+	if (char_width <= 0 || ld_rect_is_empty(header) || !ld_rect_contains(header, point))
 	{
 		return -1;
 	}
@@ -622,6 +675,10 @@ dd_status txt_split_csv_cells(const dd_string line, const dd_slice_string cells,
 			}
 
 			pos = end < line.len ? end + 1 : end;
+			while (pos < line.len && (line.p[pos] == ' ' || line.p[pos] == '\t'))
+			{
+				pos++;
+			}
 			after_delimiter = pos < line.len && line.p[pos] == ',';
 			if (after_delimiter)
 			{
@@ -717,11 +774,12 @@ dd_status txt_cap_col_widths(const dd_slice_i32 widths, const int32_t avail_cols
 	{
 		return DD_OK;
 	}
-	LD_CHECK(order.len >= widths.len);
+	LD_CHECK(order.len >= widths.len && widths.len <= (size_t)INT32_MAX);
 
-	const int32_t num_cols = (int32_t)widths.len;
-	const int32_t overhead = 1 + num_cols * 3;
-	const int32_t budget = avail_cols - overhead > num_cols ? avail_cols - overhead : num_cols;
+	const int64_t num_cols = (int64_t)widths.len;
+	const int64_t overhead = 1 + num_cols * 3;
+	const int64_t raw_budget = (int64_t)avail_cols - overhead;
+	const int64_t budget = raw_budget > num_cols ? raw_budget : num_cols;
 
 	int64_t total_natural = 0;
 	for (size_t i = 0; i < widths.len; ++i)
@@ -750,13 +808,13 @@ dd_status txt_cap_col_widths(const dd_slice_i32 widths, const int32_t avail_cols
 		order.p[j] = item;
 	}
 
-	int32_t remaining = budget;
-	int32_t left = num_cols;
+	int64_t remaining = budget;
+	int64_t left = num_cols;
 	size_t kept = 0;
 	for (; kept < widths.len; ++kept)
 	{
-		const int32_t w = widths.p[order.p[kept]];
-		if ((int64_t)w * left > remaining)
+		const int64_t w = widths.p[order.p[kept]];
+		if (w > 0 && w > remaining / left)
 		{
 			break;
 		}
@@ -764,12 +822,15 @@ dd_status txt_cap_col_widths(const dd_slice_i32 widths, const int32_t avail_cols
 		--left;
 	}
 
-	const int32_t base = remaining / (left > 1 ? left : 1) > 1 ? remaining / (left > 1 ? left : 1) : 1;
-	const int32_t extra = left > 0 ? remaining % left : 0;
+	const int64_t div = left > 1 ? left : 1;
+	const int64_t raw_base = remaining / div;
+	const int64_t base = raw_base > 1 ? raw_base : 1;
+	const int64_t extra = left > 0 ? remaining % left : 0;
 	for (size_t j = kept; j < widths.len; ++j)
 	{
-		const int32_t from_end = (int32_t)(widths.len - j);
-		widths.p[order.p[j]] = base + (from_end <= extra ? 1 : 0);
+		const int64_t from_end = (int64_t)(widths.len - j);
+		const int64_t w = base + (from_end <= extra ? 1 : 0);
+		widths.p[order.p[j]] = w > INT32_MAX ? INT32_MAX : (int32_t)w;
 	}
 	return DD_OK;
 }
@@ -796,6 +857,14 @@ dd_status txt_word_breaks(const dd_string text, const int32_t max_cols, const tx
 {
 	LD_CHECK(count != NULL && advance != NULL);
 	*count = 0;
+	if (text.len > (size_t)INT32_MAX)
+	{
+		return DD_LIMIT;
+	}
+	if (max_cols <= 0)
+	{
+		return DD_OK;
+	}
 	if (breaks.len < text.len)
 	{
 		return DD_TOO_SMALL;
@@ -939,16 +1008,11 @@ static bool tbl_next_word(const dd_string text, size_t* pos, dd_string* word)
 }
 
 // The lines are built in place in storage: a line's words with one space between them never take more bytes than the
-// text they came from, so the line being built and the word tried after it always fit.
-dd_status txt_wrap_words(const txt_measure* m, const dd_string text, const int32_t width, const dd_slice_u8 storage,
-                         const dd_slice_string lines, size_t* count)
+// text they came from, so the line being built and the word tried after it always fit. Each line goes into lines while
+// it has room; *count is how many there are, or 0 when a word is wider than width.
+static void tbl_wrap_walk(const txt_measure* m, const dd_string text, const int32_t width, const dd_slice_u8 storage,
+                          const dd_slice_string lines, size_t* count)
 {
-	LD_CHECK(m != NULL && count != NULL);
-	if (lines.len < text.len + 1 || storage.len < text.len)
-	{
-		return DD_TOO_SMALL;
-	}
-
 	size_t used = 0;
 	size_t line_len = 0;
 	size_t n = 0;
@@ -959,7 +1023,7 @@ dd_status txt_wrap_words(const txt_measure* m, const dd_string text, const int32
 		if (tbl_width(m, word) > width)
 		{
 			*count = 0;
-			return DD_OK;
+			return;
 		}
 
 		if (line_len == 0)
@@ -979,7 +1043,11 @@ dd_status txt_wrap_words(const txt_measure* m, const dd_string text, const int32
 			continue;
 		}
 
-		lines.p[n++] = (dd_string){storage.p + used, line_len};
+		if (n < lines.len)
+		{
+			lines.p[n] = (dd_string){storage.p + used, line_len};
+		}
+		++n;
 		used += line_len;
 		memmove(storage.p + used, storage.p + used + 1, word.len);
 		line_len = word.len;
@@ -987,9 +1055,36 @@ dd_status txt_wrap_words(const txt_measure* m, const dd_string text, const int32
 
 	if (line_len != 0)
 	{
-		lines.p[n++] = (dd_string){storage.p + used, line_len};
+		if (n < lines.len)
+		{
+			lines.p[n] = (dd_string){storage.p + used, line_len};
+		}
+		++n;
 	}
 	*count = n;
+}
+
+dd_status txt_wrap_words(const txt_measure* m, const dd_string text, const int32_t width, const dd_slice_u8 storage,
+                         const dd_slice_string lines, size_t* count)
+{
+	LD_CHECK(m != NULL && count != NULL);
+	if (storage.len < text.len)
+	{
+		return DD_TOO_SMALL;
+	}
+	// Words of one byte apart make the most lines. Fewer entries than that may be too few, which only a count can tell,
+	// and a slice too small is left as it was.
+	if (lines.len < (text.len + 1) / 2)
+	{
+		size_t needed = 0;
+		tbl_wrap_walk(m, text, width, storage, (dd_slice_string){NULL, 0}, &needed);
+		if (needed > lines.len)
+		{
+			*count = needed;
+			return DD_TOO_SMALL;
+		}
+	}
+	tbl_wrap_walk(m, text, width, storage, lines, count);
 	return DD_OK;
 }
 

@@ -11,6 +11,7 @@
 #include "sys_win.h"
 
 #include "libdesktop/sys/file.h"
+#include "libdesktop/sys/thread.h"
 
 static uint32_t sys_win_access(const uint32_t access)
 {
@@ -253,6 +254,56 @@ dd_status sys_file_flush(const sys_file* file, dd_error* error)
 		return sys_win_fail(error, GetLastError());
 	}
 	return DD_OK;
+}
+
+// The longest pause between tries of a lock that is held, so a release is seen within it.
+enum
+{
+	SYS_WIN_LOCK_PAUSE_MS = 50
+};
+
+dd_status sys_file_lock(const sys_file* file, const bool exclusive, const uint32_t wait_ms, dd_error* error)
+{
+	if (file->native == 0)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	const uint32_t kind = exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0;
+	const uint64_t start = sys_monotonic_ns();
+	uint32_t pause = 1;
+	for (;;)
+	{
+		OVERLAPPED at;
+		memset(&at, 0, sizeof at);
+		const uint32_t flags = wait_ms == SYS_WAIT_INFINITE ? kind : kind | LOCKFILE_FAIL_IMMEDIATELY;
+		if (LockFileEx((HANDLE)file->native, flags, 0, MAXDWORD, MAXDWORD, &at))
+		{
+			return DD_OK;
+		}
+		const uint32_t code = GetLastError();
+		if (code != ERROR_LOCK_VIOLATION)
+		{
+			return sys_win_fail(error, code);
+		}
+		const uint64_t waited_ms = (sys_monotonic_ns() - start) / 1000000u;
+		if (waited_ms >= wait_ms)
+		{
+			return dd_fail(error, DD_TIMEOUT, dd_string_cstr("another process holds the file's lock"));
+		}
+		const uint64_t left = wait_ms - waited_ms;
+		sys_sleep_ms(pause < left ? pause : (uint32_t)left);
+		pause = pause * 2 < SYS_WIN_LOCK_PAUSE_MS ? pause * 2 : SYS_WIN_LOCK_PAUSE_MS;
+	}
+}
+
+void sys_file_unlock(const sys_file* file)
+{
+	if (file->native != 0)
+	{
+		OVERLAPPED at;
+		memset(&at, 0, sizeof at);
+		(void)UnlockFileEx((HANDLE)file->native, 0, MAXDWORD, MAXDWORD, &at);
+	}
 }
 
 dd_status sys_file_position(const sys_file* file, uint64_t* position, dd_error* error)

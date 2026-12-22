@@ -13,6 +13,7 @@
 
 #include "ui_tests.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -476,7 +477,7 @@ static void test_hex_scrolls_with_its_parent(dd_test* t)
 	DD_EXPECT(t, n.found && (n.node.state & UI_STATE_SCROLLABLE) == 0 && strncmp(n.text, "0000", 4) != 0);
 	ui_reveal(&v.view, ID_HEX, sizeof bytes);
 	(void)ui_test_frame(&fx->window);
-	DD_EXPECT_NEAR(t, (double)(v.scroll.scroll.content.height - 60.0f - v.scroll.scroll.viewport.height),
+	DD_EXPECT_NEAR(t, (double)(v.scroll.scroll.content.height - 60.0 - (double)v.scroll.scroll.viewport.height),
 	               (double)v.scroll.scroll.offset.y, 0.01);
 	DD_EXPECT_NEAR(t, 0.0, (double)v.hex.scroll.offset.y, 0.01);
 	ui_test_end(fx);
@@ -499,6 +500,51 @@ static void test_hex_golden(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* A byte a row through 24 MiB: far down, past where a float holds a row's dip, a wheel moves the view one row. */
+static void test_hex_scrolls_far_precisely(dd_test* t)
+{
+	static uint8_t far_bytes[24u << 20];
+	hex_view v;
+	ui_bytes bytes;
+	ui_test_fixture* fx;
+	double before;
+	uint64_t row;
+	memset(&v, 0, sizeof v);
+	v.view.def = hex_defs;
+	v.view.count = (uint32_t)(sizeof hex_defs / sizeof hex_defs[0]);
+	v.view.size = (uint32_t)sizeof v;
+	v.view.name = dd_string_cstr("memory");
+	fx = bytes_begin(t, &v.view, 640, 480);
+	if (fx == NULL)
+	{
+		return;
+	}
+	memset(&bytes, 0, sizeof bytes);
+	bytes.bytes = dd_slice_u8_make(far_bytes, sizeof far_bytes);
+	bytes.row = 1;
+	if (!DD_EXPECT_OK(t, ui_bind_bytes(&v.view, ID_HEX, bytes)))
+	{
+		ui_test_end(fx);
+		return;
+	}
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, v.hex.scroll.content.height > 3.0e8);
+	DD_EXPECT(t, ui_focus(&v.view, ID_HEX));
+	(void)ui_test_key(&fx->window, UI_KEY_END, UI_MOD_CTRL);
+	(void)ui_test_frame(&fx->window);
+	row = v.hex.first_row;
+	DD_EXPECT(t, row > 20000000u);
+	before = v.hex.scroll.offset.y;
+	DD_EXPECT_NEAR(t, (double)row * (double)v.hex.row_height, before, (double)v.hex.row_height);
+	(void)ui_test_wheel(&fx->window, 100.0f, 100.0f, 0.0f, -v.hex.row_height);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_NEAR(t, (double)v.hex.row_height, fabs(v.hex.scroll.offset.y - before), 0.001);
+	DD_EXPECT_EQ_U64(t, (uint64_t)(v.hex.scroll.offset.y / (double)v.hex.row_height) + 1u,
+	                 bytes_last_item(&fx->heard, UI_EV_VIEW));
+	DD_EXPECT_EQ_U64(t, row - 1u, (uint64_t)(v.hex.scroll.offset.y / (double)v.hex.row_height));
+	ui_test_end(fx);
+}
+
 static const dd_test_case hex_cases[] = {
 	{"hex_rows_and_snapshot", test_hex_rows_and_snapshot},
 	{"hex_types_and_undoes", test_hex_types_and_undoes},
@@ -508,6 +554,7 @@ static const dd_test_case hex_cases[] = {
 	{"hex_pointer", test_hex_pointer},
 	{"hex_read_only", test_hex_read_only},
 	{"hex_scrolls_with_its_parent", test_hex_scrolls_with_its_parent},
+	{"hex_scrolls_far_precisely", test_hex_scrolls_far_precisely},
 	{"hex_by_the_agent", test_hex_by_the_agent},
 	{"hex_golden", test_hex_golden},
 };

@@ -7,10 +7,12 @@
 
 // Purpose: what the web tests hold a download to on Windows - the file's Authenticode signature, against a program
 // Windows ships that embeds its Microsoft signature - and the cases of Windows alone: a file with no signature, one
-// signed by someone else, one altered after it was signed, and a download with no signer to check.
+// signed by someone else, one altered after it was signed, a download with no signer to check, and a staged file no
+// one else may write.
 
 #include "web_tests.h"
 
+#include <windows.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -195,7 +197,99 @@ static void a_download_with_no_signer_is_refused_before_any_request(dd_test* t)
 	web_server_stop(s);
 }
 
+typedef struct staged_probe
+{
+	const char* folder;
+	sys_cancel* cancel;
+	bool found;
+	dd_status write_status;
+	dd_status read_status;
+} staged_probe;
+
+// Waits for the download to stage its file, tries to open it for writing and for reading, then cancels the download.
+static void probe_staged(void* ctx)
+{
+	staged_probe* const probe = (staged_probe*)ctx;
+	char pattern[PATH_BYTES];
+	(void)snprintf(pattern, sizeof pattern, "%s\\*", probe->folder);
+	for (int32_t tries = 0; tries < 100 && !probe->found; ++tries)
+	{
+		sys_sleep_ms(20);
+		WIN32_FIND_DATAA entry;
+		const HANDLE find = FindFirstFileA(pattern, &entry);
+		if (find == INVALID_HANDLE_VALUE)
+		{
+			continue;
+		}
+		do
+		{
+			if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+			{
+				continue;
+			}
+			char path[PATH_BYTES];
+			(void)snprintf(path, sizeof path, "%s\\%s", probe->folder, entry.cFileName);
+			dd_error ignored;
+			sys_file file;
+			const sys_open_mode write = {SYS_ACCESS_WRITE, SYS_OPEN_EXISTING, SYS_SHARE_ALL, 0, false};
+			probe->write_status = sys_file_open(dd_string_cstr(path), write, &file, &ignored);
+			if (probe->write_status == DD_OK)
+			{
+				sys_file_close(&file);
+			}
+			const sys_open_mode read = {SYS_ACCESS_READ, SYS_OPEN_EXISTING, SYS_SHARE_ALL, 0, false};
+			probe->read_status = sys_file_open(dd_string_cstr(path), read, &file, &ignored);
+			if (probe->read_status == DD_OK)
+			{
+				sys_file_close(&file);
+			}
+			probe->found = true;
+		} while (!probe->found && FindNextFileA(find, &entry));
+		FindClose(find);
+	}
+	sys_cancel_request(probe->cancel);
+}
+
+// The staged file may be read but not written by anyone else while the download holds it, so what is verified is what
+// is put in place.
+static void a_staged_file_cannot_be_written_by_another(dd_test* t)
+{
+	web_server_script stall = {{{"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nabc", 0},
+	                            {"defghi", 10000}},
+	                           2};
+	uint8_t storage[PATH_BYTES];
+	const dd_string folder = web_t_folder(t, "staged", dd_slice_u8_make(storage, sizeof storage));
+	web_server* s = folder.len != 0 ? web_server_start(t) : NULL;
+	if (s == NULL)
+	{
+		return;
+	}
+	web_server_route(s, "/app.bin", web_server_scripted_route, &stall);
+	web_download download = web_t_download_from(web_server_port(s), "app.bin", folder, web_t_sample_signer());
+	sys_cancel cancel;
+	memset(&cancel, 0, sizeof cancel);
+	download.cancel = &cancel;
+	char folder_text[PATH_BYTES];
+	(void)snprintf(folder_text, sizeof folder_text, "%.*s", (int32_t)folder.len, (const char*)folder.p);
+	staged_probe probe = {folder_text, &cancel, false, DD_OK, DD_IO};
+	sys_thread prober;
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	if (DD_EXPECT_OK(t, sys_thread_start(&prober, probe_staged, &probe, &error)))
+	{
+		const web_t_downloaded result = web_t_run_download(t, &download);
+		sys_thread_join(&prober);
+		DD_EXPECT_OK(t, result.status);
+		DD_EXPECT(t, probe.found);
+		DD_EXPECT(t, probe.write_status != DD_OK);
+		DD_EXPECT_OK(t, probe.read_status);
+		DD_EXPECT_EQ_U64(t, 0, web_t_entries(t, folder));
+	}
+	web_server_stop(s);
+}
+
 static const dd_test_case platform_cases[] = {
+	{"a_staged_file_cannot_be_written_by_another", a_staged_file_cannot_be_written_by_another},
 	{"an_unsigned_file_is_refused", an_unsigned_file_is_refused},
 	{"a_file_signed_by_someone_else_is_refused", a_file_signed_by_someone_else_is_refused},
 	{"a_file_altered_after_signing_is_refused", a_file_altered_after_signing_is_refused},

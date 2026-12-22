@@ -276,7 +276,17 @@ dd_status sdl_os_drag_start(SDL_Window* window, const pf_clip_data* data, uint32
 		source.window = SDL_GetWindowID(window);
 		source.effects = effects;
 		active_drag = source;
-		[ns_window.contentView beginDraggingSessionWithItems:items event:event source:source];
+		NSDraggingSession* const session = [ns_window.contentView beginDraggingSessionWithItems:items
+		                                                                                  event:event
+		                                                                                 source:source];
+		if (session == nil)
+		{
+			if (active_drag == source)
+			{
+				active_drag = nil;
+			}
+			return DD_IO;
+		}
 		return DD_OK;
 	}
 }
@@ -305,6 +315,14 @@ static sdl_spell_host* spell_host_of(uintptr_t handle)
 		return nil;
 	}
 	return spell_hosts[handle - 1];
+}
+
+bool sdl_os_spell_available(void)
+{
+	@autoreleasepool
+	{
+		return [NSSpellChecker sharedSpellChecker] != nil;
+	}
 }
 
 dd_status sdl_os_spell_open(dd_string language, uintptr_t* handle)
@@ -440,6 +458,24 @@ dd_status sdl_os_spell_add(uintptr_t handle, dd_string word)
 		}
 		[[NSSpellChecker sharedSpellChecker] learnWord:str];
 		return DD_OK;
+	}
+}
+
+void sdl_os_shell_end(void)
+{
+	@autoreleasepool
+	{
+		if (spell_hosts != nil)
+		{
+			NSSpellChecker* const checker = [NSSpellChecker sharedSpellChecker];
+			for (sdl_spell_host* const host in spell_hosts)
+			{
+				[checker closeSpellDocumentWithTag:host.tag];
+			}
+			spell_hosts = nil;
+		}
+		spell_tags = nil;
+		active_drag = nil;
 	}
 }
 /* ---- The global menu bar ---- */
@@ -825,4 +861,18 @@ bool sdl_os_menu_takes_key(const pf_native* native, const uint16_t key, const ui
 		return false;
 	}
 	return [menu_chords containsObject:@(chord_of(key, mods))];
+}
+
+void sdl_os_menu_end(void)
+{
+	@autoreleasepool
+	{
+		if (NSApp != nil && menu_chords != nil)
+		{
+			NSApp.mainMenu = nil;
+		}
+		menu_chords = nil;
+		menu_window = 0;
+		menu_target = nil;
+	}
 }

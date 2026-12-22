@@ -58,7 +58,7 @@ static bool crash_text_is(const dd_block* block, dd_ref ref, const char* text)
 // The text a report would carry for a person, from the reporter's writer, after the text and the work are set.
 typedef struct crash_out
 {
-	uint8_t text[12 * 1024];
+	uint8_t text[24 * 1024]; // more than the log's tail a report holds, which other cases' lines may have filled
 	size_t len;
 } crash_out;
 
@@ -291,6 +291,10 @@ static void crash_shareable(dd_test* t)
 							   "Hello\n"
 							   "-- work 7 7\n"
 							   "open /x\n"
+							   "-- log\n"
+							   "private file name\n"
+							   "-- status\n"
+							   "Name: sample\n"
 							   "-- maps\n"
 							   "55d0-55d1 r-xp 00000000 08:01 1 /home/zacwalker/apps/sample/sample\n"
 							   "7f00-7f01 r--p 00000000 08:01 2 /home/zacwalker/Pictures/one.jpg\n"
@@ -309,12 +313,12 @@ static void crash_shareable(dd_test* t)
 									"signal: 11 SIGSEGV\n"
 									"-- text 5\n"
 									"Hello\n"
+									"-- status\n"
+									"Name: sample\n"
 									"-- maps\n"
 									"55d0-55d1 r-xp 00000000 08:01 1 /home/%user%/apps/sample/sample\n"
 									"7f00-7f01 r--p 00000000 08:01 2 (file)\n"
 									"7f10-7f11 r-xp 00000000 08:01 3 /usr/lib/libc.so.6\n"
-									"-- log\n"
-									"line\n"
 									"-- end\n";
 	st_path p;
 	const dd_string path = st_path_in(t, &p, "app-crash-20260101-000004-1.txt");

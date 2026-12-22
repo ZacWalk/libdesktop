@@ -50,7 +50,6 @@ namespace
 	using pmr_wstring = std::pmr::wstring;
 	template <typename T> using pmr_vector = std::pmr::vector<T>;
 
-	constexpr uint32_t icon_font_collection_id = 19;
 	constexpr int32_t glyph_spacing = 2;
 	constexpr uint32_t lead_surrogate_min = 0xD800;
 	constexpr uint32_t lead_surrogate_max = 0xDBFF;
@@ -58,14 +57,18 @@ namespace
 	constexpr uint32_t trail_surrogate_max = 0xDFFF;
 	constexpr uint32_t lead_offset = lead_surrogate_min - (0x10000 >> 10);
 
-	// The host's memory. Faces and their names last as long as the host; a call's scratch lasts that call. More than
-	// max_faces faces, or a call that outgrows its scratch, throws std::bad_alloc, which its edge answers as
-	// DD_NO_MEMORY.
+	// The host's memory. Faces and their names last as long as the host; a call's scratch lasts that call. Exceeding
+	// max_faces throws face_limit_error (DD_LIMIT), and outgrowing scratch throws std::bad_alloc (DD_NO_MEMORY).
 	constexpr size_t max_faces = 512;
 	constexpr size_t names_bytes = size_t{1} << 20;
 	constexpr size_t scratch_bytes = size_t{8} << 20;
 	constexpr size_t icon_stream_slots = 16;
 	constexpr size_t icon_enumerator_slots = 4;
+	constexpr size_t icon_registry_slots = 32;
+
+	struct face_limit_error
+	{
+	};
 
 	bool is_lead(const uint32_t cp)
 	{
@@ -321,6 +324,10 @@ namespace
 		{
 			throw;
 		}
+		catch (const face_limit_error&)
+		{
+			return DD_LIMIT;
+		}
 		catch (const std::bad_alloc&)
 		{
 			return DD_NO_MEMORY;
@@ -400,18 +407,62 @@ namespace
 		return key;
 	}
 
-	// The icon font's bytes. DirectWrite's loaders are process-wide, and the loaders are immortal, so their view is
-	// too: the application keeps the bytes it registers until the host is destroyed.
-	dd_view_u8& icon_bytes()
+	// The icon font bytes registry. DirectWrite's loaders are process-wide and cache collections by key, so each
+	// registration takes a fresh monotonic key; destroying one host never clears another host's registered bytes.
+	struct icon_registry_entry
 	{
-		static dd_view_u8 bytes{};
-		return bytes;
+		uint32_t key = 0;
+		dd_view_u8 bytes{};
+	};
+
+	struct icon_registry
+	{
+		SRWLOCK lock = SRWLOCK_INIT;
+		uint32_t next_key = 1;
+		size_t next_slot = 0;
+		std::array<icon_registry_entry, icon_registry_slots> entries{};
+	};
+
+	icon_registry& icons_registry()
+	{
+		static icon_registry reg;
+		return reg;
+	}
+
+	uint32_t register_icon_bytes(const dd_view_u8 bytes)
+	{
+		auto& reg = icons_registry();
+		AcquireSRWLockExclusive(&reg.lock);
+		uint32_t key = reg.next_key++;
+		if (key == 0) key = reg.next_key++;
+		reg.entries[reg.next_slot] = icon_registry_entry{key, bytes};
+		reg.next_slot = (reg.next_slot + 1) % icon_registry_slots;
+		ReleaseSRWLockExclusive(&reg.lock);
+		return key;
+	}
+
+	dd_view_u8 lookup_icon_bytes(const uint32_t key)
+	{
+		if (key == 0) return dd_view_u8{};
+		auto& reg = icons_registry();
+		AcquireSRWLockShared(&reg.lock);
+		dd_view_u8 found{};
+		for (const auto& entry : reg.entries)
+		{
+			if (entry.key == key)
+			{
+				found = entry.bytes;
+				break;
+			}
+		}
+		ReleaseSRWLockShared(&reg.lock);
+		return found;
 	}
 
 	IDWriteFontFileLoader* icon_font_file_loader_pointer();
 
 	// The icon font's bytes, read in place. DirectWrite holds a stream while a face opened from it lives, so the
-	// streams come from a fixed pool, and a slot is free again once DirectWrite has released it.
+	// streams come from a fixed pool: a slot is claimed atomically (0 -> 1) and cleared before release (1 -> 0).
 	class icon_font_stream final : public IDWriteFontFileStream
 	{
 	public:
@@ -432,9 +483,26 @@ namespace
 			return E_NOINTERFACE;
 		}
 
-		ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+		ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
 
-		ULONG STDMETHODCALLTYPE Release() override { return --refs_; }
+		ULONG STDMETHODCALLTYPE Release() override
+		{
+			ULONG current = refs_.load(std::memory_order_relaxed);
+			for (;;)
+			{
+				if (current == 0) return 0;
+				if (current == 1)
+				{
+					std::atomic_thread_fence(std::memory_order_acquire);
+					bytes_ = dd_view_u8{};
+					refs_.store(0, std::memory_order_release);
+					return 0;
+				}
+				if (refs_.compare_exchange_weak(current, current - 1, std::memory_order_release,
+				                                std::memory_order_relaxed))
+					return current - 1;
+			}
+		}
 
 		HRESULT STDMETHODCALLTYPE ReadFileFragment(const void** fragment_start, UINT64 file_offset,
 		                                           UINT64 fragment_size, void** fragment_context) override
@@ -467,16 +535,22 @@ namespace
 			return E_NOTIMPL;
 		}
 
-		ULONG references() const { return refs_.load(); }
-		void open(const dd_view_u8 bytes) { bytes_ = bytes; }
+		bool try_claim(const dd_view_u8 bytes)
+		{
+			ULONG expected = 0;
+			if (!refs_.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed))
+				return false;
+			bytes_ = bytes;
+			return true;
+		}
 
 	private:
 		std::atomic<ULONG> refs_{0};
 		dd_view_u8 bytes_{};
 	};
 
-	// The file enumerator of the icon font's collection: one file, the bytes the loader holds. A slot is cleared when
-	// DirectWrite releases it, so nothing it held outlives the enumeration.
+	// The file enumerator of the icon font's collection: one file, keyed by the registration key. A slot is claimed
+	// atomically (0 -> 1) and cleared before its count returns to zero, so nothing it held outlives the enumeration.
 	class icon_font_file_enumerator final : public IDWriteFontFileEnumerator
 	{
 	public:
@@ -497,17 +571,28 @@ namespace
 			return E_NOINTERFACE;
 		}
 
-		ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+		ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
 
 		ULONG STDMETHODCALLTYPE Release() override
 		{
-			const ULONG count = --refs_;
-			if (count == 0)
+			ULONG current = refs_.load(std::memory_order_relaxed);
+			for (;;)
 			{
-				current_.Reset();
-				factory_ = nullptr;
+				if (current == 0) return 0;
+				if (current == 1)
+				{
+					std::atomic_thread_fence(std::memory_order_acquire);
+					current_.Reset();
+					factory_ = nullptr;
+					key_ = 0;
+					index_ = 0;
+					refs_.store(0, std::memory_order_release);
+					return 0;
+				}
+				if (refs_.compare_exchange_weak(current, current - 1, std::memory_order_release,
+				                                std::memory_order_relaxed))
+					return current - 1;
 			}
-			return count;
 		}
 
 		HRESULT STDMETHODCALLTYPE MoveNext(BOOL* has_current) override
@@ -516,11 +601,10 @@ namespace
 			current_.Reset();
 
 			HRESULT result = S_FALSE;
-			if (index_ == 0 && factory_ != nullptr)
+			if (index_ == 0 && factory_ != nullptr && key_ != 0)
 			{
 				ComPtr<IDWriteFontFile> file;
-				if (SUCCEEDED(factory_->CreateCustomFontFileReference(&icon_font_collection_id,
-				                                                      sizeof(icon_font_collection_id),
+				if (SUCCEEDED(factory_->CreateCustomFontFileReference(&key_, sizeof(key_),
 				                                                      icon_font_file_loader_pointer(), &file)))
 				{
 					current_ = file;
@@ -540,16 +624,22 @@ namespace
 			return S_OK;
 		}
 
-		ULONG references() const { return refs_.load(); }
-		void open(IDWriteFactory* const factory)
+		bool try_claim(IDWriteFactory* const factory, const uint32_t key)
 		{
+			ULONG expected = 0;
+			if (!refs_.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed))
+				return false;
 			factory_ = factory;
+			key_ = key;
 			index_ = 0;
+			current_.Reset();
+			return true;
 		}
 
 	private:
 		std::atomic<ULONG> refs_{0};
 		IDWriteFactory* factory_ = nullptr;
+		uint32_t key_ = 0;
 		int index_ = 0;
 		ComPtr<IDWriteFontFile> current_;
 	};
@@ -571,22 +661,16 @@ namespace
 	{
 		for (auto& stream : icon_streams())
 		{
-			if (stream.references() != 0) continue;
-			stream.open(bytes);
-			stream.AddRef();
-			return &stream;
+			if (stream.try_claim(bytes)) return &stream;
 		}
 		return nullptr;
 	}
 
-	icon_font_file_enumerator* acquire_icon_enumerator(IDWriteFactory* const factory)
+	icon_font_file_enumerator* acquire_icon_enumerator(IDWriteFactory* const factory, const uint32_t key)
 	{
 		for (auto& enumerator : icon_enumerators())
 		{
-			if (enumerator.references() != 0) continue;
-			enumerator.open(factory);
-			enumerator.AddRef();
-			return &enumerator;
+			if (enumerator.try_claim(factory, key)) return &enumerator;
 		}
 		return nullptr;
 	}
@@ -615,13 +699,15 @@ namespace
 
 		ULONG STDMETHODCALLTYPE Release() override { return --refs_; }
 
-		HRESULT STDMETHODCALLTYPE CreateStreamFromKey(const void*, UINT32 key_size,
+		HRESULT STDMETHODCALLTYPE CreateStreamFromKey(const void* key, UINT32 key_size,
 		                                              IDWriteFontFileStream** stream) override
 		{
 			*stream = nullptr;
-			if (key_size != sizeof(uint32_t)) return E_INVALIDARG;
+			if (key == nullptr || key_size != sizeof(uint32_t)) return E_INVALIDARG;
 
-			const auto bytes = icon_bytes();
+			uint32_t icon_key = 0;
+			std::memcpy(&icon_key, key, sizeof(icon_key));
+			const auto bytes = lookup_icon_bytes(icon_key);
 			if (bytes.p == nullptr || bytes.len == 0) return E_FAIL;
 
 			icon_font_stream* const opened = acquire_icon_stream(bytes);
@@ -658,11 +744,14 @@ namespace
 
 		ULONG STDMETHODCALLTYPE Release() override { return --refs_; }
 
-		HRESULT STDMETHODCALLTYPE CreateEnumeratorFromKey(IDWriteFactory* factory, const void*, UINT32,
+		HRESULT STDMETHODCALLTYPE CreateEnumeratorFromKey(IDWriteFactory* factory, const void* key, UINT32 key_size,
 		                                                  IDWriteFontFileEnumerator** enumerator) override
 		{
 			*enumerator = nullptr;
-			icon_font_file_enumerator* const opened = acquire_icon_enumerator(factory);
+			if (key == nullptr || key_size != sizeof(uint32_t)) return E_INVALIDARG;
+			uint32_t icon_key = 0;
+			std::memcpy(&icon_key, key, sizeof(icon_key));
+			icon_font_file_enumerator* const opened = acquire_icon_enumerator(factory, icon_key);
 			if (opened == nullptr) return E_OUTOFMEMORY;
 			*enumerator = opened;
 			return S_OK;
@@ -793,6 +882,7 @@ namespace
 		dd_status icon_font(dd_view_u8 bytes, dd_string family);
 
 		// The handle of the fallback face for a glyph run's face at an em, drawn under a primary's line box.
+		uint32_t find_glyph_face_by_ptr(IDWriteFontFace* face, float em, uint32_t line_source) const;
 		uint32_t glyph_face(IDWriteFontFace* face, const pmr_string& fingerprint, float em, uint32_t line_source);
 		uint32_t primary_of(uint32_t face) const;
 
@@ -805,6 +895,7 @@ namespace
 
 		std::pmr::monotonic_buffer_resource names_; // what lasts the host's life: its faces and their names
 		pmr_vector<face_entry> faces_;              // a handle is an index plus one; zero is none
+		uint32_t icon_key_ = 0;                     // monotonic key of this host's registered icon font, or 0
 		void* scratch_;
 		size_t scratch_size_;
 	};
@@ -961,12 +1052,16 @@ namespace
 					}
 					else
 					{
-						if (!has_fingerprint)
+						face = host_.find_glyph_face_by_ptr(run->fontFace, run->fontEmSize, source);
+						if (face == 0)
 						{
-							fingerprint = font_fingerprint(run->fontFace, mr_);
-							has_fingerprint = true;
+							if (!has_fingerprint)
+							{
+								fingerprint = font_fingerprint(run->fontFace, mr_);
+								has_fingerprint = true;
+							}
+							face = host_.glyph_face(run->fontFace, fingerprint, run->fontEmSize, source);
 						}
-						face = host_.glyph_face(run->fontFace, fingerprint, run->fontEmSize, source);
 					}
 					handles.emplace_back(source, face);
 				}
@@ -1203,7 +1298,9 @@ namespace
 				return static_cast<draw_face>(k + 1);
 		}
 
-		// The family's search: the system's family, then the icon collection, then the Segoe MDL2 retry, then Arial and
+		if (faces_.size() >= max_faces) return 0;
+
+		// The family's search: the icon collection, then the system's family, then the Segoe MDL2 retry, then Arial and
 		// Tahoma.
 		call_memory scratch(scratch_, scratch_size_);
 		std::pmr::memory_resource* const mr = scratch.get();
@@ -1212,7 +1309,7 @@ namespace
 		const float size = std::max(1.0f, desc->size);
 		face_entry entry(&names_);
 		bool made = false;
-		if (icon_bytes().len != 0)
+		if (icon_key_ != 0)
 		{
 			const auto icons = icon_collection();
 			made = icons.Get() != nullptr && make_primary(icons.Get(), name, size, desc->weight, desc->italic,
@@ -1313,9 +1410,9 @@ namespace
 	ComPtr<IDWriteFontCollection> dwrite_host::icon_collection()
 	{
 		ComPtr<IDWriteFontCollection> collection;
-		if (FAILED(factory->CreateCustomFontCollection(&icon_font_collection_loader_instance(),
-		                                               &icon_font_collection_id, sizeof(icon_font_collection_id),
-		                                               &collection)))
+		if (icon_key_ == 0) return collection;
+		if (FAILED(factory->CreateCustomFontCollection(&icon_font_collection_loader_instance(), &icon_key_,
+		                                               sizeof(icon_key_), &collection)))
 			collection.Reset();
 		return collection;
 	}
@@ -1336,9 +1433,20 @@ namespace
 
 	uint32_t dwrite_host::add_face(face_entry&& entry)
 	{
-		if (faces_.size() >= max_faces) throw std::bad_alloc();
+		if (faces_.size() >= max_faces) throw face_limit_error{};
 		faces_.push_back(std::move(entry));
 		return static_cast<uint32_t>(faces_.size());
+	}
+
+	uint32_t dwrite_host::find_glyph_face_by_ptr(IDWriteFontFace* const face, const float em,
+	                                             const uint32_t line_source) const
+	{
+		for (size_t k = 0; k < faces_.size(); ++k)
+		{
+			const auto& e = faces_[k];
+			if (e.line_source == line_source && e.em == em && e.face.Get() == face) return static_cast<uint32_t>(k + 1);
+		}
+		return 0;
 	}
 
 	uint32_t dwrite_host::glyph_face(IDWriteFontFace* const face, const pmr_string& fingerprint, const float em,
@@ -1347,7 +1455,7 @@ namespace
 		for (size_t k = 0; k < faces_.size(); ++k)
 		{
 			const auto& e = faces_[k];
-			if (e.line_source == line_source && e.em == em && e.fingerprint == fingerprint)
+			if (e.line_source == line_source && e.em == em && (e.face.Get() == face || e.fingerprint == fingerprint))
 				return static_cast<uint32_t>(k + 1);
 		}
 
@@ -1444,7 +1552,8 @@ namespace
 	{
 		if (bytes.len != 0)
 		{
-			icon_bytes() = bytes;
+			if (bytes.p == nullptr) return DD_INVALID_ARGUMENT;
+			icon_key_ = register_icon_bytes(bytes);
 			++icon_generation;
 			return DD_OK;
 		}
@@ -1457,7 +1566,7 @@ namespace
 		if (system_family(name, mr).empty()) return DD_NOT_FOUND;
 
 		// The installed family takes the icon indices, so the bundled font is no longer the one drawn.
-		icon_bytes() = dd_view_u8{};
+		icon_key_ = 0;
 		++icon_generation;
 		return DD_OK;
 	}
@@ -1510,13 +1619,14 @@ namespace
 			return DD_OK;
 
 		RECT box{};
-		box.left = -glyph_spacing;
+		box.left = std::min<LONG>(-static_cast<LONG>(glyph_spacing), ink.left - static_cast<LONG>(glyph_spacing));
 		box.top = -base_render;
 		box.right = ink.right + glyph_spacing;
 		box.bottom = box.top + line_height;
 		const auto width = static_cast<int32_t>(box.right - box.left);
 		if (width <= 0 || line_height <= 0) return DD_OK;
 
+		out.left = static_cast<int32_t>(box.left);
 		out.width = width;
 		out.height = line_height;
 		const auto w = static_cast<size_t>(width);
@@ -1896,7 +2006,6 @@ void draw_dwrite_host_destroy(draw_text_host* const host, const dd_allocator* co
 		state->~dwrite_host();
 		dd_free(alloc, state, draw_dwrite_block_bytes);
 		*host = draw_text_host{};
-		icon_bytes() = dd_view_u8{};
 	}
 	catch (...)
 	{

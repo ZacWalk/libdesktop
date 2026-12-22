@@ -53,6 +53,17 @@ static step read_step(const uint8_t* p)
 	return s;
 }
 
+static bool step_size_checked(const step* s, uint32_t* out)
+{
+	uint64_t total = (uint64_t)STEP_HEAD + (uint64_t)s->removed + (uint64_t)s->inserted + (uint64_t)STEP_TAIL;
+	if (total > (uint64_t)UINT32_MAX)
+	{
+		return false;
+	}
+	*out = (uint32_t)total;
+	return true;
+}
+
 static uint32_t step_size(const step* s)
 {
 	return STEP_HEAD + s->removed + s->inserted + STEP_TAIL;
@@ -160,16 +171,15 @@ static uint32_t logical_end(dd_string s, uint32_t pos)
 static void drop_oldest(ui_line* line, dd_slice_u8 undo)
 {
 	step s;
-	uint32_t size;
-	if (line->undo_len < STEP_HEAD + STEP_TAIL)
+	uint32_t size = 0;
+	if (line->undo_len < STEP_HEAD + STEP_TAIL || line->undo_len > undo.len)
 	{
 		line->undo_len = 0;
 		line->undo_at = 0;
 		return;
 	}
 	s = read_step(undo.p);
-	size = step_size(&s);
-	if (size > line->undo_len)
+	if (!step_size_checked(&s, &size) || size < STEP_HEAD + STEP_TAIL || size > line->undo_len)
 	{
 		line->undo_len = 0;
 		line->undo_at = 0;
@@ -186,8 +196,10 @@ static bool merges(const ui_line* line, dd_slice_u8 undo, uint32_t at, dd_string
 {
 	step last;
 	uint32_t size;
+	uint32_t expected = 0;
 	if (removed.len != 0 || inserted.len == 0 || inserted.len > 4 || line->undo_at != line->undo_len ||
-	    line->undo_at < STEP_HEAD + STEP_TAIL || inserted.p[0] == ' ' || inserted.p[0] == '\n')
+	    line->undo_at < STEP_HEAD + STEP_TAIL || line->undo_at > undo.len || inserted.p[0] == ' ' ||
+	    inserted.p[0] == '\n')
 	{
 		return false;
 	}
@@ -197,13 +209,18 @@ static bool merges(const ui_line* line, dd_slice_u8 undo, uint32_t at, dd_string
 		return false;
 	}
 	last = read_step(undo.p + line->undo_at - size);
+	if (!step_size_checked(&last, &expected) || expected != size)
+	{
+		return false;
+	}
 	return last.removed == 0 && last.at + last.inserted == at && last.inserted + inserted.len <= STEP_MERGE &&
 	       line->undo_at + inserted.len <= undo.len;
 }
 
 static void record(ui_line* line, dd_slice_u8 undo, uint32_t at, dd_string removed, dd_string inserted)
 {
-	uint32_t size = STEP_HEAD + (uint32_t)removed.len + (uint32_t)inserted.len + STEP_TAIL;
+	uint64_t total = (uint64_t)STEP_HEAD + (uint64_t)removed.len + (uint64_t)inserted.len + (uint64_t)STEP_TAIL;
+	uint32_t size;
 	uint8_t* p;
 	if (undo.p == NULL || undo.len == 0)
 	{
@@ -224,12 +241,13 @@ static void record(ui_line* line, dd_slice_u8 undo, uint32_t at, dd_string remov
 		return;
 	}
 	line->undo_len = line->undo_at;
-	if (size > undo.len)
+	if (total > (uint64_t)UINT32_MAX || total > (uint64_t)undo.len)
 	{
 		line->undo_len = 0;
 		line->undo_at = 0;
 		return;
 	}
+	size = (uint32_t)total;
 	while (line->undo_len + size > undo.len && line->undo_len != 0)
 	{
 		drop_oldest(line, undo);
@@ -406,19 +424,26 @@ static void copy_selection(ui_input_ctx* ic, const ui_line* line, dd_slice_u8 bu
 static uint32_t undo_step(ui_ctx* c, ui_line* line, dd_slice_u8 buffer, dd_slice_u8 undo)
 {
 	uint32_t size;
+	uint32_t expected = 0;
 	step s;
-	if (line->undo_at < STEP_HEAD + STEP_TAIL || undo.p == NULL)
+	if (line->undo_at < STEP_HEAD + STEP_TAIL || undo.p == NULL || line->undo_at > undo.len)
 	{
 		return 0;
 	}
 	size = get_u32(undo.p + line->undo_at - STEP_TAIL);
-	if (size > line->undo_at)
+	if (size < STEP_HEAD + STEP_TAIL || size > line->undo_at)
 	{
 		line->undo_at = 0;
 		line->undo_len = 0;
 		return 0;
 	}
 	s = read_step(undo.p + line->undo_at - size);
+	if (!step_size_checked(&s, &expected) || expected != size)
+	{
+		line->undo_at = 0;
+		line->undo_len = 0;
+		return 0;
+	}
 	(void)replace(c, line, buffer, undo, s.at, s.at + s.inserted,
 	              dd_string_make(undo.p + line->undo_at - size + STEP_HEAD, s.removed), false);
 	line->caret = s.caret <= line->len ? s.caret : line->len;
@@ -430,14 +455,14 @@ static uint32_t undo_step(ui_ctx* c, ui_line* line, dd_slice_u8 buffer, dd_slice
 static uint32_t redo_step(ui_ctx* c, ui_line* line, dd_slice_u8 buffer, dd_slice_u8 undo)
 {
 	step s;
-	uint32_t size;
-	if (line->undo_at >= line->undo_len || undo.p == NULL)
+	uint32_t size = 0;
+	if (line->undo_at >= line->undo_len || undo.p == NULL || line->undo_len > undo.len ||
+	    line->undo_len - line->undo_at < STEP_HEAD + STEP_TAIL)
 	{
 		return 0;
 	}
 	s = read_step(undo.p + line->undo_at);
-	size = step_size(&s);
-	if (line->undo_at + size > line->undo_len)
+	if (!step_size_checked(&s, &size) || size < STEP_HEAD + STEP_TAIL || size > line->undo_len - line->undo_at)
 	{
 		line->undo_len = line->undo_at;
 		return 0;
@@ -831,8 +856,18 @@ uint32_t ui_line_input(ui_input_ctx* ic, ui_line* line, dd_slice_u8 buffer, dd_s
 		(void)replace(c, line, buffer, undo, start, start + line->compose_len, text, false);
 		line->compose = start;
 		line->compose_len = line->caret - start;
-		line->caret = start + (uint32_t)(in->value > 0 && (uint32_t)in->value < line->compose_len ? (uint32_t)in->value
-		                                                                                          : line->compose_len);
+		{
+			uint32_t caret_off = line->compose_len;
+			if (in->value > 0 && in->value < (int64_t)line->compose_len)
+			{
+				caret_off = (uint32_t)in->value;
+				while (caret_off > 0 && (buffer.p[start + caret_off] & 0xC0u) == 0x80u)
+				{
+					caret_off -= 1;
+				}
+			}
+			line->caret = start + caret_off;
+		}
 		line->anchor = line->caret;
 		did = UI_LINE_TAKEN | UI_LINE_CHANGED | UI_LINE_MOVED;
 		break;
@@ -894,7 +929,20 @@ uint32_t ui_line_input(ui_input_ctx* ic, ui_line* line, dd_slice_u8 buffer, dd_s
 	case UI_IN_FOCUS:
 		if (in->value == 0)
 		{
-			line->compose_len = 0;
+			if (line->compose_len != 0)
+			{
+				uint32_t clen = line->compose_len;
+				if (line->compose <= line->len && clen <= line->len - line->compose)
+				{
+					record(line, undo, line->compose, dd_string_make(NULL, 0),
+					       dd_string_make(buffer.p + line->compose, clen));
+					line->caret = line->compose + clen;
+					line->anchor = line->caret;
+				}
+				line->compose = 0;
+				line->compose_len = 0;
+				did |= UI_LINE_MOVED;
+			}
 			line->selecting = 0;
 		}
 		else
@@ -1051,31 +1099,45 @@ void ui_line_paint(ui_paint* p, ui_line* line, dd_slice_u8 buffer, ld_rectf box,
 	{
 		if (line->caret != line->anchor && lp.layout != NULL)
 		{
-			/* The selection, line by line. */
+			/* The selection, line by line: resolve only the two endpoints once. */
 			uint32_t from = to_shown(lp.text, sel_from(line), flags);
 			uint32_t to = to_shown(lp.text, sel_to(line), flags);
+			uint32_t offsets[2] = {from, to};
+			int32_t xs[2] = {0, 0};
+			bool have_xs = draw_text_caret_xs(lp.layout, ld_view_u32_make(offsets, 2), ld_slice_i32_make(xs, 2)) ==
+			               DD_OK;
 			size_t i;
 			for (i = 0; i < lp.layout->lines.len; ++i)
 			{
 				const draw_line* l = &lp.layout->lines.p[i];
-				uint32_t a = from > l->begin ? from : l->begin;
-				uint32_t b = to < l->end ? to : l->end;
+				uint32_t a;
+				uint32_t b;
 				float xa;
 				float xb;
 				float top;
 				float height;
+				if (l->end < from)
+				{
+					continue;
+				}
+				if (l->begin > to)
+				{
+					break;
+				}
+				a = from > l->begin ? from : l->begin;
+				b = to < l->end ? to : l->end;
 				if (a > b || (a == b && !(to > l->end && from <= l->end)))
 				{
 					continue;
 				}
-				caret_at(c, &lp, from_shown(lp.text, a, flags), flags, &xa, &top, &height);
+				xa = a == l->begin ? 0.0f : (have_xs ? (float)xs[0] / s : 0.0f);
 				if (b == l->end)
 				{
 					xb = l->width / s + (to > l->end ? caret_w * 3.0f : 0.0f);
 				}
 				else
 				{
-					caret_at(c, &lp, from_shown(lp.text, b, flags), flags, &xb, &top, &height);
+					xb = have_xs ? (float)xs[1] / s : l->width / s;
 				}
 				top = l->top / s;
 				height = l->height / s;

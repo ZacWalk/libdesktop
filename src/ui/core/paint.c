@@ -73,45 +73,49 @@ static bool rect_eq(ld_rect a, ld_rect b)
 
 /* ---- Hashing commands ----------------------------------------------------------------------------------------- */
 
+/* Values are mixed eight bytes at a time, two 32-bit fields to a step. */
 static uint64_t mix_u32(uint64_t h, uint32_t v)
 {
-	uint32_t i;
-	for (i = 0; i < 4; ++i)
-	{
-		h ^= (uint8_t)(v >> (i * 8));
-		h *= UINT64_C(0x100000001B3);
-	}
-	return h;
+	return ui_core_mix(h, v);
 }
 
 static uint64_t mix_u64(uint64_t h, uint64_t v)
 {
-	return mix_u32(mix_u32(h, (uint32_t)v), (uint32_t)(v >> 32));
+	return ui_core_mix(h, v);
+}
+
+static uint32_t f32_bits(float f)
+{
+	uint32_t bits;
+	memcpy(&bits, &f, sizeof bits);
+	return bits;
+}
+
+static uint64_t mix_pair(uint64_t h, uint32_t a, uint32_t b)
+{
+	return ui_core_mix(h, (uint64_t)a | ((uint64_t)b << 32));
 }
 
 static uint64_t mix_f32(uint64_t h, float f)
 {
-	uint32_t bits;
-	memcpy(&bits, &f, sizeof bits);
-	return mix_u32(h, bits);
+	return ui_core_mix(h, f32_bits(f));
 }
 
 static uint64_t mix_rect(uint64_t h, ld_rect r)
 {
-	h = mix_u32(h, (uint32_t)r.left);
-	h = mix_u32(h, (uint32_t)r.top);
-	h = mix_u32(h, (uint32_t)r.right);
-	return mix_u32(h, (uint32_t)r.bottom);
+	h = mix_pair(h, (uint32_t)r.left, (uint32_t)r.top);
+	return mix_pair(h, (uint32_t)r.right, (uint32_t)r.bottom);
 }
 
 static uint64_t mix_colour(uint64_t h, draw_color c)
 {
-	return mix_f32(mix_f32(mix_f32(mix_f32(h, c.r), c.g), c.b), c.a);
+	h = mix_pair(h, f32_bits(c.r), f32_bits(c.g));
+	return mix_pair(h, f32_bits(c.b), f32_bits(c.a));
 }
 
 static uint64_t mix_point(uint64_t h, ld_pointf p)
 {
-	return mix_f32(mix_f32(h, p.x), p.y);
+	return mix_pair(h, f32_bits(p.x), f32_bits(p.y));
 }
 
 static uint64_t mix_texture(uint64_t h, draw_texture_ref t)
@@ -185,8 +189,7 @@ uint64_t ui_core_hash_span(uint64_t seed, const draw_list* list, draw_span span)
 			break;
 		}
 		cmd = &cmds.p[at];
-		h = mix_u32(h, cmd->op);
-		h = mix_u32(h, cmd->sampler);
+		h = mix_pair(h, cmd->op, cmd->sampler);
 		if (cmd->op < (uint8_t)DRAW_OP_CLEAR || cmd->op > (uint8_t)DRAW_OP_STROKE_ROUNDED_RECT)
 		{
 			continue;
@@ -294,19 +297,22 @@ uint64_t ui_core_hash_span(uint64_t seed, const draw_list* list, draw_span span)
 			h = mix_transform(h, draw_list_transform(list, cmd));
 			break;
 		case DRAW_OP_PANORAMA:
+		{
+			const draw_panorama_params* camera = draw_list_panorama_params(list, cmd);
 			h = mix_texture(h, cmd->p.panorama.texture);
 			h = mix_rect(h, cmd->p.panorama.dst);
-			h = mix_f32(h, cmd->p.panorama.params.yaw);
-			h = mix_f32(h, cmd->p.panorama.params.pitch);
-			h = mix_f32(h, cmd->p.panorama.params.tan_half_fov);
-			h = mix_f32(h, cmd->p.panorama.params.aspect);
-			h = mix_f32(h, cmd->p.panorama.params.longitude_left);
-			h = mix_f32(h, cmd->p.panorama.params.u_scale);
-			h = mix_f32(h, cmd->p.panorama.params.latitude_top);
-			h = mix_f32(h, cmd->p.panorama.params.v_scale);
-			h = mix_u32(h, cmd->p.panorama.params.wraps ? 1u : 0u);
+			h = mix_f32(h, camera->yaw);
+			h = mix_f32(h, camera->pitch);
+			h = mix_f32(h, camera->tan_half_fov);
+			h = mix_f32(h, camera->aspect);
+			h = mix_f32(h, camera->longitude_left);
+			h = mix_f32(h, camera->u_scale);
+			h = mix_f32(h, camera->latitude_top);
+			h = mix_f32(h, camera->v_scale);
+			h = mix_u32(h, camera->wraps ? 1u : 0u);
 			h = mix_f32(h, cmd->p.panorama.alpha);
 			break;
+		}
 		case DRAW_OP_CLIP_PUSH: h = mix_rect(h, cmd->p.clip.rect); break;
 		case DRAW_OP_CLIP_POP: break;
 		case DRAW_OP_LAYER_PUSH:
@@ -368,13 +374,43 @@ static void at_row(ui_paint* p, uint32_t row, uint8_t* base, uint32_t element)
 	ui_ctx* c = &p->base;
 	c->row = row;
 	c->base = base;
+	c->base_size = c->view != NULL ? ui_core_block_at(c->view, base).len : 0;
 	c->state = ui_core_state(base, &c->defs[row]);
 	c->element = element;
 }
 
+static ld_rect slide_px_rect(const ui_paint* p, ld_rectf r)
+{
+	ld_rect px = ui_px_rect(&p->base, r);
+	if (p->slide_offset.x != 0.0f || p->slide_offset.y != 0.0f)
+	{
+		int32_t dx = round_px(p->slide_offset.x);
+		int32_t dy = round_px(p->slide_offset.y);
+		px.left += dx;
+		px.right += dx;
+		px.top += dy;
+		px.bottom += dy;
+	}
+	return px;
+}
+
 /* ---- Painting a view ------------------------------------------------------------------------------------------ */
 
-static void paint_rows(ui_paint* p, uint32_t first, uint32_t end, uint8_t* base, uint32_t element);
+static uint32_t paint_rows(ui_paint* p, uint32_t first, uint32_t child_count, uint8_t* base, uint32_t element);
+
+/* The control at row, base and element of the view being drawn animates: the next tick visits it. */
+static void animates(ui_paint* p, uint32_t row, const uint8_t* base, uint32_t element)
+{
+	ui_ctx* c = &p->base;
+	if (c->view != NULL && c->defs == c->view->def)
+	{
+		ui_core_animate(p->w, c->view, row, base, element);
+	}
+	else if (p->w != NULL)
+	{
+		p->w->animating_over = true;
+	}
+}
 
 static double duration_of(const ui_ctx* c, uint16_t ms)
 {
@@ -424,11 +460,12 @@ static bool transition(ui_paint* p, const ui_def* d, ui_control* control, ld_rec
 	return true;
 }
 
-static void push_layer(ui_paint* p, float opacity, ld_pointf slide, bool* pushed)
+static void push_layer(ui_paint* p, float opacity, ld_pointf slide, bool* pushed, ld_pointf* saved_slide)
 {
 	draw_layer_transform t = draw_layer_identity();
 	float s = scale_of(&p->base);
 	*pushed = false;
+	*saved_slide = p->slide_offset;
 	if (p->layer >= (uint32_t)DRAW_LAYER_DEPTH - 1 || (opacity >= 1.0f && slide.x == 0.0f && slide.y == 0.0f))
 	{
 		return;
@@ -436,15 +473,18 @@ static void push_layer(ui_paint* p, float opacity, ld_pointf slide, bool* pushed
 	t.offset_x = slide.x * s;
 	t.offset_y = slide.y * s;
 	draw_list_layer_push(&p->rec, opacity, t, DRAW_SAMPLER_POINT);
+	p->slide_offset.x += t.offset_x;
+	p->slide_offset.y += t.offset_y;
 	p->layer += 1;
 	*pushed = true;
 }
 
-static void pop_layer(ui_paint* p, bool pushed)
+static void pop_layer(ui_paint* p, bool pushed, ld_pointf saved_slide)
 {
 	if (pushed)
 	{
 		draw_list_layer_pop(&p->rec);
+		p->slide_offset = saved_slide;
 		p->layer -= 1;
 	}
 }
@@ -459,10 +499,12 @@ static void paint_fading_out(ui_paint* p, uint32_t row, uint8_t* base, uint32_t 
 	ld_rectf saved = control->bounds;
 	uint32_t rec;
 	bool layer;
+	ld_pointf saved_slide;
 	bool clip;
 	if (t >= 1.0f || control->from.width <= 0.0f || control->from.height <= 0.0f || ops == NULL || ops->paint == NULL)
 	{
 		control->motion = 0;
+		control->live &= (uint16_t)~UI_MOVING;
 		return;
 	}
 	rec = new_rec(p);
@@ -473,10 +515,10 @@ static void paint_fading_out(ui_paint* p, uint32_t row, uint8_t* base, uint32_t 
 	p->recs[rec].control = control;
 	p->recs[rec].row = row;
 	p->recs[rec].element = element;
-	p->recs[rec].pixels = ui_px_rect(c, control->from);
+	p->recs[rec].pixels = slide_px_rect(p, control->from);
 	p->control = rec;
 	reopen(p, rec);
-	push_layer(p, 1.0f - t, ui_pointf(0.0f, 0.0f), &layer);
+	push_layer(p, 1.0f - t, ui_pointf(0.0f, 0.0f), &layer, &saved_slide);
 	control->bounds = control->from;
 	clip = ui_paint_clip_push(p, control->from);
 	at_row(p, row, base, element);
@@ -486,27 +528,20 @@ static void paint_fading_out(ui_paint* p, uint32_t row, uint8_t* base, uint32_t 
 	{
 		ui_paint_clip_pop(p);
 	}
-	pop_layer(p, layer);
+	pop_layer(p, layer, saved_slide);
 	control->bounds = saved;
 	control->live |= (uint16_t)(UI_LIVE_PAINTED | UI_LIVE_WANT);
 	ui_paint_want(p, c->now + 1.0 / 60.0);
 }
 
-void ui_core_paint_rail(ui_paint* p, ld_rectf bar, ld_rectf grip_area, bool horizontal, bool hot)
+static void rail_line(ui_paint* p, bool horizontal, float middle, float start, float end)
 {
-	const ui_theme* theme = p->base.theme;
-	const float length = horizontal ? bar.width : bar.height;
-	const float gap = length * 0.07f;
-	const float middle = horizontal ? bar.y + bar.height * 0.5f : bar.x + bar.width * 0.5f;
-	const float grip_width = ui_minf(horizontal ? bar.height : bar.width, hot ? 7.0f : 3.0f);
-	const float grip_length = ui_minf(horizontal ? grip_area.width : grip_area.height,
-	                                  (float)theme->metrics.scroll_thumb);
-	if (bar.width <= 0.0f || bar.height <= 0.0f)
+	if (end <= start)
 	{
 		return;
 	}
-	ld_rect line = ui_px_rect(&p->base, horizontal ? ui_rectf(bar.x + gap, middle, length - 2.0f * gap, 0.0f)
-	                                               : ui_rectf(middle, bar.y + gap, 0.0f, length - 2.0f * gap));
+	ld_rect line = ui_px_rect(&p->base, horizontal ? ui_rectf(start, middle, end - start, 0.0f)
+	                                               : ui_rectf(middle, start, 0.0f, end - start));
 	if (horizontal)
 	{
 		line.bottom = line.top + 1;
@@ -515,13 +550,38 @@ void ui_core_paint_rail(ui_paint* p, ld_rectf bar, ld_rectf grip_area, bool hori
 	{
 		line.right = line.left + 1;
 	}
-	draw_list_fill_rect(&p->rec, line, ui_color_draw(theme->divider));
-	const float at = horizontal ? grip_area.x + (grip_area.width - grip_length) * 0.5f
-	                            : grip_area.y + (grip_area.height - grip_length) * 0.5f;
-	ui_paint_round(p,
-	               horizontal ? ui_rectf(at, middle - grip_width * 0.5f, grip_length, grip_width)
-	                          : ui_rectf(middle - grip_width * 0.5f, at, grip_width, grip_length),
-	               grip_width * 0.5f, hot ? theme->scroll_thumb_hover : theme->scroll_thumb);
+	draw_list_fill_rect(&p->rec, line, ui_color_draw(p->base.theme->divider));
+}
+
+void ui_core_paint_rail(ui_paint* p, ld_rectf bar, ld_rectf grip_area, bool horizontal, bool hot)
+{
+	const ui_theme* theme = p->base.theme;
+	const float length = horizontal ? bar.width : bar.height;
+	const float gap = ui_rail_gap(length);
+	const float middle = horizontal ? bar.y + bar.height * 0.5f : bar.x + bar.width * 0.5f;
+	const float extent = horizontal ? grip_area.width : grip_area.height;
+	const float start = (horizontal ? bar.x : bar.y) + gap;
+	const float end = (horizontal ? bar.x : bar.y) + extent - (extent < length ? gap * 0.5f : gap);
+	if (bar.width <= 0.0f || bar.height <= 0.0f || end <= start)
+	{
+		return;
+	}
+	const float centre = (start + end) * 0.5f;
+	const float step = ui_minf(6.0f, (end - start) * 0.25f);
+	const float size = ui_minf(horizontal ? bar.height : bar.width, ui_minf(step * 0.8f, hot ? 4.5f : 3.0f));
+	const int32_t half = ui_rail_half_width(&p->base, size);
+	const int32_t axis = round_px(ui_px(&p->base, middle));
+	rail_line(p, horizontal, middle, start, centre - 2.0f * step);
+	rail_line(p, horizontal, middle, centre + 2.0f * step, end);
+	for (int i = -1; i <= 1; ++i)
+	{
+		const int32_t at = round_px(ui_px(&p->base, centre + (float)i * step));
+		const int32_t x = horizontal ? at : axis;
+		const int32_t y = horizontal ? axis : at;
+		const ld_rect dot = {x - half, y - half, x + half + 1, y + half + 1};
+		draw_list_fill_rounded_rect(&p->rec, dot, half + 1,
+		                            ui_color_draw(hot ? theme->scroll_thumb_hover : theme->scroll_thumb));
+	}
 }
 
 static void paint_shared_slot_rail(ui_paint* p, const ui_slot_rt* slot)
@@ -535,8 +595,17 @@ static void paint_shared_slot_rail(ui_paint* p, const ui_slot_rt* slot)
 	ui_core_paint_rail(p, bar, grip, false, slot->bar_hot != 0 || slot->dragging != 0);
 }
 
-static void paint_control(ui_paint* p, uint32_t row, uint8_t* base, uint32_t element, ui_control* control, ui_kind kind,
-                          uint32_t next)
+static uint32_t skip_def(const ui_def* defs, uint32_t count, uint32_t row)
+{
+	if (row >= count)
+	{
+		return count;
+	}
+	return defs[row].children == 0 ? row + 1 : ui_def_next(ui_def_list_make(defs, count), row);
+}
+
+static uint32_t paint_control(ui_paint* p, uint32_t row, uint8_t* base, uint32_t element, ui_control* control,
+                              ui_kind kind)
 {
 	ui_ctx* c = &p->base;
 	const ui_def* d = &c->defs[row];
@@ -545,29 +614,31 @@ static void paint_control(ui_paint* p, uint32_t row, uint8_t* base, uint32_t ele
 	ld_rectf saved = control->bounds;
 	float opacity = 1.0f;
 	ld_pointf slide = {0.0f, 0.0f};
+	ld_pointf saved_slide = p->slide_offset;
 	bool layer = false;
 	bool clip;
 	uint32_t rec;
-	if (control->motion != 0)
+	uint32_t next = row + 1;
+	if (control->motion != 0 && transition(p, d, control, &shown, &opacity, &slide))
 	{
-		(void)transition(p, d, control, &shown, &opacity, &slide);
+		animates(p, row, base, element);
 	}
 	if (shown.width <= 0.0f || shown.height <= 0.0f)
 	{
-		return;
+		return skip_def(c->defs, c->count, row);
 	}
 	rec = new_rec(p);
 	if (rec == UINT32_MAX)
 	{
-		return;
+		return c->count;
 	}
 	p->recs[rec].control = control;
 	p->recs[rec].row = row;
 	p->recs[rec].element = element;
-	p->recs[rec].pixels = ui_px_rect(c, shown);
 	p->control = rec;
 	reopen(p, rec);
-	push_layer(p, opacity, slide, &layer);
+	push_layer(p, opacity, slide, &layer, &saved_slide);
+	p->recs[rec].pixels = slide_px_rect(p, shown);
 	control->bounds = shown;
 	clip = ui_paint_clip_push(p, shown);
 	if (ops != NULL && ops->paint != NULL)
@@ -590,91 +661,120 @@ static void paint_control(ui_paint* p, uint32_t row, uint8_t* base, uint32_t ele
 	}
 	control->bounds = saved;
 	control->live |= (uint16_t)UI_LIVE_PAINTED;
-	control->live &= (uint16_t)~UI_DIRTY;
-	if (d->children != 0 && !ui_core_choices(d))
+	if (d->children != 0)
 	{
-		/* What it holds: clipped to its viewport where it scrolls or clips, its bars over it. */
-		bool clips = kind == UI_SCROLL || (d->flags & UI_CLIP) != 0;
-		ld_rectf inner = ui_rectf(shown.x + (float)(d->pad + d->pad_x), shown.y + (float)(d->pad + d->pad_y),
-		                          ui_maxf(0.0f, shown.width - 2.0f * (float)(d->pad + d->pad_x)),
-		                          ui_maxf(0.0f, shown.height - 2.0f * (float)(d->pad + d->pad_y)));
-		const bool shared_rail = ui_core_scroll_split_rail(d);
-		ld_rectf content = kind == UI_SCROLL ? inner : shown;
-		if (shared_rail)
+		if (ui_core_choices(d))
 		{
-			content.width = ui_maxf(0.0f, content.width - (float)c->theme->metrics.scroll_bar);
-		}
-		bool pushed = clips && ui_paint_clip_push(p, content);
-		if (kind == UI_REPEAT)
-		{
-			const ui_repeat_state* rs = (const ui_repeat_state*)(const void*)control;
-			uint32_t capacity = ui_core_repeat_capacity(d);
-			uint32_t n = rs->count < capacity ? rs->count : capacity;
-			uint32_t e;
-			for (e = 0; e < n && !p->failed; ++e)
-			{
-				paint_rows(p, row + 1, next, ui_core_repeat_base(base, d, e), e + 1);
-			}
+			next = skip_def(c->defs, c->count, row);
 		}
 		else
 		{
-			paint_rows(p, row + 1, next, base, element);
-		}
-		reopen(p, rec);
-		if (pushed)
-		{
-			ui_paint_clip_pop(p);
-		}
-		if (kind == UI_SCROLL)
-		{
-			const ui_scroll_state* ss = (const ui_scroll_state*)(const void*)control;
-			if (ui_paint_clip_push(p, shown))
+			/* What it holds: clipped to its viewport where it scrolls or clips, its bars over it. */
+			bool clips = kind == UI_SCROLL || (d->flags & UI_CLIP) != 0;
+			ld_rectf inner = ui_rectf(shown.x + (float)(d->pad + d->pad_x), shown.y + (float)(d->pad + d->pad_y),
+			                          ui_maxf(0.0f, shown.width - 2.0f * (float)(d->pad + d->pad_x)),
+			                          ui_maxf(0.0f, shown.height - 2.0f * (float)(d->pad + d->pad_y)));
+			const bool shared_rail = ui_core_scroll_split_rail(d);
+			ld_rectf content = kind == UI_SCROLL ? inner : shown;
+			if (shared_rail)
 			{
-				at_row(p, row, base, element);
-				const ld_rectf track_area = ui_core_scroll_track_area(d, shared_rail ? shown : inner);
-				if (shared_rail && row == 0 && c->view->surface == 0)
+				content.width = ui_maxf(0.0f, content.width - (float)c->theme->metrics.scroll_bar);
+			}
+			bool pushed = clips && ui_paint_clip_push(p, content);
+			const ui_color backdrop = c->backdrop;
+			if ((d->flags & UI_CHROME) != 0)
+			{
+				c->backdrop = c->theme->chrome;
+			}
+			else if ((d->flags & UI_PANEL) != 0)
+			{
+				c->backdrop = c->theme->panel;
+			}
+			if (kind == UI_REPEAT)
+			{
+				const ui_repeat_state* rs = (const ui_repeat_state*)(const void*)control;
+				uint32_t capacity = ui_core_repeat_capacity(d);
+				uint32_t n = rs->count < capacity ? rs->count : capacity;
+				uint32_t e;
+				if (n == 0)
 				{
-					for (uint32_t i = 0; i < c->window->slot_count; ++i)
+					next = skip_def(c->defs, c->count, row);
+				}
+				else
+				{
+					for (e = 0; e < n && !p->failed; ++e)
 					{
-						const ui_slot_rt* slot = &c->window->slots[i];
-						if (slot->view == c->view && ui_core_slot_scroll_rail(slot))
-						{
-							paint_shared_slot_rail(p, slot);
-							break;
-						}
+						next = paint_rows(p, row + 1, d->children, ui_core_repeat_base(base, d, e), e + 1);
 					}
 				}
-				ui_scroller_paint(p, &ss->scroll, track_area);
+			}
+			else
+			{
+				next = paint_rows(p, row + 1, d->children, base, element);
+			}
+			c->backdrop = backdrop;
+			reopen(p, rec);
+			if (pushed)
+			{
 				ui_paint_clip_pop(p);
+			}
+			if (kind == UI_SCROLL)
+			{
+				const ui_scroll_state* ss = (const ui_scroll_state*)(const void*)control;
+				if (ui_paint_clip_push(p, shown))
+				{
+					at_row(p, row, base, element);
+					const ld_rectf track_area = ui_core_scroll_track_area(d, shared_rail ? shown : inner);
+					if (shared_rail && row == 0 && c->view->surface == 0)
+					{
+						for (uint32_t i = 0; i < c->window->slot_count; ++i)
+						{
+							const ui_slot_rt* slot = &c->window->slots[i];
+							if (slot->view == c->view && ui_core_slot_scroll_rail(slot))
+							{
+								paint_shared_slot_rail(p, slot);
+								break;
+							}
+						}
+					}
+					ui_scroller_paint(p, &ss->scroll, track_area);
+					ui_paint_clip_pop(p);
+				}
 			}
 		}
 	}
-	pop_layer(p, layer);
+	pop_layer(p, layer, saved_slide);
+	return next;
 }
 
-static void paint_rows(ui_paint* p, uint32_t first, uint32_t end, uint8_t* base, uint32_t element)
+static uint32_t paint_rows(ui_paint* p, uint32_t first, uint32_t child_count, uint8_t* base, uint32_t element)
 {
 	const ui_def* defs = p->base.defs;
 	uint32_t count = p->base.count;
 	uint32_t row = first;
-	while (row < end && row < count && !p->failed)
+	uint32_t done = 0;
+	while (done < child_count && row < count && !p->failed)
 	{
 		const ui_def* d = &defs[row];
-		uint32_t next = ui_def_next(ui_def_list_make(defs, count), row);
 		ui_control* control = ui_core_control(base, d);
 		ui_kind kind;
 		if (!ui_kind_from_u16(d->kind, &kind))
 		{
-			row = next;
+			row = skip_def(defs, count, row);
+			done += 1;
 			continue;
 		}
 		if (control == NULL)
 		{
 			if (d->children != 0 && !ui_core_choices(d))
 			{
-				paint_rows(p, row + 1, next, base, element);
+				row = paint_rows(p, row + 1, d->children, base, element);
 			}
-			row = next;
+			else
+			{
+				row = skip_def(defs, count, row);
+			}
+			done += 1;
 			continue;
 		}
 		if ((control->flags & UI_HIDDEN) != 0 || (control->live & UI_SHOWN) == 0)
@@ -683,12 +783,20 @@ static void paint_rows(ui_paint* p, uint32_t first, uint32_t end, uint8_t* base,
 			{
 				paint_fading_out(p, row, base, element, control, ui_kind_ops_of(kind));
 			}
-			row = next;
+			else if (control->motion != 0)
+			{
+				/* Slide-only hidden controls do not fade out: clear motion so ticks stop immediately. */
+				control->motion = 0;
+				control->live &= (uint16_t)~UI_MOVING;
+			}
+			row = skip_def(defs, count, row);
+			done += 1;
 			continue;
 		}
-		paint_control(p, row, base, element, control, kind, next);
-		row = next;
+		row = paint_control(p, row, base, element, control, kind);
+		done += 1;
 	}
+	return row;
 }
 
 /* A custom popup's content, which its owner's kind draws with its own context into the popup's layer. */
@@ -697,7 +805,7 @@ static void paint_custom(ui_paint* p, ui_popup_rt* pop)
 	ui_window* w = p->w;
 	ui_view* view = p->base.view;
 	ui_view* owner = pop->owner_view;
-	ui_control* box = &pop->builtin.box.control;
+	ui_control* box = &pop->builtin.as.tip.box.control;
 	const ui_def* d;
 	ui_kind kind;
 	const ui_kind_ops* ops;
@@ -729,7 +837,7 @@ static void paint_custom(ui_paint* p, ui_popup_rt* pop)
 		return;
 	}
 	p->recs[rec].control = box;
-	p->recs[rec].pixels = ui_px_rect(&p->base, box->bounds);
+	p->recs[rec].pixels = slide_px_rect(p, box->bounds);
 	p->control = rec;
 	reopen(p, rec);
 	clip = ui_paint_clip_push(p, box->bounds);
@@ -744,7 +852,6 @@ static void paint_custom(ui_paint* p, ui_popup_rt* pop)
 		ui_paint_clip_pop(p);
 	}
 	box->live |= (uint16_t)UI_LIVE_PAINTED;
-	box->live &= (uint16_t)~UI_DIRTY;
 }
 
 static void clear_painted(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 block, uint32_t element)
@@ -764,16 +871,28 @@ typedef struct gone_walk
 	ld_rect damage;
 } gone_walk;
 
-/* A control drawn in the last frame and not in this one is damage where it was. */
-static void find_gone(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 block, uint32_t element)
+/* Measures damage of controls drawn last frame and absent this frame without mutating them (for atomic OOM). */
+static void measure_gone(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 block, uint32_t element)
 {
 	uint8_t* base = block.p;
 	gone_walk* g = (gone_walk*)ctx;
-	ui_control* c = ui_core_control(base, &view->def[row]);
+	const ui_control* c = ui_core_control(base, &view->def[row]);
 	(void)element;
 	if (c != NULL && (c->live & UI_LIVE_PAINTED) == 0 && !ld_rect_is_empty(c->drawn))
 	{
 		g->damage = ld_rect_union(g->damage, c->drawn);
+	}
+}
+
+/* Commits disappearance of controls absent this frame after the whole frame succeeded. */
+static void commit_gone(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 block, uint32_t element)
+{
+	uint8_t* base = block.p;
+	ui_control* c = ui_core_control(base, &view->def[row]);
+	(void)ctx;
+	(void)element;
+	if (c != NULL && (c->live & UI_LIVE_PAINTED) == 0 && !ld_rect_is_empty(c->drawn))
+	{
 		memset(&c->drawn, 0, sizeof c->drawn);
 		c->hash = 0;
 	}
@@ -893,7 +1012,59 @@ static const ui_part_rt* find_part(part_slice parts, const ui_part_rt* key)
 	return NULL;
 }
 
+/* Finds the contiguous sorted range [begin, end) of parts belonging to layer in O(log n). */
+static void layer_part_range(const ui_part_rt* parts, uint32_t count, uint32_t layer, uint32_t* begin_out,
+                             uint32_t* end_out)
+{
+	uint32_t lo = 0;
+	uint32_t hi = count;
+	uint32_t begin;
+	while (lo < hi)
+	{
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (parts[mid].layer < layer)
+		{
+			lo = mid + 1;
+		}
+		else
+		{
+			hi = mid;
+		}
+	}
+	begin = lo;
+	hi = count;
+	while (lo < hi)
+	{
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (parts[mid].layer <= layer)
+		{
+			lo = mid + 1;
+		}
+		else
+		{
+			hi = mid;
+		}
+	}
+	*begin_out = begin;
+	*end_out = lo;
+}
+
 /* ---- One view's layer ----------------------------------------------------------------------------------------- */
+
+typedef struct painted_view
+{
+	ui_view* view;
+	ui_popup_rt* popup;
+	ui_paint_rec* recs;
+	uint32_t rec_count;
+	ld_rect damage;
+	uint32_t saved_dirty;
+	uint32_t cur_begin;
+	uint32_t cur_end;
+	uint64_t bubble_hash;
+	double want_at;
+	bool has_bubble;
+} painted_view;
 
 static ui_color ground_of(const ui_window* w, const ui_view* view)
 {
@@ -947,10 +1118,10 @@ static void paint_bubble(ui_paint* p, const ui_popup_rt* popup, const ui_view* v
 	}
 }
 
-/* Records view's layer into arena, and finds what of it changed: false where the arena refused, the view still
-   dirty. */
-static bool paint_view(ui_window* w, ui_view* view, dd_arena* arena, bool whole, const draw_list** out_list,
-                       ld_rect* out_damage)
+/* Records view's layer into arena and computes damage without committing persistent state (committed atomically once
+   the entire frame succeeds). Returns false if the arena refused. */
+static bool paint_view(ui_window* w, ui_view* view, dd_arena* arena, bool* io_whole, const draw_list** out_list,
+                       ld_rect* out_damage, painted_view* pv)
 {
 	ui_paint p;
 	draw_list* list = (draw_list*)dd_arena_alloc(arena, sizeof(draw_list), 8);
@@ -961,13 +1132,21 @@ static bool paint_view(ui_window* w, ui_view* view, dd_arena* arena, bool whole,
 	gone_walk gone;
 	dd_status st;
 	uint32_t i;
+	uint32_t prev_begin = 0;
+	uint32_t prev_end = 0;
+	uint32_t cur_begin;
+	uint32_t cur_end;
+	bool whole = *io_whole;
+	bool overflow = false;
+	ui_popup_rt* popup = view->surface != 0 ? ui_core_popup(w, view->surface) : NULL;
 	if (list == NULL)
 	{
 		return false;
 	}
-	/* A paint callback can invalidate the view for the next frame. */
-	const uint32_t dirty = view->flags & (UI_VIEW_DIRTY | UI_VIEW_NEW);
-	view->flags &= ~(uint32_t)(UI_VIEW_DIRTY | UI_VIEW_NEW);
+	memset(pv, 0, sizeof *pv);
+	/* A paint callback can invalidate the view for the next frame; save dirty bits for rollback on OOM. */
+	pv->saved_dirty = view->flags & (UI_VIEW_DIRTY | UI_VIEW_NEW | (uint32_t)UI_VIEW_REPAINT);
+	view->flags &= ~(uint32_t)(UI_VIEW_DIRTY | UI_VIEW_NEW | (uint32_t)UI_VIEW_REPAINT);
 	layer_rect.left = 0;
 	layer_rect.top = 0;
 	layer_rect.right = lr.right - lr.left;
@@ -975,15 +1154,24 @@ static bool paint_view(ui_window* w, ui_view* view, dd_arena* arena, bool whole,
 	memset(&p, 0, sizeof p);
 	ui_core_ctx(w, view, 0, ui_core_block(view), 0, &p.base);
 	p.base.scratch = arena;
+	p.base.backdrop = popup == NULL                     ? w->theme.ground
+	                  : popup->kind == UI_POPUP_TOOLTIP ? w->theme.tooltip
+	                                                    : w->theme.popup;
 	p.w = w;
 	ui_core_each(view, clear_painted, NULL);
 	p.rec = draw_list_begin(list, arena);
 	draw_list_owner(&p.rec, 0);
 	draw_list_clear(&p.rec, layer_rect, ui_color_draw(ground_of(w, view)));
-	const ui_popup_rt* popup = view->surface != 0 ? ui_core_popup(w, view->surface) : NULL;
 	if (ui_core_popup_bubble(popup))
 	{
-		paint_bubble(&p, popup, view);
+		uint32_t brec = new_rec(&p);
+		if (brec != UINT32_MAX)
+		{
+			p.recs[brec].pixels = layer_rect;
+			p.control = brec;
+			reopen(&p, brec);
+			paint_bubble(&p, popup, view);
+		}
 	}
 	if (view->fn == ui_core_popup_fn && view->app != NULL && ((ui_popup_rt*)view->app)->custom != 0)
 	{
@@ -991,37 +1179,67 @@ static bool paint_view(ui_window* w, ui_view* view, dd_arena* arena, bool whole,
 	}
 	else
 	{
-		paint_rows(&p, 0, view->count, (uint8_t*)view, 0);
+		(void)paint_rows(&p, 0, UINT32_MAX, (uint8_t*)view, 0);
 	}
 	st = draw_list_end(&p.rec);
 	if (st != DD_OK || p.failed)
 	{
-		view->flags |= dirty;
+		view->flags |= pv->saved_dirty;
 		return false;
+	}
+	if (!whole && (pv->saved_dirty & (uint32_t)UI_VIEW_REPAINT) == 0)
+	{
+		/* Only controls marked UI_DIRTY look different: one drawn where it was keeps its hash, its commands unread. */
+		for (i = 0; i < p.rec_count; ++i)
+		{
+			ui_paint_rec* r = &p.recs[i];
+			const ui_control* c = r->control;
+			if (r->part == 0 && c != NULL && (c->live & UI_DIRTY) == 0 && c->hash != 0 &&
+			    rect_eq(c->drawn, ld_rect_intersect(r->pixels, layer_rect)))
+			{
+				r->hash = c->hash;
+				r->kept = true;
+			}
+		}
 	}
 	spans = draw_list_spans(list);
 	for (i = 0; i < spans.len; ++i)
 	{
 		uint64_t owner = spans.p[i].owner;
-		if (owner != 0 && owner <= p.rec_count)
+		if (owner != 0 && owner <= p.rec_count && !p.recs[owner - 1].kept)
 		{
 			ui_paint_rec* r = &p.recs[owner - 1];
 			r->hash = ui_core_hash_span(r->hash, list, spans.p[i]);
 		}
 	}
+	layer_part_range(w->parts_prev, w->parts_prev_count, view->layer, &prev_begin, &prev_end);
+	cur_begin = w->parts_cur_count;
 	for (i = 0; i < p.rec_count; ++i)
 	{
 		ui_paint_rec* r = &p.recs[i];
 		ld_rect drawn = ld_rect_intersect(r->pixels, layer_rect);
+		r->pixels = drawn;
 		if (r->part == 0)
 		{
 			ui_control* c = r->control;
-			if (!whole && (c->hash != r->hash || !rect_eq(c->drawn, drawn)))
+			if (c == NULL)
+			{
+				/* Bubble chrome record: force full-layer damage when geometry/anchor/ink changed. */
+				if (popup != NULL)
+				{
+					pv->popup = popup;
+					pv->bubble_hash = r->hash;
+					pv->has_bubble = true;
+					if (popup->bubble_hash != r->hash)
+					{
+						whole = true;
+					}
+				}
+			}
+			else if (!whole && (c->hash != r->hash || !rect_eq(c->drawn, drawn)))
 			{
 				damage = ld_rect_union(damage, ld_rect_union(c->drawn, drawn));
 			}
-			c->hash = r->hash;
-			c->drawn = drawn;
 		}
 		else
 		{
@@ -1032,7 +1250,7 @@ static bool paint_view(ui_window* w, ui_view* view, dd_arena* arena, bool whole,
 			key.row = r->row;
 			key.element = r->element;
 			key.part = r->part;
-			old = find_part(part_slice_make(w->parts_prev, w->parts_prev_count), &key);
+			old = find_part(part_slice_make(w->parts_prev + prev_begin, prev_end - prev_begin), &key);
 			if (!whole && (old == NULL || old->hash != r->hash || !rect_eq(old->drawn, drawn)))
 			{
 				damage = ld_rect_union(damage, old != NULL ? ld_rect_union(old->drawn, drawn) : drawn);
@@ -1044,17 +1262,56 @@ static bool paint_view(ui_window* w, ui_view* view, dd_arena* arena, bool whole,
 				w->parts_cur[w->parts_cur_count] = key;
 				w->parts_cur_count += 1;
 			}
+			else
+			{
+				/* Parts budget overflow: full-layer damage now, and next time, as what was drawn is not all kept. */
+				whole = true;
+				overflow = true;
+			}
+		}
+	}
+	cur_end = w->parts_cur_count;
+	sort_parts(part_slice_make(w->parts_cur + cur_begin, cur_end - cur_begin));
+	if (!whole && prev_begin < prev_end)
+	{
+		/* Linear merge against this view's sorted new parts finds disappeared parts in O(prev + cur). */
+		uint32_t pi = prev_begin;
+		uint32_t ci = cur_begin;
+		while (pi < prev_end)
+		{
+			while (ci < cur_end && compare_parts(&w->parts_cur[ci], &w->parts_prev[pi]) < 0)
+			{
+				ci += 1;
+			}
+			if (ci < cur_end && compare_parts(&w->parts_cur[ci], &w->parts_prev[pi]) == 0)
+			{
+				ci += 1;
+			}
+			else
+			{
+				damage = ld_rect_union(damage, w->parts_prev[pi].drawn);
+			}
+			pi += 1;
 		}
 	}
 	gone.damage = damage;
-	ui_core_each(view, find_gone, &gone);
-	damage = whole ? layer_rect : ld_rect_intersect(gone.damage, layer_rect);
-	view->frame = w->serial;
-	view->damage = damage;
-	if (p.want_at != 0.0)
+	if (!whole)
 	{
-		ui_core_wake(w, p.want_at);
+		ui_core_each(view, measure_gone, &gone);
 	}
+	damage = whole ? layer_rect : ld_rect_intersect(gone.damage, layer_rect);
+	pv->view = view;
+	pv->recs = p.recs;
+	pv->rec_count = p.rec_count;
+	pv->damage = damage;
+	pv->cur_begin = cur_begin;
+	pv->cur_end = cur_end;
+	pv->want_at = p.want_at;
+	if (overflow)
+	{
+		view->flags |= UI_VIEW_NEW;
+	}
+	*io_whole = whole;
 	*out_list = list;
 	*out_damage = damage;
 	return true;
@@ -1069,6 +1326,9 @@ typedef struct frame_build
 	ui_layer* layers;
 	uint32_t count;
 	uint32_t cap;
+	painted_view* painted;
+	uint32_t painted_count;
+	uint32_t painted_cap;
 	bool redraw_all;
 	bool changed;
 	bool failed;
@@ -1129,11 +1389,6 @@ static void list_slot_rail(frame_build* f, ui_slot_rt* slot)
 	const bool redraw = f->redraw_all || slot->bar_layer == 0 || size.width != slot->bar_pixels.width ||
 	                    size.height != slot->bar_pixels.height || ink != slot->bar_ink ||
 	                    w->theme.divider != slot->bar_line;
-	if (slot->bar_layer == 0)
-	{
-		slot->bar_layer = w->next_layer++;
-	}
-	layer->key = slot->bar_layer;
 	layer->bounds = bounds;
 	layer->clip = surface_rect(w, 0);
 	if (redraw)
@@ -1154,10 +1409,19 @@ static void list_slot_rail(frame_build* f, ui_slot_rt* slot)
 			f->failed = true;
 			return;
 		}
+		if (slot->bar_layer == 0)
+		{
+			slot->bar_layer = w->next_layer++;
+		}
+		layer->key = slot->bar_layer;
 		layer->flags = UI_LAYER_DRAWN | UI_LAYER_NEW;
 		layer->list = list;
 		layer->damage = pixels;
 		f->changed = true;
+	}
+	else
+	{
+		layer->key = slot->bar_layer;
 	}
 }
 
@@ -1166,7 +1430,7 @@ static void list_view(frame_build* f, ui_view* view, float opacity)
 	ui_window* w = f->w;
 	ui_layer* l;
 	ld_rect bounds = ui_core_layer_rect(view);
-	const bool whole = f->redraw_all || (view->flags & UI_VIEW_NEW) != 0;
+	bool whole = f->redraw_all || (view->flags & UI_VIEW_NEW) != 0;
 	if (ld_rect_is_empty(bounds) || view->layer == 0)
 	{
 		return;
@@ -1189,15 +1453,194 @@ static void list_view(frame_build* f, ui_view* view, float opacity)
 	{
 		const draw_list* list = NULL;
 		ld_rect damage;
-		if (!paint_view(w, view, f->arena, whole, &list, &damage))
+		painted_view* pv;
+		if (f->painted_count >= f->painted_cap)
 		{
 			f->failed = true;
 			return;
 		}
+		pv = &f->painted[f->painted_count];
+		if (!paint_view(w, view, f->arena, &whole, &list, &damage, pv))
+		{
+			f->failed = true;
+			return;
+		}
+		f->painted_count += 1;
 		l->list = list;
 		l->flags = UI_LAYER_DRAWN | (whole ? (uint32_t)UI_LAYER_NEW : 0u);
 		l->damage = damage;
 		f->changed = true;
+	}
+}
+
+static bool layer_is_listed(const frame_build* f, uint32_t layer)
+{
+	uint32_t k;
+	for (k = 0; k < f->count; ++k)
+	{
+		if (f->layers[k].key == layer)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool layer_was_painted(const frame_build* f, uint32_t layer)
+{
+	uint32_t k;
+	for (k = 0; k < f->painted_count; ++k)
+	{
+		if (f->painted[k].view->layer == layer)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The parts of parts_prev[from, to) were not kept: their layers' views are drawn whole next, as nothing is left to
+   compare them with. */
+static void forget_parts(ui_window* w, uint32_t from, uint32_t to)
+{
+	uint32_t i;
+	uint32_t v;
+	for (i = from; i < to; ++i)
+	{
+		if (i > from && w->parts_prev[i].layer == w->parts_prev[i - 1].layer)
+		{
+			continue;
+		}
+		for (v = 0; v < w->view_cap; ++v)
+		{
+			if (w->views[v] != NULL && w->views[v]->layer == w->parts_prev[i].layer)
+			{
+				w->views[v]->flags |= UI_VIEW_NEW;
+			}
+		}
+	}
+}
+
+/* Updates w->parts_prev in O(N) without heap-sorting unchanged layers' parts: compacts kept runs in place, sorts only
+   the tiny painted-view list by layer, then merges kept runs and new runs backwards into w->parts_prev. */
+static void commit_parts(ui_window* w, const frame_build* f)
+{
+	uint32_t kept = 0;
+	uint32_t i = 0;
+	uint32_t cur_total = 0;
+	uint32_t run_count = 0;
+	uint32_t order[64];
+	uint32_t* runs = order;
+	uint32_t k;
+	while (i < w->parts_prev_count)
+	{
+		uint32_t layer = w->parts_prev[i].layer;
+		uint32_t end = i + 1;
+		while (end < w->parts_prev_count && w->parts_prev[end].layer == layer)
+		{
+			end += 1;
+		}
+		if (layer_is_listed(f, layer) && !layer_was_painted(f, layer))
+		{
+			uint32_t len = end - i;
+			if (kept != i)
+			{
+				memmove(w->parts_prev + kept, w->parts_prev + i, (size_t)len * sizeof w->parts_prev[0]);
+			}
+			kept += len;
+		}
+		i = end;
+	}
+	for (k = 0; k < f->painted_count; ++k)
+	{
+		if (f->painted[k].cur_end > f->painted[k].cur_begin)
+		{
+			cur_total += f->painted[k].cur_end - f->painted[k].cur_begin;
+			if (run_count < (uint32_t)(sizeof order / sizeof order[0]))
+			{
+				runs[run_count] = k;
+				run_count += 1;
+			}
+		}
+	}
+	if (cur_total == 0)
+	{
+		w->parts_prev_count = kept;
+		w->parts_cur_count = 0;
+		return;
+	}
+	if (f->painted_count > (uint32_t)(sizeof order / sizeof order[0]))
+	{
+		/* Extremely rare (>64 painted views in one frame): fall back to copy + sort. */
+		uint32_t room = w->config.parts - w->parts_cur_count;
+		uint32_t take = kept < room ? kept : room;
+		forget_parts(w, take, kept);
+		if (take != 0)
+		{
+			memcpy(w->parts_cur + w->parts_cur_count, w->parts_prev, (size_t)take * sizeof w->parts_prev[0]);
+			w->parts_cur_count += take;
+		}
+		sort_parts(part_slice_make(w->parts_cur, w->parts_cur_count));
+		{
+			ui_part_rt* swap = w->parts_prev;
+			w->parts_prev = w->parts_cur;
+			w->parts_cur = swap;
+			w->parts_prev_count = w->parts_cur_count;
+			w->parts_cur_count = 0;
+		}
+		return;
+	}
+	/* Insertion-sort the painted runs by layer key (typically 1..4 entries). */
+	for (i = 1; i < run_count; ++i)
+	{
+		uint32_t key_idx = runs[i];
+		uint32_t key_layer = f->painted[key_idx].view->layer;
+		uint32_t j = i;
+		while (j > 0 && f->painted[runs[j - 1]].view->layer > key_layer)
+		{
+			runs[j] = runs[j - 1];
+			j -= 1;
+		}
+		runs[j] = key_idx;
+	}
+	/* Clamp kept count if combined parts exceed w->config.parts so backwards merge always fits. */
+	if (cur_total > w->config.parts)
+	{
+		cur_total = w->config.parts;
+	}
+	if (kept > w->config.parts - cur_total)
+	{
+		forget_parts(w, w->config.parts - cur_total, kept);
+		kept = w->config.parts - cur_total;
+	}
+	{
+		uint32_t total = kept + cur_total;
+		uint32_t write = total;
+		uint32_t p_idx = kept;
+		uint32_t r_idx = run_count;
+		uint32_t cur_left = cur_total;
+		while (r_idx > 0 && cur_left > 0)
+		{
+			const painted_view* pv = &f->painted[runs[r_idx - 1]];
+			uint32_t r_layer = pv->view->layer;
+			uint32_t r_len = pv->cur_end - pv->cur_begin;
+			if (r_len > cur_left)
+			{
+				r_len = cur_left;
+			}
+			while (p_idx > 0 && w->parts_prev[p_idx - 1].layer > r_layer)
+			{
+				write -= 1;
+				p_idx -= 1;
+				w->parts_prev[write] = w->parts_prev[p_idx];
+			}
+			write -= r_len;
+			memcpy(w->parts_prev + write, w->parts_cur + pv->cur_begin, (size_t)r_len * sizeof w->parts_prev[0]);
+			cur_left -= r_len;
+			r_idx -= 1;
+		}
+		w->parts_prev_count = total;
+		w->parts_cur_count = 0;
 	}
 }
 
@@ -1233,7 +1676,7 @@ static void repaint_caption(ui_window* w)
 		{
 			if (view->def[row].restore_icon != 0)
 			{
-				view->flags |= UI_VIEW_DIRTY;
+				view->flags |= UI_VIEW_DIRTY | (uint32_t)UI_VIEW_REPAINT;
 				if (w->tooltip_view == view->index + 1 && w->tooltip_row == row)
 				{
 					ui_core_tooltip_hide(w);
@@ -1248,10 +1691,10 @@ bool ui_window_record_frame(ui_window* w, dd_arena* frame, ui_frame* out, bool r
 	frame_build f;
 	dd_arena_mark mark = dd_arena_save(frame);
 	ui_frame_surface* surfaces;
-	uint32_t* released;
 	uint32_t surface_count = 0;
 	uint32_t i;
 	ld_rect damage = {0, 0, 0, 0};
+	bool slot_fade_wake = false;
 	memset(out, 0, sizeof *out);
 	ui_core_begin(w);
 	repaint_caption(w);
@@ -1261,10 +1704,11 @@ bool ui_window_record_frame(ui_window* w, dd_arena* frame, ui_frame* out, bool r
 	f.arena = frame;
 	f.redraw_all = redraw_all;
 	f.cap = w->view_cap + 2u * w->config.slots;
+	f.painted_cap = w->view_cap;
 	f.layers = (ui_layer*)dd_arena_array(frame, f.cap, sizeof(ui_layer), 8);
+	f.painted = (painted_view*)dd_arena_array(frame, f.painted_cap, sizeof(painted_view), 8);
 	surfaces = (ui_frame_surface*)dd_arena_array(frame, w->config.popups, sizeof(ui_frame_surface), 8);
-	released = (uint32_t*)dd_arena_array(frame, UI_RELEASED, sizeof(uint32_t), 4);
-	if (f.layers == NULL || surfaces == NULL || released == NULL)
+	if (f.layers == NULL || f.painted == NULL || surfaces == NULL)
 	{
 		dd_arena_restore(frame, mark);
 		ui_core_end(w);
@@ -1279,45 +1723,35 @@ bool ui_window_record_frame(ui_window* w, dd_arena* frame, ui_frame* out, bool r
 		bool moving = (s->def->motion & UI_MOTION_FADE) != 0 && (w->flags & UI_WIN_STILL) == 0 &&
 		              (w->flags & UI_WIN_CLOCK) != 0;
 		float t = moving ? slot_fade(w, s) : 1.0f;
-		if (s->old_layer != 0)
+		if (s->old_layer != 0 && t < 1.0f && s->view != NULL)
 		{
-			if (t >= 1.0f || s->view == NULL)
+			ui_layer* l = add_layer(&f);
+			if (l != NULL)
 			{
-				if (w->released_count < UI_RELEASED)
-				{
-					w->released[w->released_count] = s->old_layer;
-					w->released_count += 1;
-				}
-				s->old_layer = 0;
+				l->key = s->old_layer;
+				l->opacity = 1.0f - t;
+				l->bounds = s->old_bounds;
+				l->clip = surface_rect(w, 0);
 			}
-			else
-			{
-				ui_layer* l = add_layer(&f);
-				if (l != NULL)
-				{
-					l->key = s->old_layer;
-					l->opacity = 1.0f - t;
-					l->bounds = s->old_bounds;
-					l->clip = surface_rect(w, 0);
-				}
-				f.changed = true;
-			}
+			f.changed = true;
 		}
 		if (s->view != NULL && s->shown != 0)
 		{
 			list_view(&f, s->view, t);
 			if (t < 1.0f)
 			{
-				ui_core_wake(w, w->now + 1.0 / 60.0);
+				slot_fade_wake = true;
 			}
-			list_slot_rail(&f, s);
+			if (!f.failed)
+			{
+				list_slot_rail(&f, s);
+			}
 		}
 	}
 	/* Then each popup, the latest in front. */
 	for (;;)
 	{
 		const ui_popup_rt* next = NULL;
-		uint32_t after = surface_count == 0 ? 0 : 0;
 		uint32_t k;
 		for (k = 0; k < w->config.popups; ++k)
 		{
@@ -1337,7 +1771,6 @@ bool ui_window_record_frame(ui_window* w, dd_arena* frame, ui_frame* out, bool r
 				next = p;
 			}
 		}
-		(void)after;
 		if (next == NULL || f.failed)
 		{
 			break;
@@ -1351,56 +1784,64 @@ bool ui_window_record_frame(ui_window* w, dd_arena* frame, ui_frame* out, bool r
 	}
 	if (f.failed)
 	{
-		/* What was recorded is dropped with the arena; the views left dirty are drawn at the next call. */
+		/* Frame arena OOM: roll back all dirty flags and drop everything recorded cleanly. */
+		for (i = 0; i < f.painted_count; ++i)
+		{
+			f.painted[i].view->flags |= f.painted[i].saved_dirty;
+		}
 		w->serial -= 1;
+		w->parts_cur_count = 0;
 		dd_arena_restore(frame, mark);
 		ui_core_end(w);
 		return false;
 	}
-	/* Parts of layers not drawn this frame are as they were; parts that went are damage. */
-	for (i = 0; i < w->parts_prev_count; ++i)
+	/* Commit phase: every view and layer succeeded, so commit hashes, drawn rects, gone controls, wakes and layers. */
+	for (i = 0; i < f.painted_count; ++i)
 	{
-		const ui_part_rt* old = &w->parts_prev[i];
-		uint32_t k;
-		bool drawn = false;
-		bool listed = false;
-		for (k = 0; k < f.count; ++k)
+		painted_view* pv = &f.painted[i];
+		uint32_t j;
+		for (j = 0; j < pv->rec_count; ++j)
 		{
-			if (f.layers[k].key == old->layer)
+			const ui_paint_rec* r = &pv->recs[j];
+			if (r->part == 0 && r->control != NULL)
 			{
-				listed = true;
-				drawn = (f.layers[k].flags & UI_LAYER_DRAWN) != 0;
+				r->control->hash = r->hash;
+				r->control->drawn = r->pixels;
+				r->control->live &= (uint16_t)~UI_DIRTY;
 			}
 		}
-		if (listed && !drawn && w->parts_cur_count < w->config.parts)
+		if (pv->has_bubble && pv->popup != NULL)
 		{
-			w->parts_cur[w->parts_cur_count] = *old;
-			w->parts_cur_count += 1;
+			pv->popup->bubble_hash = pv->bubble_hash;
+		}
+		ui_core_each(pv->view, commit_gone, NULL);
+		pv->view->frame = w->serial;
+		pv->view->damage = pv->damage;
+		if (pv->want_at != 0.0)
+		{
+			ui_core_wake(w, pv->want_at);
 		}
 	}
-	sort_parts(part_slice_make(w->parts_cur, w->parts_cur_count));
-	for (i = 0; i < w->parts_prev_count; ++i)
+	if (slot_fade_wake)
 	{
-		const ui_part_rt* old = &w->parts_prev[i];
-		uint32_t k;
-		for (k = 0; k < f.count; ++k)
+		ui_core_wake(w, w->now + 1.0 / 60.0);
+	}
+	for (i = 0; i < w->slot_count; ++i)
+	{
+		ui_slot_rt* s = &w->slots[i];
+		if (s->old_layer != 0)
 		{
-			ui_layer* l = &f.layers[k];
-			if (l->key == old->layer && (l->flags & UI_LAYER_DRAWN) != 0 && (l->flags & UI_LAYER_NEW) == 0 &&
-			    find_part(part_slice_make(w->parts_cur, w->parts_cur_count), old) == NULL)
+			bool moving = (s->def->motion & UI_MOTION_FADE) != 0 && (w->flags & UI_WIN_STILL) == 0 &&
+			              (w->flags & UI_WIN_CLOCK) != 0;
+			float t = moving ? slot_fade(w, s) : 1.0f;
+			if (t >= 1.0f || s->view == NULL)
 			{
-				ld_rect whole = {0, 0, l->bounds.right - l->bounds.left, l->bounds.bottom - l->bounds.top};
-				l->damage = ld_rect_intersect(ld_rect_union(l->damage, old->drawn), whole);
+				w->layers_released = true;
+				s->old_layer = 0;
 			}
 		}
 	}
-	{
-		ui_part_rt* swap = w->parts_prev;
-		w->parts_prev = w->parts_cur;
-		w->parts_cur = swap;
-		w->parts_prev_count = w->parts_cur_count;
-		w->parts_cur_count = 0;
-	}
+	commit_parts(w, &f);
 	for (i = 0; i < f.count; ++i)
 	{
 		const ui_layer* l = &f.layers[i];
@@ -1423,28 +1864,23 @@ bool ui_window_record_frame(ui_window* w, dd_arena* frame, ui_frame* out, bool r
 			slot->bar_line = w->theme.divider;
 		}
 	}
-	for (i = 0; i < w->released_count; ++i)
-	{
-		released[i] = w->released[i];
-	}
 	out->layers = f.layers;
 	out->layer_count = f.count;
-	out->released = released;
-	out->released_count = w->released_count;
 	out->surfaces = surfaces;
 	out->surface_count = surface_count;
 	out->ground = w->theme.ground;
 	out->damage = damage;
 	out->serial = w->serial;
-	if (w->released_count != 0)
+	if (w->layers_released)
 	{
+		/* A layer left the list: the host releases every layer the frame no longer lists. */
 		f.changed = true;
 	}
 	if (f.changed || w->paints == 0)
 	{
 		w->paints += 1;
 	}
-	w->released_count = 0;
+	w->layers_released = false;
 	ui_core_end(w);
 	return f.changed;
 }
@@ -1800,7 +2236,7 @@ void ui_paint_part(ui_paint* p, uint64_t part, ld_rectf bounds)
 	p->recs[rec].control_rec = p->control;
 	p->recs[rec].row = p->recs[p->control].row;
 	p->recs[rec].element = p->recs[p->control].element;
-	p->recs[rec].pixels = ui_px_rect(&p->base, bounds);
+	p->recs[rec].pixels = slide_px_rect(p, bounds);
 	reopen(p, rec);
 }
 
@@ -1814,6 +2250,7 @@ void ui_paint_want(ui_paint* p, double at)
 	if (c != NULL)
 	{
 		c->live |= (uint16_t)UI_LIVE_WANT;
+		animates(p, p->base.row, p->base.base, p->base.element);
 	}
 }
 

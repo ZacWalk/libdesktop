@@ -22,7 +22,7 @@ wildcard 6372c3a86d65206272c3bb6cc3a965 6372656d652a6272756c6565 1
 wildcard c38472676572 c3a472676572 1
 wildcard c38472676572 2ac38452472a 1
 wildcard 61 612a 1
-wildcard 616263 613f63 0
+wildcard 616263 613f63 1
 wildcard 616263 615c2a63 0
 wildcard 612a63 615c2a63 0
 wildcard 615c63 615c5c63 0
@@ -47,7 +47,7 @@ wildcard c4b1 49 1
 wildcard efac81 6669 0
 wildcard ff 2a 1
 wildcard c3 c3 1
-wildcard c3 3f 0
+wildcard c3 3f 1
 wildcard 61c3 612a 1
 wildcard eda080 2a 1
 wildcard c080 2a 1
@@ -1661,7 +1661,7 @@ matched c3a9 1 78 0
 matched ce9fceb4cf8ccf82 0 ce9fce94ce9fcea3 4
 matched 610962 0 612062 3
 matched 61c3 0 61c3 2
-matched fffe 0 3f 1
+matched fffe 0 3f 0
 is_wildcard - 0
 is_wildcard 2a 1
 is_wildcard 2a 1
@@ -1686,9 +1686,9 @@ is_wildcard 6372656d652a6272756c6565 1
 is_wildcard c3a472676572 0
 is_wildcard 2ac38452472a 1
 is_wildcard 612a 1
-is_wildcard 613f63 0
-is_wildcard 615c2a63 0
-is_wildcard 615c2a63 0
+is_wildcard 613f63 1
+is_wildcard 615c2a63 1
+is_wildcard 615c2a63 1
 is_wildcard 615c5c63 0
 is_wildcard 785c 0
 is_wildcard 2a5c 1
@@ -1714,7 +1714,7 @@ is_wildcard 6669 0
 is_wildcard e284aa 0
 is_wildcard 2a 1
 is_wildcard c3 0
-is_wildcard 3f 0
+is_wildcard 3f 1
 is_wildcard 612a 1
 is_wildcard 2a 1
 is_wildcard 2a 1

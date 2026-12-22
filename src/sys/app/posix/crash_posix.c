@@ -7,7 +7,8 @@
 
 // Purpose: the POSIX crash handler (crash.h). A fatal signal - a fault, an abort or a trap - is handed to the reporter
 // thread install started, which writes the report and then tells the application, while the thread that took the signal
-// waits for the report, twenty seconds at most, and then ends the process with the signal as it would have ended it. Where
+// waits for the report, twenty seconds at most, and then gives the signal to the handler set before install (pass_on), or,
+// with none, ends the process with the signal as it would have ended it. Where
 // no reporter could be started, the handler writes the report itself and does not tell the application: a callback may take
 // locks the faulting thread holds. A notify-only reporter writes no report, and tells the application all the same. The
 // handler allocates nothing and writes with the calls a signal handler may make, but for the walk of the stack, which is
@@ -792,6 +793,57 @@ static void leave(int sig)
 	(void)raise(sig);
 }
 
+static void on_fatal(int sig, siginfo_t* info, void* context);
+
+// The report claimed is done with and the process may go on: the next fault claims anew. Finished is cleared first, so a
+// fault that claims the moment the claim is let go does not find the old report finished.
+static void release_claim(void)
+{
+	sys_atomic_store_u32(&crash.finished, 0);
+	sys_atomic_store_uptr(&crash.claim, 0);
+}
+
+// Gives the signal, once reported, to the handler that was set before install, as that handler would have had it had
+// this one not been set; with none - the default, or ignored - the process ends as leave ends it. A fault the kernel
+// raised is passed on by putting that handler back and returning, so that the instruction runs again and faults into it
+// with its own flags and mask, and a handler that recovers (a guard page, a mapping's SIGBUS) recovers; that signal
+// stays with it from then on, and the claim is let go, so a later fault of another signal is reported as the first was.
+// Any other signal is called through to it, and leave ends the process if it returns.
+static void pass_on(int sig, siginfo_t* info, void* context)
+{
+	const struct sigaction* previous = NULL;
+	for (size_t i = 0; i < SYS_CRASH_POSIX_SIGNALS; ++i)
+	{
+		if (crash_signals[i] == sig)
+		{
+			previous = &crash.previous[i];
+		}
+	}
+	if (previous != NULL && (previous->sa_flags & SA_SIGINFO) != 0 && previous->sa_sigaction != NULL &&
+	    previous->sa_sigaction != on_fatal)
+	{
+		if (is_fault(sig) && info != NULL && info->si_code > 0)
+		{
+			(void)sigaction(sig, previous, NULL);
+			release_claim();
+			return;
+		}
+		previous->sa_sigaction(sig, info, context);
+	}
+	else if (previous != NULL && (previous->sa_flags & SA_SIGINFO) == 0 && previous->sa_handler != SIG_DFL &&
+	         previous->sa_handler != SIG_IGN && previous->sa_handler != NULL)
+	{
+		if (is_fault(sig) && info != NULL && info->si_code > 0)
+		{
+			(void)sigaction(sig, previous, NULL);
+			release_claim();
+			return;
+		}
+		previous->sa_handler(sig);
+	}
+	leave(sig);
+}
+
 // The index of the frame at pc among frames, or count where none is.
 static size_t find_frame(const uint64_t* frames, size_t count, uint64_t pc)
 {
@@ -978,7 +1030,7 @@ static void on_fatal(int sig, siginfo_t* info, void* context)
 	{
 		wait_for_report();
 	}
-	leave(sig);
+	pass_on(sig, info, context);
 	errno = saved_errno;
 }
 

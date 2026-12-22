@@ -78,6 +78,13 @@ dd_status sys_pack_environment(sys_draft_vars vars, dd_pack* pack, const dd_bloc
 dd_status sys_pack_capture(uint32_t exit_code, dd_view_u8 out, dd_view_u8 err, dd_pack* pack, const dd_block** block,
                            dd_error* error);
 
+// The capture's input (process_win.c, process_posix.c): sys_pipe_feed writes data to the pipe until all of it is written,
+// the reader has gone, or *stop is set, and never closes the pipe. It runs on the capture's writer thread. A write the
+// system is holding because nobody reads the pipe is ended by sys_pipe_feed_wake, from another thread, once *stop is set;
+// a wake that comes before the write starts is lost, so the capture wakes until the writer has returned.
+void sys_pipe_feed(const sys_file* pipe, dd_view_u8 data, const uint32_t* stop);
+void sys_pipe_feed_wake(const sys_thread* writer);
+
 // The environment as the system keeps it, read into scratch memory (system_win.c, system_posix.c). Entries the system
 // keeps for drive working folders are left out. The strings are copies in scratch.
 dd_status sys_os_environment(dd_arena* scratch, sys_draft_vars* out, dd_error* error);
@@ -87,5 +94,10 @@ dd_status sys_os_environment(dd_arena* scratch, sys_draft_vars* out, dd_error* e
 // up. The entry is taken only when its name fits: DD_TOO_SMALL leaves it for the next call.
 dd_status sys_dir_next_one(sys_dir_iter* it, dd_slice_u8 name_storage, sys_dir_entry* entry, bool* found,
                            dd_error* error);
+
+// sys_path_replace when replace is true, else sys_path_rename (path_win.c, path_posix.c), with *cross_volume set when
+// the system refused because the two paths are on different volumes (EXDEV, ERROR_NOT_SAME_DEVICE) - the one refusal a
+// move may answer with a copy.
+dd_status sys_path_move_native(dd_string from, dd_string to, bool replace, bool* cross_volume, dd_error* error);
 
 #endif

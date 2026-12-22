@@ -26,7 +26,7 @@ extern "C"
 
 enum
 {
-	/* The longest line the client may write: a mebibyte. A longer one ends the session. */
+	/* The longest line the client may write: a mebibyte. A longer one is skipped, and the client answered with a JSON-RPC parse error (-32700, id null); the session goes on. */
 	PF_AGENT_LINE_MAX = 1 << 20
 };
 
@@ -38,7 +38,7 @@ typedef struct pf_agent
 	   input, a screenshot - is run here, or begun here and answered by a later pass once the window has caught up, with
 	   pf_agent_write. */
 	void (*line)(void* ctx, dd_string line);
-	/* The client closed its end, or wrote a line too long: the session is over, and the run ends with it. */
+	/* The client closed its end: the session is over, and the run ends with it. */
 	void (*ended)(void* ctx);
 } pf_agent;
 

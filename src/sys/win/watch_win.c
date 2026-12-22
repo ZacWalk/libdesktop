@@ -264,50 +264,145 @@ static dd_string sys_watch_folder(dd_arena* arena, const sys_watch_slot* slot, c
 	return ld_string_make(p, len);
 }
 
+// The folders one take reports, each once: the names, and an open-addressed table of their indices plus one, so that a
+// buffer of a thousand changes across many folders is not a scan of every earlier name per change.
+typedef struct sys_watch_names
+{
+	dd_string* names;
+	size_t count;
+	size_t cap;
+	uint32_t* table;
+	size_t slots;
+} sys_watch_names;
+
+static uint32_t sys_watch_hash(const dd_string text)
+{
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		h = (h ^ (uint8_t)text.p[i]) * 16777619u;
+	}
+	return h;
+}
+
+static bool sys_watch_known(const sys_watch_names* set, const dd_string name)
+{
+	if (set->slots == 0)
+	{
+		return false;
+	}
+	for (size_t at = sys_watch_hash(name) & (set->slots - 1);; at = (at + 1) & (set->slots - 1))
+	{
+		const uint32_t entry = set->table[at];
+		if (entry == 0)
+		{
+			return false;
+		}
+		if (dd_string_eq(set->names[entry - 1], name))
+		{
+			return true;
+		}
+	}
+}
+
+static void sys_watch_place(sys_watch_names* set, const size_t index)
+{
+	size_t at = sys_watch_hash(set->names[index]) & (set->slots - 1);
+	while (set->table[at] != 0)
+	{
+		at = (at + 1) & (set->slots - 1);
+	}
+	set->table[at] = (uint32_t)index + 1;
+}
+
+// Adds name, already in the arena, to the set: the caller has seen it is not there.
+static dd_status sys_watch_push(sys_watch_names* set, dd_arena* arena, const dd_string name, dd_error* error)
+{
+	if (arena->failed || name.p == NULL)
+	{
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("The changes could not be reported: memory is short."));
+	}
+	if ((set->count + 1) * 2 > set->slots)
+	{
+		const size_t slots = set->slots == 0 ? 64 : set->slots * 2;
+		uint32_t* table = (uint32_t*)dd_arena_array(arena, slots, sizeof *table, sizeof *table);
+		if (table == NULL)
+		{
+			return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("The changes could not be reported: memory is short."));
+		}
+		set->table = table;
+		set->slots = slots;
+		for (size_t i = 0; i < set->count; ++i)
+		{
+			sys_watch_place(set, i);
+		}
+	}
+	set->names = (dd_string*)sys_files_push(arena, set->names, &set->count, &set->cap, sizeof name, &name);
+	if (set->names == NULL)
+	{
+		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("The changes could not be reported: memory is short."));
+	}
+	sys_watch_place(set, set->count - 1);
+	return DD_OK;
+}
+
+// The length of the folder part of a changed entry's name: up to its last separator, or 0 for the root itself.
+static size_t sys_watch_folder_units(const wchar_t* name, size_t units)
+{
+	while (units > 0 && name[units - 1] != L'\\')
+	{
+		--units;
+	}
+	return units;
+}
+
 // Collects the folders one slot reports, and reads its next change.
-static dd_status sys_watch_collect(sys_watch_slot* slot, dd_arena* arena, dd_string** names, size_t* count, size_t* cap,
-                                   dd_error* error)
+static dd_status sys_watch_collect(sys_watch_slot* slot, dd_arena* arena, sys_watch_names* set, dd_error* error)
 {
 	DWORD bytes = 0;
 	const BOOL ok = GetOverlappedResult(slot->dir, &slot->overlapped, &bytes, FALSE);
+	const wchar_t* previous = NULL;
+	size_t previous_units = 0;
 	slot->pending = false;
 	if (!ok || bytes == 0)
 	{
 		/* Overflow, or a failure: the root is reported, as the change cannot be described more closely. */
-		dd_string root = dd_arena_string(arena, slot->path);
-		*names = sys_files_push(arena, *names, count, cap, sizeof root, &root);
-		if (*names == NULL)
+		if (sys_watch_known(set, slot->path))
 		{
-			(void)dd_fail(error, DD_NO_MEMORY, dd_string_cstr("The changes could not be reported: memory is short."));
-			return DD_NO_MEMORY;
+			return DD_OK;
 		}
-		return DD_OK;
+		return sys_watch_push(set, arena, dd_arena_string(arena, slot->path), error);
 	}
 	for (const uint8_t* at = slot->buffer;;)
 	{
 		const FILE_NOTIFY_INFORMATION* info = (const FILE_NOTIFY_INFORMATION*)at;
-		const dd_string folder = sys_watch_folder(arena, slot, info->FileName, info->FileNameLength / sizeof(wchar_t));
-		if (folder.p == NULL)
+		const size_t units = info->FileNameLength / sizeof(wchar_t);
+		const size_t folder_units = sys_watch_folder_units(info->FileName, units);
+		// A run of changes in one folder is the common case: it is matched on the system's text, with nothing made.
+		if (previous == NULL || folder_units != previous_units ||
+		    memcmp(previous, info->FileName, folder_units * sizeof(wchar_t)) != 0)
 		{
-			(void)dd_fail(error, DD_NO_MEMORY, dd_string_cstr("The changes could not be reported: memory is short."));
-			return DD_NO_MEMORY;
-		}
-		{
-			size_t i = 0;
-			while (i < *count && !dd_string_eq((*names)[i], folder))
+			const dd_arena_mark mark = dd_arena_save(arena);
+			const dd_string folder = sys_watch_folder(arena, slot, info->FileName, units);
+			if (arena->failed || folder.p == NULL)
 			{
-				++i;
+				return dd_fail(error, DD_NO_MEMORY,
+				               dd_string_cstr("The changes could not be reported: memory is short."));
 			}
-			if (i == *count)
+			if (sys_watch_known(set, folder))
 			{
-				*names = sys_files_push(arena, *names, count, cap, sizeof folder, &folder);
-				if (*names == NULL)
+				dd_arena_restore(arena, mark);
+			}
+			else
+			{
+				const dd_status status = sys_watch_push(set, arena, folder, error);
+				if (status != DD_OK)
 				{
-					(void)dd_fail(error, DD_NO_MEMORY,
-					              dd_string_cstr("The changes could not be reported: memory is short."));
-					return DD_NO_MEMORY;
+					return status;
 				}
 			}
+			previous = info->FileName;
+			previous_units = folder_units;
 		}
 		if (info->NextEntryOffset == 0)
 		{
@@ -319,24 +414,13 @@ static dd_status sys_watch_collect(sys_watch_slot* slot, dd_arena* arena, dd_str
 }
 
 // Adds the slot's root to the names, once.
-static dd_status sys_watch_add_root(const sys_watch_slot* slot, dd_arena* arena, dd_string** names, size_t* count,
-                                    size_t* cap, dd_error* error)
+static dd_status sys_watch_add_root(const sys_watch_slot* slot, dd_arena* arena, sys_watch_names* set, dd_error* error)
 {
-	dd_string root;
-	for (size_t i = 0; i < *count; ++i)
+	if (sys_watch_known(set, slot->path))
 	{
-		if (dd_string_eq((*names)[i], slot->path))
-		{
-			return DD_OK;
-		}
+		return DD_OK;
 	}
-	root = dd_arena_string(arena, slot->path);
-	*names = arena->failed ? NULL : (dd_string*)sys_files_push(arena, *names, count, cap, sizeof root, &root);
-	if (*names == NULL)
-	{
-		return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("The changes could not be reported: memory is short."));
-	}
-	return DD_OK;
+	return sys_watch_push(set, arena, dd_arena_string(arena, slot->path), error);
 }
 
 dd_status sys_watch_take(sys_watch* watch, uint32_t timeout_ms, dd_arena* scratch, dd_pack* pack, const dd_block** out,
@@ -345,9 +429,7 @@ dd_status sys_watch_take(sys_watch* watch, uint32_t timeout_ms, dd_arena* scratc
 	HANDLE events[SYS_WATCH_MAX_ROOTS];
 	bool reported[SYS_WATCH_MAX_ROOTS];
 	size_t waiting = 0;
-	dd_string* names = NULL;
-	size_t count = 0;
-	size_t cap = 0;
+	sys_watch_names set = {0};
 	dd_status status = DD_OK;
 	dd_arena_mark mark;
 	DWORD signaled;
@@ -363,7 +445,7 @@ dd_status sys_watch_take(sys_watch* watch, uint32_t timeout_ms, dd_arena* scratc
 		if (watch->slots[i].lost)
 		{
 			reported[i] = true;
-			status = sys_watch_add_root(&watch->slots[i], scratch, &names, &count, &cap, error);
+			status = sys_watch_add_root(&watch->slots[i], scratch, &set, error);
 		}
 	}
 	for (size_t i = 0; i < watch->count; ++i)
@@ -376,32 +458,46 @@ dd_status sys_watch_take(sys_watch* watch, uint32_t timeout_ms, dd_arena* scratc
 	if (status == DD_OK && waiting != 0)
 	{
 		signaled = WaitForMultipleObjects((DWORD)waiting, events, FALSE,
-		                                  count != 0                        ? 0
+		                                  set.count != 0                    ? 0
 		                                  : timeout_ms == SYS_WAIT_INFINITE ? INFINITE
 		                                                                    : timeout_ms);
 		if (signaled == WAIT_FAILED)
 		{
 			status = sys_files_win_fail(error, GetLastError());
 		}
-		for (size_t i = 0; status == DD_OK && i < watch->count; ++i)
+		else
 		{
-			sys_watch_slot* slot = &watch->slots[i];
-			if (!slot->pending || WaitForSingleObject(slot->event, 0) != WAIT_OBJECT_0)
+			for (size_t i = 0; i < watch->count; ++i)
 			{
-				continue;
-			}
-			reported[i] = true;
-			status = sys_watch_collect(slot, scratch, &names, &count, &cap, error);
-			if (status == DD_OK && !sys_watch_issue(slot))
-			{
-				// The system refused the next read: the root is reported once more, and no longer watched.
-				status = sys_watch_add_root(slot, scratch, &names, &count, &cap, error);
+				sys_watch_slot* slot = &watch->slots[i];
+				if (!slot->pending || WaitForSingleObject(slot->event, 0) != WAIT_OBJECT_0)
+				{
+					continue;
+				}
+				reported[i] = true;
+				if (status == DD_OK)
+				{
+					status = sys_watch_collect(slot, scratch, &set, error);
+				}
+				else
+				{
+					// Already failed (e.g. OOM): consume the completed read so the slot can still be re-armed and marked lost.
+					DWORD ignored = 0;
+					(void)GetOverlappedResult(slot->dir, &slot->overlapped, &ignored, FALSE);
+					slot->pending = false;
+				}
+				// Always re-arm the read even on OOM so the folder does not stop reporting future changes.
+				if (!sys_watch_issue(slot) && status == DD_OK)
+				{
+					// The system refused the next read: the root is reported once more, and no longer watched.
+					status = sys_watch_add_root(slot, scratch, &set, error);
+				}
 			}
 		}
 	}
 	if (status == DD_OK)
 	{
-		const dd_view_string changed = {names, count};
+		const dd_view_string changed = {set.names, set.count};
 		status = sys_files_pack_changes(changed, pack, out, error);
 	}
 	for (size_t i = 0; i < watch->count; ++i)

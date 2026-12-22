@@ -5,34 +5,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: case mapping: ASCII by rule, the rest of the Basic Multilingual Plane by the table in txt_case_table.c, less
-// the code points the host's C runtime keeps unchanged (txt_case_kept_<backend>.c), and nothing above U+FFFF. The text
-// forms map every code point into the caller's slice.
+// Purpose: case mapping: ASCII by rule, the rest of the Basic Multilingual Plane by the Unicode table in
+// txt_case_table.c, the same on every host, and nothing above U+FFFF. The text forms map every code point into the
+// caller's slice.
 
 #include "libdesktop/text/case.h"
 
 #include "txt_internal.h"
 
 #include "libdesktop/text/utf.h"
-
-static bool txt_case_is_kept(const txt_case_kept kept, const uint32_t cp)
-{
-	size_t lo = 0;
-	size_t hi = kept.count;
-	while (lo < hi)
-	{
-		const size_t mid = lo + (hi - lo) / 2;
-		if (kept.cps[mid] < cp)
-		{
-			lo = mid + 1;
-		}
-		else
-		{
-			hi = mid;
-		}
-	}
-	return lo < kept.count && kept.cps[lo] == cp;
-}
 
 uint32_t txt_to_lower(uint32_t cp)
 {
@@ -44,8 +25,7 @@ uint32_t txt_to_lower(uint32_t cp)
 	{
 		return cp;
 	}
-	const uint32_t lower = txt_case_table_lower(cp);
-	return lower != cp && txt_case_is_kept(txt_case_kept_lower, cp) ? cp : lower;
+	return txt_case_table_lower(cp);
 }
 
 uint32_t txt_to_upper(uint32_t cp)
@@ -58,8 +38,7 @@ uint32_t txt_to_upper(uint32_t cp)
 	{
 		return cp;
 	}
-	const uint32_t upper = txt_case_table_upper(cp);
-	return upper != cp && txt_case_is_kept(txt_case_kept_upper, cp) ? cp : upper;
+	return txt_case_table_upper(cp);
 }
 
 /* The length of s once every code point is mapped. */

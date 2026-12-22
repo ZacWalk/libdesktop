@@ -245,6 +245,11 @@ dd_status draw_panorama_source_create(dd_image_view view, const dd_allocator* al
 	return DD_OK;
 }
 
+const draw_panorama_levels* draw_panorama_source_levels(const draw_panorama_source* source)
+{
+	return &source->levels;
+}
+
 void draw_panorama_source_destroy(draw_panorama_source* source, const dd_allocator* alloc)
 {
 	if (source == NULL || source->owned_block == NULL)
@@ -272,10 +277,9 @@ dd_status draw_panorama_render(const draw_panorama_source* source, const draw_pa
 	painter.k = draw_kernels_plain();
 	memset(&op, 0, sizeof op);
 	op.dst = dst;
-	op.params = *camera;
 	op.alpha = 1.0f;
 	draw_paint_clear(&painter, dst, clear);
-	draw_panorama_paint(&painter, &source->levels, &op);
+	draw_panorama_paint(&painter, &source->levels, &op, camera);
 	return DD_OK;
 }
 
@@ -369,7 +373,8 @@ static draw_color draw_pano_colour(const dd_image_view* image, double u, double 
 	return (draw_color){rgb[0], rgb[1], rgb[2], alpha};
 }
 
-void draw_panorama_paint(const draw_painter* painter, const draw_panorama_levels* levels, const draw_panorama_op* op)
+void draw_panorama_paint(const draw_painter* painter, const draw_panorama_levels* levels, const draw_panorama_op* op,
+                         const draw_panorama_params* params)
 {
 	const ld_rect dst = op->dst;
 	const ld_rect clip = draw_clip_rect(painter, dst);
@@ -377,7 +382,7 @@ void draw_panorama_paint(const draw_painter* painter, const draw_panorama_levels
 	{
 		return;
 	}
-	const draw_panorama_params* p = &op->params;
+	const draw_panorama_params* p = params;
 	const draw_pano_basis b = {sin((double)p->yaw),
 	                           cos((double)p->yaw),
 	                           sin((double)p->pitch),

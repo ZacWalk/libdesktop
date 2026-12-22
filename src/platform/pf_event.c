@@ -75,6 +75,7 @@ int32_t pf_wheel_pixels(const struct pf_window* window, double detents)
 
 dd_status pf_window_pointer(uint64_t key, pf_pointer* out)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	const pf_window* w = pf_window_find(key);
 	if (w == NULL)
 	{
@@ -268,6 +269,7 @@ static uint32_t dispatch(pf_window* w, const pf_event* e)
 		if (w != NULL && !w->closing && w->kind != PF_WINDOW_POPUP)
 		{
 			w->active = e->flag;
+			w->native_dirty = true;
 			w->needs_frame = true;
 		}
 		return 0;
@@ -277,6 +279,7 @@ static uint32_t dispatch(pf_window* w, const pf_event* e)
 			const ld_rect whole = pf_rect_of_size(w->client);
 			const ld_rect part = ld_rect_is_empty(e->rect) ? whole : ld_rect_intersect(e->rect, whole);
 			w->damage = ld_rect_is_empty(w->damage) ? part : ld_rect_union(w->damage, part);
+			w->native_dirty = true;
 			w->blocked = false;
 		}
 		return 0;
@@ -320,19 +323,58 @@ static uint32_t dispatch(pf_window* w, const pf_event* e)
 
 /* ---- Reports that wait ------------------------------------------------------------------------------------------- */
 
-static bool defer(pf_window* w, const pf_event* e)
+_Static_assert(PF_SYSTEM_EVENT_COUNT < 32, "the deferred system events are a bit each of a uint32_t");
+
+/* A report that only says what to read again - a size, an exposed part - and one kept for the same window before it:
+   the two become one, so that a burst of them does not fill the queue. */
+static bool coalesce(const pf_window* w, const pf_event* e)
 {
+	if (e->kind != PF_EV_SIZE && e->kind != PF_EV_EXPOSE)
+	{
+		return false;
+	}
+	for (uint32_t i = 0; i < pf.deferred_count; ++i)
+	{
+		pf_deferred* d = &pf.deferred[i];
+		if (d->window != w || d->event.kind != e->kind)
+		{
+			continue;
+		}
+		if (e->kind == PF_EV_EXPOSE)
+		{
+			/* An empty rect is the whole window. */
+			const bool whole = ld_rect_is_empty(d->event.rect) || ld_rect_is_empty(e->rect);
+			d->event.rect = whole ? (ld_rect){0} : ld_rect_union(d->event.rect, e->rect);
+		}
+		return true;
+	}
+	return false;
+}
+
+/* False where the report is not kept: it is dropped, and the log is told at the next flush. */
+static bool defer_report(pf_window* w, const pf_event* e)
+{
+	/* System events (device lost, session ending, etc.) live in a bitmask so they can never be dropped by a burst of
+	   deferred input. */
+	if (e->kind == PF_EV_SYSTEM)
+	{
+		if (e->value >= (uint32_t)PF_SYS_OPTIONS_CHANGED && e->value <= (uint32_t)PF_SYSTEM_EVENT_COUNT)
+		{
+			pf.deferred_system |= UINT32_C(1) << e->value;
+		}
+		return true;
+	}
+	if (coalesce(w, e))
+	{
+		return true;
+	}
 	if (pf.deferred_count >= PF_DEFERRED_CAP)
 	{
 		return false;
 	}
 	pf_deferred* d = &pf.deferred[pf.deferred_count];
-	/* A drag's answer is wanted now, and the next move asks again: only its leaving waits, so the ui forgets it. */
-	if (e->kind == PF_EV_DRAG && e->value != (uint32_t)PF_DRAG_LEAVE)
-	{
-		return false;
-	}
 	d->window = w;
+	d->window_seq = w != NULL ? w->seq : 0;
 	d->event = *e;
 	d->event.items.p = NULL;
 	d->event.items.len = 0;
@@ -368,18 +410,38 @@ static bool defer(pf_window* w, const pf_event* e)
 	return true;
 }
 
-/* Whether w is still an open window of the table: a report kept may outlive the window it was for. */
-static bool still_open(const pf_window* w)
+static bool defer(pf_window* w, const pf_event* e)
+{
+	/* A drag's answer is wanted now, and the next move asks again: only its leaving waits, so the ui forgets it. */
+	if (e->kind == PF_EV_DRAG && e->value != (uint32_t)PF_DRAG_LEAVE)
+	{
+		return false;
+	}
+	if (defer_report(w, e))
+	{
+		return true;
+	}
+	++pf.deferred_dropped;
+	return false;
+}
+
+/* Whether the window a report was kept for is still open: a report kept may outlive it, and a record made since at the
+   same address is another window's. */
+static bool still_open(const pf_deferred* d)
 {
 	for (uint32_t i = 0; i < PF_MAX_WINDOWS; ++i)
 	{
-		if (pf.windows[i] == w)
+		const pf_window* w = pf.windows[i];
+		if (w != NULL && w == d->window)
 		{
-			return w->native != NULL;
+			return w->seq == d->window_seq && w->native != NULL;
 		}
 	}
 	return false;
 }
+
+static pf_deferred flush_items[PF_DEFERRED_CAP];
+static uint8_t flush_text[PF_DEFERRED_TEXT];
 
 void pf_events_flush(void)
 {
@@ -388,27 +450,64 @@ void pf_events_flush(void)
 		return;
 	}
 	pf.flushing = true;
-	uint32_t next = 0;
-	while (next < pf.deferred_count)
+	if (pf.deferred_dropped != 0)
 	{
-		const pf_deferred d = pf.deferred[next++];
-		if (d.window != NULL && !still_open(d.window))
+		pf.deferred_dropped = 0;
+		pf_note("events", "reports that came while a callback ran found no room, and were dropped");
+	}
+	/* Snapshot and reset the deferred queues before draining so cascading events generated during dispatch start fresh
+	   at slot 0 without exhausting the 64-slot buffer. */
+	for (uint32_t wave = 0; wave < 8 && (pf.deferred_system != 0 || pf.deferred_count != 0); ++wave)
+	{
+		const uint32_t sys_mask = pf.deferred_system;
+		pf.deferred_system = 0;
+		const uint32_t count = pf.deferred_count;
+		const uint32_t text_used = pf.deferred_text_used;
+		if (count != 0)
 		{
+			memcpy(flush_items, pf.deferred, (size_t)count * sizeof(pf_deferred));
+			if (text_used != 0)
+			{
+				memcpy(flush_text, pf.deferred_text, text_used);
+			}
+			for (uint32_t i = 0; i < count; ++i)
+			{
+				if (flush_items[i].event.input.text.len != 0 && flush_items[i].event.input.text.p != NULL)
+				{
+					const size_t off = (size_t)(flush_items[i].event.input.text.p - pf.deferred_text);
+					flush_items[i].event.input.text.p = flush_text + off;
+				}
+			}
+		}
+		pf.deferred_count = 0;
+		pf.deferred_text_used = 0;
+
+		for (uint32_t ev = (uint32_t)PF_SYS_OPTIONS_CHANGED; ev <= (uint32_t)PF_SYSTEM_EVENT_COUNT; ++ev)
+		{
+			if ((sys_mask & (UINT32_C(1) << ev)) != 0)
+			{
+				pf_system_report((pf_system_event)ev);
+			}
+		}
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const pf_deferred d = flush_items[i];
+			if (d.window != NULL && !still_open(&d))
+			{
+				if (d.drop != NULL)
+				{
+					dd_block_free(&d.drop->header, pf_alloc());
+				}
+				continue;
+			}
 			if (d.drop != NULL)
 			{
-				dd_block_free(&d.drop->header, pf_alloc());
+				(void)drop_deliver(d.window, &d.event, d.drop);
+				continue;
 			}
-			continue;
+			(void)dispatch(d.window, &d.event);
 		}
-		if (d.drop != NULL)
-		{
-			(void)drop_deliver(d.window, &d.event, d.drop);
-			continue;
-		}
-		(void)dispatch(d.window, &d.event);
 	}
-	pf.deferred_count = 0;
-	pf.deferred_text_used = 0;
 	pf.flushing = false;
 }
 
@@ -422,12 +521,14 @@ void pf_events_clear(void)
 		}
 	}
 	pf.deferred_count = 0;
+	pf.deferred_system = 0;
 	pf.deferred_text_used = 0;
+	pf.deferred_dropped = 0;
 }
 
 uint32_t pf_core_event(struct pf_window* window, const pf_event* event)
 {
-	if (!pf.running || event == NULL)
+	if (!pf_is_running() || event == NULL)
 	{
 		return 0;
 	}
@@ -435,7 +536,10 @@ uint32_t pf_core_event(struct pf_window* window, const pf_event* event)
 	{
 		return 0;
 	}
-	if (pf.busy != 0)
+	/* The session's end does not wait for a callback to return: the system may end the process as its report returns,
+	   so the application stops - and saves - now, inside whatever it was doing. */
+	const bool session_ending = event->kind == PF_EV_SYSTEM && event->value == (uint32_t)PF_SYS_SESSION_ENDING;
+	if (pf.busy != 0 && !session_ending)
 	{
 		(void)defer(window, event);
 		return 0;
@@ -447,6 +551,7 @@ uint32_t pf_core_event(struct pf_window* window, const pf_event* event)
 
 dd_status pf_window_input(uint64_t key, const pf_input* input, uint32_t* result)
 {
+	LD_CHECK(!pf_is_running() || pf_is_ui_thread());
 	pf_window* w = pf_window_find(key);
 	if (w == NULL || w->native == NULL || w->closing)
 	{

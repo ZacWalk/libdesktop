@@ -285,12 +285,7 @@ static uia_el* element_ref(uia_tree* t, uia_id id)
 	{
 		return uia_el_new(t, id, false);
 	}
-	uia_el* root = uia_root_el(t);
-	if (root != NULL)
-	{
-		(void)el_addref(root);
-	}
-	return root;
+	return uia_root_el(t);
 }
 
 static HRESULT STDMETHODCALLTYPE simple_QueryInterface(IRawElementProviderSimple* This, REFIID riid, void** out)
@@ -502,7 +497,14 @@ static HRESULT STDMETHODCALLTYPE simple_get_HostRawElementProvider(IRawElementPr
 	{
 		return S_OK;
 	}
-	return UiaHostProviderFromHwnd(uia_window(e->tree), out);
+	uia_lock(e->tree);
+	const HWND hwnd = uia_alive(e->tree) ? uia_window(e->tree) : NULL;
+	uia_unlock(e->tree);
+	if (hwnd == NULL)
+	{
+		return UIA_E_ELEMENTNOTAVAILABLE;
+	}
+	return UiaHostProviderFromHwnd(hwnd, out);
 }
 
 /* ---- IRawElementProviderFragment --------------------------------------------------------------------------------- */
@@ -615,10 +617,16 @@ static HRESULT STDMETHODCALLTYPE fragment_get_BoundingRectangle(IRawElementProvi
 		return E_POINTER;
 	}
 	memset(out, 0, sizeof *out);
-	const HWND hwnd = uia_window(e->tree);
 
 	if (e->is_root)
 	{
+		uia_lock(e->tree);
+		const HWND hwnd = uia_alive(e->tree) ? uia_window(e->tree) : NULL;
+		uia_unlock(e->tree);
+		if (hwnd == NULL)
+		{
+			return UIA_E_ELEMENTNOTAVAILABLE;
+		}
 		RECT rc;
 		if (GetWindowRect(hwnd, &rc))
 		{
@@ -631,16 +639,18 @@ static HRESULT STDMETHODCALLTYPE fragment_get_BoundingRectangle(IRawElementProvi
 	}
 
 	ld_rect bounds = {0, 0, 0, 0};
+	HWND hwnd = NULL;
 	bool found = false;
 	uia_lock(e->tree);
 	const uia_node* n = uia_find(e->tree, e->id);
 	if (n != NULL)
 	{
 		bounds = n->bounds;
+		hwnd = uia_window(e->tree);
 		found = true;
 	}
 	uia_unlock(e->tree);
-	if (!found)
+	if (!found || hwnd == NULL)
 	{
 		return UIA_E_ELEMENTNOTAVAILABLE;
 	}
@@ -670,23 +680,31 @@ static HRESULT STDMETHODCALLTYPE fragment_GetEmbeddedFragmentRoots(IRawElementPr
 static HRESULT STDMETHODCALLTYPE fragment_SetFocus(IRawElementProviderFragment* This)
 {
 	uia_el* e = el_of(This, offsetof(uia_el, fragment));
-	if (e->is_root)
-	{
-		(void)SetFocus(uia_window(e->tree));
-		return S_OK;
-	}
-
 	uia_tree* t = e->tree;
 	ui_action a;
 	memset(&a, 0, sizeof a);
+	bool ok = false;
 	uia_lock(t);
-	const uia_node* n = uia_find(t, e->id);
-	if (n != NULL)
+	if (e->is_root)
 	{
-		a = action_on(n, UI_DO_FOCUS);
+		if (uia_alive(t))
+		{
+			a.kind = UI_DO_FOCUS;
+			a.via = UI_VIA_ACCESS;
+			ok = true;
+		}
+	}
+	else
+	{
+		const uia_node* n = uia_find(t, e->id);
+		if (n != NULL)
+		{
+			a = action_on(n, UI_DO_FOCUS);
+			ok = true;
+		}
 	}
 	uia_unlock(t);
-	if (n == NULL)
+	if (!ok)
 	{
 		return UIA_E_ELEMENTNOTAVAILABLE;
 	}
@@ -709,7 +727,6 @@ static HRESULT STDMETHODCALLTYPE fragment_get_FragmentRoot(IRawElementProviderFr
 	{
 		return S_OK;
 	}
-	(void)el_addref(root);
 	*out = &root->fragment_root;
 	return S_OK;
 }
@@ -730,8 +747,14 @@ static HRESULT STDMETHODCALLTYPE fragment_root_ElementProviderFromPoint(IRawElem
 		return S_OK;
 	}
 
+	uia_lock(e->tree);
+	const HWND hwnd = uia_alive(e->tree) ? uia_window(e->tree) : NULL;
+	uia_unlock(e->tree);
+	if (hwnd == NULL)
+	{
+		return UIA_E_ELEMENTNOTAVAILABLE;
+	}
 	POINT screen = {(LONG)lround(x), (LONG)lround(y)};
-	const HWND hwnd = uia_window(e->tree);
 	(void)ScreenToClient(hwnd, &screen);
 	ld_point at;
 	at.x = screen.x;

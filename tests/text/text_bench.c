@@ -131,7 +131,7 @@ int main(int argc, char** argv)
 
 	dd_tally tally;
 	dd_tally_init(&tally);
-	const txt_buffer_config config = {&tally.alloc};
+	const txt_buffer_config config = {.alloc = &tally.alloc};
 	txt_buffer* b = NULL;
 	if (txt_buffer_create(&config, &tally.alloc, &b) != DD_OK ||
 	    txt_buffer_set_text(b, dd_string_make(bench_document, size)) != DD_OK)

@@ -98,6 +98,10 @@ typedef struct web_request
 	// Each network operation, connecting included, gives up after this many milliseconds. Zero keeps the host's 30
 	// seconds.
 	uint32_t timeout_ms;
+	// The whole request - connecting, sending, redirects and the whole response - gives up after this many milliseconds
+	// however steadily it moves, as a stalled operation does: so a server that trickles its answer cannot hold the
+	// caller's thread. It is counted from web_send, or from web_async_get. Zero sets no bound but timeout_ms's.
+	uint32_t total_timeout_ms;
 	web_sink sink;
 	// Null: the transfer cannot be cancelled. A cancel requested while the request is made ends its transfer between
 	// pieces, wherever it waits: the request fails with DD_IO, and sys_cancel_requested says why. The asynchronous

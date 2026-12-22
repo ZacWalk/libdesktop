@@ -151,7 +151,15 @@ dd_status web_file_sha256(const dd_string path, uint8_t out[WEB_SHA256_BYTES])
 	{
 		return DD_IO;
 	}
+	const dd_status hashed = web_open_file_sha256(&file, out);
+	sys_file_close(&file);
+	return hashed;
+}
 
+dd_status web_open_file_sha256(const sys_file* file, uint8_t out[WEB_SHA256_BYTES])
+{
+	dd_error error;
+	memset(&error, 0, sizeof error);
 	web_sha256 hash;
 	web_sha256_init(&hash);
 	uint8_t chunk[8192];
@@ -159,9 +167,8 @@ dd_status web_file_sha256(const dd_string path, uint8_t out[WEB_SHA256_BYTES])
 	for (;;)
 	{
 		size_t done = 0;
-		if (sys_file_read_at(&file, offset, dd_slice_u8_make(chunk, sizeof chunk), &done, &error) != DD_OK)
+		if (sys_file_read_at(file, offset, dd_slice_u8_make(chunk, sizeof chunk), &done, &error) != DD_OK)
 		{
-			sys_file_close(&file);
 			return DD_IO;
 		}
 		if (done == 0)
@@ -171,7 +178,6 @@ dd_status web_file_sha256(const dd_string path, uint8_t out[WEB_SHA256_BYTES])
 		web_sha256_update(&hash, ld_view_u8_make(chunk, done));
 		offset += done;
 	}
-	sys_file_close(&file);
 	web_sha256_finish(&hash, out);
 	return DD_OK;
 }

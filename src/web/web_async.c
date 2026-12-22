@@ -7,7 +7,8 @@
 
 // Purpose: web's asynchronous session without the system's network: the block a session is, its slots and the ids that
 // name them, the worker thread that starts and moves their transfers on, the rule that no callback starts once its
-// request is cancelled, and the stop that waits for what it cancelled to be let go. A backend makes the transfers.
+// request is cancelled, the released callback each started request ends with, and the stop that waits for what it
+// cancelled to be let go. A backend makes the transfers.
 
 #include "web_internal.h"
 
@@ -113,6 +114,11 @@ void web_async_report_error(web_async_slot* slot, const dd_string message)
 void web_async_release(web_async_slot* slot)
 {
 	web_async_session* const s = slot->session;
+	// A slot still RESERVED never started: web_async_get refused it, and its caller still owns ctx.
+	if (slot->state != WEB_SLOT_RESERVED && slot->callbacks.released != NULL)
+	{
+		slot->callbacks.released(slot->callbacks.ctx);
+	}
 	// A stop may return as soon as this slot is freed, so finish using the caller's allocator first.
 	dd_arena_free(&slot->arena);
 
@@ -123,6 +129,10 @@ void web_async_release(web_async_slot* slot)
 	memset(slot, 0, sizeof *slot);
 	slot->session = s;
 	--s->active;
+	while (s->span != 0 && s->slots[s->span - 1].state == WEB_SLOT_FREE)
+	{
+		--s->span;
+	}
 	if (swept && --s->sweep_pending == 0)
 	{
 		sys_event_set(&s->settled);
@@ -141,6 +151,11 @@ static void answer_data(web_async_slot* slot)
 		web_async_report_error(slot, dd_string_cstr("invalid data: url"));
 		return;
 	}
+	if (slot->max_response_bytes != 0 && data.data.len > slot->max_response_bytes)
+	{
+		web_async_report_error(slot, dd_string_cstr("the response passed a limit the request set"));
+		return;
+	}
 	web_async_report_headers(slot, 200, data.media_type, data.data.len, dd_string_cstr(""), slot->url.url);
 	web_async_report_data(slot, dd_string_bytes(data.data));
 	web_async_report_complete(slot);
@@ -150,7 +165,16 @@ static void answer_data(web_async_slot* slot)
 // sweeps it while the backend starts it finds it to cancel.
 static void start_queued(web_async_session* s)
 {
-	for (uint32_t i = 0; i < s->capacity; ++i)
+	sys_mutex_lock_exclusive(&s->lock);
+	const bool any = s->queued != 0;
+	const uint32_t span = s->span;
+	sys_mutex_unlock_exclusive(&s->lock);
+	if (!any)
+	{
+		return;
+	}
+
+	for (uint32_t i = 0; i < span; ++i)
 	{
 		web_async_slot* slot = &s->slots[i];
 
@@ -159,10 +183,16 @@ static void start_queued(web_async_session* s)
 		if (queued)
 		{
 			slot->state = WEB_SLOT_RUNNING;
+			--s->queued;
 		}
+		const bool more = s->queued != 0;
 		sys_mutex_unlock_exclusive(&s->lock);
 		if (!queued)
 		{
+			if (!more)
+			{
+				break;
+			}
 			continue;
 		}
 
@@ -307,7 +337,7 @@ dd_status web_async_session_init(const dd_slice_u8 block, const web_async_config
 	if (status == DD_OK)
 	{
 		memset(&serr, 0, sizeof serr);
-		status = web_status_of(sys_thread_start(&s->thread, worker_main, s, &serr));
+		status = sys_thread_start(&s->thread, worker_main, s, &serr);
 		if (status != DD_OK)
 		{
 			web_backend_session_close(s);
@@ -356,6 +386,29 @@ void web_async_stop(web_async_session* s)
 		return;
 	}
 	const bool waits = !on_worker(s);
+	if (!waits)
+	{
+		// Skip stop_lock when called from the worker thread: another thread holding stop_lock may be waiting for this
+		// worker to settle a sweep, and this thread cannot wait on itself. Cancel every active slot directly.
+		for (uint32_t i = 0; i < s->capacity; ++i)
+		{
+			web_async_slot* const slot = &s->slots[i];
+			sys_mutex_lock_exclusive(&s->lock);
+			const bool active = slot->state != WEB_SLOT_FREE;
+			const uint64_t id = slot->id;
+			if (active)
+			{
+				sys_atomic_store_u32(&slot->cancelled, 1);
+			}
+			sys_mutex_unlock_exclusive(&s->lock);
+			if (active)
+			{
+				web_backend_cancel(s, slot, id);
+			}
+		}
+		web_backend_wake(s);
+		return;
+	}
 
 	sys_mutex_lock_exclusive(&s->stop_lock);
 
@@ -388,19 +441,16 @@ void web_async_stop(web_async_session* s)
 	}
 	web_backend_wake(s);
 
-	if (waits)
+	for (;;)
 	{
-		for (;;)
+		sys_mutex_lock_exclusive(&s->lock);
+		const bool settled = s->sweep_pending == 0;
+		sys_mutex_unlock_exclusive(&s->lock);
+		if (settled)
 		{
-			sys_mutex_lock_exclusive(&s->lock);
-			const bool settled = s->sweep_pending == 0;
-			sys_mutex_unlock_exclusive(&s->lock);
-			if (settled)
-			{
-				break;
-			}
-			sys_event_wait(&s->settled, SYS_WAIT_INFINITE);
+			break;
 		}
+		sys_event_wait(&s->settled, SYS_WAIT_INFINITE);
 	}
 
 	sys_mutex_unlock_exclusive(&s->stop_lock);
@@ -486,6 +536,7 @@ static dd_status fill_request(web_async_slot* slot, const dd_string url, const w
 	}
 
 	slot->timeout_ms = web_request_timeout(options);
+	slot->total_deadline_ns = web_total_deadline(web_now_ns(), options);
 	slot->max_response_bytes = options->max_response_bytes;
 	slot->max_header_bytes = options->max_header_bytes;
 	slot->no_redirects = options->no_redirects;
@@ -533,6 +584,10 @@ dd_status web_async_get(web_async_session* s, const dd_string url, const web_req
 	slot->state = WEB_SLOT_RESERVED;
 	slot->id = make_id(s->generation, index);
 	++s->active;
+	if (index >= s->span)
+	{
+		s->span = index + 1;
+	}
 	const uint64_t new_id = slot->id;
 	sys_mutex_unlock_exclusive(&s->lock);
 
@@ -548,8 +603,9 @@ dd_status web_async_get(web_async_session* s, const dd_string url, const web_req
 	sys_mutex_lock_exclusive(&s->lock);
 	*id = new_id;
 	slot->state = WEB_SLOT_QUEUED;
-	web_backend_wake(s);
+	++s->queued;
 	sys_mutex_unlock_exclusive(&s->lock);
+	web_backend_wake(s);
 
 	return DD_OK;
 }

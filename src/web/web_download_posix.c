@@ -23,10 +23,11 @@ char web_path_separator(void)
 	return '/';
 }
 
-dd_status web_download_check_signature(const dd_string path, const dd_string expected_signer, dd_arena* arena,
-                                       dd_error* error)
+dd_status web_download_check_signature(const dd_string path, const sys_file* file, const dd_string expected_signer,
+                                       dd_arena* arena, dd_error* error)
 {
 	(void)path;
+	(void)file;
 	(void)expected_signer;
 	(void)arena;
 	return web_fail(error, DD_UNSUPPORTED, "this system has no Authenticode signature to check");
@@ -34,6 +35,10 @@ dd_status web_download_check_signature(const dd_string path, const dd_string exp
 
 dd_status web_platform_updates_folder(const sys_app* app, dd_arena* arena, dd_string* folder, dd_error* error)
 {
+	if (app == NULL)
+	{
+		return web_fail(error, DD_INVALID_ARGUMENT, "no application to name the folder for");
+	}
 	if (app->stem.len == 0)
 	{
 		return web_fail(error, DD_INVALID_ARGUMENT, "the application has no stem to name its folder");
@@ -60,10 +65,13 @@ dd_status web_platform_updates_folder(const sys_app* app, dd_arena* arena, dd_st
 	{
 		put = web_buf_put_string(&b, dd_string_cstr("/updates"));
 	}
+	if (put == DD_OK)
+	{
+		put = web_buf_finish(&b, folder);
+	}
 	if (put != DD_OK)
 	{
 		return web_fail(error, DD_NO_MEMORY, "no memory for the folder");
 	}
-	*folder = web_buf_string(&b);
 	return DD_OK;
 }

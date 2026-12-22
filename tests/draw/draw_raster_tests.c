@@ -808,7 +808,8 @@ static void same_pixels_on_any_dispatch_and_bands(dd_test* t)
 	whole_scene_free(t, &w);
 }
 
-/* With no dispatch, or fewer arenas than the dispatch is wide, the bands run in order on this thread. */
+/* With no dispatch, or one arena however wide the dispatch, the bands run in order on this thread. With fewer arenas
+   than the dispatch is wide, but more than one, they are spread over a lane for each arena. */
 static void no_dispatch_runs_in_order(dd_test* t)
 {
 	whole_scene w;
@@ -828,11 +829,21 @@ static void no_dispatch_runs_in_order(dd_test* t)
 	expect_canvas_equal(t, "no dispatch, bands of 7 rows", &w.reference, &canvas);
 	DD_EXPECT_EQ_U64(t, 1, result.stats.workers_used);
 	how.width = 8;
-	how.worker_arenas = 3;
+	how.worker_arenas = 1;
 	result = replay_with(t, &canvas, &w.r.list, w.textures, NULL, whole_rect(&canvas), how);
-	expect_canvas_equal(t, "a dispatch 8 wide with 3 arenas", &w.reference, &canvas);
+	expect_canvas_equal(t, "a dispatch 8 wide with 1 arena", &w.reference, &canvas);
 	DD_EXPECT_EQ_U64(t, 1, result.stats.workers_used);
 	DD_EXPECT_EQ_U64(t, 0, result.dispatch.runs);
+	how.worker_arenas = 3;
+	for (int order = 0; order < 3; ++order)
+	{
+		how.order = (draw_test_order)order;
+		result = replay_with(t, &canvas, &w.r.list, w.textures, NULL, whole_rect(&canvas), how);
+		expect_canvas_equal(t, "a dispatch 8 wide with 3 arenas", &w.reference, &canvas);
+		DD_EXPECT_EQ_U64(t, 3, result.stats.workers_used);
+		DD_EXPECT_EQ_U64(t, 1, result.dispatch.runs);
+		DD_EXPECT_EQ_U64(t, 3, result.dispatch.tasks);
+	}
 	draw_test_picture_free(&canvas);
 	whole_scene_free(t, &w);
 }
@@ -1013,6 +1024,64 @@ static void clip_group_skipping_changes_nothing(dd_test* t)
 	draw_test_picture_free(&whole);
 	recording_free(&r);
 	draw_textures_destroy(textures, t->alloc);
+}
+
+/* Records one frame of height rows: a clear, tall fills reaching every row, rows-one-row fills spread down it, and a
+   clip around a fill. */
+static void record_many_bands(dd_test* t, recording* r, const int32_t height, const int tall)
+{
+	recording_begin(t, r);
+	draw_list_clear(&r->rec, rect(0, 0, 8, height), rgba(0.0f, 0.0f, 0.0f, 1.0f));
+	for (int i = 0; i < tall; ++i)
+	{
+		draw_list_fill_rect(&r->rec, rect(i % 8, 0, i % 8 + 1, height), rgba(0.0f, 0.0f, (float)(i % 5) / 4.0f, 1.0f));
+	}
+	for (int32_t y = 3; y < height; y += 97)
+	{
+		draw_list_fill_rect(&r->rec, rect(1, y, 7, y + 1), rgba(1.0f, (float)(y % 7) / 6.0f, 0.0f, 1.0f));
+	}
+	draw_list_clip_push(&r->rec, rect(2, 101, 6, 110));
+	draw_list_fill_rect(&r->rec, rect(0, 90, 8, 130), rgba(0.0f, 1.0f, 0.0f, 1.0f));
+	draw_list_clip_pop(&r->rec);
+	recording_end(t, r);
+}
+
+static void binning_scales_past_its_bin_caps(dd_test* t)
+{
+	/* Bands past the bins allowed, then binned indices past their cap: either once fell back to every band looking at
+	   every command. */
+	static const struct
+	{
+		int32_t height;
+		int tall;
+	} cases[] = {{6000, 0}, {2000, 140}};
+	for (size_t c = 0; c < sizeof cases / sizeof cases[0]; ++c)
+	{
+		recording r;
+		draw_test_picture whole;
+		draw_test_picture rows;
+		replay_how how = how_plain();
+		replay_result each;
+		uint64_t short_fills;
+		record_many_bands(t, &r, cases[c].height, cases[c].tall);
+		short_fills = (uint64_t)r.list.commands.len - 4 - (uint64_t)cases[c].tall;
+		if (canvas_make(t, 8, cases[c].height, &whole) && canvas_make(t, 8, cases[c].height, &rows))
+		{
+			how.band_rows = (uint32_t)cases[c].height;
+			(void)replay_with(t, &whole, &r.list, NULL, NULL, whole_rect(&whole), how);
+			how.band_rows = 1;
+			each = replay_with(t, &rows, &r.list, NULL, NULL, whole_rect(&rows), how);
+			expect_canvas_equal(t, "bands of one row in shared bins draw as one band", &whole, &rows);
+			DD_EXPECT_EQ_U64(t, (uint64_t)cases[c].height, each.stats.bands);
+			/* The clear and the tall fills meet every band; a bin covers few enough bands that the rest are looked at
+			   a few times each, not once a band. */
+			DD_EXPECT(t, each.stats.commands_scanned <=
+			                 (uint64_t)(1 + cases[c].tall) * each.stats.bands + 8 * (short_fills + 3) * 4);
+			draw_test_picture_free(&rows);
+		}
+		draw_test_picture_free(&whole);
+		recording_free(&r);
+	}
 }
 
 /* ---- Text ------------------------------------------------------------------------------------------------------- */
@@ -1291,6 +1360,62 @@ static void text_the_damage_misses_is_not_drawn(dd_test* t)
 	text_fixture_free(t, &f);
 }
 
+/* Text far from the damage is culled before the atlas is asked: on a cold atlas its glyphs are never rasterised, and a
+   layer elsewhere in the list, with text of its own, does not stop the frame's text being culled. */
+static void text_far_from_the_damage_is_never_resolved(dd_test* t)
+{
+	text_fixture f;
+	const draw_text_layout* near_text;
+	const draw_text_layout* far_text;
+	const draw_color colour = rgba(0.9f, 0.9f, 0.95f, 1.0f);
+	text_fixture_make(t, &f);
+	near_text = f.ok ? layout_of(t, &f, DRAW_TEXT_SINGLE_LINE, "Raster", 0) : NULL;
+	far_text = f.ok ? layout_of(t, &f, DRAW_TEXT_SINGLE_LINE, "QUICK FOX", 0) : NULL;
+	if (near_text == NULL || far_text == NULL)
+	{
+		text_fixture_free(t, &f);
+		return;
+	}
+	for (int layered = 0; layered < 2; ++layered)
+	{
+		recording r;
+		draw_test_picture canvas;
+		replay_result result;
+		draw_atlas_slot slot;
+		if (!canvas_make(t, 160, 200, &canvas))
+		{
+			continue;
+		}
+		recording_begin(t, &r);
+		draw_list_text(&r.rec, near_text, draw_test_point(4, 4), colour, no_highlights());
+		draw_list_text(&r.rec, far_text, draw_test_point(4, 150), colour, no_highlights());
+		if (layered != 0)
+		{
+			draw_list_layer_push(&r.rec, 0.5f, draw_layer_identity(), DRAW_SAMPLER_POINT);
+			draw_list_text(&r.rec, near_text, draw_test_point(4, 100), colour, no_highlights());
+			draw_list_layer_pop(&r.rec);
+		}
+		recording_end(t, &r);
+		draw_atlas_forget(f.atlas);
+		result = replay_with(t, &canvas, &r.list, NULL, f.atlas, rect(0, 0, 160, 30), how_plain());
+		if (layered == 0)
+		{
+			DD_EXPECT_EQ_U64(t, 1, result.stats.text_draws);
+		}
+		for (size_t k = 0; k < far_text->glyphs.len; ++k)
+		{
+			const draw_glyph* g = &far_text->glyphs.p[k];
+			if (g->face != 0)
+			{
+				DD_EXPECT_STATUS(t, DD_NOT_FOUND, draw_atlas_find(f.atlas, g->face, g->glyph, &slot));
+			}
+		}
+		draw_test_picture_free(&canvas);
+		recording_free(&r);
+	}
+	text_fixture_free(t, &f);
+}
+
 /* ---- Images ----------------------------------------------------------------------------------------------------- */
 
 static void planar_chroma_is_sited_in_software(dd_test* t)
@@ -1552,12 +1677,24 @@ static void scratch_is_restored_and_refusal_fails_the_frame(dd_test* t)
 	recording_free(&r);
 }
 
+/* The canvas a refused frame draws into, and what the frame drew with nothing refused. */
+typedef struct refused_frame
+{
+	draw_test_picture canvas;
+	draw_test_picture drawn;
+	bool have;
+} refused_frame;
+
 /* The arenas a frame takes from - its scratch and its workers' - and a recording into one more, each from an
-   allocator that refuses: every refusal fails the frame and leaves nothing live. */
+   allocator that refuses: every refusal fails the frame and leaves nothing live. The one refusal a frame survives is
+   of the region an arena reserves once the frame is given back; the frame drew all it draws, and is counted failed
+   here only when it did. */
 static dd_status frame_with(dd_test* t, const dd_allocator* alloc, void* ctx)
 {
 	static uint8_t picture[16 * 12 * 4];
-	draw_test_picture* canvas = (draw_test_picture*)ctx;
+	refused_frame* rf = (refused_frame*)ctx;
+	draw_test_picture* canvas = &rf->canvas;
+	const uint64_t refused = t->tally.refused;
 	dd_arena list_arena;
 	dd_arena scratch;
 	dd_arena workers[3];
@@ -1569,7 +1706,7 @@ static dd_status frame_with(dd_test* t, const dd_allocator* alloc, void* ctx)
 	draw_recorder rec;
 	draw_frame frame;
 	dd_status s;
-	(void)t;
+	memset(canvas->memory.p, 0, canvas->memory.len);
 	memset(&ref, 0, sizeof ref);
 	gradient_pixels(picture, 16, 12);
 	config.slots = 2;
@@ -1627,6 +1764,16 @@ static dd_status frame_with(dd_test* t, const dd_allocator* alloc, void* ctx)
 		frame.band_rows = 16;
 		s = draw_raster(&frame, &scratch, NULL);
 	}
+	if (s == DD_OK && !rf->have)
+	{
+		memcpy(rf->drawn.memory.p, canvas->memory.p, canvas->memory.len);
+		rf->have = true;
+	}
+	else if (s == DD_OK && t->tally.refused != refused &&
+	         memcmp(rf->drawn.memory.p, canvas->memory.p, canvas->memory.len) == 0)
+	{
+		s = DD_NO_MEMORY;
+	}
 	for (size_t w = 0; w < 3; ++w)
 	{
 		dd_arena_free(&workers[w]);
@@ -1639,18 +1786,20 @@ static dd_status frame_with(dd_test* t, const dd_allocator* alloc, void* ctx)
 
 static void frames_fail_cleanly_when_their_arenas_are_refused(dd_test* t)
 {
-	draw_test_picture canvas;
-	if (!canvas_make(t, 64, 48, &canvas))
+	refused_frame rf;
+	memset(&rf, 0, sizeof rf);
+	if (canvas_make(t, 64, 48, &rf.canvas) && canvas_make(t, 64, 48, &rf.drawn))
 	{
-		return;
+		dd_test_refuse_each(t, frame_with, &rf);
 	}
-	dd_test_refuse_each(t, frame_with, &canvas);
-	draw_test_picture_free(&canvas);
+	draw_test_picture_free(&rf.drawn);
+	draw_test_picture_free(&rf.canvas);
 }
 
 /* Arenas that keep a chunk large enough make a steady frame allocate nothing: the second of two frames asks the
-   allocator for no memory. */
-static void a_steady_frame_allocates_nothing(dd_test* t)
+   allocator for no memory. Arenas whose chunks are smaller than a frame takes keep, once the frame is given back, a
+   region it fits in, so the frame after it asks for nothing either. */
+static void steady_frame(dd_test* t, const size_t chunk)
 {
 	whole_scene w;
 	dd_arena scratch;
@@ -1665,10 +1814,10 @@ static void a_steady_frame_allocates_nothing(dd_test* t)
 		whole_scene_free(t, &w);
 		return;
 	}
-	dd_arena_init_growable(&scratch, t->alloc, 1 << 20);
+	dd_arena_init_growable(&scratch, t->alloc, chunk);
 	for (size_t i = 0; i < 4; ++i)
 	{
-		dd_arena_init_growable(&workers[i], t->alloc, 1 << 20);
+		dd_arena_init_growable(&workers[i], t->alloc, chunk);
 	}
 	draw_test_dispatch_init(&dispatch, 4, DRAW_TEST_REVERSED);
 	memset(&frame, 0, sizeof frame);
@@ -1693,6 +1842,16 @@ static void a_steady_frame_allocates_nothing(dd_test* t)
 	dd_arena_free(&scratch);
 	draw_test_picture_free(&canvas);
 	whole_scene_free(t, &w);
+}
+
+static void a_steady_frame_allocates_nothing(dd_test* t)
+{
+	steady_frame(t, 1 << 20);
+}
+
+static void a_steady_frame_past_its_chunks_allocates_once(dd_test* t)
+{
+	steady_frame(t, 512);
 }
 
 /* ---- Layers ----------------------------------------------------------------------------------------------------- */
@@ -2232,6 +2391,88 @@ static void panorama_source_renders_what_the_list_command_draws(dd_test* t)
 	draw_textures_destroy(textures, t->alloc);
 }
 
+/* Draws list onto canvas, whole, out of scratch alone: no workers, no dispatch. */
+static dd_status raster_in(draw_test_picture* canvas, const draw_list* list, const draw_textures* textures,
+                           dd_arena* scratch)
+{
+	draw_frame frame;
+	memset(&frame, 0, sizeof frame);
+	frame.target = canvas->slice;
+	frame.damage = whole_rect(canvas);
+	frame.list = list;
+	frame.textures = textures;
+	frame.cpu = draw_test_cpu();
+	return draw_raster(&frame, scratch, NULL);
+}
+
+/* A panorama's levels are made once, from the table's allocator, and kept with its texture: a frame's scratch too small
+   for them draws it, a second frame asks the allocator for nothing, and pixels replaced are drawn, not the levels of
+   the old ones. */
+static void a_panorama_keeps_its_levels_with_its_texture(dd_test* t)
+{
+	static uint32_t pixels[1024 * 512];
+	static uint8_t block[128 * 1024];
+	const draw_panorama_params camera = looking_camera();
+	draw_textures* textures = make_textures(t);
+	dd_image_view view;
+	draw_texture_ref ref;
+	draw_panorama_source* source = NULL;
+	dd_arena scratch;
+	dd_arena render_scratch;
+	recording r;
+	draw_test_picture first;
+	draw_test_picture again;
+	draw_test_picture expected;
+	uint64_t asked;
+	if (textures == NULL)
+	{
+		return;
+	}
+	view = stripes_view(pixels, 1024, 512);
+	memset(&ref, 0, sizeof ref);
+	(void)DD_EXPECT_OK(t, draw_textures_put(textures, view, &ref));
+	recording_begin(t, &r);
+	draw_list_clear(&r.rec, rect(0, 0, 48, 32), rgba(0.0f, 0.0f, 0.0f, 0.0f));
+	draw_list_panorama(&r.rec, ref, rect(0, 0, 48, 32), &camera, 1.0f);
+	recording_end(t, &r);
+	dd_arena_init(&scratch, dd_slice_u8_make(block, sizeof block));
+	dd_arena_init_growable(&render_scratch, t->alloc, 0);
+	if (canvas_make(t, 48, 32, &first))
+	{
+		if (canvas_make(t, 48, 32, &again))
+		{
+			if (canvas_make(t, 48, 32, &expected))
+			{
+				DD_EXPECT_OK(t, raster_in(&first, &r.list, textures, &scratch));
+				DD_EXPECT(t, painted_bytes(&first) != 0);
+				asked = t->tally.asked;
+				DD_EXPECT_OK(t, raster_in(&again, &r.list, textures, &scratch));
+				DD_EXPECT_EQ_U64(t, asked, t->tally.asked);
+				expect_canvas_equal(t, "the kept levels draw what the first frame drew", &first, &again);
+
+				for (size_t i = 0; i < 1024 * 512; ++i)
+				{
+					pixels[i] = ~pixels[i] | 0xff000000u;
+				}
+				(void)DD_EXPECT_OK(t, draw_textures_replace(textures, ref, view));
+				DD_EXPECT_OK(t, raster_in(&again, &r.list, textures, &scratch));
+				if (DD_EXPECT_OK(t, draw_panorama_source_create(view, t->alloc, &render_scratch, &source)))
+				{
+					(void)DD_EXPECT_OK(t, draw_panorama_render(source, &camera, expected.slice));
+					expect_canvas_equal(t, "replaced pixels are drawn from levels of their own", &expected, &again);
+					draw_panorama_source_destroy(source, t->alloc);
+				}
+				draw_test_picture_free(&expected);
+			}
+			draw_test_picture_free(&again);
+		}
+		draw_test_picture_free(&first);
+	}
+	dd_arena_free(&render_scratch);
+	recording_free(&r);
+	draw_textures_destroy(textures, t->alloc);
+}
+
 static void panorama_source_refuses_what_it_cannot_hold(dd_test* t)
 {
 	static uint32_t stripes[16 * 8];
@@ -2538,6 +2779,69 @@ static void an_opaque_target_is_written_opaque(dd_test* t)
 	recording_free(&r);
 }
 
+/* A very wide target whose row stride exceeds DRAW_RASTER_BAND_BYTES clamps band rows instead of dividing by zero;
+   draw_layers_plan validates its inputs and skips zero-opacity layers consistently with software replay. */
+static void wide_band_clamps_and_plan_validates_inputs(dd_test* t)
+{
+	recording r;
+	draw_test_picture wide;
+	replay_how how = how_plain();
+	replay_result result;
+	dd_arena plan_scratch;
+	draw_layer_placement_view plan;
+	const int32_t width = 70000;
+	const int32_t height = 4;
+
+	/* Wide canvas: stride 280000 > 262144 (DRAW_RASTER_BAND_BYTES) exercises cached == 0 clamping. */
+	recording_begin(t, &r);
+	draw_list_clear(&r.rec, rect(0, 0, width, height), opaque_blue());
+	draw_list_fill_rect(&r.rec, rect(0, 0, width, height), rgba(1.0f, 0.0f, 0.0f, 1.0f));
+	recording_end(t, &r);
+	if (draw_test_picture_make(t, DD_PIXEL_BGRX8, width, height, &wide))
+	{
+		how.band_rows = 0;
+		result = replay_with(t, &wide, &r.list, NULL, NULL, rect(0, 0, width, height), how);
+		DD_EXPECT_EQ_U64(t, 1, result.stats.bands);
+		DD_EXPECT_EQ_U64(t, 0xffff0000u, draw_test_pixel(view_of(&wide), 0, 0));
+		DD_EXPECT_EQ_U64(t, 0xffff0000u, draw_test_pixel(view_of(&wide), width - 1, height - 1));
+		draw_test_picture_free(&wide);
+	}
+	recording_free(&r);
+
+	/* draw_layers_plan input validation and zero-opacity layer skipping. */
+	dd_arena_init_growable(&plan_scratch, t->alloc, 0);
+	memset(&plan, 0, sizeof plan);
+	recording_begin(t, &r);
+	draw_list_clear(&r.rec, rect(0, 0, 32, 32), opaque_blue());
+	draw_list_layer_push(&r.rec, 0.0f, draw_layer_identity(), DRAW_SAMPLER_POINT);
+	draw_list_fill_rect(&r.rec, rect(4, 4, 24, 24), rgba(1.0f, 0.0f, 0.0f, 1.0f));
+	draw_list_layer_pop(&r.rec);
+	recording_end(t, &r);
+
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
+	                 draw_layers_plan(NULL, NULL, NULL, rect(0, 0, 32, 32), &plan_scratch, &plan));
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, draw_layers_plan(&r.list, NULL, NULL, rect(0, 0, 32, 32), NULL, &plan));
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT,
+	                 draw_layers_plan(&r.list, NULL, NULL, rect(0, 0, 32, 32), &plan_scratch, NULL));
+	DD_EXPECT_OK(t, draw_layers_plan(&r.list, NULL, NULL, rect(0, 0, 32, 32), &plan_scratch, &plan));
+	DD_EXPECT_EQ_U64(t, 1, plan.len);
+	DD_EXPECT(t, ld_rect_is_empty(plan.p[0].buffer));
+	{
+		draw_test_picture canvas;
+		if (canvas_make(t, 32, 32, &canvas))
+		{
+			const draw_stats stats = replay_whole(t, &canvas, &r.list, NULL, NULL);
+			DD_EXPECT_EQ_U64(t, 0, stats.layers);
+			DD_EXPECT_EQ_U64(t, 0xff0000ffu, draw_test_pixel(view_of(&canvas), 10, 10));
+			draw_test_picture_free(&canvas);
+		}
+	}
+	r.list.failed = true;
+	DD_EXPECT_STATUS(t, DD_NO_MEMORY, draw_layers_plan(&r.list, NULL, NULL, rect(0, 0, 32, 32), &plan_scratch, &plan));
+	recording_free(&r);
+	dd_arena_free(&plan_scratch);
+}
+
 static const dd_test_case raster_cases[] = {
 	{"same_pixels_on_any_dispatch_and_bands", same_pixels_on_any_dispatch_and_bands},
 	{"no_dispatch_runs_in_order", no_dispatch_runs_in_order},
@@ -2546,15 +2850,18 @@ static const dd_test_case raster_cases[] = {
 	{"damage_repaints_its_rect_only", damage_repaints_its_rect_only},
 	{"stats_count_the_work", stats_count_the_work},
 	{"clip_group_skipping_changes_nothing", clip_group_skipping_changes_nothing},
+	{"binning_scales_past_its_bin_caps", binning_scales_past_its_bin_caps},
 	{"text_matches_quads_drawn_by_hand", text_matches_quads_drawn_by_hand},
 	{"text_cut_by_the_damage_matches_the_whole_frame", text_cut_by_the_damage_matches_the_whole_frame},
 	{"text_the_damage_misses_is_not_drawn", text_the_damage_misses_is_not_drawn},
+	{"text_far_from_the_damage_is_never_resolved", text_far_from_the_damage_is_never_resolved},
 	{"planar_chroma_is_sited_in_software", planar_chroma_is_sited_in_software},
 	{"images_from_the_table", images_from_the_table},
 	{"refuses_bad_frames", refuses_bad_frames},
 	{"scratch_is_restored_and_refusal_fails_the_frame", scratch_is_restored_and_refusal_fails_the_frame},
 	{"frames_fail_cleanly_when_their_arenas_are_refused", frames_fail_cleanly_when_their_arenas_are_refused},
 	{"a_steady_frame_allocates_nothing", a_steady_frame_allocates_nothing},
+	{"a_steady_frame_past_its_chunks_allocates_once", a_steady_frame_past_its_chunks_allocates_once},
 	{"layer_composites_at_its_opacity", layer_composites_at_its_opacity},
 	{"layer_fades_its_group_as_one", layer_fades_its_group_as_one},
 	{"layer_offset_moves_its_content", layer_offset_moves_its_content},
@@ -2568,6 +2875,7 @@ static const dd_test_case raster_cases[] = {
 	{"layers_cut_by_the_damage_match_the_whole_frame", layers_cut_by_the_damage_match_the_whole_frame},
 	{"panorama_replay_is_stable_across_damage", panorama_replay_is_stable_across_damage},
 	{"panorama_source_renders_what_the_list_command_draws", panorama_source_renders_what_the_list_command_draws},
+	{"a_panorama_keeps_its_levels_with_its_texture", a_panorama_keeps_its_levels_with_its_texture},
 	{"panorama_source_refuses_what_it_cannot_hold", panorama_source_refuses_what_it_cannot_hold},
 	{"panorama_sources_fail_cleanly_when_the_allocator_refuses",
      panorama_sources_fail_cleanly_when_the_allocator_refuses},
@@ -2576,6 +2884,7 @@ static const dd_test_case raster_cases[] = {
 	{"text_in_a_layer_lands_where_text_at_its_offset_does", text_in_a_layer_lands_where_text_at_its_offset_does},
 	{"rounded_stroke_draws_as_its_primitive", rounded_stroke_draws_as_its_primitive},
 	{"an_opaque_target_is_written_opaque", an_opaque_target_is_written_opaque},
+	{"wide_band_clamps_and_plan_validates_inputs", wide_band_clamps_and_plan_validates_inputs},
 };
 
 const dd_test_suite draw_raster_suite = {"draw.raster", raster_cases, sizeof raster_cases / sizeof raster_cases[0]};

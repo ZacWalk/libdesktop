@@ -6,8 +6,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: UTF-8 and UTF-16 - stepping through text by code point, counting and truncating it, validating it, and
-// converting between the two forms. Malformed text has fixed rules: a stray byte decodes as '?', a truncated sequence
-// as 0, and a lone surrogate as U+FFFD. Positions are byte offsets into the text. Nothing here allocates: a conversion
+// converting between the two forms. Malformed text has one rule everywhere: a byte that opens no well-formed sequence
+// (by the Unicode Standard's table of well-formed byte sequences - no overlong form, surrogate, value above U+10FFFF or
+// sequence cut short) decodes as U+FFFD on its own, and the text resumes at the next byte; a lone surrogate in UTF-16
+// is U+FFFD. Every function here steps, counts and decodes by that rule, so they agree on any text. Positions are byte offsets into the text. Nothing here allocates: a conversion
 // writes into the caller's slice, sized by the function beside it. C17 that also compiles as C++.
 
 #ifndef LIBDESKTOP_TEXT_UTF_H
@@ -29,35 +31,38 @@ extern "C"
 /* Whether b is a continuation byte of a UTF-8 sequence: (b & 0xC0) == 0x80. */
 bool txt_utf8_is_continuation(uint8_t b);
 
-/* The number of code points in s: the bytes that are not continuation bytes. Reads s. */
+/* The number of code points in s, as txt_utf8_pop reads them. Reads s. */
 size_t txt_utf8_count(dd_string s);
 
 /* The byte length of the first max_codepoints code points of s, or of all of s when it holds no more. Reads s. */
 size_t txt_utf8_truncate(dd_string s, size_t max_codepoints);
 
-/* The position just after the code point at pos, under the decoding rules of txt_utf8_pop: one byte for ASCII and for
-   a stray byte, two, three or four for a lead byte when that many bytes follow, and the end of s otherwise. pos must
-   be at most s.len; at s.len the answer is s.len. Reads s. */
+/* The position just after the code point at pos, under the decoding rules of txt_utf8_pop: the length of the
+   well-formed sequence at pos, or one byte when none starts there. pos must be at most s.len; at s.len the answer is
+   s.len. Reads s. */
 size_t txt_utf8_step(dd_string s, size_t pos);
 
-/* The code point at pos, under the decoding rules of txt_utf8_pop: '?' for a stray byte, 0 for a sequence cut short by
-   the end of s and for pos at s.len. Surrogates decode as themselves. pos must be at most s.len. Reads s. */
+/* The code point at pos, under the decoding rules of txt_utf8_pop: U+FFFD where no well-formed sequence starts, and 0
+   at s.len. pos must be at most s.len. Reads s. */
 uint32_t txt_utf8_decode(dd_string s, size_t pos);
 
 /* The code point at *pos, which then moves past it by txt_utf8_step. At the end of s, returns 0 and leaves *pos.
    Reads s and writes *pos. */
 uint32_t txt_utf8_pop(dd_string s, size_t* pos);
 
-/* The first code point boundary after pos, found by skipping continuation bytes. At or past the end of s it answers
-   pos. pos must be at most s.len. Reads s. */
+/* The code point boundary at or before pos: pos itself when it is one, else the start of the well-formed sequence that
+   holds it. A boundary is a position txt_utf8_pop reaches from 0. pos must be at most s.len. Reads s. */
+size_t txt_utf8_floor(dd_string s, size_t pos);
+
+/* The first code point boundary after pos. At the end of s it answers pos. pos must be at most s.len. Reads s. */
 size_t txt_utf8_next(dd_string s, size_t pos);
 
-/* The last code point boundary before pos, found by skipping continuation bytes back. At 0 it
-   answers 0. pos must be at most s.len. Reads s. */
+/* The last code point boundary before pos. At 0 it answers 0. pos must be at most s.len. Reads s. */
 size_t txt_utf8_prev(dd_string s, size_t pos);
 
-/* Writes the UTF-8 bytes of cp to out and answers their number, 1 to 4. A value above 0x10FFFF is encoded in four
-   bytes, not refused. Answers 0, with nothing written, when out holds fewer bytes than cp needs. */
+/* Writes the UTF-8 bytes of cp to out and answers their number, 1 to 4. A surrogate or a value above U+10FFFF is not a
+   scalar value and is written as U+FFFD, so the bytes are always well-formed. Answers 0, with nothing written, when
+   out holds fewer bytes than that needs. */
 size_t txt_utf8_encode(uint32_t cp, dd_slice_u8 out);
 
 /* Whether s is well-formed UTF-8: no overlong forms, no surrogates, nothing above U+10FFFF and no truncated sequence.
@@ -70,8 +75,7 @@ bool txt_utf8_valid(dd_string s);
 size_t txt_utf8_to_utf16_size(dd_string s);
 
 /* Writes the UTF-16 units of s to out and answers their number in *units. A supplementary code point becomes a pair of
-   units. A stray byte becomes '?', and a surrogate written in UTF-8 becomes U+FFFD unless it is the lead of a pair with
-   a trail after it, which is kept as that pair. Answers DD_TOO_SMALL, writing nothing to out and the units it needs to
+   units, and a byte that opens no well-formed sequence U+FFFD. Answers DD_TOO_SMALL, writing nothing to out and the units it needs to
    *units, when out is smaller than txt_utf8_to_utf16_size(s). Reads s, writes out and *units. */
 dd_status txt_utf8_to_utf16(dd_string s, dd_slice_u16 out, size_t* units);
 

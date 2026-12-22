@@ -38,7 +38,8 @@ typedef struct prompt_list
 
 typedef struct prompt_reading
 {
-	dd_arena* arena;
+	dd_arena* strings; /* collected strings live here; never rewound during read_children */
+	dd_arena* temp;    /* temporary VARIANT children[] arrays; saved and restored per level */
 	dd_string texts[PROMPT_MAX_STRINGS];
 	size_t text_count;
 	dd_string buttons[PROMPT_MAX_STRINGS];
@@ -187,7 +188,7 @@ static void read_element(IAccessible* element, VARIANT child, prompt_reading* re
 	{
 		if ((state & STATE_SYSTEM_UNAVAILABLE) == 0)
 		{
-			const dd_string name = name_of(reading->arena, element, child);
+			const dd_string name = name_of(reading->strings, element, child);
 			if (!reading->pressed && reading->press.len > 0 && txt_icmp(name, reading->press) == 0)
 			{
 				reading->pressed = SUCCEEDED(IAccessible_accDoDefaultAction(element, child));
@@ -197,7 +198,7 @@ static void read_element(IAccessible* element, VARIANT child, prompt_reading* re
 	}
 	else if (role == ROLE_SYSTEM_STATICTEXT || role == ROLE_SYSTEM_TEXT)
 	{
-		const dd_string name = name_of(reading->arena, element, child);
+		const dd_string name = name_of(reading->strings, element, child);
 		add_once(reading->texts, &reading->text_count, name);
 	}
 }
@@ -210,10 +211,11 @@ static void read_children(IAccessible* element, prompt_reading* reading, int dep
 	{
 		return;
 	}
-	const dd_arena_mark mark = dd_arena_save(reading->arena);
-	VARIANT* children = (VARIANT*)dd_arena_array(reading->arena, (size_t)count, sizeof(VARIANT), _Alignof(VARIANT));
+	const dd_arena_mark mark = dd_arena_save(reading->temp);
+	VARIANT* children = (VARIANT*)dd_arena_array(reading->temp, (size_t)count, sizeof(VARIANT), _Alignof(VARIANT));
 	if (children == NULL)
 	{
+		dd_arena_restore(reading->temp, mark);
 		return;
 	}
 	memset(children, 0, (size_t)count * sizeof(VARIANT));
@@ -256,13 +258,14 @@ static void read_children(IAccessible* element, prompt_reading* reading, int dep
 			(void)VariantClear(&children[i]);
 		}
 	}
-	dd_arena_restore(reading->arena, mark);
+	dd_arena_restore(reading->temp, mark);
 }
 
-static void read_prompt(HWND hwnd, dd_arena* arena, dd_string press, prompt_reading* out)
+static void read_prompt(HWND hwnd, dd_arena* strings, dd_arena* temp, dd_string press, prompt_reading* out)
 {
 	memset(out, 0, sizeof *out);
-	out->arena = arena;
+	out->strings = strings;
+	out->temp = temp;
 	out->press = press;
 	IAccessible* client = NULL;
 	if (SUCCEEDED(AccessibleObjectFromWindow(hwnd, (DWORD)OBJID_CLIENT, &IID_IAccessible, (void**)&client)) &&
@@ -295,6 +298,60 @@ typedef struct packed_prompt_draft
 	size_t button_count;
 } packed_prompt_draft;
 
+typedef struct prompts_draft
+{
+	const packed_prompt_draft* items;
+	size_t count;
+} prompts_draft;
+
+static void layout_prompts(dd_packer* p, const void* draft)
+{
+	const prompts_draft* d = (const prompts_draft*)draft;
+	const dd_ref head = dd_pack_space(p, sizeof(pf_system_prompts_block), 8);
+	const dd_span prompts = dd_pack_array(p, d->count, sizeof(pf_system_prompt), _Alignof(pf_system_prompt));
+	pf_system_prompt* recs = (pf_system_prompt*)dd_packer_records(p, prompts);
+	for (size_t i = 0; i < d->count; ++i)
+	{
+		const packed_prompt_draft* src = &d->items[i];
+		const dd_ref title = dd_pack_string(p, src->title);
+		const dd_span texts = dd_pack_array(p, src->text_count, sizeof(dd_ref), _Alignof(dd_ref));
+		dd_ref* trefs = (dd_ref*)dd_packer_records(p, texts);
+		for (size_t k = 0; k < src->text_count; ++k)
+		{
+			const dd_ref r = dd_pack_string(p, src->texts[k]);
+			if (trefs != NULL)
+			{
+				memcpy(&trefs[k], &r, sizeof r);
+			}
+		}
+		const dd_span buttons = dd_pack_array(p, src->button_count, sizeof(dd_ref), _Alignof(dd_ref));
+		dd_ref* brefs = (dd_ref*)dd_packer_records(p, buttons);
+		for (size_t k = 0; k < src->button_count; ++k)
+		{
+			const dd_ref r = dd_pack_string(p, src->buttons[k]);
+			if (brefs != NULL)
+			{
+				memcpy(&brefs[k], &r, sizeof r);
+			}
+		}
+		if (recs != NULL)
+		{
+			pf_system_prompt rec;
+			memset(&rec, 0, sizeof rec);
+			rec.id = src->id;
+			rec.title = title;
+			rec.texts = texts;
+			rec.buttons = buttons;
+			memcpy(&recs[i], &rec, sizeof rec);
+		}
+	}
+	pf_system_prompts_block* blk = (pf_system_prompts_block*)dd_packer_at(p, head);
+	if (blk != NULL)
+	{
+		blk->prompts = prompts;
+	}
+}
+
 dd_status pf_system_prompts(const dd_allocator* alloc, const pf_system_prompts_block** out)
 {
 	if (out == NULL)
@@ -313,90 +370,55 @@ dd_status pf_system_prompts(const dd_allocator* alloc, const pf_system_prompts_b
 		return DD_OK;
 	}
 
-	uint8_t scratch_buf[8192];
-	dd_arena scratch;
-	dd_arena_init_growable_over(&scratch, dd_slice_u8_make(scratch_buf, sizeof scratch_buf), alloc, 8192);
-	packed_prompt_draft* drafts = (packed_prompt_draft*)dd_arena_array(&scratch, list.count,
+	uint8_t strings_buf[2048];
+	uint8_t temp_buf[2048];
+	dd_arena strings;
+	dd_arena temp;
+	dd_arena_init_growable_over(&strings, dd_slice_u8_make(strings_buf, sizeof strings_buf), alloc, 8192);
+	dd_arena_init_growable_over(&temp, dd_slice_u8_make(temp_buf, sizeof temp_buf), alloc, 4096);
+	packed_prompt_draft* drafts = (packed_prompt_draft*)dd_arena_array(&strings, list.count,
 	                                                                   sizeof(packed_prompt_draft),
 	                                                                   _Alignof(packed_prompt_draft));
 	if (drafts == NULL)
 	{
-		dd_arena_free(&scratch);
+		dd_arena_free(&temp);
+		dd_arena_free(&strings);
 		return DD_NO_MEMORY;
 	}
 
-	size_t total_bytes = sizeof(pf_system_prompts_block) + list.count * sizeof(pf_system_prompt) + 16u;
 	for (size_t i = 0; i < list.count; ++i)
 	{
 		const HWND hwnd = list.hwnds[i];
 		wchar_t title_w[256] = {0};
 		const int tlen = GetWindowTextW(hwnd, title_w, 256);
 		drafts[i].id = (uint64_t)(uintptr_t)hwnd;
-		drafts[i].title = plain_text(&scratch, title_w, tlen > 0 ? (size_t)tlen : 0u);
+		drafts[i].title = plain_text(&strings, title_w, tlen > 0 ? (size_t)tlen : 0u);
 		prompt_reading reading;
-		read_prompt(hwnd, &scratch, (dd_string){0}, &reading);
+		read_prompt(hwnd, &strings, &temp, (dd_string){0}, &reading);
 		drafts[i].text_count = reading.text_count;
 		drafts[i].button_count = reading.button_count;
 		memcpy(drafts[i].texts, reading.texts, reading.text_count * sizeof(dd_string));
 		memcpy(drafts[i].buttons, reading.buttons, reading.button_count * sizeof(dd_string));
-
-		total_bytes += drafts[i].title.len + 1u;
-		total_bytes += (reading.text_count + reading.button_count) * sizeof(dd_string) + 16u;
-		for (size_t k = 0; k < reading.text_count; ++k)
-		{
-			total_bytes += reading.texts[k].len + 1u;
-		}
-		for (size_t k = 0; k < reading.button_count; ++k)
-		{
-			total_bytes += reading.buttons[k].len + 1u;
-		}
 	}
 
-	uint8_t* raw = (uint8_t*)dd_alloc(alloc, total_bytes);
-	if (raw == NULL)
+	if (strings.failed)
 	{
-		dd_arena_free(&scratch);
+		dd_arena_free(&temp);
+		dd_arena_free(&strings);
 		return DD_NO_MEMORY;
 	}
-	memset(raw, 0, total_bytes);
-	pf_system_prompts_block* blk = (pf_system_prompts_block*)(void*)raw;
-	blk->block.size = (uint32_t)total_bytes;
-	dd_arena out_arena;
-	dd_arena_init(&out_arena, dd_slice_u8_make(raw + sizeof(pf_system_prompts_block),
-	                                           total_bytes - sizeof(pf_system_prompts_block)));
-	pf_system_prompt* prompts = (pf_system_prompt*)dd_arena_array(&out_arena, list.count, sizeof(pf_system_prompt),
-	                                                              _Alignof(pf_system_prompt));
-	blk->prompts = prompts;
-	blk->count = list.count;
 
-	for (size_t i = 0; i < list.count; ++i)
+	prompts_draft draft = {drafts, list.count};
+	dd_pack pack = dd_pack_alloc(alloc);
+	const dd_block* b = NULL;
+	const dd_status status = dd_pack_make(layout_prompts, &draft, PF_PROMPTS_MAGIC, PF_PROMPTS_VERSION, &pack, &b);
+	dd_arena_free(&temp);
+	dd_arena_free(&strings);
+	if (status == DD_OK)
 	{
-		prompts[i].id = drafts[i].id;
-		prompts[i].title = dd_arena_string(&out_arena, drafts[i].title);
-
-		dd_string* tlist = drafts[i].text_count > 0 ? (dd_string*)dd_arena_array(&out_arena, drafts[i].text_count,
-		                                                                         sizeof(dd_string), _Alignof(dd_string))
-		                                            : NULL;
-		for (size_t k = 0; k < drafts[i].text_count; ++k)
-		{
-			tlist[k] = dd_arena_string(&out_arena, drafts[i].texts[k]);
-		}
-		prompts[i].texts = dd_view_string_make(tlist, drafts[i].text_count);
-
-		dd_string* blist = drafts[i].button_count > 0
-		                       ? (dd_string*)dd_arena_array(&out_arena, drafts[i].button_count, sizeof(dd_string),
-		                                                    _Alignof(dd_string))
-		                       : NULL;
-		for (size_t k = 0; k < drafts[i].button_count; ++k)
-		{
-			blist[k] = dd_arena_string(&out_arena, drafts[i].buttons[k]);
-		}
-		prompts[i].buttons = dd_view_string_make(blist, drafts[i].button_count);
+		*out = (const pf_system_prompts_block*)(const void*)b;
 	}
-
-	dd_arena_free(&scratch);
-	*out = blk;
-	return DD_OK;
+	return status;
 }
 
 bool pf_answer_system_prompt(uint64_t id, dd_string button)
@@ -416,11 +438,14 @@ bool pf_answer_system_prompt(uint64_t id, dd_string button)
 		}
 		return PostMessageW(hwnd, WM_CLOSE, 0, 0) != FALSE;
 	}
-	uint8_t scratch_buf[4096];
-	dd_arena scratch;
-	dd_arena_init(&scratch, dd_slice_u8_make(scratch_buf, sizeof scratch_buf));
+	uint8_t strings_buf[2048];
+	uint8_t temp_buf[2048];
+	dd_arena strings;
+	dd_arena temp;
+	dd_arena_init(&strings, dd_slice_u8_make(strings_buf, sizeof strings_buf));
+	dd_arena_init(&temp, dd_slice_u8_make(temp_buf, sizeof temp_buf));
 	prompt_reading reading;
-	read_prompt(hwnd, &scratch, button, &reading);
+	read_prompt(hwnd, &strings, &temp, button, &reading);
 	return reading.pressed;
 }
 

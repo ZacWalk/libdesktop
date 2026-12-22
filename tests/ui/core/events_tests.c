@@ -5,10 +5,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: the events suite - a reply's bounded writers, the callback rules (a query inside a callback is not asked,
-// what is told waits and its text is kept), events posted from phases that may not call a view, and focus heard -
-// and the commands suite: keys and chords, disabled commands, a button's command, a context menu worked by keys, the
-// next view, and ui's own commands run by the focused control.
+// Purpose: the events suite - a reply's bounded writers, the callback rules (a view whose callback runs is not asked,
+// what is told waits and its text is kept whole, life events are never dropped, a closed view's block is not touched,
+// a close and a blur's commit wait to be asked), timers that follow a view to another window, events posted from
+// phases that may not call a view, and focus heard - and the commands suite: keys and chords, disabled commands, a
+// button's command, a context menu worked by keys, the next view, and ui's own commands run by the focused control.
 
 #include "core_tests.h"
 
@@ -37,6 +38,11 @@ static const ui_def plain_def[] = {
      .capacity = sizeof(((core_view*)0)->edit_text),
      .extra = offsetof(core_view, edit_undo),
      .extra_capacity = sizeof(((core_view*)0)->edit_undo)},
+};
+
+static const ui_def press_def[] = {
+	{.kind = UI_COLUMN, .children = 1, .pad = 8, .state = offsetof(core_view, root)},
+	{.kind = UI_BUTTON, .id = ID_BUTTON, .text = DD_STR("Close"), .state = offsetof(core_view, button)},
 };
 
 static const ui_command commands[] = {
@@ -131,11 +137,18 @@ static void test_callback_rules(dd_test* t)
 	}
 	w = fx->window.w;
 	ui_test_recorder_clear(&fx->heard);
-	/* While a callback runs, a query is not asked and what is told waits, its text kept. */
+	/* While its own callback runs, a view is not asked; what is told waits, its text kept. */
 	w->call_depth = 1;
+	v.view.depth = 1;
 	memset(&e, 0, sizeof e);
 	e.type = (uint16_t)UI_Q_TOOLTIP;
 	DD_EXPECT_EQ_U64(t, UI_DEFAULT, ui_core_call(w, &v.view, &e, ui_core_reply(w, e.type)));
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_Q_TOOLTIP));
+	/* While another's runs, it is asked. */
+	v.view.depth = 0;
+	(void)ui_core_call(w, &v.view, &e, ui_core_reply(w, e.type));
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_Q_TOOLTIP));
+	ui_test_recorder_clear(&fx->heard);
 	e.type = (uint16_t)UI_EV_CHANGE;
 	e.id = ID_EDIT;
 	e.in.text = dd_string_cstr(text);
@@ -214,11 +227,255 @@ static void test_focus_heard(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* Closes its own view as it hears a press, and as it hears it closed gives its block back: nothing of ui's may touch it
+   after. */
+static uint32_t poison_on_close(void* app, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	uint32_t* closed = (uint32_t*)app;
+	(void)reply;
+	if (e->type == (uint16_t)UI_EV_PRESS)
+	{
+		ui_view_close(view);
+	}
+	if (e->type == (uint16_t)UI_EV_CLOSED)
+	{
+		*closed += 1;
+		memset(view, 0xA5, sizeof(core_view));
+	}
+	return UI_DEFAULT;
+}
+
+static bool all_bytes(const void* p, size_t n, uint8_t b)
+{
+	const uint8_t* at = (const uint8_t*)p;
+	size_t i;
+	for (i = 0; i < n; ++i)
+	{
+		if (at[i] != b)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+static void test_closed_block_untouched(dd_test* t)
+{
+	core_view v;
+	ui_test_fixture* fx;
+	uint32_t closed = 0;
+	fx = core_begin(t, NULL, NULL, 300, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	ui_window_set_slots(fx->window.w, core_one_slot());
+	/* Closed from outside any callback. */
+	core_view_init(&v, ui_def_list_make(plain_def, 3), "closed");
+	DD_EXPECT_OK(t, ui_window_set_view(fx->window.w, 0, &v.view, poison_on_close, &closed));
+	(void)ui_test_frame(&fx->window);
+	ui_view_close(&v.view);
+	DD_EXPECT_EQ_U64(t, 1, closed);
+	DD_EXPECT(t, all_bytes(&v, sizeof v, 0xA5));
+	/* Closed from its own callback: its closed event waits, and is the last of it ui touches. */
+	core_view_init(&v, ui_def_list_make(press_def, 2), "closed");
+	DD_EXPECT_OK(t, ui_window_set_view(fx->window.w, 0, &v.view, poison_on_close, &closed));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, ui_test_click_control(&fx->window, &v.view, ID_BUTTON));
+	DD_EXPECT_EQ_U64(t, 2, closed);
+	DD_EXPECT(t, all_bytes(&v, sizeof v, 0xA5));
+	ui_test_end(fx);
+}
+
+static void test_life_events_kept(dd_test* t)
+{
+	core_view a;
+	core_view b;
+	ui_test_fixture* fx;
+	ui_window* w;
+	ui_event e;
+	uint32_t i;
+	core_view_init(&a, ui_def_list_make(plain_def, 3), "a");
+	core_view_init(&b, ui_def_list_make(plain_def, 3), "b");
+	fx = core_begin(t, NULL, &a.view, 300, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	w = fx->window.w;
+	ui_test_recorder_clear(&fx->heard);
+	ui_test_recorder_clear(&fx->window_heard);
+	w->call_depth = 1;
+	memset(&e, 0, sizeof e);
+	e.type = (uint16_t)UI_EV_CHANGE;
+	for (i = 0; i < UI_DEFERRED + 8u; ++i)
+	{
+		e.id = 100 + i;
+		(void)ui_core_call_window(w, &e, NULL);
+	}
+	/* The notices fill what may wait, and more are dropped and counted; a view closed and one shown are still heard. */
+	DD_EXPECT_EQ_U64(t, 8, w->deferred_dropped);
+	DD_EXPECT_OK(t, ui_window_set_view(w, 0, &b.view, ui_test_record, &fx->heard));
+	DD_EXPECT_EQ_U64(t, 0, fx->heard.count);
+	w->call_depth = 0;
+	ui_core_begin(w);
+	ui_core_end(w);
+	DD_EXPECT_EQ_U64(t, UI_DEFERRED, ui_test_count(&fx->window_heard, UI_EV_CHANGE));
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_CLOSED));
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_EV_OPENED));
+	DD_EXPECT(t, !ui_core_has_deferred(w));
+	ui_test_end(fx);
+}
+
+static void test_deferred_text_whole(dd_test* t)
+{
+	core_view v;
+	ui_test_fixture* fx;
+	ui_window* w;
+	ui_event e;
+	uint8_t text[601];
+	const ui_test_heard* h;
+	uint32_t i;
+	core_view_init(&v, ui_def_list_make(plain_def, 3), "text");
+	fx = core_begin(t, NULL, &v.view, 300, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	w = fx->window.w;
+	ui_test_recorder_clear(&fx->heard);
+	/* Two-byte characters, longer than a line of the old fixed room: kept whole. */
+	for (i = 0; i + 1 < sizeof text; i += 2)
+	{
+		text[i] = 0xC3;
+		text[i + 1] = 0xA9;
+	}
+	text[600] = 0;
+	w->call_depth = 1;
+	memset(&e, 0, sizeof e);
+	e.type = (uint16_t)UI_EV_CHANGE;
+	e.id = ID_EDIT;
+	e.in.text = dd_string_make(text, 600);
+	(void)ui_core_call(w, &v.view, &e, NULL);
+	memset(text, 'X', 600);
+	w->call_depth = 0;
+	ui_core_begin(w);
+	ui_core_end(w);
+	h = ui_test_last(&fx->heard, UI_EV_CHANGE);
+	DD_EXPECT(t, h != NULL && h->text.len == 600 && h->text.p[0] == 0xC3 && h->text.p[599] == 0xA9);
+	ui_test_end(fx);
+}
+
+static void test_close_waits_to_be_asked(dd_test* t)
+{
+	core_view v;
+	ui_test_fixture* fx;
+	ui_window* w;
+	core_view_init(&v, ui_def_list_make(plain_def, 3), "close");
+	fx = core_begin(t, NULL, &v.view, 300, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	w = fx->window.w;
+	ui_test_recorder_clear(&fx->heard);
+	/* Asked for inside the view's callback, the close waits for it to return, and is then asked - and refused. */
+	fx->heard.refuse_close = true;
+	w->call_depth = 1;
+	v.view.depth = 1;
+	DD_EXPECT_OK(t, ui_command_run(w, UI_CMD_CLOSE, 0, (uint16_t)UI_VIA_NONE));
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_Q_CLOSE));
+	v.view.depth = 0;
+	w->call_depth = 0;
+	ui_core_begin(w);
+	ui_core_end(w);
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_Q_CLOSE));
+	DD_EXPECT_EQ_U64(t, 0, fx->host.window_command_count);
+	/* Agreed to, it closes. */
+	fx->heard.refuse_close = false;
+	w->call_depth = 1;
+	DD_EXPECT_OK(t, ui_command_run(w, UI_CMD_CLOSE, 0, (uint16_t)UI_VIA_NONE));
+	w->call_depth = 0;
+	ui_core_begin(w);
+	ui_core_end(w);
+	DD_EXPECT_EQ_U64(t, 1, fx->host.window_command_count);
+	DD_EXPECT_EQ_U64(t, UI_CMD_CLOSE, fx->host.window_commands[0]);
+	ui_test_end(fx);
+}
+
+static void test_blur_commit_waits(dd_test* t)
+{
+	core_view v;
+	ui_test_fixture* fx;
+	ui_window* w;
+	core_view_init(&v, ui_def_list_make(plain_def, 3), "blur");
+	fx = core_begin(t, NULL, &v.view, 300, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	w = fx->window.w;
+	DD_EXPECT(t, ui_focus(&v.view, ID_EDIT));
+	DD_EXPECT(t, ui_test_type(&fx->window, "bad"));
+	ui_test_recorder_clear(&fx->heard);
+	fx->heard.refuse_text = true;
+	/* The edit loses the keyboard inside the view's callback: its commit waits until the view can be asked. */
+	w->call_depth = 1;
+	v.view.depth = 1;
+	DD_EXPECT(t, ui_focus(&v.view, ID_BUTTON));
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_Q_VALIDATE));
+	v.view.depth = 0;
+	w->call_depth = 0;
+	ui_core_begin(w);
+	ui_core_end(w);
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&fx->heard, UI_Q_VALIDATE));
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&fx->heard, UI_EV_COMMIT));
+	DD_EXPECT(t, (v.edit.control.live & UI_INVALID) != 0);
+	ui_test_end(fx);
+}
+
+static void test_timers_follow_the_view(dd_test* t)
+{
+	core_view v;
+	ui_test_fixture* one;
+	ui_test_fixture* two;
+	core_view_init(&v, ui_def_list_make(plain_def, 3), "timer");
+	one = core_begin(t, NULL, &v.view, 300, 200);
+	if (one == NULL)
+	{
+		return;
+	}
+	two = core_begin(t, NULL, NULL, 300, 200);
+	if (two == NULL)
+	{
+		ui_test_end(one);
+		return;
+	}
+	DD_EXPECT_OK(t, ui_view_timer(&v.view, 7, 100));
+	ui_window_set_slots(two->window.w, core_one_slot());
+	DD_EXPECT_OK(t, ui_window_set_view(two->window.w, 0, &v.view, ui_test_record, &two->heard));
+	ui_test_recorder_clear(&one->heard);
+	ui_test_recorder_clear(&two->heard);
+	/* The window it left no longer ticks it; the one it went to does. */
+	ui_test_advance(&one->window, 0.5);
+	DD_EXPECT_EQ_U64(t, 0, ui_test_count(&one->heard, UI_EV_TIMER) + ui_test_count(&two->heard, UI_EV_TIMER));
+	ui_test_advance(&two->window, 0.5);
+	DD_EXPECT_EQ_U64(t, 1, ui_test_count(&two->heard, UI_EV_TIMER));
+	ui_test_end(two);
+	ui_test_end(one);
+}
+
 static const dd_test_case events_cases[] = {
 	{"reply_limits", test_reply_limits},
 	{"callback_rules", test_callback_rules},
 	{"posts_coalesce", test_posts_coalesce},
 	{"focus_heard", test_focus_heard},
+	{"closed_block_untouched", test_closed_block_untouched},
+	{"life_events_kept", test_life_events_kept},
+	{"deferred_text_whole", test_deferred_text_whole},
+	{"close_waits_to_be_asked", test_close_waits_to_be_asked},
+	{"blur_commit_waits", test_blur_commit_waits},
+	{"timers_follow_the_view", test_timers_follow_the_view},
 };
 
 const dd_test_suite ui_core_events_suite = {"core_events", events_cases, sizeof events_cases / sizeof events_cases[0]};

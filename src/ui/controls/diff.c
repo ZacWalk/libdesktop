@@ -19,7 +19,7 @@
 //   UI_EV_CONTEXT  the secondary button: item the line + 1, in.point where
 //   UI_EV_VIEW     the rows shown changed: item the first row shown + 1
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include "libdesktop/text/syntax.h"
 
@@ -88,13 +88,14 @@ static float diff_scale(const ui_ctx* c)
 	return c->scale > 0.0f ? c->scale : 1.0f;
 }
 
-static uint32_t diff_hunk_rows(const ui_hunk* h, bool unified)
+static uint64_t diff_hunk_rows(const ui_hunk* h, bool unified)
 {
 	if (unified)
 	{
-		return h->kind == (uint32_t)UI_HUNK_SAME ? h->left_count : h->left_count + h->right_count;
+		return h->kind == (uint32_t)UI_HUNK_SAME ? (uint64_t)h->left_count
+		                                         : (uint64_t)h->left_count + (uint64_t)h->right_count;
 	}
-	return h->left_count > h->right_count ? h->left_count : h->right_count;
+	return h->left_count > h->right_count ? (uint64_t)h->left_count : (uint64_t)h->right_count;
 }
 
 static uint32_t diff_total_rows(const ui_diff_state* st, bool unified)
@@ -108,54 +109,78 @@ static uint32_t diff_total_rows(const ui_diff_state* st, bool unified)
 	return rows > (uint64_t)INT32_MAX ? (uint32_t)INT32_MAX : (uint32_t)rows;
 }
 
+typedef struct diff_cursor
+{
+	uint32_t hunk;
+	uint64_t hunk_start;
+} diff_cursor;
+
+static void diff_row_fill(const ui_hunk* h, uint32_t hunk_index, bool unified, uint64_t k64, diff_row* out)
+{
+	const uint32_t k = k64 > UINT32_MAX ? UINT32_MAX : (uint32_t)k64;
+	out->hunk = hunk_index;
+	out->offset = k;
+	out->kind = h->kind;
+	out->line[DIFF_LEFT] = UINT32_MAX;
+	out->line[DIFF_RIGHT] = UINT32_MAX;
+	out->side = DIFF_LEFT;
+	if (!unified)
+	{
+		if (k < h->left_count)
+		{
+			out->line[DIFF_LEFT] = h->left_first + k;
+		}
+		if (k < h->right_count)
+		{
+			out->line[DIFF_RIGHT] = h->right_first + k;
+		}
+	}
+	else if (h->kind == (uint32_t)UI_HUNK_SAME)
+	{
+		out->line[DIFF_LEFT] = h->left_first + k;
+		out->line[DIFF_RIGHT] = k < h->right_count ? h->right_first + k : UINT32_MAX;
+	}
+	else if (k < h->left_count)
+	{
+		out->line[DIFF_LEFT] = h->left_first + k;
+	}
+	else
+	{
+		out->line[DIFF_RIGHT] = h->right_first + (k - h->left_count);
+		out->side = DIFF_RIGHT;
+	}
+}
+
+/* Advances cur from its current hunk to row (row must be >= cur->hunk_start); false past the last. */
+static bool diff_cursor_next(const ui_diff_state* st, bool unified, uint32_t row, diff_cursor* cur, diff_row* out)
+{
+	while (st->diff.hunks != NULL && cur->hunk < st->diff.hunk_count)
+	{
+		const ui_hunk* h = &st->diff.hunks[cur->hunk];
+		const uint64_t rows = diff_hunk_rows(h, unified);
+		if ((uint64_t)row < cur->hunk_start + rows)
+		{
+			diff_row_fill(h, cur->hunk, unified, (uint64_t)row - cur->hunk_start, out);
+			return true;
+		}
+		cur->hunk_start += rows;
+		cur->hunk += 1;
+	}
+	return false;
+}
+
+static bool diff_cursor_seek(const ui_diff_state* st, bool unified, uint32_t row, diff_cursor* cur, diff_row* out)
+{
+	cur->hunk = 0;
+	cur->hunk_start = 0;
+	return diff_cursor_next(st, unified, row, cur, out);
+}
+
 /* What row shows; false past the last. */
 static bool diff_row_at(const ui_diff_state* st, bool unified, uint32_t row, diff_row* out)
 {
-	uint64_t at = 0;
-	uint32_t i;
-	for (i = 0; st->diff.hunks != NULL && i < st->diff.hunk_count; ++i)
-	{
-		const ui_hunk* h = &st->diff.hunks[i];
-		const uint32_t rows = diff_hunk_rows(h, unified);
-		if ((uint64_t)row < at + rows)
-		{
-			const uint32_t k = (uint32_t)(row - at);
-			out->hunk = i;
-			out->offset = k;
-			out->kind = h->kind;
-			out->line[DIFF_LEFT] = UINT32_MAX;
-			out->line[DIFF_RIGHT] = UINT32_MAX;
-			out->side = DIFF_LEFT;
-			if (!unified)
-			{
-				if (k < h->left_count)
-				{
-					out->line[DIFF_LEFT] = h->left_first + k;
-				}
-				if (k < h->right_count)
-				{
-					out->line[DIFF_RIGHT] = h->right_first + k;
-				}
-			}
-			else if (h->kind == (uint32_t)UI_HUNK_SAME)
-			{
-				out->line[DIFF_LEFT] = h->left_first + k;
-				out->line[DIFF_RIGHT] = k < h->right_count ? h->right_first + k : UINT32_MAX;
-			}
-			else if (k < h->left_count)
-			{
-				out->line[DIFF_LEFT] = h->left_first + k;
-			}
-			else
-			{
-				out->line[DIFF_RIGHT] = h->right_first + (k - h->left_count);
-				out->side = DIFF_RIGHT;
-			}
-			return true;
-		}
-		at += rows;
-	}
-	return false;
+	diff_cursor cur;
+	return diff_cursor_seek(st, unified, row, &cur, out);
 }
 
 /* The first row of hunk index. */
@@ -210,7 +235,6 @@ static uint32_t diff_tab(const ui_diff_state* st)
 static uint32_t diff_digits(const ui_diff_state* st)
 {
 	size_t lines = 0;
-	uint32_t digits = 1;
 	if (st->diff.left != NULL)
 	{
 		lines = txt_buffer_line_count(st->diff.left);
@@ -219,12 +243,8 @@ static uint32_t diff_digits(const ui_diff_state* st)
 	{
 		lines = txt_buffer_line_count(st->diff.right);
 	}
-	while (lines >= 10)
-	{
-		lines /= 10;
-		digits += 1;
-	}
-	return digits < 3 ? 3 : digits;
+	const uint32_t digits = ui_ctrl_u64_digits((uint64_t)lines);
+	return digits < 3u ? 3u : digits;
 }
 
 /* ---- The geometry --------------------------------------------------------------------------------------------- */
@@ -300,13 +320,13 @@ static void diff_geometry(ui_ctx* c, ui_diff_state* st, ld_rectf bounds, bool se
 	g->numbers = (float)(diff_digits(st) + 1) * g->cw;
 	g->rows = diff_total_rows(st, g->unified);
 	const float content_w = 2.0f * g->pad + (float)(st->columns + 1) * g->cw;
-	const float content_h = (float)g->rows * g->rh;
-	const bool vbar = content_h > bounds.height;
+	const double content_h = (double)g->rows * (double)g->rh;
+	const bool vbar = content_h > (double)bounds.height;
 	float text_w = ui_maxf(0.0f, bounds.width - (vbar ? bar : 0.0f));
 	diff_sides(st, text_w, g);
 	const bool hbar = content_w > ui_minf(g->side_w[DIFF_LEFT], g->side_w[DIFF_RIGHT]);
 	const float text_h = ui_maxf(0.0f, bounds.height - (hbar ? bar : 0.0f));
-	if (!vbar && content_h > text_h)
+	if (!vbar && content_h > (double)text_h)
 	{
 		text_w = ui_maxf(0.0f, bounds.width - bar);
 		diff_sides(st, text_w, g);
@@ -316,19 +336,19 @@ static void diff_geometry(ui_ctx* c, ui_diff_state* st, ld_rectf bounds, bool se
 	if (set)
 	{
 		const float viewport = ui_minf(g->side_w[DIFF_LEFT], g->side_w[DIFF_RIGHT]);
-		ui_scroller_set(&st->scroll, ui_sizef(content_w, content_h), ui_sizef(viewport, g->text.height),
-		                (uint8_t)(UI_AXIS_X | UI_AXIS_Y));
+		ui_scroller_extend(&st->scroll, (ui_scroll_size){(double)content_w, content_h},
+		                   ui_sizef(viewport, g->text.height), (uint8_t)(UI_AXIS_X | UI_AXIS_Y));
 		st->rows = g->rows;
 		st->cell_width = g->cw;
 		st->row_height = g->rh;
 		st->numbers = g->numbers;
-		st->first_row = g->rh > 0.0f && st->scroll.offset.y > 0.0f ? (uint32_t)(st->scroll.offset.y / g->rh) : 0;
+		st->first_row = g->rh > 0.0f && st->scroll.offset.y > 0.0 ? (uint32_t)(st->scroll.offset.y / (double)g->rh) : 0;
 	}
 }
 
 static uint32_t diff_top_row(const ui_diff_state* st, const diff_geo* g)
 {
-	return g->rh > 0.0f && st->scroll.offset.y > 0.0f ? (uint32_t)(st->scroll.offset.y / g->rh) : 0;
+	return g->rh > 0.0f && st->scroll.offset.y > 0.0 ? (uint32_t)(st->scroll.offset.y / (double)g->rh) : 0;
 }
 
 /* ---- Expanding a line ----------------------------------------------------------------------------------------- */
@@ -364,7 +384,7 @@ static dd_string diff_expand(diff_work* k, dd_string line, uint32_t tab, uint32_
 	while (i < line.len && col < col1)
 	{
 		const size_t next = txt_utf8_step(line, i);
-		const uint32_t width = line.p[i] == '\t' ? tab - col % tab : 1u;
+		const uint32_t width = line.p[i] == '\t' ? ui_ctrl_tab_advance(col, tab) : 1u;
 		size_t j;
 		if (col + width <= col0)
 		{
@@ -513,10 +533,10 @@ static void diff_paint_text(ui_paint* p, diff_work* k, const diff_geo* g, const 
 	ui_ctx* c = ui_paint_base(p);
 	const ui_theme* th = c->theme;
 	const txt_language lang = diff_language(st);
-	const float first_col = g->cw > 0.0f ? floorf(st->scroll.offset.x / g->cw) : 0.0f;
+	const float first_col = g->cw > 0.0f ? floorf((float)st->scroll.offset.x / g->cw) : 0.0f;
 	const uint32_t col0 = first_col > 0.0f ? (uint32_t)first_col : 0;
 	const uint32_t col1 = col0 + (g->cw > 0.0f ? (uint32_t)ceilf(width / g->cw) + 2 : 2);
-	const float x0 = x + g->pad + (float)col0 * g->cw - st->scroll.offset.x;
+	const float x0 = x + g->pad + (float)col0 * g->cw - (float)st->scroll.offset.x;
 	txt_block_slice runs;
 	size_t run_count = 0;
 	size_t lights = 0;
@@ -628,7 +648,8 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 	{
 		ui_paint_rect(p, ui_rectf(g.bounds.x, g.text.y, g.numbers, g.text.height), th->gutter);
 		ui_paint_rect(p, ui_rectf(g.divider + (float)DIFF_DIVIDER, g.text.y, g.numbers, g.text.height), th->gutter);
-		ui_paint_rect(p, ui_rectf(g.divider, g.text.y, (float)DIFF_DIVIDER, g.text.height), th->divider);
+		const ld_rectf bar = ui_rectf(g.divider, g.text.y, (float)DIFF_DIVIDER, g.text.height);
+		ui_core_paint_rail(p, bar, bar, false, st->split_drag != 0 || ui_ctx_cursor_is(c, UI_CURSOR_SIZE_H));
 	}
 	else
 	{
@@ -639,11 +660,14 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 		ui_scroller_paint(p, &st->scroll, g.bars);
 		return;
 	}
+	diff_cursor cur;
+	cur.hunk = 0;
+	cur.hunk_start = 0;
 	row = diff_top_row(st, &g);
-	y = g.text.y + (float)row * g.rh - st->scroll.offset.y;
+	y = g.text.y + (float)((double)row * (double)g.rh - st->scroll.offset.y);
 	{
 		diff_row first;
-		if (diff_row_at(st, g.unified, row, &first))
+		if (diff_cursor_seek(st, g.unified, row, &cur, &first))
 		{
 			const ui_hunk* h = &st->diff.hunks[first.hunk];
 			const uint32_t lk = first.offset < h->left_count ? first.offset : h->left_count;
@@ -666,7 +690,7 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 			size_t suffix = 0;
 			const bool selected = diff_row_selected(st, row);
 			bool current;
-			if (!diff_row_at(st, g.unified, row, &r))
+			if (!diff_cursor_next(st, g.unified, row, &cur, &r))
 			{
 				break;
 			}
@@ -822,7 +846,9 @@ static void diff_move(ui_input_ctx* ic, ui_diff_state* st, const diff_geo* g, in
 			st->side = (uint8_t)r.side;
 		}
 	}
-	if (ui_scroller_reveal(&st->scroll, ui_rectf(st->scroll.offset.x, (float)st->caret_row * g->rh, 1.0f, g->rh)))
+	if (ui_scroller_reveal_at(&st->scroll,
+	                          (ui_scroll_point){st->scroll.offset.x, (double)st->caret_row * (double)g->rh},
+	                          ui_sizef(1.0f, g->rh)))
 	{
 		(void)ui_emit(ic, (uint16_t)UI_EV_VIEW, (uint64_t)diff_top_row(st, g) + 1);
 	}
@@ -849,9 +875,9 @@ static bool diff_step(ui_input_ctx* ic, ui_diff_state* st, const diff_geo* g, bo
 			const uint32_t start = diff_hunk_start(st, g->unified, h);
 			st->hunk = h + 1;
 			diff_move(ic, st, g, start, false);
-			(void)ui_scroller_reveal(&st->scroll,
-			                         ui_rectf(st->scroll.offset.x, (float)start * g->rh, 1.0f,
-			                                  (float)diff_hunk_rows(&st->diff.hunks[h], g->unified) * g->rh));
+			(void)ui_scroller_reveal_at(&st->scroll,
+			                            (ui_scroll_point){st->scroll.offset.x, (double)start * (double)g->rh},
+			                            ui_sizef(1.0f, (float)diff_hunk_rows(&st->diff.hunks[h], g->unified) * g->rh));
 			return true;
 		}
 	}
@@ -869,15 +895,18 @@ static bool diff_copy(ui_input_ctx* ic, ui_diff_state* st, const diff_geo* g)
 	uint8_t* out;
 	size_t n = 0;
 	bool any = false;
+	diff_cursor cur;
 	if (g->rows == 0)
 	{
 		return false;
 	}
+	cur.hunk = 0;
+	cur.hunk_start = 0;
 	for (row = a; row <= z && row < g->rows; ++row)
 	{
 		diff_row r;
 		const uint32_t side = g->unified ? (uint32_t)DIFF_LEFT : (uint32_t)st->side;
-		if (diff_row_at(st, g->unified, row, &r))
+		if (diff_cursor_next(st, g->unified, row, &cur, &r))
 		{
 			const uint32_t s = g->unified && r.line[DIFF_LEFT] == UINT32_MAX ? DIFF_RIGHT : side;
 			need += diff_line(st, s, r.line[s]).len + 2;
@@ -888,11 +917,13 @@ static bool diff_copy(ui_input_ctx* ic, ui_diff_state* st, const diff_geo* g)
 	{
 		return true;
 	}
+	cur.hunk = 0;
+	cur.hunk_start = 0;
 	for (row = a; row <= z && row < g->rows; ++row)
 	{
 		diff_row r;
 		const uint32_t side = g->unified ? (uint32_t)DIFF_LEFT : (uint32_t)st->side;
-		if (diff_row_at(st, g->unified, row, &r))
+		if (diff_cursor_next(st, g->unified, row, &cur, &r))
 		{
 			const uint32_t s = g->unified && r.line[DIFF_LEFT] == UINT32_MAX ? DIFF_RIGHT : side;
 			const dd_string line = diff_line(st, s, r.line[s]);
@@ -921,8 +952,8 @@ static bool diff_copy(ui_input_ctx* ic, ui_diff_state* st, const diff_geo* g)
 /* The row and side at a point of the view. */
 static uint32_t diff_row_of(const ui_diff_state* st, const diff_geo* g, ld_pointf at, uint8_t* side)
 {
-	const float dy = at.y - g->text.y + st->scroll.offset.y;
-	const uint32_t row = dy > 0.0f && g->rh > 0.0f ? (uint32_t)(dy / g->rh) : 0;
+	const double dy = (double)at.y - (double)g->text.y + st->scroll.offset.y;
+	const uint32_t row = dy > 0.0 && g->rh > 0.0f ? (uint32_t)(dy / (double)g->rh) : 0;
 	*side = !g->unified && at.x >= g->divider + (float)DIFF_DIVIDER * 0.5f ? (uint8_t)DIFF_RIGHT : (uint8_t)DIFF_LEFT;
 	return g->rows != 0 && row >= g->rows ? g->rows - 1 : row;
 }
@@ -979,6 +1010,7 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		if (in->button == (uint16_t)UI_POINTER_LEFT && diff_on_divider(&g, in->at))
 		{
 			st->split_drag = 1;
+			ui_ctx_dirty(c);
 			ui_input_capture(ic);
 			return true;
 		}
@@ -1021,8 +1053,10 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		return true;
 	}
 	case UI_IN_POINTER_MOVE:
+	{
 		if (st->split_drag != 0)
 		{
+			ui_input_cursor(ic, UI_CURSOR_SIZE_H);
 			if (g.text.width > 0.0f)
 			{
 				st->split = ui_clampf((in->at.x - g.bounds.x) / g.text.width, 0.1f, 0.9f);
@@ -1054,13 +1088,20 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 			}
 			return true;
 		}
-		ui_input_cursor(ic, diff_on_divider(&g, in->at) ? UI_CURSOR_SIZE_H : UI_CURSOR_ARROW);
+		const bool over = diff_on_divider(&g, in->at);
+		if (over != ui_ctx_cursor_is(c, UI_CURSOR_SIZE_H))
+		{
+			ui_ctx_dirty(c);
+		}
+		ui_input_cursor(ic, over ? UI_CURSOR_SIZE_H : UI_CURSOR_ARROW);
 		(void)ui_scroller_input(ic, &st->scroll, g.bars, in);
 		return true;
+	}
 	case UI_IN_POINTER_UP:
-		if (st->split_drag != 0)
+		if (in->button == (uint16_t)UI_POINTER_LEFT && st->split_drag != 0)
 		{
 			st->split_drag = 0;
+			ui_ctx_dirty(c);
 			ui_input_release(ic);
 			return true;
 		}
@@ -1069,7 +1110,7 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 			ui_ctx_dirty(c);
 			return true;
 		}
-		if (st->selecting != 0)
+		if (in->button == (uint16_t)UI_POINTER_LEFT && st->selecting != 0)
 		{
 			st->selecting = 0;
 			ui_input_release(ic);
@@ -1079,7 +1120,11 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		return false;
 	case UI_IN_CAPTURE_LOST:
 		st->selecting = 0;
-		st->split_drag = 0;
+		if (ui_scroller_input(ic, &st->scroll, g.bars, in) || st->split_drag != 0)
+		{
+			st->split_drag = 0;
+			ui_ctx_dirty(c);
+		}
 		return true;
 	case UI_IN_KEY_DOWN:
 	{
@@ -1107,8 +1152,10 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		}
 		if ((mods & ~UI_MOD_SHIFT) != 0)
 		{
-			if ((mods == (uint16_t)UI_MOD_CTRL || mods == (uint16_t)(UI_MOD_CTRL | UI_MOD_SHIFT)) &&
-			    (in->key == (uint16_t)UI_KEY_HOME || in->key == (uint16_t)UI_KEY_END))
+			if ((ui_ctrl_chord(in, (uint16_t)UI_KEY_HOME, (uint16_t)UI_MOD_CTRL) ||
+			     ui_ctrl_chord(in, (uint16_t)UI_KEY_HOME, (uint16_t)(UI_MOD_CTRL | UI_MOD_SHIFT)) ||
+			     ui_ctrl_chord(in, (uint16_t)UI_KEY_END, (uint16_t)UI_MOD_CTRL) ||
+			     ui_ctrl_chord(in, (uint16_t)UI_KEY_END, (uint16_t)(UI_MOD_CTRL | UI_MOD_SHIFT))))
 			{
 				diff_move(ic, st, &g, in->key == (uint16_t)UI_KEY_HOME ? 0 : (int64_t)g.rows - 1, shift);
 				return true;
@@ -1283,7 +1330,7 @@ static dd_status diff_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 		if (st->diff.left != bound->as.diff.left || st->diff.right != bound->as.diff.right ||
 		    st->diff.generation != bound->as.diff.generation)
 		{
-			st->scroll.offset = ui_pointf(0.0f, 0.0f);
+			st->scroll.offset = (ui_scroll_point){0.0, 0.0};
 			st->caret_row = 0;
 			st->anchor_row = 0;
 			st->hunk = 0;
@@ -1299,7 +1346,10 @@ static dd_status diff_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 	if (st->caret_row >= st->rows)
 	{
 		st->caret_row = st->rows != 0 ? st->rows - 1 : 0;
-		st->anchor_row = st->caret_row;
+	}
+	if (st->anchor_row >= st->rows)
+	{
+		st->anchor_row = st->rows != 0 ? st->rows - 1 : 0;
 	}
 	if (st->hunk > st->diff.hunk_count)
 	{
@@ -1340,7 +1390,8 @@ static void diff_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 			at += diff_hunk_rows(h, g.unified);
 		}
 	}
-	if (ui_scroller_reveal(&st->scroll, ui_rectf(st->scroll.offset.x, (float)row * g.rh, 1.0f, g.rh)))
+	if (ui_scroller_reveal_at(&st->scroll, (ui_scroll_point){st->scroll.offset.x, (double)row * (double)g.rh},
+	                          ui_sizef(1.0f, g.rh)))
 	{
 		ui_ctx_dirty(c);
 	}
@@ -1357,13 +1408,21 @@ static void diff_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_s
 	uint32_t row;
 	uint32_t shown;
 	uint32_t i;
+	diff_cursor cur;
+	uint64_t hunk_at = 0;
+	uint32_t top_row;
+	uint32_t end_row;
 	(void)d;
 	diff_geometry(c, st, st->control.bounds, false, &g);
 	shown = g.rh > 0.0f ? (uint32_t)ceilf(g.text.height / g.rh) : 0;
-	for (row = diff_top_row(st, &g); row < g.rows && shown != 0; ++row, --shown)
+	top_row = diff_top_row(st, &g);
+	end_row = top_row + (shown < g.rows - top_row ? shown : g.rows - top_row);
+	cur.hunk = 0;
+	cur.hunk_start = 0;
+	for (row = top_row; row < end_row; ++row)
 	{
 		diff_row r;
-		if (!diff_row_at(st, g.unified, row, &r))
+		if (!diff_cursor_next(st, g.unified, row, &cur, &r))
 		{
 			break;
 		}
@@ -1384,6 +1443,10 @@ static void diff_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_s
 			ld_string_buf_add(&text, dd_string_cstr(" | "));
 			ld_string_buf_add(&text, diff_line(st, DIFF_RIGHT, r.line[DIFF_RIGHT]));
 		}
+		if (text.truncated)
+		{
+			break;
+		}
 	}
 	node->text = ld_string_buf_text(&text);
 	node->value = (double)st->hunk;
@@ -1396,41 +1459,49 @@ static void diff_snapshot(ui_snapshot_ctx* s, const ui_def* d, void* state, ui_s
 	for (i = 0; st->diff.hunks != NULL && i < st->diff.hunk_count; ++i)
 	{
 		const ui_hunk* h = &st->diff.hunks[i];
-		uint8_t words[96];
-		ld_string_buf name = ld_string_buf_make(dd_slice_u8_make(words, sizeof words));
-		ui_snapshot_entry entry;
+		const uint64_t hrows = diff_hunk_rows(h, g.unified);
+		const uint64_t start = hunk_at;
+		hunk_at += hrows;
 		if (h->kind == (uint32_t)UI_HUNK_SAME)
 		{
 			continue;
 		}
-		ld_string_buf_add(&name, dd_string_cstr(h->kind == (uint32_t)UI_HUNK_ADDED     ? "added "
-		                                        : h->kind == (uint32_t)UI_HUNK_REMOVED ? "removed "
-		                                                                               : "changed "));
-		ld_string_buf_add(&name, dd_string_cstr("-"));
-		ld_string_buf_add_u64(&name, (uint64_t)h->left_first + 1);
-		ld_string_buf_add(&name, dd_string_cstr(","));
-		ld_string_buf_add_u64(&name, h->left_count);
-		ld_string_buf_add(&name, dd_string_cstr(" +"));
-		ld_string_buf_add_u64(&name, (uint64_t)h->right_first + 1);
-		ld_string_buf_add(&name, dd_string_cstr(","));
-		ld_string_buf_add_u64(&name, h->right_count);
-		memset(&entry, 0, sizeof entry);
-		entry.key = (uint64_t)i + 1;
-		entry.role = (uint32_t)UI_ROLE_LIST_ITEM;
-		entry.name = ld_string_buf_text(&name);
-		entry.actions = (uint64_t)UI_CAN_SELECT;
-		if (st->hunk == i + 1)
+		if (shown != 0 && hrows != 0 && (start >= (uint64_t)end_row || start + hrows <= (uint64_t)top_row) &&
+		    st->hunk != i + 1)
 		{
-			entry.state |= (uint64_t)UI_STATE_SELECTED;
+			continue;
 		}
 		{
-			const uint32_t start = diff_hunk_start(st, g.unified, i);
-			entry.bounds = ui_rectf(g.bounds.x, g.text.y + (float)start * g.rh - st->scroll.offset.y, g.text.width,
-			                        (float)diff_hunk_rows(h, g.unified) * g.rh);
-		}
-		if (!ui_snapshot_add(s, &entry))
-		{
-			break;
+			uint8_t words[96];
+			ld_string_buf name = ld_string_buf_make(dd_slice_u8_make(words, sizeof words));
+			ui_snapshot_entry entry;
+			ld_string_buf_add(&name, dd_string_cstr(h->kind == (uint32_t)UI_HUNK_ADDED     ? "added "
+			                                        : h->kind == (uint32_t)UI_HUNK_REMOVED ? "removed "
+			                                                                               : "changed "));
+			ld_string_buf_add(&name, dd_string_cstr("-"));
+			ld_string_buf_add_u64(&name, (uint64_t)h->left_first + 1);
+			ld_string_buf_add(&name, dd_string_cstr(","));
+			ld_string_buf_add_u64(&name, h->left_count);
+			ld_string_buf_add(&name, dd_string_cstr(" +"));
+			ld_string_buf_add_u64(&name, (uint64_t)h->right_first + 1);
+			ld_string_buf_add(&name, dd_string_cstr(","));
+			ld_string_buf_add_u64(&name, h->right_count);
+			memset(&entry, 0, sizeof entry);
+			entry.key = (uint64_t)i + 1;
+			entry.role = (uint32_t)UI_ROLE_LIST_ITEM;
+			entry.name = ld_string_buf_text(&name);
+			entry.actions = (uint64_t)UI_CAN_SELECT;
+			if (st->hunk == i + 1)
+			{
+				entry.state |= (uint64_t)UI_STATE_SELECTED;
+			}
+			entry.bounds = ui_rectf(g.bounds.x,
+			                        g.text.y + (float)((double)start * (double)g.rh - (double)st->scroll.offset.y),
+			                        g.text.width, (float)hrows * g.rh);
+			if (!ui_snapshot_add(s, &entry))
+			{
+				break;
+			}
 		}
 	}
 }
@@ -1471,7 +1542,7 @@ static const ui_kind_ops diff_ops = {
 	.kind = (uint32_t)UI_DIFF,
 	.state_size = (uint32_t)sizeof(ui_diff_state),
 	.state_align = (uint32_t)_Alignof(ui_diff_state),
-	.flags = (uint32_t)(UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_WHEEL | UI_KIND_BINDS),
+	.flags = (uint32_t)(UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_WHEEL | UI_KIND_BINDS | UI_KIND_HOVER),
 	.role = (uint32_t)UI_ROLE_DOCUMENT,
 	.update = diff_update,
 	.measure = diff_measure,

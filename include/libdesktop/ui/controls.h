@@ -34,7 +34,8 @@
 //   UI_DROPDOWN                          ui_dropdown_state    UI_CANVAS        ui_canvas_state
 //   UI_COLOR                             ui_color_state
 //
-// A kind's state may only grow, by fields appended after those here. C17 that also compiles as C++.
+// Every byte of state a kind keeps is a field named here: none is kept in a reserved or padding byte, which stays 0.
+// C17 that also compiles as C++.
 
 #ifndef LIBDESKTOP_UI_CONTROLS_H
 #define LIBDESKTOP_UI_CONTROLS_H
@@ -58,8 +59,8 @@ typedef struct ui_control
 	ld_rect drawn;   /* where it was last drawn, in its layer's pixels: the damage when it moves or goes */
 	uint64_t hash;   /* the hash of the commands it last drew: commands that hash otherwise are damage */
 	double start;    /* when its transition began, on the window's clock */
+	uint64_t flags;  /* UI_HIDDEN and the rest: its definition's, as the application and ui have changed them */
 	float opacity;   /* where a fade has it, from 0 to 1 */
-	uint32_t flags;  /* UI_HIDDEN and the rest: its definition's, as the application and ui have changed them */
 	uint16_t live;   /* UI_HOT and the rest: ui's */
 	uint16_t motion; /* what of it is moving now: UI_MOTION_* */
 	uint32_t row;    /* its row in its view's definition */
@@ -73,15 +74,29 @@ enum
 };
 
 /* What a control that scrolls keeps of it: a UI_SCROLL, a collection, a document, a menu. */
+/* A scroller's offset and its content's extent, in double: a float cannot address a dip precisely past 16M (a large
+   hex dump, a collection of a million rows). */
+typedef struct ui_scroll_point
+{
+	double x;
+	double y;
+} ui_scroll_point;
+
+typedef struct ui_scroll_size
+{
+	double width;
+	double height;
+} ui_scroll_size;
+
 typedef struct ui_scroller
 {
-	ld_pointf offset;  /* dips scrolled: the content's point at the viewport's top-left corner */
-	ld_sizef content;  /* the content's extent, in dips */
-	ld_sizef viewport; /* what shows of it */
-	float grab;        /* where a press took a dragged thumb, along its track */
-	uint8_t axes;      /* UI_AXIS_X | UI_AXIS_Y: what it scrolls */
-	uint8_t hot;       /* the bar the pointer is over: UI_AXIS_X or UI_AXIS_Y; 0: none */
-	uint8_t dragging;  /* the bar being dragged */
+	ui_scroll_point offset; /* dips scrolled: the content's point at the viewport's top-left corner */
+	ui_scroll_size content; /* the content's extent, in dips */
+	ld_sizef viewport;      /* what shows of it */
+	float grab;             /* where a press took a dragged thumb, along its track */
+	uint8_t axes;           /* UI_AXIS_X | UI_AXIS_Y: what it scrolls */
+	uint8_t hot;            /* the bar the pointer is over: UI_AXIS_X or UI_AXIS_Y; 0: none */
+	uint8_t dragging;       /* the bar being dragged */
 	uint8_t reserved;
 } ui_scroller;
 
@@ -121,6 +136,10 @@ enum
 	UI_TYPED_LETTERS = 32 /* the letters type-ahead keeps */
 };
 
+/* The collection engine's own blocks: opaque. */
+typedef struct ui_items_cache ui_items_cache;
+typedef struct ui_code_cache ui_code_cache;
+
 /* What every collection keeps: its binding, its scroll, and its selection's cursor and anchor by key - the selection
    itself is a bit in each record's state byte, so it survives a sort. */
 typedef struct ui_items
@@ -139,22 +158,25 @@ typedef struct ui_items
 	uint32_t focus_at; /* the position of focus in the order: a hint, checked against its key */
 	uint32_t first;    /* the first position that shows */
 	uint32_t shown;    /* how many show */
-	uint32_t selected; /* how many records are selected */
+	uint32_t selected; /* how many records that show are selected */
 	uint32_t typed_len;
 	uint8_t drag; /* UI_DRAG_* */
-	uint8_t reserved[3];
 	uint8_t typed[UI_TYPED_LETTERS];
 	/* The collection engine's own (src/ui/controls/items.c) */
-	uint64_t pressed;      /* the key a press began on; 0: none, or the room between records */
-	double rename_at;      /* when the rename a slow second click asked for begins; 0: none waits */
-	float anchor_y;        /* where a flow's walks start: the top of position anchor_at's block, in the content's
-	                          dips */
-	uint32_t anchor_at;    /* that position; 0: the content's top */
-	uint32_t anchor_walk;  /* the kind's walk state there */
-	uint16_t pressed_mods; /* the modifiers the press was made with */
-	uint8_t pressed_on;    /* what of a record the press fell on, and what it waits for */
-	uint8_t stale;         /* the content's extent is to be measured again */
-	uint8_t due;           /* what waits for a context to be told through: the range, the IME (UI_ITEMS_DUE_*) */
+	uint64_t pressed;         /* the key a press began on; 0: none, or the room between records */
+	double rename_at;         /* when the rename a slow second click asked for begins; 0: none waits */
+	float anchor_y;           /* where a flow's walks start: the top of position anchor_at's block, in the content's
+	                             dips */
+	uint32_t anchor_at;       /* that position; 0: the content's top */
+	uint32_t anchor_walk;     /* the kind's walk state there */
+	uint16_t pressed_mods;    /* the modifiers the press was made with */
+	uint8_t pressed_on;       /* what of a record the press fell on, and what it waits for */
+	uint8_t stale;            /* the content's extent is to be measured again */
+	uint8_t due;              /* what waits for a context to be told through: the range, the IME (UI_ITEMS_DUE_*) */
+	uint32_t span;            /* the positions from first to the last that shows, as UI_EV_RANGE last told them */
+	uint32_t hidden_selected; /* how many records the order leaves out are selected: a filter hides them */
+	ui_items_cache* cache;    /* the engine's blocks - its key index, its selection's keys, a flow's marks -
+	                                    from the window's allocator, let go when the view closes; null: none yet */
 } ui_items;
 
 /* ---- Layout --------------------------------------------------------------------------------------------------- */
@@ -232,7 +254,7 @@ typedef struct ui_label_state
 	uint32_t caret;
 	uint32_t hot_link; /* the link under the pointer + 1 */
 	uint8_t selecting;
-	uint8_t reserved[3];
+	uint8_t links;  /* ui's: whether its text has links, as found since it last changed: 0 unknown, 1 none, 2 some */
 	ui_color color; /* set at run time, as a status shows how a value stands; 0: its style's */
 } ui_label_state;
 
@@ -407,8 +429,8 @@ typedef struct ui_edit_state
 	ui_control control;
 	ui_line line;
 	uint32_t completion; /* the completion row the keyboard is on + 1 */
-	uint32_t reserved;
-	double asked_at; /* when completions were last asked for */
+	uint32_t text_hash;  /* ui's: the hash of its text as it last held it, which an update compares */
+	double asked_at;     /* when completions were last asked for */
 } ui_edit_state;
 
 /* UI_TEXT_AREA: lines of text in its buffer, separated by LF; its undo in its extra buffer. */
@@ -417,10 +439,12 @@ typedef struct ui_text_area_state
 	ui_control control;
 	ui_line line;
 	ui_scroller scroll;
-	uint32_t lines; /* as last laid out */
-	uint32_t reserved;
+	uint32_t lines;     /* as last laid out */
+	float laid_content; /* the text's height at laid_width, as last measured */
 	uint64_t text_hash; /* the hash of its text as it last held it: an update that finds another reads the
 	                       buffer again, caret and history reset */
+	uint64_t laid_key;  /* what the text was last measured for - its text, its bounds, its face; 0: not yet */
+	float laid_width;   /* the width the text was last wrapped at, in dips */
 } ui_text_area_state;
 
 /* UI_NUMBER's style. */
@@ -459,7 +483,7 @@ typedef struct ui_dropdown_state
 	uint32_t hot;
 	uint8_t typed[16]; /* type-ahead's letters */
 	uint8_t typed_len;
-	uint8_t reserved[7];
+	uint8_t bound; /* ui's: records are bound as its choices */
 } ui_dropdown_state;
 
 typedef struct ui_color_state
@@ -471,9 +495,8 @@ typedef struct ui_color_state
 	float brightness;
 	float alpha;
 	uint8_t dragging; /* the part of the picker being dragged: 1 the field, 2 the hue, 3 the alpha */
-	uint8_t reserved[7];
-	ui_color before; /* value when the picker opened: what Escape goes back to */
-	uint32_t reserved2;
+	ui_color before;  /* value when the picker opened: what Escape goes back to */
+	ld_sizef popup;   /* ui's: the picker's size as it last opened, in dips; 0: not yet */
 } ui_color_state;
 
 /* ---- Navigation and commands ---------------------------------------------------------------------------------- */
@@ -522,7 +545,8 @@ typedef struct ui_tabs_state
 enum
 {
 	UI_CRUMB_TEXT = 64,
-	UI_CRUMB_CHILDREN = 0x01 /* ui_crumb_item.flags: its chevron lists its children, asked by UI_Q_MENU */
+	UI_CRUMB_CHILDREN = 0x01, /* ui_crumb_item.flags: its chevron lists its children, asked by UI_Q_MENU */
+	UI_CRUMB_DIVIDER = 0x02   /* ui_crumb_item.flags: draws a passive chevron divider after the segment */
 };
 
 /* A segment of UI_BREADCRUMB: its definition's extra array holds these, the application's. */
@@ -538,13 +562,15 @@ typedef struct ui_crumb_item
 typedef struct ui_breadcrumb_state
 {
 	ui_control control;
-	ui_line line;    /* the path being typed */
-	uint32_t count;  /* the segments in use: the application's */
-	uint32_t hot;    /* the segment under the pointer + 1 */
-	uint32_t arrow;  /* the segment whose chevron is under the pointer + 1 */
-	uint32_t open;   /* the segment whose children's menu is open + 1 */
-	uint8_t editing; /* the path is being typed */
-	uint8_t reserved[7];
+	ui_line line;         /* the path being typed */
+	uint32_t count;       /* the segments in use: the application's */
+	uint32_t hot;         /* the segment under the pointer + 1 */
+	uint32_t arrow;       /* the segment whose chevron is under the pointer + 1 */
+	uint32_t open;        /* the segment whose children's menu is open + 1 */
+	uint8_t editing;      /* the path is being typed */
+	uint8_t text_known;   /* ui's: text_hash holds */
+	uint32_t text_hash;   /* ui's: the hash of the typed path as ui last read it */
+	uint32_t overflow_at; /* ui's: the first segment that shows while the overflow menu is open */
 } ui_breadcrumb_state;
 
 /* UI_COMMANDS's style. */
@@ -613,22 +639,40 @@ typedef struct ui_list_state
 
 enum
 {
-	UI_TABLE_COLUMNS = 32 /* the columns a table sizes */
+	UI_TABLE_COLUMNS = 32 /* the columns a table keeps the user's width or choice for */
 };
+
+/* ui_table_column.flags */
+enum
+{
+	UI_TABLE_COLUMN_HIDDEN = 0x01 /* the user hid it */
+};
+
+/* What the user made of one column, kept by its field - the field's offset in the record, ui_field.at - so that it stays
+   with that field when the application binds its columns in another order, or one more, or another version of them. */
+typedef struct ui_table_column
+{
+	uint32_t field; /* the column's ui_field.at + 1; 0: a free entry */
+	float width;    /* dips; 0: its field's */
+	uint32_t flags; /* UI_TABLE_COLUMN_* */
+} ui_table_column;
 
 typedef struct ui_table_state
 {
 	ui_control control;
 	ui_items items;
-	float widths[UI_TABLE_COLUMNS]; /* each column's width, dips, by its index among the UI_USE_COLUMN fields; 0: its
-	                                   field's */
-	uint32_t hidden;                /* the columns the user hid, a bit each */
-	uint32_t sort;                  /* the field it is sorted by + 1: what its headings show */
+	ui_table_column columns[UI_TABLE_COLUMNS]; /* the user's columns, by field and in no order: ui_table_column_of */
+	uint32_t sorted_by;                        /* the field it is sorted by, its ui_field.at + 1: what its headings
+	                                              show; 0: none */
 	uint8_t descending;
-	uint8_t resizing; /* the column whose edge is being dragged + 1 */
+	uint8_t resizing; /* the entry of columns whose edge is being dragged + 1 */
 	uint8_t reserved[2];
 	float grab;
 } ui_table_state;
+
+/* The entry of s's columns that keeps the column of the field at field_at (ui_field.at), claimed where it has none from
+   a free entry or one that keeps nothing; null where every entry keeps another column's width or choice. */
+ui_table_column* ui_table_column_of(ui_table_state* s, uint32_t field_at);
 
 /* UI_TILES's style. */
 enum
@@ -655,8 +699,9 @@ typedef struct ui_tiles_state
 	uint32_t columns; /* as laid out */
 	uint8_t minimap;  /* the application's: UI_TILES_MINIMAP_* */
 	uint8_t minimap_drag;
-	uint8_t checkbox_click; /* the first click was a checkbox, even if it hid the checkboxes */
-	uint8_t reserved[5];
+	uint8_t checkbox_click;         /* the first click was a checkbox, even if it hid the checkboxes */
+	uint32_t map_font;              /* ui's: the font the adaptive minimap's label was measured in; 0: not yet */
+	float map_label;                /* ui's: that label's width, in dips */
 	void* rows_mem;                 /* packed justified rows cache (rows[], row_cells[], row_sections[]) */
 	size_t rows_mem_size;           /* allocated bytes of rows_mem */
 	const dd_allocator* rows_alloc; /* allocator used for rows_mem */
@@ -762,7 +807,14 @@ typedef struct ui_code_state
 	uint8_t find_open;   /* its find bar shows */
 	uint8_t selecting;
 	uint8_t minimap_drag;
-	uint8_t reserved[5];
+	uint8_t link_passive;  /* ui's: the queried link is passive: it is not lit */
+	uint8_t find_known;    /* ui's: find_hash holds */
+	uint8_t match_known;   /* ui's: match_total and match_before hold for match_key */
+	uint32_t find_hash;    /* ui's: the hash of the find bar's text as ui last read it */
+	uint32_t match_total;  /* ui's: the find's matches in the buffer, as counted for match_key */
+	uint32_t match_before; /* ui's: the matches that begin before match_at */
+	txt_location match_at;
+	uint64_t match_key;        /* ui's: the buffer, its revision and the query the matches were counted for */
 	uint64_t virtual_lines;    /* the application's: with no buffer bound, the lines of virtual text it shows, each
 	                              asked for by UI_Q_LINE as it shows */
 	uint64_t virtual_line;     /* the line of that text the keyboard is on */
@@ -770,8 +822,8 @@ typedef struct ui_code_state
 	uint64_t first_row;        /* the visual row first_line's annotations begin at */
 	uint64_t committed;        /* the buffer's revision when it last committed: UI_EV_COMMIT as the keyboard
 	                              leaves */
-	uint64_t cookie_revision;  /* the highlighter's checkpoint: the revision for which line cookie_line starts
-	                              with cookie */
+	uint64_t cookie_revision;  /* the highlighter's checkpoint where cache could not be had: the revision for which
+	                              line cookie_line starts with cookie */
 	uint64_t compose_revision; /* the buffer's revision once the IME's provisional text went in at compose_at */
 	txt_location compose_at;
 	uint32_t compose_len; /* that text's bytes */
@@ -781,12 +833,13 @@ typedef struct ui_code_state
 	uint32_t columns;      /* the widest line's columns, as laid out */
 	float cell_width;      /* a column's width and a row's height in the code face, in dips, as laid out */
 	float row_height;
-	float numbers;     /* the line numbers' column, in dips, as laid out; 0: none */
-	float find_height; /* the find bar's height, as laid out; 0: closed */
-	float map_width;   /* the minimap's width, as laid out; 0: none */
-	uint8_t composing; /* the IME's provisional text is in the buffer */
-	uint8_t padding[7];
+	float numbers;              /* the line numbers' column, in dips, as laid out; 0: none */
+	float find_height;          /* the find bar's height, as laid out; 0: closed */
+	float map_width;            /* the minimap's width, as laid out; 0: none */
+	uint8_t composing;          /* the IME's provisional text is in the buffer */
 	txt_selection queried_link; /* the queried link under the pointer; empty when there is none */
+	ui_code_cache* cache; /* ui's: the highlighter's checkpoints and the wrapped rows' prefix sums for a bound buffer,
+	                         from the context's allocator until the view closes; NULL: none */
 } ui_code_state;
 
 typedef struct ui_diff_state
@@ -910,9 +963,9 @@ typedef struct ui_viewer_state
 	float grab_zoom; /* where a drag or a pinch began */
 	ld_pointf grab;
 	uint8_t dragging;
-	uint8_t pending; /* the application's: the picture is still loading */
-	uint8_t smooth;  /* the application's: sampled bilinearly where it is scaled */
-	uint8_t reserved[5];
+	uint8_t pending;            /* the application's: the picture is still loading */
+	uint8_t smooth;             /* the application's: sampled bilinearly where it is scaled */
+	uint8_t upload_due;         /* ui's: the bound pixels changed in place and are to be uploaded again */
 	uint32_t other_orientation; /* the application's: the dd_orientation the other is shown by */
 	float wheel;                /* the wheel's notches not yet stepped */
 	ld_size pano_full;          /* the application's: a panorama's whole sphere, in its pixels - GPano's full width
@@ -956,9 +1009,11 @@ typedef struct ui_video_state
 	float aspect;           /* the application's: a pixel's width over its height; 0: square */
 	uint32_t fit;           /* UI_FIT_* */
 	uint8_t pending;        /* no frame yet: its ground shows */
-	uint8_t reserved[7];
-	uint32_t frames; /* the times it was updated: what tells damage of a frame replaced in place */
-	bool overlay;    /* ask the view for UI_EV_PAINT over the fitted picture */
+	uint32_t frames;        /* the times it was updated: what tells damage of a frame replaced in place */
+	bool overlay;           /* ask the view for UI_EV_PAINT over the fitted picture */
+	ld_size laid_size;      /* ui's: size, aspect and fit as the last update found them */
+	float laid_aspect;
+	uint32_t laid_fit;
 } ui_video_state;
 
 typedef struct ui_framebuffer_state
@@ -969,8 +1024,8 @@ typedef struct ui_framebuffer_state
 	uint32_t uploaded;        /* the generation it holds */
 	uint32_t fit;             /* UI_FIT_*: the application's */
 	uint8_t smooth;           /* the application's: bilinear where it is scaled; point by default */
-	uint8_t reserved[7];
-	uint32_t uploads; /* its uploads: what tells damage of pixels replaced in place */
+	uint8_t upload_due;       /* ui's: the pixels changed in place and are to be uploaded again */
+	uint32_t uploads;         /* its uploads: what tells damage of pixels replaced in place */
 } ui_framebuffer_state;
 
 /* ---- Charts, forms and the canvas ----------------------------------------------------------------------------- */
@@ -1012,15 +1067,16 @@ typedef struct ui_form_state
 	ui_control control;
 	ui_form form; /* what is bound */
 	ui_scroller scroll;
-	ui_line edit;      /* the text of the field being typed in, in the definition's buffer */
-	uint32_t focus;    /* the field with the keyboard + 1 */
-	uint32_t hot;      /* the field under the pointer + 1 */
-	uint32_t editing;  /* the field whose text edit holds + 1 */
-	uint32_t invalid;  /* the field whose value was refused + 1 */
-	float label_width; /* the labels' column, in dips; 0: as the widest asks */
-	uint32_t reserved;
-	uint32_t dragging; /* the field whose slider is being dragged + 1 */
-	uint32_t open;     /* the field whose popup - its choices, a path's completions - is open + 1 */
+	ui_line edit;         /* the text of the field being typed in, in the definition's buffer */
+	uint32_t focus;       /* the field with the keyboard + 1 */
+	uint32_t hot;         /* the field under the pointer + 1 */
+	uint32_t editing;     /* the field whose text edit holds + 1 */
+	uint32_t invalid;     /* the field whose value was refused + 1 */
+	float label_width;    /* the labels' column, in dips; 0: as the widest asks */
+	float widest;         /* ui's: the widest label as last measured, in dips, in widest_font */
+	uint32_t widest_font; /* ui's: the font it was measured in; 0: not measured */
+	uint32_t dragging;    /* the field whose slider is being dragged + 1 */
+	uint32_t open;        /* the field whose popup - its choices, a path's completions - is open + 1 */
 } ui_form_state;
 
 /* ui_canvas_state.wants */
@@ -1038,13 +1094,13 @@ enum
 typedef struct ui_canvas_state
 {
 	ui_control control;
-	uint32_t wants;    /* UI_CANVAS_*: the application's */
-	uint32_t cursor;   /* the pointer's shape over it, a ui_cursor: the application's */
-	uint64_t paints;   /* the times it has painted */
-	ld_pointf pointer; /* where the pointer last was, in its dips */
-	uint8_t captured;  /* a press holds the pointer */
-	uint8_t inside;    /* the pointer is over it */
-	uint8_t reserved[6];
+	uint32_t wants;         /* UI_CANVAS_*: the application's */
+	uint32_t cursor;        /* the pointer's shape over it, a ui_cursor: the application's */
+	uint64_t paints;        /* the times it has painted */
+	ld_pointf pointer;      /* where the pointer last was, in its dips */
+	uint8_t captured;       /* a press holds the pointer */
+	uint8_t inside;         /* the pointer is over it */
+	uint8_t button;         /* ui's: the button whose press holds the pointer */
 	uint32_t updates;       /* the times the application updated it: what tells damage of what its commands do not
 	                           show - a texture whose pixels were replaced in place */
 	float height_per_width; /* 0: use the definition's size; otherwise measure height from the available width */

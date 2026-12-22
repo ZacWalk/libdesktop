@@ -33,7 +33,15 @@ static float min_f(float a, float b)
 
 static float clamp_f(float v, float lo, float hi)
 {
-	return v < lo ? lo : (hi < v ? hi : v);
+	if (!(v > lo))
+	{
+		return lo;
+	}
+	if (v >= hi)
+	{
+		return hi;
+	}
+	return v;
 }
 
 static double max_d(double a, double b)
@@ -48,7 +56,15 @@ static double min_d(double a, double b)
 
 static double clamp_d(double v, double lo, double hi)
 {
-	return v < lo ? lo : (hi < v ? hi : v);
+	if (!(v > lo))
+	{
+		return lo;
+	}
+	if (v >= hi)
+	{
+		return hi;
+	}
+	return v;
 }
 
 static int32_t min_i32(int32_t a, int32_t b)
@@ -474,7 +490,7 @@ static void grade_wide_pixel(const uint8_t* from, uint8_t* to, const draw_grade*
 
 dd_status draw_grade_apply(const draw_grade* g, dd_image_view src, dd_image_slice dst)
 {
-	if (src.pixels == NULL || src.width < 1 || src.height < 1 || dst.pixels == NULL)
+	if (g == NULL || src.pixels == NULL || src.width < 1 || src.height < 1 || dst.pixels == NULL)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
@@ -497,17 +513,25 @@ dd_status draw_grade_apply(const draw_grade* g, dd_image_view src, dd_image_slic
 	{
 		return DD_INVALID_ARGUMENT;
 	}
-	for (int32_t y = 0; y < src.height; ++y)
+	if (wide)
 	{
-		const uint8_t* from = src.pixels + (ptrdiff_t)y * src.stride;
-		uint8_t* to = dst.pixels + (ptrdiff_t)y * dst.stride;
-		for (int32_t x = 0; x < src.width; ++x, from += pixel_bytes, to += pixel_bytes)
+		for (int32_t y = 0; y < src.height; ++y)
 		{
-			if (wide)
+			const uint8_t* from = src.pixels + (ptrdiff_t)y * src.stride;
+			uint8_t* to = dst.pixels + (ptrdiff_t)y * dst.stride;
+			for (int32_t x = 0; x < src.width; ++x, from += 8, to += 8)
 			{
 				grade_wide_pixel(from, to, g);
 			}
-			else
+		}
+	}
+	else
+	{
+		for (int32_t y = 0; y < src.height; ++y)
+		{
+			const uint8_t* from = src.pixels + (ptrdiff_t)y * src.stride;
+			uint8_t* to = dst.pixels + (ptrdiff_t)y * dst.stride;
+			for (int32_t x = 0; x < src.width; ++x, from += 4, to += 4)
 			{
 				grade_packed_pixel(from, to, g);
 			}

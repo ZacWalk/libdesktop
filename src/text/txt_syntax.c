@@ -8,6 +8,7 @@
 // Purpose: the syntax highlighters, one scanner per language, and the Markdown line highlighter.
 
 #include "libdesktop/text/syntax.h"
+#include "txt_internal.h"
 
 #include <string.h>
 
@@ -66,6 +67,8 @@ static const uint32_t syn_cookie_ext_comment = 0x0004u;
 static const uint32_t syn_cookie_string = 0x0008u;
 static const uint32_t syn_cookie_char = 0x0010u;
 static const uint32_t syn_cookie_template = 0x0020u;
+/* Markdown's only state: the line is inside a fenced block. */
+static const uint32_t syn_cookie_md_fence = 0x0001u;
 
 static const dd_string syn_cpp_control_words[] = {
 	DD_STR("__except"), DD_STR("__finally"), DD_STR("__leave"),  DD_STR("__try"),     DD_STR("break"),
@@ -1174,6 +1177,13 @@ static void syn_parse_md_inline(const dd_string text, const size_t start, const 
 {
 	const size_t len = text.len;
 	size_t pos = start;
+	bool no_bold_star = false;
+	bool no_bold_under = false;
+	bool no_italic_star = false;
+	bool no_italic_under = false;
+	bool no_bracket = false;
+	size_t cached_bracket = SIZE_MAX;
+	bool no_paren = false;
 
 	while (pos < len)
 	{
@@ -1181,46 +1191,73 @@ static void syn_parse_md_inline(const dd_string text, const size_t start, const 
 		if (pos + 1 < len &&
 		    ((text.p[pos] == '*' && text.p[pos + 1] == '*') || (text.p[pos] == '_' && text.p[pos + 1] == '_')))
 		{
-			bool found = false;
-			const size_t end = syn_find_marker(text, pos + 2, text.p[pos], 2, &found);
-			if (found)
+			bool* const no_bold = text.p[pos] == '*' ? &no_bold_star : &no_bold_under;
+			if (!*no_bold)
 			{
-				syn_add(runs, count, pos, TXT_STYLE_MD_MARKER);
-				syn_add(runs, count, pos + 2, TXT_STYLE_MD_BOLD);
-				syn_add(runs, count, end, TXT_STYLE_MD_MARKER);
-				if (end + 2 < len)
+				bool found = false;
+				const size_t end = syn_find_marker(text, pos + 2, text.p[pos], 2, &found);
+				if (found)
 				{
-					syn_add(runs, count, end + 2, TXT_STYLE_NORMAL_TEXT);
+					syn_add(runs, count, pos, TXT_STYLE_MD_MARKER);
+					syn_add(runs, count, pos + 2, TXT_STYLE_MD_BOLD);
+					syn_add(runs, count, end, TXT_STYLE_MD_MARKER);
+					if (end + 2 < len)
+					{
+						syn_add(runs, count, end + 2, TXT_STYLE_NORMAL_TEXT);
+					}
+					pos = end + 2;
+					continue;
 				}
-				pos = end + 2;
-				continue;
+				*no_bold = true;
 			}
 		}
 
 		// Italic: *text* or _text_.
 		if (text.p[pos] == '*' || text.p[pos] == '_')
 		{
-			bool found = false;
-			const size_t end = syn_find_marker(text, pos + 1, text.p[pos], 1, &found);
-			if (found)
+			bool* const no_italic = text.p[pos] == '*' ? &no_italic_star : &no_italic_under;
+			if (!*no_italic)
 			{
-				syn_add(runs, count, pos, TXT_STYLE_MD_MARKER);
-				syn_add(runs, count, pos + 1, TXT_STYLE_MD_ITALIC);
-				syn_add(runs, count, end, TXT_STYLE_MD_MARKER);
-				if (end + 1 < len)
+				bool found = false;
+				const size_t end = syn_find_marker(text, pos + 1, text.p[pos], 1, &found);
+				if (found)
 				{
-					syn_add(runs, count, end + 1, TXT_STYLE_NORMAL_TEXT);
+					syn_add(runs, count, pos, TXT_STYLE_MD_MARKER);
+					syn_add(runs, count, pos + 1, TXT_STYLE_MD_ITALIC);
+					syn_add(runs, count, end, TXT_STYLE_MD_MARKER);
+					if (end + 1 < len)
+					{
+						syn_add(runs, count, end + 1, TXT_STYLE_NORMAL_TEXT);
+					}
+					pos = end + 1;
+					continue;
 				}
-				pos = end + 1;
-				continue;
+				*no_italic = true;
 			}
 		}
 
 		// Link: [text](url).
-		if (text.p[pos] == '[')
+		if (text.p[pos] == '[' && !no_bracket && !no_paren)
 		{
 			bool found = false;
-			const size_t close_bracket = syn_find_char(text, pos + 1, ']', &found);
+			size_t close_bracket = 0;
+			if (cached_bracket != SIZE_MAX && pos < cached_bracket)
+			{
+				found = true;
+				close_bracket = cached_bracket;
+			}
+			else
+			{
+				close_bracket = syn_find_char(text, pos + 1, ']', &found);
+				if (found)
+				{
+					cached_bracket = close_bracket;
+				}
+				else
+				{
+					no_bracket = true;
+				}
+			}
 			if (found && close_bracket + 1 < len && text.p[close_bracket + 1] == '(')
 			{
 				bool found_paren = false;
@@ -1239,6 +1276,7 @@ static void syn_parse_md_inline(const dd_string text, const size_t start, const 
 					pos = close_paren + 1;
 					continue;
 				}
+				no_paren = true;
 			}
 		}
 
@@ -1246,9 +1284,19 @@ static void syn_parse_md_inline(const dd_string text, const size_t start, const 
 	}
 }
 
-static uint32_t syn_highlight_markdown(const dd_string line, const txt_block_slice runs, size_t* count)
+static uint32_t syn_highlight_markdown(const uint32_t cookie, const dd_string line, const txt_block_slice runs,
+                                       size_t* count)
 {
 	*count = 0;
+	const bool fence = txt_md_line_is_fence(line);
+	if (fence || (cookie & syn_cookie_md_fence) != 0)
+	{
+		if (line.len != 0)
+		{
+			syn_add(runs, count, 0, TXT_STYLE_MD_CODE);
+		}
+		return fence ? (cookie ^ syn_cookie_md_fence) & syn_cookie_md_fence : syn_cookie_md_fence;
+	}
 	if (line.len == 0)
 	{
 		return 0;
@@ -1333,7 +1381,7 @@ uint32_t txt_highlight_line(const txt_language lang, const uint32_t cookie, cons
 	LD_CHECK(count != NULL);
 	switch (lang)
 	{
-	case TXT_LANG_MARKDOWN: return syn_highlight_markdown(line, runs, count);
+	case TXT_LANG_MARKDOWN: return syn_highlight_markdown(cookie, line, runs, count);
 	case TXT_LANG_CPP: return syn_highlight_code(&syn_cpp_rules, cookie, line, runs, count);
 	case TXT_LANG_RUST: return syn_highlight_code(&syn_rust_rules, cookie, line, runs, count);
 	case TXT_LANG_CSHARP: return syn_highlight_code(&syn_csharp_rules, cookie, line, runs, count);
@@ -1353,12 +1401,18 @@ txt_language txt_language_from_extension(dd_string ext)
 		ext.len -= 1;
 	}
 
+	static const char* const md_extensions[] = {"md", "markdown"};
 	static const char* const cpp_extensions[] = {"c", "cpp", "cxx", "cc", "h", "hh", "hpp", "hxx", "inl", "ixx", "in"};
 	static const char* const rust_extensions[] = {"rs"};
 	static const char* const csharp_extensions[] = {"cs"};
 	static const char* const ts_extensions[] = {"ts", "tsx", "js", "jsx", "mjs", "cjs"};
 	static const char* const python_extensions[] = {"py", "pyw"};
 	static const char* const ps1_extensions[] = {"ps1", "psm1", "psd1"};
+
+	if (syn_has_extension(ext, md_extensions, sizeof md_extensions / sizeof md_extensions[0]))
+	{
+		return TXT_LANG_MARKDOWN;
+	}
 
 	if (syn_has_extension(ext, cpp_extensions, sizeof cpp_extensions / sizeof cpp_extensions[0]))
 	{

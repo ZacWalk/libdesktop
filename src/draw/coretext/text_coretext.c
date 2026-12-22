@@ -41,6 +41,7 @@ typedef struct coretext_host
 	uint32_t face_count;
 	CTFontDescriptorRef icon_descriptor; /* set when the icon font was registered from bytes */
 	CFStringRef icon_family;             /* set when an icon font is registered */
+	CGColorSpaceRef gray_space;          /* device grey colour space, reused across glyph rasters */
 	dd_arena scratch;                    /* growable; each call restores it before it returns */
 } coretext_host;
 
@@ -110,6 +111,10 @@ static bool coretext_is_box(int32_t extent)
 
 static int32_t coretext_align_offset(draw_text_align align, int32_t box, int32_t line)
 {
+	if (line >= box)
+	{
+		return 0;
+	}
 	switch (align)
 	{
 	case DRAW_ALIGN_CENTRE: return (box - line) / 2;
@@ -1079,7 +1084,7 @@ static dd_status coretext_glyph(void* ctx, draw_face face, uint32_t glyph, draw_
 	const int32_t width = coretext_clamp_i32(max_x - min_x, 1, 512);
 	const int32_t height = coretext_clamp_i32(max_y - min_y, 1, 512);
 	out->left = min_x;
-	out->top = max_y;
+	out->top = min_y + height;
 	out->width = width;
 	out->height = height;
 	const size_t need = (size_t)width * (size_t)height;
@@ -1089,14 +1094,8 @@ static dd_status coretext_glyph(void* ctx, draw_face face, uint32_t glyph, draw_
 	}
 
 	memset(out->pixels.p, 0, need);
-	CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
-	if (gray == NULL)
-	{
-		return DD_IO;
-	}
-	CGContextRef context = CGBitmapContextCreate(out->pixels.p, (size_t)width, (size_t)height, 8, (size_t)width, gray,
-	                                             kCGImageAlphaNone);
-	CFRelease(gray);
+	CGContextRef context = CGBitmapContextCreate(out->pixels.p, (size_t)width, (size_t)height, 8, (size_t)width,
+	                                             host->gray_space, kCGImageAlphaNone);
 	if (context == NULL)
 	{
 		return DD_IO;
@@ -1113,7 +1112,7 @@ static dd_status coretext_glyph(void* ctx, draw_face face, uint32_t glyph, draw_
 
 static dd_status coretext_installed_family(void* ctx, dd_string name, dd_slice_u8 out, size_t* len)
 {
-	(void)ctx;
+	const coretext_host* host = coretext_state(ctx);
 	if (len == NULL)
 	{
 		return DD_INVALID_ARGUMENT;
@@ -1127,6 +1126,12 @@ static dd_status coretext_installed_family(void* ctx, dd_string name, dd_slice_u
 	if (wanted == NULL)
 	{
 		return DD_OK;
+	}
+	if (host->icon_family != NULL &&
+	    CFStringCompare(host->icon_family, wanted, kCFCompareCaseInsensitive) == kCFCompareEqualTo)
+	{
+		CFRelease(wanted);
+		return coretext_write_utf8(host->icon_family, out, len);
 	}
 	const CFStringRef found = coretext_copy_installed_family(wanted);
 	CFRelease(wanted);
@@ -1254,6 +1259,12 @@ dd_status draw_coretext_host_create(const dd_allocator* alloc, draw_text_host* h
 	}
 	memset(state, 0, sizeof *state);
 	state->alloc = alloc;
+	state->gray_space = CGColorSpaceCreateDeviceGray();
+	if (state->gray_space == NULL)
+	{
+		dd_free(alloc, state, sizeof *state);
+		return DD_IO;
+	}
 	dd_arena_init_growable(&state->scratch, alloc, 0);
 	host->ctx = state;
 	host->face_open = coretext_face_open;
@@ -1288,6 +1299,10 @@ void draw_coretext_host_destroy(draw_text_host* host, const dd_allocator* alloc)
 	if (state->icon_family != NULL)
 	{
 		CFRelease(state->icon_family);
+	}
+	if (state->gray_space != NULL)
+	{
+		CGColorSpaceRelease(state->gray_space);
 	}
 	dd_arena_free(&state->scratch);
 	LD_CHECK(state->alloc == alloc);

@@ -78,7 +78,8 @@ typedef struct pf_file_dialog
 
 /* Shows the dialog over its window and returns at once; on Windows it runs on a thread of its own. DD_UNSUPPORTED where
    the platform has no file dialog (pf_capabilities), DD_INVALID_ARGUMENT for a null view, DD_NOT_FOUND for a window not
-   open, DD_LIMIT while one is showing: one at a time. The loop's thread. */
+   open, DD_LIMIT while one is showing: on Windows one at a time over each window, on SDL one at a time. The loop's
+   thread. */
 dd_status pf_file_dialog_show(const pf_file_dialog* dialog);
 
 /* A failure that ends the run, shown as the system shows one - a message box with the application's name for a title
@@ -86,26 +87,45 @@ dd_status pf_file_dialog_show(const pf_file_dialog* dialog);
    UTF-8. */
 void pf_fatal(dd_string text);
 
-/* A prompt the operating system shows over the application's windows (a message box or file-in-use dialog). */
+/* The magic and layout version of pf_system_prompts_block, as dd_block.magic / dd_block.version. */
+enum
+{
+	PF_PROMPTS_MAGIC = 0x52504650, /* "PFPR" */
+	PF_PROMPTS_VERSION = 1
+};
+
+/* A prompt the operating system shows over the application's windows (a message box or file-in-use dialog).
+   Stored inside a pf_system_prompts_block; read its strings through the accessors below. */
 typedef struct pf_system_prompt
 {
 	uint64_t id;
-	dd_string title;
-	dd_view_string texts;
-	dd_view_string buttons;
+	dd_ref title;    /* UTF-8, followed by a zero byte */
+	dd_span texts;   /* dd_ref records of UTF-8 strings */
+	dd_span buttons; /* dd_ref records of UTF-8 strings */
 } pf_system_prompt;
 
 typedef struct pf_system_prompts_block
 {
-	dd_block block;
-	const pf_system_prompt* prompts;
-	size_t count;
+	dd_block header;
+	dd_span prompts; /* pf_system_prompt records */
 } pf_system_prompts_block;
+
+/* Validates bytes as a pf_system_prompts_block; returns null if invalid. */
+const pf_system_prompts_block* pf_system_prompts_check(dd_view_u8 bytes);
+
+/* Checked accessors over a pf_system_prompts_block; out-of-range indexes return 0 or empty. */
+size_t pf_system_prompts_count(const pf_system_prompts_block* block);
+uint64_t pf_system_prompt_id(const pf_system_prompts_block* block, size_t index);
+dd_string pf_system_prompt_title(const pf_system_prompts_block* block, size_t index);
+size_t pf_system_prompt_text_count(const pf_system_prompts_block* block, size_t index);
+dd_string pf_system_prompt_text(const pf_system_prompts_block* block, size_t index, size_t text_index);
+size_t pf_system_prompt_button_count(const pf_system_prompts_block* block, size_t index);
+dd_string pf_system_prompt_button(const pf_system_prompts_block* block, size_t index, size_t button_index);
 
 /* Whether a system prompt (id 0: any) is currently visible for this process. */
 bool pf_system_prompt_shown(uint64_t id);
 
-/* Lists visible system prompts into one packed block allocated through alloc; free with dd_block_free(&out->block,
+/* Lists visible system prompts into one packed block allocated through alloc; free with dd_block_free(&out->header,
    alloc). */
 dd_status pf_system_prompts(const dd_allocator* alloc, const pf_system_prompts_block** out);
 

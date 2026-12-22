@@ -98,13 +98,19 @@ int sys_posix_rename_no_replace(const char* from, const char* to)
 
 int sys_posix_executable_path(char* out, const size_t cap)
 {
-	if (cap == 0)
+	if (cap < 2)
 	{
+		errno = ERANGE;
 		return -1;
 	}
 	const ssize_t length = readlink("/proc/self/exe", out, cap - 1);
 	if (length < 0)
 	{
+		return -1;
+	}
+	if ((size_t)length >= cap - 1)
+	{
+		errno = ERANGE;
 		return -1;
 	}
 	out[length] = 0;

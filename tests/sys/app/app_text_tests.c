@@ -435,6 +435,52 @@ static void program_quote_argument(dd_test* t)
 	dd_arena_free(&arena);
 }
 
+static void program_split_arguments(dd_test* t)
+{
+	static const char* const arguments[] = {"plain", "", "a b", "a\"b", "a\\\"b", "C:\\dir\\", "a b\\", "tab\there"};
+	static const struct
+	{
+		const char* tail;
+		size_t count;
+		const char* args[3];
+	} cases[] = {
+		{"  a\t b  ", 2, {"a", "b"}},
+		{"\"a \"\"b\" c", 2, {"a \"b", "c"}},
+		{"a\\\\\\\"b \"c\\\\\" d\\e", 3, {"a\\\"b", "c\\", "d\\e"}},
+		{"x\"y z\"w", 1, {"xy zw"}},
+	};
+	dd_arena arena;
+	dd_arena_init_growable(&arena, t->alloc, 0);
+	// What the quoting writes, the split reads back, an argument at a time.
+	for (size_t i = 0; i < sizeof arguments / sizeof arguments[0]; ++i)
+	{
+		dd_string quoted = {NULL, 0};
+		dd_view_string args = {NULL, 0};
+		if (DD_EXPECT_OK(t, sys_quote_command_arg(s_(arguments[i]), &arena, &quoted)) &&
+		    DD_EXPECT_OK(t, sys_split_command_args(quoted, &arena, &args)) && DD_EXPECT_EQ_U64(t, 1, args.len))
+		{
+			DD_EXPECT_STR(t, arguments[i], args.p[0]);
+		}
+	}
+	// A tail as a user writes it: separators, doubled quotes, backslashes before a quote and elsewhere.
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		dd_view_string args = {NULL, 0};
+		if (DD_EXPECT_OK(t, sys_split_command_args(s_(cases[i].tail), &arena, &args)) &&
+		    DD_EXPECT_EQ_U64(t, cases[i].count, args.len))
+		{
+			for (size_t k = 0; k < args.len; ++k)
+			{
+				DD_EXPECT_STR(t, cases[i].args[k], args.p[k]);
+			}
+		}
+	}
+	dd_view_string none = {NULL, 1};
+	DD_EXPECT_OK(t, sys_split_command_args(s_(" \t "), &arena, &none));
+	DD_EXPECT_EQ_U64(t, 0, none.len);
+	dd_arena_free(&arena);
+}
+
 static void program_shell_metacharacters(dd_test* t)
 {
 	static const char metacharacters[] = ";&|<>()$`\\\"'\n\r";
@@ -749,6 +795,7 @@ static const dd_test_case text_cases[] = {
 	{"find_executable", program_find_executable},
 	{"find_on_a_long_path", program_find_on_a_long_path},
 	{"quote_argument", program_quote_argument},
+	{"split_arguments", program_split_arguments},
 	{"shell_metacharacters", program_shell_metacharacters},
 	{"environment_replaces", program_environment_replaces},
 	{"environment_adds", program_environment_adds},

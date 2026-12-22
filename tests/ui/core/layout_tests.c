@@ -25,7 +25,9 @@ enum
 	ID_SCROLL,
 	ID_REPEAT,
 	ID_ELEMENT,
-	ID_ELEMENT_LABEL
+	ID_ELEMENT_LABEL,
+	ID_L1,
+	ID_L2
 };
 
 static ui_test_fixture* begin(dd_test* t, core_view* v, ui_def_list defs, int32_t w, int32_t h)
@@ -503,6 +505,18 @@ static void test_split_overlay_hit(dd_test* t)
 	ui_test_end(fx);
 }
 
+static void check_rail_mark(dd_test* t, ui_test_window* window, int32_t line, int32_t y, int32_t half)
+{
+	const uint32_t ground = ui_test_pixel(window, 0, line - half - 1, y);
+	DD_EXPECT_EQ_U64(t, ground, ui_test_pixel(window, 0, line + half + 1, y));
+	for (int32_t dx = 1; dx <= half; ++dx)
+	{
+		const uint32_t left = ui_test_pixel(window, 0, line - dx, y);
+		DD_EXPECT(t, left != ground);
+		DD_EXPECT_EQ_U64(t, left, ui_test_pixel(window, 0, line + dx, y));
+	}
+}
+
 static void check_shared_scroll_rail(dd_test* t, bool docked)
 {
 	static const ui_slot slots[] = {
@@ -528,11 +542,48 @@ static void check_shared_scroll_rail(dd_test* t, bool docked)
 	v.split.position = 180.0f;
 	ui_window_set_slots(fx->window.w, docked ? (ui_slot_list){slots, 1} : core_one_slot());
 	DD_EXPECT_OK(t, ui_window_set_view(fx->window.w, docked ? 1 : 0, &v.view, ui_test_record, &fx->heard));
-	ui_test_resize(&fx->window, core_size(1000, 400), 2.0f);
-	(void)ui_test_frame(&fx->window);
 	const float bar = (float)fx->window.w->theme.metrics.scroll_bar;
+	static const float scales[] = {1.0f, 1.25f, 1.5f, 2.0f};
+	static const int32_t idle[] = {1, 1, 2, 3};
+	static const int32_t grip[] = {2, 2, 3, 4};
+	static const int32_t scroll[] = {3, 4, 5, 7};
+	for (size_t i = 0; i < 4; ++i)
+	{
+		const float scale = scales[i];
+		ui_test_resize(&fx->window, core_size(1000, 400), scale);
+		(void)ui_test_frame(&fx->window);
+		const int32_t axis = (int32_t)((180.0f + bar * 0.5f) * scale + 0.5f);
+		check_rail_mark(t, &fx->window, axis, 83, idle[i]);
+		check_rail_mark(t, &fx->window, axis, 185, idle[i]);
+		(void)ui_test_move(&fx->window, (float)axis, 83.0f);
+		(void)ui_test_frame(&fx->window);
+		check_rail_mark(t, &fx->window, axis, 83, grip[i]);
+		(void)ui_test_move(&fx->window, (float)axis, 185.0f);
+		(void)ui_test_frame(&fx->window);
+		check_rail_mark(t, &fx->window, axis, 185, scroll[i]);
+		(void)ui_test_move(&fx->window, 10.0f, 10.0f);
+		(void)ui_test_frame(&fx->window);
+		if (docked)
+		{
+			ui_window_set_slot_size(fx->window.w, 1, 180.0f + 1.0f / scale);
+			(void)ui_test_frame(&fx->window);
+			check_rail_mark(t, &fx->window, axis + 1, 83, idle[i]);
+			check_rail_mark(t, &fx->window, axis + 1, 185, idle[i]);
+			ui_window_set_slot_size(fx->window.w, 1, 180.0f);
+			(void)ui_test_frame(&fx->window);
+		}
+	}
 	const float x = 360.0f + bar;
 	DD_EXPECT_NEAR(t, 180.0, (double)v.root.control.bounds.width, 0.01);
+	const int32_t line = (int32_t)x;
+	const uint32_t ground = ui_test_pixel(&fx->window, 0, line, 5);
+	DD_EXPECT(t, ui_test_pixel(&fx->window, 0, line, 13) != ground);
+	DD_EXPECT(t, ui_test_pixel(&fx->window, 0, line, 153) != ground);
+	DD_EXPECT_EQ_U64(t, ground, ui_test_pixel(&fx->window, 0, line, 155));
+	DD_EXPECT_EQ_U64(t, ground, ui_test_pixel(&fx->window, 0, line, 165));
+	DD_EXPECT(t, ui_test_pixel(&fx->window, 0, line, 170) != ground);
+	DD_EXPECT(t, ui_test_pixel(&fx->window, 0, line, 387) != ground);
+	DD_EXPECT_EQ_U64(t, ground, ui_test_pixel(&fx->window, 0, line, 389));
 	DD_EXPECT(t, ui_test_drag(&fx->window, ui_pointf(x, 100), ui_pointf(x + 60, 100), 3));
 	(void)ui_test_frame(&fx->window);
 	DD_EXPECT_NEAR(t, 210.0, (double)v.root.control.bounds.width, 0.01);
@@ -592,13 +643,13 @@ static void test_scroll_page_shares_the_slot_rail(dd_test* t)
 	(void)ui_test_frame(&fx->window);
 	const float rail_middle = (float)fx->window.w->theme.metrics.scroll_bar * 0.5f;
 	DD_EXPECT_NEAR(t, 360.0, (double)v.scroll.scroll.viewport.height, 0.01);
-	DD_EXPECT(t, ui_test_drag(&fx->window, ui_pointf(180.0f + rail_middle, 210.0f),
-	                          ui_pointf(210.0f + rail_middle, 210.0f), 3));
+	DD_EXPECT(t, ui_test_drag(&fx->window, ui_pointf(180.0f + rail_middle, 183.0f),
+	                          ui_pointf(210.0f + rail_middle, 183.0f), 3));
 	(void)ui_test_frame(&fx->window);
 	DD_EXPECT_NEAR(t, 210.0, (double)(v.box[0].control.bounds.width), 0.01);
 	DD_EXPECT_NEAR(t, 210.0, (double)v.scroll.scroll.viewport.width, 0.01);
 	DD_EXPECT_NEAR(t, 0.0, (double)v.scroll.scroll.offset.y, 0.01);
-	DD_EXPECT(t, ui_test_drag(&fx->window, ui_pointf(210.0f + rail_middle, 225.0f),
+	DD_EXPECT(t, ui_test_drag(&fx->window, ui_pointf(210.0f + rail_middle, 185.0f),
 	                          ui_pointf(250.0f + rail_middle, 440.0f), 3));
 	(void)ui_test_frame(&fx->window);
 	DD_EXPECT_NEAR(t, 440.0, (double)v.scroll.scroll.offset.y, 0.01);
@@ -768,6 +819,22 @@ static void test_repeat_elements(dd_test* t)
 	(void)ui_test_frame(&fx->window);
 	DD_EXPECT_NEAR(t, 4.0 * 22.0, (double)(v.element[4].box.control.bounds.y), 0.01);
 	DD_EXPECT_NEAR(t, 0.0, (double)(v.element[5].box.control.bounds.height), 0.01);
+	/* Where its elements lie is kept as they are placed: a hit test finds the last, and passes the repeat by below it. */
+	{
+		const ld_rectf* united = ui_core_repeat_united(fx->window.w, &v.view, 1, 0);
+		uint32_t row = 0;
+		uint32_t element = 0;
+		uint8_t* base = NULL;
+		if (DD_EXPECT(t, united != NULL))
+		{
+			DD_EXPECT_NEAR(t, 5.0 * 22.0 - 2.0, (double)united->height, 0.01);
+		}
+		DD_EXPECT(t, ui_core_hit(fx->window.w, &v.view, ui_pointf(5.0f, 4.0f * 22.0f + 10.0f), &row, &element, &base));
+		DD_EXPECT_EQ_U64(t, 5, element);
+		DD_EXPECT(t, ui_core_hit(fx->window.w, &v.view, ui_pointf(5.0f, 200.0f), &row, &element, &base));
+		DD_EXPECT_EQ_U64(t, 0, element);
+		DD_EXPECT_EQ_U64(t, 0, row);
+	}
 	ui_test_end(fx);
 }
 
@@ -848,6 +915,63 @@ static void test_wrapping_repeat_keeps_its_measured_lines(dd_test* t)
 	ui_test_end(fx);
 }
 
+/* A control changed that measures as it did is arranged again in its own bounds: its view is not laid out whole - a
+   video's frame or a value bound each frame costs that control alone - while one whose size changed moves the rest. */
+static void test_update_lays_out_what_changed(dd_test* t)
+{
+	static const ui_def def[] = {
+		{.kind = UI_COLUMN, .children = 1, .state = offsetof(core_view, root)},
+		{.kind = UI_ROW, .children = 2, .id = ID_ROW, .gap = 4, .state = offsetof(core_view, box)},
+		{.kind = UI_LABEL,
+	     .id = ID_L1,
+	     .state = offsetof(core_view, label),
+	     .buffer = offsetof(core_view, text),
+	     .capacity = sizeof(((core_view*)0)->text[0])},
+		{.kind = UI_LABEL,
+	     .id = ID_L2,
+	     .state = offsetof(core_view, label) + sizeof(ui_label_state),
+	     .buffer = offsetof(core_view, text) + sizeof(((core_view*)0)->text[0]),
+	     .capacity = sizeof(((core_view*)0)->text[0])},
+	};
+	core_view v;
+	ui_test_fixture* fx;
+	core_view_init(&v, ui_def_list_make(def, 4), "layout");
+	(void)snprintf(v.text[0], sizeof v.text[0], "%s", "first");
+	(void)snprintf(v.text[1], sizeof v.text[1], "%s", "second");
+	fx = core_begin(t, NULL, &v.view, 400, 200);
+	if (fx == NULL)
+	{
+		return;
+	}
+	/* The first change of a control lays its view out, learning how the control is measured. */
+	ui_update(&v.view, ID_L1);
+	DD_EXPECT(t, (v.view.flags & UI_VIEW_LAYOUT) != 0);
+	(void)ui_test_frame(&fx->window);
+	const ld_rectf second = v.label[1].control.bounds;
+	/* A frame that changes nothing tells accessibility nothing; a value changed is told of, as itself. */
+	const uint32_t told = fx->host.access_count;
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, told, fx->host.access_count);
+	ui_update(&v.view, ID_L1);
+	DD_EXPECT_EQ_U64(t, told + 1, fx->host.access_count);
+	DD_EXPECT_EQ_U64(t, UI_ACCESS_VALUE, fx->host.access_change);
+	DD_EXPECT_EQ_U64(t, ID_L1, fx->host.access_id);
+	DD_EXPECT(t, (v.view.flags & UI_VIEW_LAYOUT) == 0);
+	DD_EXPECT(t, (v.view.flags & UI_VIEW_PARTIAL) != 0);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, (v.view.flags & UI_VIEW_PARTIAL) == 0);
+	DD_EXPECT(t, (v.label[0].control.live & UI_RELAYOUT) == 0);
+	DD_EXPECT_NEAR(t, (double)second.x, (double)v.label[1].control.bounds.x, 0.01);
+	/* Longer, it measures wider: the view is laid out whole and its neighbour moves along. */
+	(void)snprintf(v.text[0], sizeof v.text[0], "%s", "a much longer first label");
+	ui_update(&v.view, ID_L1);
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, (v.view.flags & ((uint32_t)UI_VIEW_LAYOUT | (uint32_t)UI_VIEW_PARTIAL)) == 0);
+	DD_EXPECT(t, v.label[1].control.bounds.x > second.x + 10.0f);
+	DD_EXPECT(t, (v.label[0].control.live & UI_RELAYOUT) == 0);
+	ui_test_end(fx);
+}
+
 static const dd_test_case layout_cases[] = {
 	{"row_grow_and_gap", test_row_grow_and_gap},
 	{"stretch_stops_at_the_greatest_size", test_stretch_stops_at_the_greatest_size},
@@ -866,6 +990,7 @@ static const dd_test_case layout_cases[] = {
 	{"pointer_focus_keeps_scroll_position", test_pointer_focus_keeps_scroll_position},
 	{"repeat_elements", test_repeat_elements},
 	{"wrapping_repeat_keeps_its_measured_lines", test_wrapping_repeat_keeps_its_measured_lines},
+	{"update_lays_out_what_changed", test_update_lays_out_what_changed},
 };
 
 const dd_test_suite ui_core_layout_suite = {"core_layout", layout_cases, sizeof layout_cases / sizeof layout_cases[0]};

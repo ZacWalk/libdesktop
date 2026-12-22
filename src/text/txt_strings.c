@@ -369,30 +369,29 @@ dd_string txt_str_out_text(const txt_str_out* out)
 dd_status txt_build(txt_build_fn* build, const void* args, const dd_slice_u8 out, size_t* len)
 {
 	LD_CHECK(build != NULL && len != NULL);
-	txt_str_out measure = txt_str_out_make(dd_slice_u8_make(NULL, 0));
-	dd_status st = build(&measure, args);
-	if (st != DD_OK)
-	{
-		return st;
-	}
-	if (measure.len == SIZE_MAX)
+	txt_str_out write = txt_str_out_make(out);
+	const dd_status st = build(&write, args);
+	if (st == DD_OK && write.len == SIZE_MAX)
 	{
 		return DD_TOO_LARGE;
 	}
-	if (measure.len > out.len)
+	if (st == DD_OK && write.len <= out.len)
 	{
-		*len = measure.len;
-		return DD_TOO_SMALL;
+		*len = write.len;
+		return DD_OK;
 	}
-	txt_str_out write = txt_str_out_make(out);
-	st = build(&write, args);
+	// What was written is no result: a part, or the start of one that failed.
+	const size_t written = write.len < out.len ? write.len : out.len;
+	if (written != 0)
+	{
+		memset(out.p, 0, written);
+	}
 	if (st != DD_OK)
 	{
 		return st;
 	}
-	LD_CHECK(write.len == measure.len);
 	*len = write.len;
-	return DD_OK;
+	return DD_TOO_SMALL;
 }
 
 void txt_str_join(txt_str_out* out, const dd_string s, const dd_string sep, const bool quote)
@@ -760,12 +759,16 @@ static dd_status txt_str_count_build(txt_str_out* out, const void* args)
 	}
 	if (a->total > 900000)
 	{
-		txt_str_add_uint64(out, (a->total + 1000000 / 2) / 1000000);
+		const uint64_t q = a->total / UINT64_C(1000000);
+		const uint64_t r = a->total % UINT64_C(1000000);
+		txt_str_add_uint64(out, q + (r >= UINT64_C(500000) ? UINT64_C(1) : UINT64_C(0)));
 		txt_str_out_byte(out, 'm');
 	}
 	else if (a->total >= 900)
 	{
-		txt_str_add_uint64(out, (a->total + 1000 / 2) / 1000);
+		const uint64_t q = a->total / UINT64_C(1000);
+		const uint64_t r = a->total % UINT64_C(1000);
+		txt_str_add_uint64(out, q + (r >= UINT64_C(500) ? UINT64_C(1) : UINT64_C(0)));
 		txt_str_out_byte(out, 'k');
 	}
 	else
@@ -1122,7 +1125,9 @@ static bool txt_str_url_next(const dd_string text, size_t* at, txt_str_range* ou
 	while (i < text.len)
 	{
 		size_t scheme = 0;
-		if (i == 0 || !txt_str_url_is_word(text.p[i - 1]))
+		const uint8_t first = text.p[i];
+		if ((first == 'h' || first == 'H' || first == 'm' || first == 'M') &&
+		    (i == 0 || !txt_str_url_is_word(text.p[i - 1])))
 		{
 			for (size_t k = 0; k < 3 && scheme == 0; ++k)
 			{
@@ -1226,6 +1231,75 @@ dd_status txt_str_url_ranges(const dd_string text, const txt_str_range_slice ran
 	return DD_OK;
 }
 
+// Byte order, then place in the text: a total order on the links of one text, so the sort need not be stable.
+static int txt_str_link_by_text(const dd_string a, const dd_string b)
+{
+	const size_t common = a.len < b.len ? a.len : b.len;
+	const int c = common == 0 ? 0 : memcmp(a.p, b.p, common);
+	if (c != 0)
+	{
+		return c;
+	}
+	if (a.len != b.len)
+	{
+		return a.len < b.len ? -1 : 1;
+	}
+	return a.p == b.p ? 0 : (a.p < b.p ? -1 : 1);
+}
+
+// Place in the text, dropped (empty) links last.
+static int txt_str_link_by_place(const dd_string a, const dd_string b)
+{
+	if (a.p == NULL || b.p == NULL)
+	{
+		return (a.p == NULL) - (b.p == NULL);
+	}
+	return a.p == b.p ? 0 : (a.p < b.p ? -1 : 1);
+}
+
+typedef int txt_str_link_order(dd_string a, dd_string b);
+
+static void txt_str_link_sift(dd_string* links, size_t root, const size_t n, txt_str_link_order* order)
+{
+	for (;;)
+	{
+		size_t child = 2 * root + 1;
+		if (child >= n)
+		{
+			return;
+		}
+		if (child + 1 < n && order(links[child], links[child + 1]) < 0)
+		{
+			++child;
+		}
+		if (order(links[root], links[child]) >= 0)
+		{
+			return;
+		}
+		const dd_string swap = links[root];
+		links[root] = links[child];
+		links[child] = swap;
+		root = child;
+	}
+}
+
+// Heapsort: in place, O(n log n), and no memory beyond links.
+static void txt_str_link_sort(dd_string* links, const size_t n, txt_str_link_order* order)
+{
+	for (size_t i = n / 2; i-- > 0;)
+	{
+		txt_str_link_sift(links, i, n, order);
+	}
+	for (size_t end = n; end > 1;)
+	{
+		--end;
+		const dd_string swap = links[0];
+		links[0] = links[end];
+		links[end] = swap;
+		txt_str_link_sift(links, 0, end, order);
+	}
+}
+
 dd_status txt_str_url_extract_all(const dd_string text, const dd_slice_string links, size_t* count)
 {
 	LD_CHECK(count != NULL && (text.p != NULL || text.len == 0));
@@ -1240,18 +1314,31 @@ dd_status txt_str_url_extract_all(const dd_string text, const dd_slice_string li
 	txt_str_range range;
 	while (txt_str_url_next(text, &at, &range))
 	{
-		const dd_string link = ld_string_sub(text, range.start, range.end - range.start);
-		bool seen = false;
-		for (size_t k = 0; k < n && !seen; ++k)
+		links.p[n++] = ld_string_sub(text, range.start, range.end - range.start);
+	}
+	LD_CHECK(n == need);
+
+	// Sorted by text then place, the first of each run of equal links is the one read first; the rest are dropped, and
+	// sorting by place again restores reading order with the dropped links, now empty, after the kept ones.
+	txt_str_link_sort(links.p, n, txt_str_link_by_text);
+	for (size_t i = 1, first = 0; i < n; ++i)
+	{
+		if (dd_string_eq(links.p[i], links.p[first]))
 		{
-			seen = dd_string_eq(links.p[k], link);
+			links.p[i] = (dd_string){NULL, 0};
 		}
-		if (!seen)
+		else
 		{
-			links.p[n++] = link;
+			first = i;
 		}
 	}
-	*count = n;
+	txt_str_link_sort(links.p, n, txt_str_link_by_place);
+	size_t kept = 0;
+	while (kept < n && links.p[kept].p != NULL)
+	{
+		++kept;
+	}
+	*count = kept;
 	return DD_OK;
 }
 
@@ -1285,70 +1372,59 @@ dd_status txt_str_url_encode(const dd_string url, const dd_slice_u8 out, size_t*
 	return txt_build(txt_str_url_encode_build, &url, out, len);
 }
 
-/* The offset of the first place sub, which is ASCII, occurs in text, comparing the folded code points, or
-   txt_str_npos. */
-static size_t txt_str_ifind(const dd_string text, const dd_string sub)
+/* Single-pass scrub: each name after \users\, /users/, or /home/, up to the next slash, becomes %user%. A search
+   resumes after the replacement, advancing past the actual matched UTF-8 byte length. Each pattern's next hit is kept
+   and searched for again only once the scan has passed it, so a pattern found rarely or never is not searched for
+   at every hit of another. The scan only stops on code point boundaries, so a hit found from an earlier place is the
+   first from the later one too. */
+static size_t txt_str_scrub_find(const dd_string in, const size_t at, const dd_string pattern)
 {
-	if (text.len == 0 || sub.len == 0)
-	{
-		return txt_str_npos;
-	}
-
-	size_t sub_p = 0;
-	const uint32_t first = txt_normalize_for_compare(txt_utf8_pop(sub, &sub_p));
-	size_t text_p = 0;
-	while (text_p < text.len)
-	{
-		const size_t text_start = text_p;
-		const uint32_t text_char = txt_normalize_for_compare(txt_utf8_pop(text, &text_p));
-		if (text_char != first)
-		{
-			continue;
-		}
-
-		size_t text_match = text_p;
-		size_t sub_match = sub_p;
-		bool matching = true;
-		while (matching && sub_match < sub.len && text_match < text.len)
-		{
-			const uint32_t text_match_char = txt_normalize_for_compare(txt_utf8_pop(text, &text_match));
-			const uint32_t sub_match_char = txt_normalize_for_compare(txt_utf8_pop(sub, &sub_match));
-			matching = text_match_char == sub_match_char;
-		}
-		if (matching && sub_match == sub.len)
-		{
-			return text_start;
-		}
-	}
-	return txt_str_npos;
+	size_t found = 0;
+	return txt_ifind(ld_string_sub(in, at, in.len - at), pattern, &found) ? at + found : txt_str_npos;
 }
 
-typedef struct txt_str_scrub_args
-{
-	dd_string in;
-	dd_string users;
-} txt_str_scrub_args;
-
-/* One pass of the scrub: each name after users, up to the next slash, becomes %user%. A search resumes after the
-   replacement. */
 static dd_status txt_str_scrub_build(txt_str_out* out, const void* args)
 {
 	static const uint8_t token_bytes[] = "%user%";
+	static const dd_string patterns[3] = {
+		DD_STR("\\users\\"),
+		DD_STR("/users/"),
+		DD_STR("/home/"),
+	};
 	const dd_string token = {token_bytes, sizeof token_bytes - 1};
-	const txt_str_scrub_args* a = (const txt_str_scrub_args*)args;
-	const dd_string in = a->in;
+	const dd_string in = *(const dd_string*)args;
+
+	size_t next[3];
+	for (size_t k = 0; k < 3; ++k)
+	{
+		next[k] = txt_str_scrub_find(in, 0, patterns[k]);
+	}
 
 	size_t copied = 0;
 	size_t at = 0;
 	while (at < in.len)
 	{
-		const size_t found = txt_str_ifind(ld_string_sub(in, at, in.len - at), a->users);
-		if (found == txt_str_npos)
+		size_t match_start = txt_str_npos;
+		size_t best_pattern = 0;
+		for (size_t k = 0; k < 3; ++k)
+		{
+			if (next[k] != txt_str_npos && next[k] < at)
+			{
+				next[k] = txt_str_scrub_find(in, at, patterns[k]);
+			}
+			if (next[k] < match_start)
+			{
+				match_start = next[k];
+				best_pattern = k;
+			}
+		}
+		if (match_start == txt_str_npos)
 		{
 			break;
 		}
 
-		const size_t name = at + found + a->users.len;
+		const size_t matched_len = txt_matched_text_byte_length(in, match_start, patterns[best_pattern]);
+		const size_t name = match_start + matched_len;
 		size_t end = name;
 		while (end < in.len && !txt_str_is_slash(in.p[end]))
 		{
@@ -1369,59 +1445,11 @@ static dd_status txt_str_scrub_build(txt_str_out* out, const void* args)
 	return DD_OK;
 }
 
-/* A pass into scratch: its text, held by scratch. */
-static dd_status txt_str_scrub_into_scratch(const txt_str_scrub_args* args, dd_arena* scratch, dd_string* text)
-{
-	size_t len = 0;
-	dd_status st = txt_build(txt_str_scrub_build, args, dd_slice_u8_make(NULL, 0), &len);
-	if (st == DD_OK)
-	{
-		*text = (dd_string){NULL, 0};
-		return DD_OK;
-	}
-	if (st != DD_TOO_SMALL)
-	{
-		return st;
-	}
-	const dd_slice_u8 room = dd_arena_bytes(scratch, len);
-	if (room.p == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	st = txt_build(txt_str_scrub_build, args, room, &len);
-	if (st != DD_OK)
-	{
-		return st;
-	}
-	*text = ld_string_make(room.p, len);
-	return DD_OK;
-}
-
 dd_status txt_str_scrub_user_identity(const dd_string message, dd_arena* scratch, const dd_slice_u8 out, size_t* len)
 {
 	LD_CHECK(scratch != NULL && len != NULL);
-	static const uint8_t backslash_users[] = "\\users\\";
-	static const uint8_t slash_users[] = "/users/";
-	static const uint8_t slash_home[] = "/home/";
-	const dd_string patterns[3] = {
-		{backslash_users, sizeof backslash_users - 1},
-		{slash_users, sizeof slash_users - 1},
-		{slash_home, sizeof slash_home - 1},
-	};
-
-	const dd_arena_mark mark = dd_arena_save(scratch);
-	dd_string current = message;
-	dd_status st = DD_OK;
-	for (size_t k = 0; k < 2 && st == DD_OK; ++k)
-	{
-		const txt_str_scrub_args args = {current, patterns[k]};
-		st = txt_str_scrub_into_scratch(&args, scratch, &current);
-	}
-	if (st == DD_OK)
-	{
-		const txt_str_scrub_args last = {current, patterns[2]};
-		st = txt_build(txt_str_scrub_build, &last, out, len);
-	}
-	dd_arena_restore(scratch, mark);
+	const txt_arena_guard guard = txt_arena_save(scratch);
+	const dd_status st = txt_build(txt_str_scrub_build, &message, out, len);
+	txt_arena_restore(scratch, guard);
 	return st;
 }

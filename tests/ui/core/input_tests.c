@@ -431,6 +431,43 @@ static ld_point control_pixel(const ui_view* view, uint32_t id)
 	return (ld_point){(int32_t)at.x, (int32_t)at.y};
 }
 
+static void test_dialog_caret_blinks(dd_test* t)
+{
+	core_view owner;
+	core_view dialog;
+	const ui_def_list controls = ui_def_list_make(buttons_def, 4);
+	ui_test_fixture* fx = begin(t, &owner, controls);
+	if (fx == NULL)
+	{
+		return;
+	}
+	core_view_init(&dialog, controls, "dialog");
+	const ui_dialog_desc desc = {.title = DD_STR("Search"), .size = {280, 200}, .flags = UI_DIALOG_MODAL};
+	if (DD_EXPECT_OK(t, ui_dialog_show(fx->window.w, &dialog.view, ui_test_record, &fx->heard, &desc)))
+	{
+		(void)ui_focus(&dialog.view, ID_EDIT);
+		ui_test_activate(&fx->window, false);
+		const uint32_t surface = dialog.view.surface;
+		ui_input focus = {.kind = UI_IN_FOCUS, .surface = surface, .value = 1};
+		(void)ui_test_input(&fx->window, &focus);
+		ui_test_advance(&fx->window, 0.3);
+		(void)ui_test_frame(&fx->window);
+		const uint64_t first = ui_test_image_hash(ui_test_pixels(&fx->window, surface));
+		ui_test_advance(&fx->window, 0.53);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT(t, first != ui_test_image_hash(ui_test_pixels(&fx->window, surface)));
+		focus.value = 0;
+		(void)ui_test_input(&fx->window, &focus);
+		(void)ui_test_frame(&fx->window);
+		const uint64_t inactive = ui_test_image_hash(ui_test_pixels(&fx->window, surface));
+		ui_test_advance(&fx->window, 0.53);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT(t, inactive == ui_test_image_hash(ui_test_pixels(&fx->window, surface)));
+		ui_view_close(&dialog.view);
+	}
+	ui_test_end(fx);
+}
+
 static void test_drawn_dialog_caption(dd_test* t)
 {
 	core_view owner;
@@ -502,6 +539,8 @@ typedef struct preview_tip
 	draw_texture_ref picture;
 	ld_rectf anchor;
 	dd_string title;
+	dd_string detail;
+	bool pending;
 } preview_tip;
 
 static uint32_t answer_preview_tip(void* ctx, ui_view* view, const ui_event* e, ui_reply* reply)
@@ -514,11 +553,87 @@ static uint32_t answer_preview_tip(void* ctx, ui_view* view, const ui_event* e, 
 	}
 	(void)ui_reply_text(reply, tip->title.len != 0 ? tip->title : dd_string_cstr("Calendar"));
 	ui_reply_tooltip_anchor(reply, tip->anchor);
+	(void)ui_reply_detail(reply, tip->detail);
 	if (tip->picture.generation != 0)
 	{
 		ui_reply_picture(reply, tip->picture, (ld_size){64, 64});
 	}
+	else if (tip->pending)
+	{
+		ui_reply_pending(reply);
+	}
 	return UI_ANSWERED;
+}
+
+static ld_rect narrow_work_area(void* ctx, ui_window* w)
+{
+	(void)ctx;
+	(void)w;
+	return (ld_rect){0, 0, 180, 800};
+}
+
+/* A monitor narrower than the preferred wrap width must gain height, not lose lines. */
+static void test_tooltip_reflow(dd_test* t)
+{
+	core_view v;
+	ui_test_fixture* fx = begin(t, &v, ui_def_list_make(tipped_def, sizeof tipped_def / sizeof tipped_def[0]));
+	if (fx == NULL) return;
+	preview_tip tip = {
+		.detail = DD_STR(
+			"A long description of the pictures in this folder and its children, with several more words to wrap.\nPictures\t123456")};
+	fx->heard.answer = answer_preview_tip;
+	fx->heard.answer_ctx = &tip;
+	(void)ui_test_hover_control(&fx->window, &v.view, ID_FIRST);
+	ui_test_advance(&fx->window, 1.0);
+	(void)ui_test_frame(&fx->window);
+	const ui_test_popup* p = open_popup(&fx->host, UI_POPUP_TOOLTIP);
+	if (DD_EXPECT(t, p != NULL))
+	{
+		const int32_t height = p->bounds.bottom - p->bounds.top;
+		fx->host.host.work_area = narrow_work_area;
+		ui_tooltip_refresh(&v.view, ID_FIRST);
+		ui_test_advance(&fx->window, 0.01);
+		(void)ui_test_frame(&fx->window);
+		p = open_popup(&fx->host, UI_POPUP_TOOLTIP);
+		if (DD_EXPECT(t, p != NULL))
+		{
+			DD_EXPECT(t, p->bounds.right - p->bounds.left <= 180);
+			DD_EXPECT(t, p->bounds.bottom - p->bounds.top > height);
+		}
+	}
+	ui_test_end(fx);
+}
+
+static void test_tooltip_columns(dd_test* t)
+{
+	core_view v;
+	ui_test_fixture* fx = begin(t, &v, ui_def_list_make(tipped_def, sizeof tipped_def / sizeof tipped_def[0]));
+	if (fx == NULL)
+	{
+		return;
+	}
+	preview_tip tip = {.detail = DD_STR("Pictures\t1\nA\t12345678")};
+	fx->heard.answer = answer_preview_tip;
+	fx->heard.answer_ctx = &tip;
+	(void)ui_test_hover_control(&fx->window, &v.view, ID_FIRST);
+	ui_test_advance(&fx->window, 1.0);
+	(void)ui_test_frame(&fx->window);
+	const ui_test_popup* popup = open_popup(&fx->host, UI_POPUP_TOOLTIP);
+	if (DD_EXPECT(t, popup != NULL))
+	{
+		const int32_t width = popup->bounds.right - popup->bounds.left;
+		/* Swapping values between rows cannot change the width of either column. */
+		tip.detail = dd_string_cstr("Pictures\t12345678\nA\t1");
+		ui_tooltip_refresh(&v.view, ID_FIRST);
+		ui_test_advance(&fx->window, 0.01);
+		(void)ui_test_frame(&fx->window);
+		popup = open_popup(&fx->host, UI_POPUP_TOOLTIP);
+		if (DD_EXPECT(t, popup != NULL))
+		{
+			DD_EXPECT_EQ_I64(t, width, popup->bounds.right - popup->bounds.left);
+		}
+	}
+	ui_test_end(fx);
 }
 
 static void test_tooltip_refreshes_with_a_picture(dd_test* t)
@@ -611,8 +726,8 @@ static void expect_timeline_preview(dd_test* t, const ui_test_window* window, co
 		else if (cmd->op == DRAW_OP_IMAGE)
 		{
 			const ld_rect dst = cmd->p.image.dst;
-			DD_EXPECT_EQ_I64(t, 64, dst.right - dst.left);
-			DD_EXPECT_EQ_I64(t, 64, dst.bottom - dst.top);
+			DD_EXPECT_EQ_I64(t, 135, dst.right - dst.left);
+			DD_EXPECT_EQ_I64(t, 135, dst.bottom - dst.top);
 			DD_EXPECT_NEAR(t, (double)width * 0.5, ((double)dst.left + dst.right) * 0.5, 1.0);
 			DD_EXPECT_EQ_U64(t, UINT32_C(0xFF00FF00),
 			                 ui_test_pixel(window, popup->popup, (dst.left + dst.right) / 2,
@@ -673,16 +788,38 @@ static void test_timeline_tooltip(dd_test* t)
 	{
 		const uint32_t number = popup->popup;
 		const int32_t text_width = popup->bounds.right - popup->bounds.left;
+		tip.pending = true;
+		ui_tooltip_refresh(&v.view, ID_FIRST);
+		ui_test_advance(&fx->window, 0.01);
+		(void)ui_test_frame(&fx->window);
+		const ld_rect loading = popup->bounds;
+		DD_EXPECT(t, loading.right - loading.left > text_width);
+		const int32_t mid_x = (loading.right - loading.left) / 2;
+		const int32_t mid_y = (loading.bottom - loading.top) / 2;
+		const uint32_t placeholder = ui_test_pixel(&fx->window, number, mid_x, mid_y);
+		DD_EXPECT(t, placeholder != ui_test_pixel(&fx->window, number, mid_x - 122, mid_y));
+		tip.pending = false;
 		tip.picture = ui_test_texture(&fx->host, 64, 64, UINT32_C(0xFF00FF00));
 		ui_tooltip_refresh(&v.view, ID_FIRST);
 		ui_test_advance(&fx->window, 0.01);
 		(void)ui_test_frame(&fx->window);
 		const int32_t preview_width = popup->bounds.right - popup->bounds.left;
 		DD_EXPECT_EQ_U64(t, number, popup->popup);
-		DD_EXPECT(t, preview_width > text_width);
+		DD_EXPECT(t, loading.left == popup->bounds.left && loading.top == popup->bounds.top &&
+		                 loading.right == popup->bounds.right && loading.bottom == popup->bounds.bottom);
 		DD_EXPECT_NEAR(t, 201.0 * (double)scale, ((double)popup->bounds.left + popup->bounds.right) * 0.5, 1.0);
 		expect_timeline_preview(t, &fx->window, popup, slider.y * scale, true);
 
+		const draw_texture_ref ready = tip.picture;
+		tip.picture = (draw_texture_ref){0};
+		tip.pending = true;
+		ui_tooltip_refresh(&v.view, ID_FIRST);
+		ui_test_advance(&fx->window, 0.01);
+		(void)ui_test_frame(&fx->window);
+		DD_EXPECT_EQ_U64(t, placeholder, ui_test_pixel(&fx->window, number, mid_x, mid_y));
+		DD_EXPECT_EQ_I64(t, loading.top, popup->bounds.top);
+		tip.picture = ready;
+		tip.pending = false;
 		tip.title = dd_string_cstr("\xD7\x90\xD7\x91\xD7\x92");
 		tip.anchor.x = 393.0f;
 		tip.anchor.y = 2.0f;
@@ -790,7 +927,10 @@ static const dd_test_case input_cases[] = {
 	{"default_buttons_and_mnemonics", test_default_buttons_and_mnemonics},
 	{"context_drop_and_caption", test_context_drop_and_caption},
 	{"drawn_dialog_caption", test_drawn_dialog_caption},
+	{"dialog_caret_blinks", test_dialog_caret_blinks},
 	{"tooltip", test_tooltip},
+	{"tooltip_columns", test_tooltip_columns},
+	{"tooltip_reflow", test_tooltip_reflow},
 	{"tooltip_follows_the_pointer", test_tooltip_follows_the_pointer},
 	{"tooltip_refreshes_with_a_picture", test_tooltip_refreshes_with_a_picture},
 	{"timeline_tooltip", test_timeline_tooltip},

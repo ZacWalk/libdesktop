@@ -280,6 +280,22 @@ static void a_name_that_is_no_file_name_is_refused_before_any_request(dd_test* t
 	web_server_stop(s);
 }
 
+static void a_download_without_folder_or_app_is_refused(dd_test* t)
+{
+	web_server* s = web_server_start(t);
+	if (s == NULL)
+	{
+		return;
+	}
+	const web_download download = web_t_download_from(web_server_port(s), "app.bin", dd_string_make(NULL, 0),
+	                                                  web_t_sample_signer());
+	const web_t_downloaded result = web_t_run_download(t, &download);
+	DD_EXPECT_STATUS(t, DD_INVALID_ARGUMENT, result.status);
+	DD_EXPECT_EQ_U64(t, 0, result.path_len);
+	DD_EXPECT_EQ_U64(t, 0, web_server_request_count(s));
+	web_server_stop(s);
+}
+
 static void a_path_longer_than_its_storage_is_refused_before_any_request(dd_test* t)
 {
 	web_server_canned file = {200, "abc", {NULL, 0}, NULL};
@@ -521,6 +537,7 @@ static const dd_test_case download_cases[] = {
 	{"a_redirect_is_followed_to_the_file", a_redirect_is_followed_to_the_file},
 	{"a_name_that_is_no_file_name_is_refused_before_any_request",
      a_name_that_is_no_file_name_is_refused_before_any_request},
+	{"a_download_without_folder_or_app_is_refused", a_download_without_folder_or_app_is_refused},
 	{"a_path_longer_than_its_storage_is_refused_before_any_request",
      a_path_longer_than_its_storage_is_refused_before_any_request},
 	{"a_download_survives_the_refusal_of_each_allocation", a_download_survives_the_refusal_of_each_allocation},

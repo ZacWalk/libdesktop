@@ -52,12 +52,14 @@ typedef enum sys_settings_value
 
 // An entry in a file-backed or overlay store: its key, "section/name", and its value, both in the store's arena. Entries
 // are kept sorted by key. value_cap is what the value's space holds, so a value rewritten no longer than that stays put.
+// dirty marks a file's value set since the file was last written, which a merge with the file on disk keeps.
 typedef struct sys_settings_entry
 {
 	dd_ref key;
 	dd_ref value;
 	uint32_t value_cap;
-	uint32_t kind; // sys_settings_value
+	uint16_t kind; // sys_settings_value
+	uint16_t dirty;
 } sys_settings_entry;
 
 struct sys_settings
@@ -67,9 +69,12 @@ struct sys_settings
 	bool root_created;
 	bool typed; // an overlay keeps typed values; the files keep text
 	// Serialises the calls, as the application's settings are called from several threads. A reader holds a const
-	// store, and locks it through lock, which points at lock_word in the same block.
+	// store, and locks it through lock, which points at lock_word in the same block. io_lock serialises disk writes
+	// outside lock so readers are never blocked across file I/O (lock order: io_lock before lock).
 	sys_mutex lock_word;
 	sys_mutex* lock;
+	sys_mutex io_lock_word;
+	sys_mutex* io_lock;
 	const dd_allocator* alloc; // where the store's scratch comes from: config's
 	sys_settings* beneath;
 	sys_settings_entry* entries;
@@ -78,6 +83,10 @@ struct sys_settings
 	uint8_t* arena;
 	size_t arena_cap;
 	size_t arena_used;
+	// A file's writes: batch is the depth of sys_settings_begin, and pending says a value is set that the file does not
+	// hold yet. Both are io_lock's.
+	uint32_t batch;
+	bool pending;
 	size_t path_len;
 	uint8_t path[SYS_SETTINGS_PATH_MAX]; // the file, the profile's file, or the registry key's name
 };

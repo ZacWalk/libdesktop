@@ -10,8 +10,11 @@
 // texture is blitted to the swapchain: no shader is compiled here, SDL's blit has its own. One device serves every
 // window, made the first time a window may use it; a device that is software - llvmpipe, SwiftShader - is refused,
 // since the rasteriser draws to the window's surface faster than a CPU pretending to be a GPU, and so is one that
-// cannot sample BGRA8. A call that fails ends the GPU path for the window (sdl_present.c then draws it on the CPU,
-// whole), and a device that is lost ends it for the run. The loop's crash guard is kept as the Windows backend keeps it
+// cannot sample BGRA8. The canvas and the texture grow, with slack, and are not made again for a frame that fits them;
+// the transfer buffer is as large as the most damage uploaded at once. The swapchain is asked for an image without
+// waiting: where none is free the frame waits for the next, so that windows do not wait for the display one after
+// another. A call that fails hands the window to the CPU (sdl_present.c draws it there, whole, and offers it to the
+// device again later), and a device that is lost ends the GPU path for the run. The loop's crash guard is kept as the Windows backend keeps it
 // - armed before the device is made, cleared by the first frame it presents, released where the GPU is not used on
 // purpose and failed where the device is lost, which the application is told once (PF_SYS_GRAPHICS_DEVICE_LOST) - and
 // the application's log says what the graphics came up as, why the CPU draws instead, and that a device was lost. It is
@@ -23,7 +26,8 @@
 #include <string.h>
 
 /* The window's side of the device: the canvas the rasteriser draws into, the texture it is uploaded to and the buffer
-   it goes through. All of them are the frame's size; a frame of another size makes them again. */
+   it goes through. The canvas and texture are made for held, which the frame's size fits in their top left; the
+   buffer for the most damage uploaded at once. */
 struct sdl_gpu_window
 {
 	SDL_Window* window;
@@ -31,8 +35,11 @@ struct sdl_gpu_window
 	SDL_GPUTexture* texture;
 	SDL_GPUTransferBuffer* upload;
 	uint32_t upload_bytes;
-	uint8_t* canvas;
-	ld_size size;
+	uint8_t* canvas; /* held.width * 4 bytes a row */
+	ld_size held;
+	ld_size size;         /* the last frame's */
+	ld_rect unsent;       /* what the canvas has that the texture has not: a frame with no image to show is not sent */
+	uint32_t swap_misses; /* frames in a row the swapchain had no image free */
 	/* What a test read back from the texture: kept until the next frame or the next read. */
 	uint8_t* readback;
 	size_t readback_bytes;
@@ -52,6 +59,11 @@ typedef struct gpu_state
 } gpu_state;
 
 static gpu_state gpu;
+
+enum
+{
+	SWAP_MISS_LIMIT = 30 /* frames in a row offered again shortly while the swapchain has no image free */
+};
 
 /* ---- The device -------------------------------------------------------------------------------------------------- */
 
@@ -267,25 +279,36 @@ static void release_resources(sdl_gpu_window* g)
 	g->texture = NULL;
 	g->upload = NULL;
 	g->upload_bytes = 0;
-	gpu_free(g->canvas, (size_t)g->size.width * (size_t)g->size.height * 4);
+	gpu_free(g->canvas, (size_t)g->held.width * (size_t)g->held.height * 4);
 	g->canvas = NULL;
+	memset(&g->held, 0, sizeof g->held);
 	memset(&g->size, 0, sizeof g->size);
+	memset(&g->unsent, 0, sizeof g->unsent);
 }
 
-/* The canvas, texture and transfer buffer of the frame's size, kept while it does not change; true where they are new,
-   and so hold nothing. */
+/* A canvas and texture the frame fits, kept from frame to frame and made again only to grow, or to shrink where a
+   quarter of them would do; *fresh where the frame's size changed, so that the whole frame is drawn again. */
 static bool ensure_resources(sdl_gpu_window* g, ld_size size, bool* fresh)
 {
 	*fresh = false;
-	if (g->texture != NULL && g->size.width == size.width && g->size.height == size.height)
+	const bool fits = g->texture != NULL && size.width <= g->held.width && size.height <= g->held.height &&
+	                  (int64_t)size.width * size.height * 4 >= (int64_t)g->held.width * g->held.height;
+	if (fits)
 	{
+		*fresh = g->size.width != size.width || g->size.height != size.height;
+		g->size = size;
 		return true;
+	}
+	ld_size want;
+	want.width = sdl_grown_side(size.width, g->texture != NULL ? g->held.width : 0);
+	want.height = sdl_grown_side(size.height, g->texture != NULL ? g->held.height : 0);
+	if ((int64_t)want.width * want.height > (int64_t)size.width * size.height * 4)
+	{
+		want = size;
 	}
 	release_resources(g);
 	size_t bytes = 0;
-	uint32_t upload_bytes = 0;
-	if (!dd_mul_size((size_t)size.width, (size_t)size.height, &bytes) || !dd_mul_size(bytes, 4, &bytes) ||
-	    !dd_size_to_u32(bytes, &upload_bytes))
+	if (!dd_mul_size((size_t)want.width, (size_t)want.height, &bytes) || !dd_mul_size(bytes, 4, &bytes))
 	{
 		return false;
 	}
@@ -294,35 +317,62 @@ static bool ensure_resources(sdl_gpu_window* g, ld_size size, bool* fresh)
 	{
 		return false;
 	}
-	/* The canvas's size is the frame's from here, so that a failure below gives back what was taken. */
-	g->size = size;
+	/* What the canvas was made for is known from here, so that a failure below gives back what was taken. */
+	g->held = want;
 	SDL_GPUTextureCreateInfo texture;
 	memset(&texture, 0, sizeof texture);
 	texture.type = SDL_GPU_TEXTURETYPE_2D;
 	texture.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
 	texture.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-	texture.width = (Uint32)size.width;
-	texture.height = (Uint32)size.height;
+	texture.width = (Uint32)want.width;
+	texture.height = (Uint32)want.height;
 	texture.layer_count_or_depth = 1;
 	texture.num_levels = 1;
 	texture.sample_count = SDL_GPU_SAMPLECOUNT_1;
 	g->texture = SDL_CreateGPUTexture(gpu.device, &texture);
-	SDL_GPUTransferBufferCreateInfo transfer;
-	memset(&transfer, 0, sizeof transfer);
-	transfer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-	transfer.size = upload_bytes;
-	if (g->texture != NULL)
-	{
-		g->upload = SDL_CreateGPUTransferBuffer(gpu.device, &transfer);
-	}
-	if (g->texture == NULL || g->upload == NULL)
+	if (g->texture == NULL)
 	{
 		release_resources(g);
 		return false;
 	}
-	g->upload_bytes = upload_bytes;
 	g->size = size;
 	*fresh = true;
+	return true;
+}
+
+/* A transfer buffer of at least bytes: it grows by half again, and is kept. */
+static bool ensure_upload(sdl_gpu_window* g, size_t bytes)
+{
+	if (g->upload != NULL && bytes <= g->upload_bytes)
+	{
+		return true;
+	}
+	size_t want = (size_t)g->upload_bytes + g->upload_bytes / 2;
+	if (want < bytes)
+	{
+		want = bytes;
+	}
+	uint32_t size = 0;
+	if (!dd_size_to_u32(want, &size))
+	{
+		return false;
+	}
+	if (g->upload != NULL)
+	{
+		SDL_ReleaseGPUTransferBuffer(gpu.device, g->upload);
+		g->upload = NULL;
+		g->upload_bytes = 0;
+	}
+	SDL_GPUTransferBufferCreateInfo transfer;
+	memset(&transfer, 0, sizeof transfer);
+	transfer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+	transfer.size = size;
+	g->upload = SDL_CreateGPUTransferBuffer(gpu.device, &transfer);
+	if (g->upload == NULL)
+	{
+		return false;
+	}
+	g->upload_bytes = size;
 	return true;
 }
 
@@ -413,18 +463,22 @@ static ld_rect whole_of(ld_size size)
 }
 
 /* The damage's rows of the canvas into the transfer buffer, tightly packed, and into the texture by a copy pass of the
-   frame's command buffer. False where the buffer could not be mapped. */
+   frame's command buffer. False where the buffer could not be made or mapped. */
 static bool upload(sdl_gpu_window* g, SDL_GPUCommandBuffer* command, ld_rect damage)
 {
 	const uint32_t width = (uint32_t)(damage.right - damage.left);
 	const uint32_t height = (uint32_t)(damage.bottom - damage.top);
 	const size_t row_bytes = (size_t)width * 4;
+	if (!ensure_upload(g, row_bytes * height))
+	{
+		return false;
+	}
 	uint8_t* mapped = (uint8_t*)SDL_MapGPUTransferBuffer(gpu.device, g->upload, true);
 	if (mapped == NULL)
 	{
 		return false;
 	}
-	const size_t stride = (size_t)g->size.width * 4;
+	const size_t stride = (size_t)g->held.width * 4;
 	for (uint32_t y = 0; y < height; ++y)
 	{
 		memcpy(mapped + (size_t)y * row_bytes, g->canvas + ((size_t)damage.top + y) * stride + (size_t)damage.left * 4,
@@ -506,7 +560,7 @@ dd_status sdl_gpu_present(pf_native* n, const pf_frame* frame, bool* presented)
 	dd_image_slice canvas;
 	memset(&canvas, 0, sizeof canvas);
 	canvas.pixels = g->canvas;
-	canvas.stride = (ptrdiff_t)extent.width * 4;
+	canvas.stride = (ptrdiff_t)g->held.width * 4;
 	canvas.width = extent.width;
 	canvas.height = extent.height;
 	canvas.format = DD_PIXEL_BGRX8;
@@ -515,30 +569,44 @@ dd_status sdl_gpu_present(pf_native* n, const pf_frame* frame, bool* presented)
 	{
 		return status;
 	}
+	g->unsent = ld_rect_intersect(ld_rect_union(g->unsent, damage), whole);
 
 	SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(gpu.device);
 	if (command == NULL)
 	{
 		return frame_failed("SDL_AcquireGPUCommandBuffer");
 	}
-	if (!upload(g, command, damage))
-	{
-		const dd_status failed = frame_failed("the upload to the window's texture");
-		(void)SDL_CancelGPUCommandBuffer(command);
-		return failed;
-	}
+	/* The swapchain's image is asked for without waiting for the display: where none is free yet the frame is offered
+	   again shortly, its damage still owed, so that one window's wait for the display is not every window's. A
+	   swapchain that stays full - a compositor that never takes the window's frames - is left to the loop's slower
+	   poll. */
 	SDL_GPUTexture* swapchain = NULL;
 	Uint32 swap_width = 0;
 	Uint32 swap_height = 0;
-	if (!SDL_WaitAndAcquireGPUSwapchainTexture(command, g->window, &swapchain, &swap_width, &swap_height))
+	if (!SDL_AcquireGPUSwapchainTexture(command, g->window, &swapchain, &swap_width, &swap_height))
 	{
 		/* The swapchain is gone, or the device with it: the window cannot go on with the device. */
-		const dd_status failed = frame_failed("SDL_WaitAndAcquireGPUSwapchainTexture");
+		const dd_status failed = frame_failed("SDL_AcquireGPUSwapchainTexture");
+		(void)SDL_CancelGPUCommandBuffer(command);
+		return failed;
+	}
+	if (swapchain == NULL)
+	{
+		(void)SDL_CancelGPUCommandBuffer(command);
+		++g->swap_misses;
+		return g->swap_misses <= SWAP_MISS_LIMIT ? DD_TIMEOUT : DD_OK;
+	}
+	g->swap_misses = 0;
+	if (!upload(g, command, g->unsent))
+	{
+		/* A command buffer that holds a swapchain image is submitted, not cancelled. */
+		const dd_status failed = frame_failed("the upload to the window's texture");
 		(void)SDL_SubmitGPUCommandBuffer(command);
 		return failed;
 	}
+	memset(&g->unsent, 0, sizeof g->unsent);
 	bool shown = false;
-	if (swapchain != NULL && swap_width != 0 && swap_height != 0)
+	if (swap_width != 0 && swap_height != 0)
 	{
 		/* The frame's pixels where they overlap the swapchain's, one for one, and the rest cleared: the window is the
 		   size of the frame but for the moment of a resize, when what is shown is the last frame, clipped. */

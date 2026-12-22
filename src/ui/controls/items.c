@@ -12,6 +12,7 @@
 // shows, the snapshot's rows and the agent's actions; and the pieces of painting the kinds share. Nothing here
 // allocates: a record's state is its byte, and the walks keep their place in the collection's state.
 
+#include "controls_internal.h"
 #include "items.h"
 
 #include "libdesktop/text/case.h"
@@ -76,13 +77,293 @@ bool ui_items_selected(const ui_items* items, const ui_binding* b, uint32_t posi
 	return (ui_items_state(b, position) & UI_ITEM_SELECTED) != 0;
 }
 
+/* ---- The engine's blocks -------------------------------------------------------------------------------------- */
+
+enum
+{
+	INDEX_LEAST = 64, /* fewer positions than this are looked for by a scan: an index is no faster */
+	SELECTED_KEYS = 16,
+	MARK_EVERY = 256 /* a flow keeps a mark before every this many lines */
+};
+
+/* Where a flow's walk stood before a line: the top of its block, and the kind's walk state. */
+typedef struct flow_mark
+{
+	float y;
+	uint32_t walk;
+} flow_mark;
+
+struct ui_items_cache
+{
+	const dd_allocator* alloc;
+	/* The key index: a slot holds a position + 1, placed by its key's hash; 0 is empty. Built for one binding,
+	   whose records, order, ring and generation it names, and built again for another. */
+	uint32_t* slots;
+	uint32_t slot_count; /* a power of two */
+	bool indexed;
+	const void* records;
+	const uint32_t* order;
+	uint32_t count;
+	uint32_t order_count;
+	uint32_t ring_first;
+	uint32_t generation;
+	/* The selection's keys while there are few: what a click's clear walks in place of every record. */
+	uint64_t keys[SELECTED_KEYS];
+	uint32_t key_count;
+	bool keys_over; /* more are selected than it holds, or which is not known */
+	/* A flow's marks: marks[i] stands before line i * MARK_EVERY; the first mark_count are good, for the shape
+	   below. */
+	flow_mark* marks;
+	uint32_t mark_cap;
+	uint32_t mark_count;
+	float shape_width;
+	float shape_pad;
+	uint32_t shape_walk;
+	uint32_t shape_lines;
+	uint64_t shape_metrics;
+	/* Each line as the last whole walk took it, where the kind's metrics let a flow be kept between layouts: its
+	   block's height, the walk after it, and whether its record was open. */
+	float* sizes;
+	uint32_t* walks;
+	uint8_t* opens;
+	uint32_t line_cap;
+	bool lines_known;
+	float total; /* the extent, while lines_known */
+	/* The kind's own block: what it keeps between calls, good while kind_known. */
+	void* kind;
+	size_t kind_size;
+	bool kind_known;
+};
+
+static void* cache_alloc(const ui_items_cache* m, size_t size)
+{
+	return m->alloc->alloc(m->alloc->ctx, size);
+}
+
+static void cache_free(const ui_items_cache* m, void* p, size_t size)
+{
+	if (p != NULL)
+	{
+		m->alloc->free(m->alloc->ctx, p, size);
+	}
+}
+
+static void cache_drop_lines(ui_items_cache* m)
+{
+	cache_free(m, m->sizes, (size_t)m->line_cap * sizeof *m->sizes);
+	cache_free(m, m->walks, (size_t)m->line_cap * sizeof *m->walks);
+	cache_free(m, m->opens, (size_t)m->line_cap * sizeof *m->opens);
+	m->sizes = NULL;
+	m->walks = NULL;
+	m->opens = NULL;
+	m->line_cap = 0;
+	m->lines_known = false;
+}
+
+/* The engine's blocks, from the context's allocator, the first time a collection is shown or bound; none where the
+   allocator refuses, and the engine does without. */
+static void cache_open(ui_ctx* c, ui_items* it)
+{
+	const dd_allocator* a = c->scratch != NULL ? c->scratch->alloc : NULL;
+	ui_items_cache* m;
+	if (it->cache != NULL || a == NULL)
+	{
+		return;
+	}
+	m = (ui_items_cache*)a->alloc(a->ctx, sizeof *m);
+	if (m != NULL)
+	{
+		memset(m, 0, sizeof *m);
+		m->alloc = a;
+		m->keys_over = true;
+	}
+	it->cache = m;
+}
+
+void ui_items_close(ui_items* items)
+{
+	ui_items_cache* m = items->cache;
+	if (m == NULL)
+	{
+		return;
+	}
+	cache_free(m, m->slots, (size_t)m->slot_count * sizeof *m->slots);
+	cache_free(m, m->marks, (size_t)m->mark_cap * sizeof *m->marks);
+	cache_drop_lines(m);
+	cache_free(m, m->kind, m->kind_size);
+	items->cache = NULL;
+	m->alloc->free(m->alloc->ctx, m, sizeof *m);
+}
+
+static uint32_t key_slot(uint64_t key, uint32_t mask)
+{
+	return (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+}
+
+static bool index_current(const ui_items_cache* m, const ui_binding* b)
+{
+	return m->indexed && m->records == b->records && m->order == b->order && m->count == b->count &&
+	       m->order_count == b->order_count && m->ring_first == b->ring_first && m->generation == b->generation;
+}
+
+static bool index_build(ui_items_cache* m, const ui_binding_reader* r)
+{
+	const ui_binding* b = r->binding;
+	uint32_t want = INDEX_LEAST;
+	uint32_t mask;
+	m->indexed = false;
+	while (want < r->positions && want < 0x40000000u)
+	{
+		want <<= 1;
+	}
+	want <<= 1;
+	if (m->slot_count != want)
+	{
+		cache_free(m, m->slots, (size_t)m->slot_count * sizeof *m->slots);
+		m->slots = (uint32_t*)cache_alloc(m, (size_t)want * sizeof *m->slots);
+		m->slot_count = m->slots != NULL ? want : 0;
+		if (m->slots == NULL)
+		{
+			return false;
+		}
+	}
+	memset(m->slots, 0, (size_t)want * sizeof *m->slots);
+	mask = want - 1;
+	for (uint32_t p = 0; p < r->positions; ++p)
+	{
+		const uint64_t key = ui_reader_key(r, ui_reader_at(r, p));
+		uint32_t s;
+		if (key == 0)
+		{
+			continue;
+		}
+		for (s = key_slot(key, mask); m->slots[s] != 0; s = (s + 1) & mask)
+		{
+		}
+		m->slots[s] = p + 1;
+	}
+	m->records = b->records;
+	m->order = b->order;
+	m->count = b->count;
+	m->order_count = b->order_count;
+	m->ring_first = b->ring_first;
+	m->generation = b->generation;
+	m->indexed = true;
+	return true;
+}
+
 uint32_t ui_items_find(const ui_items* items, uint64_t key)
 {
-	if (key == 0 || positions(&items->binding) == 0)
+	const ui_binding* b = &items->binding;
+	const uint32_t n = positions(b);
+	ui_items_cache* m = items->cache;
+	ui_binding_reader r;
+	if (key == 0 || n == 0)
 	{
 		return UINT32_MAX;
 	}
-	return ui_binding_find(&items->binding, key, items->focus_at);
+	if (m == NULL || n < INDEX_LEAST)
+	{
+		return ui_binding_find(b, key, items->focus_at);
+	}
+	r = ui_binding_read(b);
+	if (!index_current(m, b) && !index_build(m, &r))
+	{
+		return ui_binding_find(b, key, items->focus_at);
+	}
+	/* Each slot's key is read again from its record: a hit is what is bound now. A key is an identity, which the
+	   application changes in place only with ui_changed for every record or a binding again. */
+	for (uint32_t s = key_slot(key, m->slot_count - 1); m->slots[s] != 0; s = (s + 1) & (m->slot_count - 1))
+	{
+		const uint32_t p = m->slots[s] - 1;
+		if (p < r.positions && ui_reader_key(&r, ui_reader_at(&r, p)) == key)
+		{
+			return p;
+		}
+	}
+	return UINT32_MAX;
+}
+
+/* The selection's keys: one selected or let go. */
+static void keys_note(ui_items* it, uint64_t key, bool on)
+{
+	ui_items_cache* m = it->cache;
+	if (m == NULL || m->keys_over)
+	{
+		return;
+	}
+	for (uint32_t i = 0; i < m->key_count; ++i)
+	{
+		if (m->keys[i] == key)
+		{
+			if (!on)
+			{
+				m->keys[i] = m->keys[m->key_count - 1];
+				m->key_count -= 1;
+			}
+			return;
+		}
+	}
+	if (on)
+	{
+		if (m->key_count < SELECTED_KEYS)
+		{
+			m->keys[m->key_count++] = key;
+		}
+		else
+		{
+			m->keys_over = true;
+		}
+	}
+}
+
+void ui_items_forget(ui_items* items)
+{
+	if (items->cache != NULL)
+	{
+		items->cache->indexed = false;
+		items->cache->kind_known = false;
+	}
+}
+
+void* ui_items_kind_block(ui_items* items, size_t size, bool* fresh)
+{
+	ui_items_cache* m = items->cache;
+	*fresh = true;
+	if (m == NULL || size == 0)
+	{
+		return NULL;
+	}
+	if (m->kind_size != size)
+	{
+		cache_free(m, m->kind, m->kind_size);
+		m->kind = cache_alloc(m, size);
+		m->kind_size = m->kind != NULL ? size : 0;
+		m->kind_known = false;
+	}
+	if (m->kind != NULL)
+	{
+		*fresh = !m->kind_known;
+		m->kind_known = true;
+	}
+	return m->kind;
+}
+
+void ui_items_kind_stale(ui_items* items)
+{
+	if (items->cache != NULL)
+	{
+		items->cache->kind_known = false;
+	}
+}
+
+static void keys_reset(ui_items* it, bool over)
+{
+	if (it->cache != NULL)
+	{
+		it->cache->key_count = 0;
+		it->cache->keys_over = over;
+	}
 }
 
 /* Sets or clears bits of a record's state byte, writing it only where it changes. */
@@ -342,13 +623,17 @@ static uint32_t grid_column_at(const ui_items_geo* g, float x)
 {
 	const float pitch = g->cell_width + g->gap_x;
 	const uint32_t columns = grid_columns(g);
+	if (pitch <= 0.0f)
+	{
+		return g->centered_strip ? (g->center_column < columns ? g->center_column : 0) : 0;
+	}
 	if (g->centered_strip)
 	{
 		const double column = (double)g->center_column + floor(((double)x - (double)g->inset) / (double)pitch);
 		return column <= 0.0 ? 0 : column < (double)columns ? (uint32_t)column : columns - 1;
 	}
 	float column;
-	if (pitch <= 0.0f || x <= g->inset)
+	if (x <= g->inset)
 	{
 		return 0;
 	}
@@ -673,20 +958,71 @@ static uint32_t flow_lines(const ui_items_geo* g)
 	return positions(g->binding) + (g->trailing_heading ? 1u : 0u);
 }
 
-/* Where a walk to content y and position starts: the anchor, where it lies at or before both, else the origin. */
+/* Whether the marks were walked for this flow's shape. */
+static bool marks_fit(const ui_items_cache* m, const ui_items_geo* g)
+{
+	return m != NULL && m->mark_count != 0 && m->shape_width == g->width && m->shape_pad == g->pad &&
+	       m->shape_walk == g->walk && m->shape_lines == flow_lines(g) && m->shape_metrics == g->metrics;
+}
+
+/* Where a walk to content y and position starts: the latest of the marks and the anchor that lies at or before both,
+   else the origin. */
 static flow_cursor flow_start(const ui_items_geo* g, float y, uint32_t position)
 {
 	const ui_items* it = g->items;
-	if (it != NULL && it->anchor_at != 0 && it->anchor_at < flow_lines(g) && it->anchor_y <= y &&
-	    it->anchor_at <= position)
+	const ui_items_cache* m = it != NULL ? it->cache : NULL;
+	flow_cursor best = flow_origin(g);
+	if (marks_fit(m, g) && m->marks[0].y <= y)
 	{
-		flow_cursor f;
-		f.position = it->anchor_at;
-		f.walk = it->anchor_walk;
-		f.y = it->anchor_y;
-		return f;
+		uint32_t lo = 0;
+		uint32_t hi = m->mark_count - 1;
+		if (position / MARK_EVERY < hi)
+		{
+			hi = position / MARK_EVERY;
+		}
+		while (lo < hi)
+		{
+			const uint32_t mid = lo + (hi - lo + 1) / 2;
+			if (m->marks[mid].y <= y)
+			{
+				lo = mid;
+			}
+			else
+			{
+				hi = mid - 1;
+			}
+		}
+		best.position = lo * MARK_EVERY;
+		best.walk = m->marks[lo].walk;
+		best.y = m->marks[lo].y;
 	}
-	return flow_origin(g);
+	if (it != NULL && it->anchor_at != 0 && it->anchor_at < flow_lines(g) && it->anchor_y <= y &&
+	    it->anchor_at <= position && it->anchor_at > best.position)
+	{
+		best.position = it->anchor_at;
+		best.walk = it->anchor_walk;
+		best.y = it->anchor_y;
+	}
+	return best;
+}
+
+/* The latest mark before position: where a walk back past position's start begins; the origin for none. */
+static flow_cursor flow_before(const ui_items_geo* g, uint32_t position)
+{
+	const ui_items_cache* m = g->items != NULL ? g->items->cache : NULL;
+	flow_cursor f = flow_origin(g);
+	if (position != 0 && marks_fit(m, g))
+	{
+		uint32_t i = (position - 1) / MARK_EVERY;
+		if (i >= m->mark_count)
+		{
+			i = m->mark_count - 1;
+		}
+		f.position = i * MARK_EVERY;
+		f.walk = m->marks[i].walk;
+		f.y = m->marks[i].y;
+	}
+	return f;
 }
 
 /* The line of the cursor's position, and the cursor moved past its block. */
@@ -730,26 +1066,227 @@ static ui_items_spot flow_spot(const ui_items_geo* g, uint32_t kind, flow_cursor
 	return spot;
 }
 
-void ui_items_flow_reset(ui_items* items)
+static void anchor_reset(ui_items* items)
 {
 	items->anchor_at = 0;
 	items->anchor_walk = 0;
 	items->anchor_y = 0.0f;
 }
 
+void ui_items_flow_reset(ui_items* items)
+{
+	anchor_reset(items);
+	if (items->cache != NULL)
+	{
+		items->cache->mark_count = 0;
+		items->cache->lines_known = false;
+	}
+}
+
+/* A line changed at position: the marks at or before it hold, and a walk resumes from the last of them. */
+static void flow_reset_from(ui_items* items, uint32_t position)
+{
+	ui_items_cache* m = items->cache;
+	if (items->anchor_at > position)
+	{
+		anchor_reset(items);
+	}
+	if (m != NULL)
+	{
+		if (m->mark_count > position / MARK_EVERY + 1)
+		{
+			m->mark_count = position / MARK_EVERY + 1;
+		}
+		m->lines_known = false;
+	}
+}
+
+/* What a line holds of its record's bits: whether it is open, and whether it shows. */
+static uint8_t flow_open(const ui_items_geo* g, uint32_t position, const ui_items_line* line)
+{
+	const bool open = position < positions(g->binding) && has_state(g->binding) &&
+	                  (ui_items_state(g->binding, position) & UI_ITEM_EXPANDED) != 0;
+	return (uint8_t)((open ? 1u : 0u) | (line->height > 0.0f ? 2u : 0u));
+}
+
+static bool cache_marks(ui_items_cache* m, uint32_t need)
+{
+	if (m->mark_cap < need)
+	{
+		uint32_t cap = m->mark_cap != 0 ? m->mark_cap : 16;
+		while (cap < need)
+		{
+			cap *= 2;
+		}
+		cache_free(m, m->marks, (size_t)m->mark_cap * sizeof *m->marks);
+		m->mark_count = 0;
+		m->marks = (flow_mark*)cache_alloc(m, (size_t)cap * sizeof *m->marks);
+		m->mark_cap = m->marks != NULL ? cap : 0;
+	}
+	return m->marks != NULL;
+}
+
+static bool cache_lines(ui_items_cache* m, uint32_t need)
+{
+	if (m->line_cap < need || m->sizes == NULL)
+	{
+		uint32_t cap = 256;
+		while (cap < need)
+		{
+			cap *= 2;
+		}
+		cache_drop_lines(m);
+		m->mark_count = 0;
+		m->sizes = (float*)cache_alloc(m, (size_t)cap * sizeof *m->sizes);
+		m->walks = (uint32_t*)cache_alloc(m, (size_t)cap * sizeof *m->walks);
+		m->opens = (uint8_t*)cache_alloc(m, (size_t)cap * sizeof *m->opens);
+		if (m->sizes == NULL || m->walks == NULL || m->opens == NULL)
+		{
+			cache_drop_lines(m);
+			return false;
+		}
+		m->line_cap = cap;
+	}
+	return true;
+}
+
+/* The flow's extent: every line walked, marks left along the way. Where the kind names its metrics, the lines are
+   kept, so that the next asks the walk only from the first line changed since - or not at all. */
 static float flow_extent(ui_items_geo* g)
 {
 	const uint32_t n = flow_lines(g);
+	ui_items_cache* m = g->items != NULL ? g->items->cache : NULL;
 	flow_cursor f = flow_origin(g);
+	bool lines = false;
+	if (m == NULL)
+	{
+		while (f.position < n)
+		{
+			(void)flow_take(g, &f);
+		}
+		if (g->items != NULL)
+		{
+			anchor_reset(g->items);
+		}
+		return f.y + g->pad;
+	}
+	if (g->metrics != 0 && marks_fit(m, g) && m->sizes != NULL)
+	{
+		if (m->lines_known)
+		{
+			return m->total;
+		}
+		f.position = (m->mark_count - 1) * MARK_EVERY;
+		f.walk = m->marks[m->mark_count - 1].walk;
+		f.y = m->marks[m->mark_count - 1].y;
+		lines = true;
+	}
+	else
+	{
+		m->mark_count = 0;
+		m->lines_known = false;
+		m->shape_width = g->width;
+		m->shape_pad = g->pad;
+		m->shape_walk = g->walk;
+		m->shape_lines = n;
+		m->shape_metrics = g->metrics;
+		lines = g->metrics != 0 && cache_lines(m, n);
+		if (!cache_marks(m, n / MARK_EVERY + 1))
+		{
+			lines = false;
+		}
+	}
 	while (f.position < n)
+	{
+		const uint32_t at = f.position;
+		ui_items_line line;
+		if (at % MARK_EVERY == 0 && m->marks != NULL)
+		{
+			m->marks[at / MARK_EVERY].y = f.y;
+			m->marks[at / MARK_EVERY].walk = f.walk;
+			m->mark_count = at / MARK_EVERY + 1;
+		}
+		line = flow_take(g, &f);
+		if (lines)
+		{
+			m->sizes[at] = line.heading + line.height;
+			m->walks[at] = f.walk;
+			m->opens[at] = flow_open(g, at, &line);
+		}
+	}
+	anchor_reset(g->items);
+	m->total = f.y + g->pad;
+	m->lines_known = lines;
+	return m->total;
+}
+
+bool ui_items_changed(ui_items_geo* g, uint64_t key)
+{
+	ui_items* it = g->items;
+	ui_items_cache* m = it != NULL ? it->cache : NULL;
+	uint32_t p;
+	uint32_t i;
+	flow_cursor f;
+	ui_items_line line;
+	float delta;
+	if (it == NULL)
+	{
+		return true;
+	}
+	if (key == 0 || g->metrics == 0 || !marks_fit(m, g) || !m->lines_known || m->sizes == NULL)
+	{
+		ui_items_flow_reset(it);
+		return true;
+	}
+	p = ui_items_find(it, key);
+	i = p != UINT32_MAX ? p / MARK_EVERY : UINT32_MAX;
+	if (p == UINT32_MAX || i >= m->mark_count)
+	{
+		ui_items_flow_reset(it);
+		return true;
+	}
+	f.position = i * MARK_EVERY;
+	f.walk = m->marks[i].walk;
+	f.y = m->marks[i].y;
+	while (f.position < p)
 	{
 		(void)flow_take(g, &f);
 	}
-	if (g->items != NULL)
+	line = flow_take(g, &f);
+	if (flow_open(g, p, &line) != m->opens[p])
 	{
-		ui_items_flow_reset(g->items);
+		/* Opening or closing shows or hides the lines under it: after it, where they follow it; else anywhere. */
+		if (g->forward)
+		{
+			flow_reset_from(it, p);
+		}
+		else
+		{
+			ui_items_flow_reset(it);
+		}
+		return true;
 	}
-	return f.y + g->pad;
+	if (f.walk != m->walks[p])
+	{
+		flow_reset_from(it, p);
+		return true;
+	}
+	delta = line.heading + line.height - m->sizes[p];
+	if (delta == 0.0f)
+	{
+		return false;
+	}
+	m->sizes[p] += delta;
+	m->total += delta;
+	for (uint32_t j = i + 1; j < m->mark_count; ++j)
+	{
+		m->marks[j].y += delta;
+	}
+	if (it->anchor_at > p)
+	{
+		it->anchor_y += delta;
+	}
+	return true;
 }
 
 static void flow_visit(ui_items_geo* g, ld_rectf content, ui_items_visit_fn* fn, void* ctx)
@@ -881,11 +1418,23 @@ static uint32_t flow_end(ui_items_geo* g, bool last)
 	flow_cursor f;
 	if (last)
 	{
-		const flow_cursor start = flow_start(g, INFINITY, UINT32_MAX);
+		flow_cursor start = flow_start(g, INFINITY, UINT32_MAX);
 		uint32_t found = flow_last_from(g, start);
-		if (found == UINT32_MAX && start.position != 0)
+		/* Back a mark at a time, each walked to the start before it: the last that shows may lie far back. */
+		while (found == UINT32_MAX && start.position != 0)
 		{
-			found = flow_last_from(g, flow_origin(g));
+			const uint32_t to = start.position;
+			start = flow_before(g, to);
+			f = start;
+			while (f.position < to)
+			{
+				const flow_cursor at = f;
+				const ui_items_line line = flow_take(g, &f);
+				if (line.height > 0.0f)
+				{
+					found = at.position;
+				}
+			}
 		}
 		return found;
 	}
@@ -933,10 +1482,11 @@ static uint32_t flow_previous(ui_items_geo* g, uint32_t position)
 			found = at.position;
 		}
 	}
-	if (found == UINT32_MAX && from != 0)
+	for (uint32_t to = from; found == UINT32_MAX && to != 0;)
 	{
-		f = flow_origin(g);
-		while (f.position < from)
+		f = flow_before(g, to);
+		const uint32_t back = f.position;
+		while (f.position < to)
 		{
 			const flow_cursor at = f;
 			const ui_items_line line = flow_take(g, &f);
@@ -945,6 +1495,7 @@ static uint32_t flow_previous(ui_items_geo* g, uint32_t position)
 				found = at.position;
 			}
 		}
+		to = back;
 	}
 	return found;
 }
@@ -1068,19 +1619,34 @@ static float rows_extent(const ui_items_geo* g)
 	return g->rows_extent;
 }
 
+static uint32_t rows_first_section_after(const ui_items_row_section* sections, uint32_t count, float y)
+{
+	uint32_t lo = 0;
+	uint32_t hi = count;
+	while (lo < hi)
+	{
+		const uint32_t mid = lo + (hi - lo) / 2u;
+		if (sections[mid].bottom <= y)
+		{
+			lo = mid + 1u;
+		}
+		else
+		{
+			hi = mid;
+		}
+	}
+	return lo;
+}
+
 static void rows_visit(const ui_items_geo* g, ld_rectf content, ui_items_visit_fn* fn, void* ctx)
 {
 	const float top = content.y;
 	const float bottom = content.y + content.height;
 	const bool headed = g->binding->section_count != 0 && g->heading > 0.0f;
-	uint32_t s;
-	for (s = 0; s < g->row_section_count; ++s)
+	uint32_t s = rows_first_section_after(g->row_sections, g->row_section_count, top);
+	for (; s < g->row_section_count; ++s)
 	{
 		const ui_items_row_section* sec = &g->row_sections[s];
-		if (sec->bottom <= top)
-		{
-			continue;
-		}
 		if (sec->top >= bottom)
 		{
 			break;
@@ -1162,17 +1728,13 @@ static ui_items_spot rows_hit(const ui_items_geo* g, ld_pointf at)
 {
 	const bool headed = g->binding->section_count != 0 && g->heading > 0.0f;
 	ui_items_spot none;
-	uint32_t s;
+	const uint32_t s = rows_first_section_after(g->row_sections, g->row_section_count, at.y);
 	memset(&none, 0, sizeof none);
 	none.section = UINT32_MAX;
-	for (s = 0; s < g->row_section_count; ++s)
+	if (s < g->row_section_count)
 	{
 		const ui_items_row_section* sec = &g->row_sections[s];
-		if (at.y < sec->top)
-		{
-			break;
-		}
-		if (at.y < sec->bottom)
+		if (at.y >= sec->top && at.y < sec->bottom)
 		{
 			if (headed && at.y < sec->top + g->heading)
 			{
@@ -1198,7 +1760,6 @@ static ui_items_spot rows_hit(const ui_items_geo* g, ld_pointf at)
 					}
 				}
 			}
-			return none;
 		}
 	}
 	return none;
@@ -1481,14 +2042,16 @@ ld_pointf ui_items_to_content(const ui_items_geo* g, ld_pointf view)
 ui_selection ui_items_selection(const ui_items* items)
 {
 	ui_selection s;
+	memset(&s, 0, sizeof s);
 	s.focus = items->focus;
 	s.anchor = items->anchor;
 	s.count = items->selected;
-	s.reserved = 0;
 	return s;
 }
 
-/* Selects or deselects a record, counting the selection; whether it changed. */
+static void settle_bits(ui_items* it, bool rebound);
+
+/* Selects or deselects a record that shows, counting the selection; whether it changed. */
 static bool set_selected(ui_items* it, uint8_t* record, bool on)
 {
 	const ui_binding* b = &it->binding;
@@ -1498,6 +2061,7 @@ static bool set_selected(ui_items* it, uint8_t* record, bool on)
 		return false;
 	}
 	mark(b, record, UI_ITEM_SELECTED, on);
+	keys_note(it, ui_record_key(b, record), on);
 	if (on)
 	{
 		it->selected += 1;
@@ -1509,30 +2073,78 @@ static bool set_selected(ui_items* it, uint8_t* record, bool on)
 	return true;
 }
 
-/* Deselects every record, those the order leaves out too; whether any was selected. */
+/* Deselects every record but keep's, those the order leaves out too; whether any was selected. While the selection's
+   keys are known and none is hidden, it walks them; else every record. */
 static bool clear_except(ui_items* it, uint64_t keep)
 {
 	const ui_binding* b = &it->binding;
+	const ui_items_cache* m = it->cache;
+	ui_binding_reader r;
 	bool changed = false;
-	uint32_t i;
-	if (!has_state(b) || it->selected == 0)
+	bool kept = false;
+	if (!has_state(b) || (it->selected == 0 && it->hidden_selected == 0))
 	{
 		return false;
 	}
-	if (it->selected == 1)
+	if (it->hidden_selected == 0 && m != NULL && !m->keys_over)
 	{
-		const uint32_t p = ui_items_find(it, it->focus);
-		if (p != UINT32_MAX && it->focus != keep && set_selected(it, ui_items_record(b, p), false))
+		uint64_t keys[SELECTED_KEYS];
+		const uint32_t n = m->key_count;
+		bool found = true;
+		memcpy(keys, m->keys, sizeof keys);
+		for (uint32_t i = 0; i < n; ++i)
 		{
-			return true;
+			const uint32_t p = keys[i] != keep ? ui_items_find(it, keys[i]) : UINT32_MAX;
+			if (p != UINT32_MAX)
+			{
+				changed = set_selected(it, ui_items_record(b, p), false) || changed;
+			}
+			else if (keys[i] != keep)
+			{
+				found = false;
+			}
+			else
+			{
+				kept = true;
+			}
 		}
-	}
-	for (i = 0; i < b->count; ++i)
-	{
-		uint8_t* r = ui_binding_at(b, i);
-		if ((ui_record_state(b, r) & UI_ITEM_SELECTED) != 0 && (keep == 0 || ui_record_key(b, r) != keep))
+		/* The keys are the whole selection where the count agrees; else the records are walked. */
+		if (found && it->selected == (kept ? 1u : 0u))
 		{
-			changed = set_selected(it, r, false) || changed;
+			return changed;
+		}
+		kept = false;
+	}
+	r = ui_binding_read(b);
+	keys_reset(it, false);
+	for (uint32_t i = 0; i < r.count; ++i)
+	{
+		uint8_t* record = ui_reader_record(&r, i);
+		const uint8_t was = ui_reader_state(&r, record);
+		if ((was & UI_ITEM_SELECTED) == 0)
+		{
+			continue;
+		}
+		if (keep != 0 && ui_reader_key(&r, record) == keep)
+		{
+			kept = true;
+			continue;
+		}
+		ui_reader_set_state(&r, record, (uint8_t)(was & ~UI_ITEM_SELECTED));
+		changed = true;
+	}
+	it->selected = 0;
+	it->hidden_selected = 0;
+	if (kept)
+	{
+		keys_note(it, keep, true);
+		if (ui_items_find(it, keep) != UINT32_MAX)
+		{
+			it->selected = 1;
+		}
+		else
+		{
+			it->hidden_selected = 1;
 		}
 	}
 	return changed;
@@ -1651,7 +2263,7 @@ bool ui_items_reveal_position(ui_items_call* k, uint32_t position)
 		r.height += r.y;
 		r.y = 0.0f;
 	}
-	bottom = k->items->scroll.content.height;
+	bottom = (float)k->items->scroll.content.height;
 	if (bottom - (r.y + r.height) <= k->geo.pad + k->geo.gap_y + 0.5f && bottom > r.y + r.height)
 	{
 		r.height = bottom - r.y;
@@ -1660,7 +2272,7 @@ bool ui_items_reveal_position(ui_items_call* k, uint32_t position)
 	{
 		return false;
 	}
-	k->geo.offset = k->items->scroll.offset;
+	k->geo.offset = ui_scroller_offset(&k->items->scroll);
 	ui_ctx_dirty(k->c);
 	return true;
 }
@@ -1715,7 +2327,7 @@ void ui_items_click(ui_items_call* k, uint32_t position, uint16_t mods)
 	}
 	else
 	{
-		const bool alone = it->selected == 1 && ui_items_selected(it, b, position);
+		const bool alone = it->selected == 1 && it->hidden_selected == 0 && ui_items_selected(it, b, position);
 		if (!alone)
 		{
 			changed = clear_except(it, k->gallery_selection ? 0 : k->selection_pin);
@@ -1863,8 +2475,8 @@ bool ui_items_rename_begin(ui_items_call* k, uint64_t key)
 	}
 	buffer.p[n] = 0;
 	ui_line_reset(&it->rename, buffer);
-	stem = n;
-	for (i = n; i > 1; --i)
+	stem = it->rename.len;
+	for (i = it->rename.len; i > 1; --i)
 	{
 		if (buffer.p[i - 1] == '.')
 		{
@@ -1995,10 +2607,11 @@ void ui_items_range(ui_items_call* k)
 	range.first = r.first != UINT32_MAX ? r.first : 0;
 	range.count = r.first != UINT32_MAX ? r.last - r.first + 1 : 0;
 	range.total = positions(&it->binding);
-	if (range.first != it->first || r.count != it->shown)
+	if (range.first != it->first || r.count != it->shown || range.count != it->span)
 	{
 		it->first = range.first;
 		it->shown = r.count;
+		it->span = range.count;
 		it->due = (uint8_t)(it->due | UI_ITEMS_DUE_RANGE);
 	}
 	if ((it->due & UI_ITEMS_DUE_RANGE) == 0)
@@ -2103,14 +2716,14 @@ static bool type_ahead(ui_items_call* k, dd_string text)
 	s.binding = b;
 	s.prefix = dd_string_make(it->typed, it->typed_len);
 	s.found = UINT32_MAX;
-	first = txt_utf8_pop(s.prefix, &i);
+	first = txt_to_lower(txt_utf8_pop(s.prefix, &i));
 	if (i == s.prefix.len)
 	{
 		repeated = false;
 	}
 	while (repeated && i < s.prefix.len)
 	{
-		repeated = txt_utf8_pop(s.prefix, &i) == first;
+		repeated = txt_to_lower(txt_utf8_pop(s.prefix, &i)) == first;
 	}
 	if (repeated)
 	{
@@ -2165,10 +2778,19 @@ static void hold_selection(ui_items* it, bool hold)
 	{
 		return;
 	}
-	for (i = 0; i < b->count; ++i)
 	{
-		uint8_t* r = ui_binding_at(b, i);
-		mark(b, r, UI_ITEM_TRANSIENT, hold && (ui_record_state(b, r) & UI_ITEM_SELECTED) != 0);
+		const ui_binding_reader r = ui_binding_read(b);
+		for (i = 0; i < r.count; ++i)
+		{
+			uint8_t* record = ui_reader_record(&r, i);
+			const uint8_t was = ui_reader_state(&r, record);
+			const bool on = hold && (was & UI_ITEM_SELECTED) != 0;
+			const uint8_t now = on ? (uint8_t)(was | UI_ITEM_TRANSIENT) : (uint8_t)(was & ~UI_ITEM_TRANSIENT);
+			if (now != was)
+			{
+				ui_reader_set_state(&r, record, now);
+			}
+		}
 	}
 }
 
@@ -2243,12 +2865,19 @@ static void band_end(ui_items_call* k, bool cancel)
 	ui_items* it = k->items;
 	if (k->gallery_selection && cancel && has_state(&it->binding))
 	{
-		const ui_binding* b = &it->binding;
-		for (uint32_t i = 0; i < b->count; ++i)
+		const ui_binding_reader r = ui_binding_read(&it->binding);
+		for (uint32_t i = 0; i < r.count; ++i)
 		{
-			uint8_t* r = ui_binding_at(b, i);
-			(void)set_selected(it, r, (ui_record_state(b, r) & UI_ITEM_TRANSIENT) != 0);
+			uint8_t* record = ui_reader_record(&r, i);
+			const uint8_t was = ui_reader_state(&r, record);
+			const uint8_t now = (was & UI_ITEM_TRANSIENT) != 0 ? (uint8_t)(was | UI_ITEM_SELECTED)
+			                                                   : (uint8_t)(was & ~UI_ITEM_SELECTED);
+			if (now != was)
+			{
+				ui_reader_set_state(&r, record, now);
+			}
 		}
+		settle_bits(it, false);
 	}
 	if (k->gallery_selection || (it->pressed_mods & UI_MOD_CTRL) != 0)
 	{
@@ -2292,7 +2921,7 @@ static bool scrolled(ui_items_call* k, const ui_input* in)
 	{
 		return false;
 	}
-	k->geo.offset = k->items->scroll.offset;
+	k->geo.offset = ui_scroller_offset(&k->items->scroll);
 	if (k->gallery_selection && k->items->drag == UI_DRAG_BAND)
 	{
 		const ld_pointf to = k->items->drag_to;
@@ -2336,10 +2965,17 @@ static void track_hot(ui_items_call* k, ld_pointf view)
 	}
 }
 
+/* The modifiers a selection reads: Command on macOS is every collection's Ctrl, as it is a gallery's everywhere. */
 static uint16_t items_mods(const ui_items_call* k, const ui_input* in)
 {
 	const uint16_t mods = (uint16_t)(in->mods & UI_MOD_MASK);
-	return k->gallery_selection && (mods & UI_MOD_META) != 0 ? (uint16_t)((mods & ~UI_MOD_META) | UI_MOD_CTRL) : mods;
+#if defined(__APPLE__)
+	const bool command = true;
+	(void)k;
+#else
+	const bool command = k->gallery_selection;
+#endif
+	return command && (mods & UI_MOD_META) != 0 ? (uint16_t)((mods & ~UI_MOD_META) | UI_MOD_CTRL) : mods;
 }
 
 static bool press(ui_items_call* k, const ui_input* in)
@@ -2409,7 +3045,7 @@ static bool press(ui_items_call* k, const ui_input* in)
 			it->pressed = key;
 			it->pressed_mods = mods;
 			it->pressed_on = selected ? PRESS_SELECTED : 0;
-			if (it->focus == key && selected && it->selected == 1)
+			if (it->focus == key && selected && it->selected == 1 && it->hidden_selected == 0)
 			{
 				it->pressed_on = (uint8_t)(it->pressed_on | PRESS_ALONE);
 			}
@@ -2484,6 +3120,10 @@ static bool move(ui_items_call* k, const ui_input* in)
 	}
 	if (it->drag != UI_DRAG_PENDING && it->drag != UI_DRAG_BAND)
 	{
+		if ((k->d->flags & UI_SCROLL_SPLIT_RAIL) != 0)
+		{
+			(void)scrolled(k, in);
+		}
 		track_hot(k, in->at);
 		return ld_rectf_contains(k->geo.area, in->at);
 	}
@@ -2500,7 +3140,7 @@ static bool move(ui_items_call* k, const ui_input* in)
 		}
 		if (by != 0.0f && ui_scroller_by(&it->scroll, ui_pointf(0.0f, by)))
 		{
-			k->geo.offset = it->scroll.offset;
+			k->geo.offset = ui_scroller_offset(&it->scroll);
 			ui_items_range(k);
 		}
 	}
@@ -2581,7 +3221,14 @@ static bool release(ui_items_call* k, const ui_input* in)
 	{
 		return false;
 	}
-	if (k->gallery_selection && (drag == UI_DRAG_PENDING || drag == UI_DRAG_BAND) && in->button != UI_POINTER_LEFT)
+	if ((on & PRESS_SECONDARY) != 0)
+	{
+		if (in->button != UI_POINTER_RIGHT)
+		{
+			return true;
+		}
+	}
+	else if ((drag == UI_DRAG_PENDING || drag == UI_DRAG_BAND) && in->button != UI_POINTER_LEFT)
 	{
 		return true;
 	}
@@ -2594,7 +3241,13 @@ static bool release(ui_items_call* k, const ui_input* in)
 		if (k->gallery_selection)
 		{
 			const uint32_t last = band_update(k, ui_items_to_content(&k->geo, in->at));
-			if (last != UINT32_MAX && it->selected != 0)
+			if (last == UINT32_MAX)
+			{
+				drag_cancel(k);
+				ui_input_cursor(k->input, UI_CURSOR_ARROW);
+				return true;
+			}
+			if (it->selected != 0)
 			{
 				it->anchor = ui_items_key(&it->binding, last);
 				(void)set_focus(it, it->anchor, last);
@@ -2609,17 +3262,6 @@ static bool release(ui_items_call* k, const ui_input* in)
 	if (k->gallery_selection && drag == UI_DRAG_BAND)
 	{
 		emit_select(k);
-		return true;
-	}
-	if (k->gallery_selection && drag == UI_DRAG_PENDING && key == 0 && (mods & (UI_MOD_CTRL | UI_MOD_SHIFT)) == 0)
-	{
-		const bool changed = clear_except(it, 0) || it->anchor != 0;
-		it->anchor = 0;
-		if (changed)
-		{
-			ui_ctx_dirty(k->c);
-			emit_select(k);
-		}
 		return true;
 	}
 	if ((on & PRESS_SECONDARY) != 0)
@@ -2765,12 +3407,6 @@ static bool keys(ui_items_call* k, const ui_input* in)
 	}
 	if (k->gallery_selection && (it->drag == UI_DRAG_PENDING || it->drag == UI_DRAG_BAND))
 	{
-		return true;
-	}
-	if (k->gallery_selection && in->key == UI_KEY_ESCAPE && mods == 0 && clear_except(it, 0))
-	{
-		ui_ctx_dirty(k->c);
-		emit_select(k);
 		return true;
 	}
 	if (positions(&it->binding) == 0 || alt)
@@ -2977,13 +3613,23 @@ bool ui_items_input(ui_items_call* k, const ui_input* in)
 	case UI_IN_POINTER_MOVE: return move(k, in);
 	case UI_IN_POINTER_UP: return release(k, in);
 	case UI_IN_POINTER_LEAVE:
+		if (it->scroll.hot != 0)
+		{
+			(void)scrolled(k, in);
+		}
 		if (it->hot != 0)
 		{
 			it->hot = 0;
 			ui_ctx_dirty(k->c);
 		}
 		return false;
-	case UI_IN_CAPTURE_LOST: drag_cancel(k); return true;
+	case UI_IN_CAPTURE_LOST:
+		if (it->scroll.dragging != 0)
+		{
+			return scrolled(k, in);
+		}
+		drag_cancel(k);
+		return true;
 	case UI_IN_WHEEL: return scrolled(k, in);
 	case UI_IN_KEY_DOWN: return keys(k, in);
 	case UI_IN_TEXT:
@@ -3047,37 +3693,79 @@ void ui_items_init(ui_items_call* k)
 	it->typed_len = 0;
 	it->stale = 1;
 	it->due = 0;
+	it->span = 0;
+	cache_open(k->c, it);
+	ui_items_forget(it);
 	ui_items_flow_reset(it);
 }
 
-/* Holds the records' bits to the binding: the count of the selection, the cursor's bit on its record alone, no record
-   left marked by a drag. */
+/* Holds the records' bits to the binding: the count of the selection (over visible positions), the cursor's bit on its
+   record alone, no record left marked by a drag. */
 static void settle_bits(ui_items* it, bool rebound)
 {
 	const ui_binding* b = &it->binding;
+	ui_binding_reader r;
+	uint32_t total = 0;
 	uint32_t i;
 	it->selected = 0;
+	it->hidden_selected = 0;
+	keys_reset(it, false);
 	if (!has_state(b))
 	{
 		it->selected = it->focus != 0 ? 1u : 0u;
 		return;
 	}
-	for (i = 0; i < b->count; ++i)
+	r = ui_binding_read(b);
+	/* Every record, those the order leaves out too: the selection's count and keys, and what a binding clears. */
+	for (i = 0; i < r.count; ++i)
 	{
-		uint8_t* r = ui_binding_at(b, i);
-		const uint8_t was = ui_record_state(b, r);
-		uint8_t now = rebound ? (uint8_t)(was & ~(UI_ITEM_DROP | UI_ITEM_TRANSIENT)) : was;
-		const bool focused = it->focus != 0 && ui_record_key(b, r) == it->focus;
-		now = focused ? (uint8_t)(now | UI_ITEM_FOCUSED) : (uint8_t)(now & ~UI_ITEM_FOCUSED);
+		uint8_t* record = ui_reader_record(&r, i);
+		const uint8_t was = ui_reader_state(&r, record);
+		uint8_t now = was;
+		if (rebound)
+		{
+			now = (uint8_t)(now & ~(UI_ITEM_DROP | UI_ITEM_TRANSIENT));
+		}
+		if (b->order == NULL)
+		{
+			const bool focused = it->focus != 0 && ui_reader_key(&r, record) == it->focus;
+			now = focused ? (uint8_t)(now | UI_ITEM_FOCUSED) : (uint8_t)(now & ~UI_ITEM_FOCUSED);
+		}
+		else if (rebound)
+		{
+			now = (uint8_t)(now & ~UI_ITEM_FOCUSED);
+		}
+		if ((now & UI_ITEM_SELECTED) != 0)
+		{
+			total += 1;
+			keys_note(it, ui_reader_key(&r, record), true);
+		}
+		if (now != was)
+		{
+			ui_reader_set_state(&r, record, now);
+		}
+	}
+	if (b->order == NULL)
+	{
+		it->selected = total;
+		return;
+	}
+	for (i = 0; i < r.positions; ++i)
+	{
+		uint8_t* record = ui_reader_at(&r, i);
+		const uint8_t was = ui_reader_state(&r, record);
+		const bool focused = it->focus != 0 && ui_reader_key(&r, record) == it->focus;
+		const uint8_t now = focused ? (uint8_t)(was | UI_ITEM_FOCUSED) : (uint8_t)(was & ~UI_ITEM_FOCUSED);
 		if ((now & UI_ITEM_SELECTED) != 0)
 		{
 			it->selected += 1;
 		}
 		if (now != was)
 		{
-			ui_record_set_state(b, r, now);
+			ui_reader_set_state(&r, record, now);
 		}
 	}
+	it->hidden_selected = total > it->selected ? total - it->selected : 0;
 }
 
 void ui_items_sync_selection(ui_items* it)
@@ -3131,6 +3819,8 @@ dd_status ui_items_bind(ui_ctx* c, ui_items* items, bool gallery_selection, cons
 	it->typed_len = 0;
 	it->stale = 1;
 	it->due = (uint8_t)(it->due | UI_ITEMS_DUE_RANGE);
+	cache_open(c, it);
+	ui_items_forget(it);
 	ui_items_flow_reset(it);
 	ui_ctx_relayout(k->c);
 	ui_ctx_dirty(k->c);
@@ -3142,8 +3832,11 @@ dd_status ui_items_bind(ui_ctx* c, ui_items* items, bool gallery_selection, cons
 		it->anchor = 0;
 		it->renaming = 0;
 		it->selected = 0;
+		it->hidden_selected = 0;
 		it->first = 0;
 		it->shown = 0;
+		it->span = 0;
+		keys_reset(it, false);
 		return DD_OK;
 	}
 	it->binding = bound->as.records;
@@ -3229,8 +3922,8 @@ bool ui_items_tick(ui_items_call* k, double now)
 		const float by = ui_clampf(distance * 0.25f, -16.0f, 16.0f);
 		if (by != 0.0f && ui_scroller_by(&it->scroll, ui_pointf(0.0f, by)))
 		{
-			const ld_pointf to = ui_pointf(it->drag_to.x, it->drag_to.y + it->scroll.offset.y - k->geo.offset.y);
-			k->geo.offset = it->scroll.offset;
+			const ld_pointf to = ui_pointf(it->drag_to.x, it->drag_to.y + (float)it->scroll.offset.y - k->geo.offset.y);
+			k->geo.offset = ui_scroller_offset(&it->scroll);
 			(void)band_update(k, to);
 			ui_ctx_wake(k->c, now + 0.016);
 			return true;
@@ -3391,9 +4084,9 @@ static bool snap_visit(void* ctx, const ui_items_spot* spot)
 	}
 	if (spot->kind == UI_ITEMS_SPOT_HEADING)
 	{
-		if (w->k->kind == UI_LIST && (w->k->control->flags & UI_LIST_LINKS) != 0)
+		if (w->k->link_headings != NULL)
 		{
-			return ui_list_visit_link_headings(w->k, spot, snap_link_heading, ctx);
+			return w->k->link_headings(w->k, spot, snap_link_heading, ctx);
 		}
 		return snap_heading(w, spot, false);
 	}
@@ -3416,7 +4109,7 @@ void ui_items_snapshot(ui_items_call* k, ui_snapshot_ctx* s, ui_snapshot_entry* 
 	{
 		node->actions |= UI_CAN_SCROLL;
 	}
-	if (it->scroll.content.height > it->scroll.viewport.height)
+	if (it->scroll.content.height > (double)it->scroll.viewport.height)
 	{
 		node->state |= UI_STATE_SCROLLABLE;
 	}
@@ -3507,7 +4200,7 @@ dd_status ui_items_act(ui_items_call* k, const ui_action* action)
 		}
 		if (ui_scroller_by(&it->scroll, action->delta))
 		{
-			k->geo.offset = it->scroll.offset;
+			k->geo.offset = ui_scroller_offset(&it->scroll);
 			ui_ctx_dirty(k->c);
 			ui_items_range(k);
 		}
@@ -3588,8 +4281,7 @@ dd_status ui_items_act(ui_items_call* k, const ui_action* action)
 
 ui_color ui_items_fade(ui_color color, float share)
 {
-	const float a = (float)(color >> 24) * ui_clampf(share, 0.0f, 1.0f);
-	return (color & 0x00FFFFFFu) | ((uint32_t)(a + 0.5f) << 24);
+	return ui_ctrl_color_fade(color, ui_clampf(share, 0.0f, 1.0f));
 }
 
 uint64_t ui_items_part(uint32_t what, uint64_t value)

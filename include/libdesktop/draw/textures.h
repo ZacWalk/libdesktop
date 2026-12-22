@@ -7,7 +7,7 @@
 
 // Purpose: the textures a draw list names by handle. A table is an instance of a fixed number of slots, made in one
 // block; a texture in it is a copy of the caller's pixels, one allocation from the allocator the table's configuration
-// names, or the caller's own pixels borrowed until it is removed. A ref is a slot and the generation that slot held
+// names, or the caller's own pixels borrowed, not copied, until it is removed (draw_textures_borrow). A ref is a slot and the generation that slot held
 // when the texture was put there, so a ref to a removed or cleared texture names nothing. A texture's pixels can be
 // replaced in place - a video surface's frames - and its version says how often they were. C17 that also compiles as
 // C++.
@@ -42,7 +42,9 @@ typedef struct draw_textures_config
 	/* The most textures the table holds at once: 1 to 1048576. */
 	uint32_t slots;
 	/* Where a copied texture's pixels come from, one allocation each, given back when it is removed, cleared or the
-	   table destroyed; it must outlive the table. Null: the table only borrows. */
+	   table destroyed; it must outlive the table. A panorama's levels, made the first time a texture is drawn as one,
+	   come from it too and are given back with the texture or when its pixels are replaced. Null: the table only
+	   borrows, and a panorama's levels are made in each frame's scratch. */
 	const dd_allocator* alloc;
 } draw_textures_config;
 
@@ -66,15 +68,26 @@ void draw_textures_destroy(draw_textures* textures, const dd_allocator* alloc);
    slot is taken; DD_NO_MEMORY when the allocator refuses. out is written only on success. */
 dd_status draw_textures_put(draw_textures* textures, dd_image_view view, draw_texture_ref* out);
 
-/* Holds view itself: its pixels are the caller's, and must stay valid and unchanged, but through
-   draw_textures_replace, until the texture is removed, the table cleared or destroyed. Errors as draw_textures_put,
-   but for the allocator's. */
+/* Holds view itself, not a copy, so a picture the caller already keeps is not held twice. Its pixels stay the caller's
+   and are read, never written, by draw_raster and by a backend's frame that names the ref, on the thread that owns the
+   table, only while that call runs. The caller keeps them valid and unchanged from this call until its release point:
+   the return of draw_textures_remove of the ref, draw_textures_clear or draw_textures_destroy, or, for pixels a
+   replacement supersedes, the return of the draw_textures_replace or draw_textures_replace_rect that gives the
+   texture its new view. Those calls must not run while a frame that reads the table does. The only way to change the
+   pixels is a replacement, which raises the version so a backend's upload and a panorama's kept levels are made
+   again; pixels written in place are drawn stale or torn. Errors as draw_textures_put, but for the allocator's: a
+   table with no allocator borrows. */
 dd_status draw_textures_borrow(draw_textures* textures, dd_image_view view, draw_texture_ref* out);
 
 /* The texture's pixels replaced by view's, which is the texture's size and format: copied into its copy, or held in
-   place of the borrowed view. Its version rises, so a backend that keeps an upload sends it again. DD_NOT_FOUND for a
+   place of the borrowed view, whose old pixels the caller may release once this returns. Its version rises, and levels
+   kept for drawing it as a panorama are given back, so a backend that keeps an upload sends it again. DD_NOT_FOUND for a
    stale ref; DD_INVALID_ARGUMENT for a view of another size or format, or one whose planes are inconsistent. */
 dd_status draw_textures_replace(draw_textures* textures, draw_texture_ref ref, dd_image_view view);
+
+/* As draw_textures_replace, recording that only dirty (clamped to the texture's bounds) changed since the previous
+   version, so a GPU backend whose cached copy is one version behind can upload only that sub-rectangle. */
+dd_status draw_textures_replace_rect(draw_textures* textures, draw_texture_ref ref, dd_image_view view, ld_rect dirty);
 
 /* Removes the texture a ref names, giving back its copy. Its slot is reused by a later put under a newer generation. A
    stale ref does nothing. */
@@ -90,6 +103,10 @@ const dd_image_view* draw_textures_get(const draw_textures* textures, draw_textu
 
 /* How many times the texture's pixels were replaced since it was put: zero at first. Zero for a stale ref. */
 uint32_t draw_textures_version(const draw_textures* textures, draw_texture_ref ref);
+
+/* When the texture's only change since since_version was a single sub-rectangle replacement, writes that rectangle to
+ *out and returns true. Otherwise returns false, meaning the caller should upload the whole texture. */
+bool draw_textures_dirty(const draw_textures* textures, draw_texture_ref ref, uint32_t since_version, ld_rect* out);
 
 /* How many textures the table holds now. */
 size_t draw_textures_count(const draw_textures* textures);

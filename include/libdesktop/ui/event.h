@@ -127,7 +127,12 @@ typedef enum ui_event_type
 	                    the control's state says what. A viewer's inspect emits it as it begins and as it ends
 	                    (ui_viewer_inspecting) */
 
-	/* Queries: the view answers into reply and returns UI_ANSWERED, or UI_DEFAULT to leave the control its own. */
+	/* Queries: the view answers into reply and returns UI_ANSWERED, or UI_DEFAULT to leave the control its own. A query
+	   is asked while a callback runs - one view's callback may hear another's query inside it - but only of a view, or
+	   a window, whose own callback is not running, and never while another query is being answered. Where it cannot be
+	   asked, what needs its answer waits for the callbacks to return: a close asked for (UI_CMD_CLOSE,
+	   ui_window_may_close answering false meanwhile) and an entry's commit as it loses the keyboard, so UI_Q_VALIDATE
+	   and UI_Q_CLOSE are never skipped. Other queries are answered UI_DEFAULT. */
 	UI_Q_PICTURE,     /* a record's picture (item; 0 for a UI_PICTURE): in.size the pixels wanted. ui_reply_picture,
 	                     or ui_reply_pending while it loads - then ui_changed with its key when it has arrived */
 	UI_Q_TOOLTIP,     /* what the control (or item, or the command in.value) says when the pointer rests on it:

@@ -116,8 +116,8 @@ typedef struct web_crash_destination
 	dd_string host;
 	dd_string product;
 	// The application's file stem: it names the reports (sys_crash_pending), the instance lock that deals with them
-	// (`<stem>.crash-reports`) and the crashed run's log in the zip. A lock's name takes only letters, digits, '.', '_'
-	// and '-', so a stem with anything else sends nothing (DD_INVALID_ARGUMENT from web_crash_send).
+	// (`<stem>.crash-reports`) and the crashed run's log in the zip. Only in the lock name, spaces become underscores.
+	// The resulting name must fit SYS_INSTANCE_NAME_MAX and contain only letters, digits, '.', '_' and '-'.
 	dd_string app_stem;
 	// The crashed run's log as it is kept once this run has started: the previous log. Sent only where its last write
 	// falls within a little of the crash, so an earlier run's log is never sent in its place. Empty for none.
@@ -125,6 +125,8 @@ typedef struct web_crash_destination
 	// What the system is, as the form's version field has it. Empty takes sys's own version, as sys_os_version gives
 	// it.
 	dd_string os;
+	// The multipart field name that carries the crashed run's release string. Empty defaults to "release".
+	dd_string release_field;
 	// Zero is the scheme's default port.
 	uint16_t port;
 	// Plain http rather than https, which is the default.

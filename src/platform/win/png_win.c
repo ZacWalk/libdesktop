@@ -232,31 +232,17 @@ dd_status win_encode_png(const dd_image_view* image, dd_arena* arena, dd_view_u8
 		return DD_UNSUPPORTED;
 	}
 
-	/* The picture is written unfiltered and with WIC's adaptive filters, and the smaller of the two is
-	   kept - the unfiltered one where they are as large, as a flat window's colours are. */
-	IStream* unfiltered = NULL;
-	IStream* filtered = NULL;
+	/* WIC's adaptive filter chooses the best filter per row in a single encode pass. */
+	IStream* encoded = NULL;
 	const bool opaque = every_pixel_opaque(image);
 	const dd_slice_u8 rows = dd_slice_u8_make(row, row_size);
-	const bool have_unfiltered = encode_once(factory, image, opaque, WICPngFilterNone, rows, &unfiltered) == DD_OK;
-	const bool have_filtered = encode_once(factory, image, opaque, WICPngFilterAdaptive, rows, &filtered) == DD_OK;
-	ULONGLONG unfiltered_length = 0;
-	ULONGLONG filtered_length = 0;
-	const bool has_unfiltered = have_unfiltered && stream_length(unfiltered, &unfiltered_length);
-	const bool has_filtered = have_filtered && stream_length(filtered, &filtered_length);
-	dd_status status = DD_IO;
-	if (has_filtered && (!has_unfiltered || filtered_length < unfiltered_length))
+	dd_status status = encode_once(factory, image, opaque, WICPngFilterAdaptive, rows, &encoded);
+	if (status == DD_OK)
 	{
-		status = copy_stream(filtered, arena, out);
+		status = copy_stream(encoded, arena, out);
 	}
-	else if (has_unfiltered)
-	{
-		status = copy_stream(unfiltered, arena, out);
-	}
-	com_release(filtered);
-	filtered = NULL;
-	com_release(unfiltered);
-	unfiltered = NULL;
+	com_release(encoded);
+	encoded = NULL;
 	com_release(factory);
 	factory = NULL;
 	return status;

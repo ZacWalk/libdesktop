@@ -32,9 +32,9 @@ static dd_status sys_files_posix_path(dd_string path, sys_posix_path* out, dd_er
 	return sys_posix_path_make(path, out, error);
 }
 
-// The base's flags for a file, from its link status (lstat) and its target's status (stat, where it has one).
-static uint32_t sys_files_posix_flags(const char* path, const struct stat* link, const struct stat* target,
-                                      const char* name, size_t name_len)
+// The base's flags for an entry under dirfd (or AT_FDCWD), from its link status and its target's status.
+static uint32_t sys_files_posix_flags_at(int dfd, const char* path, const struct stat* link, const struct stat* target,
+                                         const char* name, size_t name_len)
 {
 	uint32_t flags = 0;
 	const bool is_link = S_ISLNK(link->st_mode);
@@ -52,7 +52,7 @@ static uint32_t sys_files_posix_flags(const char* path, const struct stat* link,
 	{
 		flags |= SYS_STATE_HIDDEN;
 	}
-	if (access(path, W_OK) != 0)
+	if (faccessat(dfd, path, W_OK, 0) != 0)
 	{
 		flags |= SYS_STATE_READ_ONLY;
 	}
@@ -89,7 +89,14 @@ dd_status sys_native_state(dd_string path, sys_path_state* out, dd_error* error)
 		}
 		return sys_files_posix_fail(error, code);
 	}
-	if (stat(buf.text, &target) != 0)
+	if (S_ISLNK(link.st_mode))
+	{
+		if (stat(buf.text, &target) != 0)
+		{
+			target = link;
+		}
+	}
+	else
 	{
 		target = link;
 	}
@@ -97,26 +104,29 @@ dd_status sys_native_state(dd_string path, sys_path_state* out, dd_error* error)
 	base = base != NULL ? base + 1 : buf.text;
 	base_len = strlen(base);
 	out->presence = SYS_PRESENCE_FOUND;
-	out->flags = sys_files_posix_flags(buf.text, &link, &target, base, base_len);
+	out->flags = sys_files_posix_flags_at(AT_FDCWD, buf.text, &link, &target, base, base_len);
 	out->size = S_ISREG(target.st_mode) ? (uint64_t)target.st_size : 0;
 	out->modified = sys_files_posix_ticks(sys_posix_mtime(&target));
-	out->created = sys_posix_birth_at(AT_FDCWD, buf.text, true, &birth) ? sys_files_posix_ticks(birth) : SYS_TIME_UNSET;
+	out->created = sys_posix_birth_at(AT_FDCWD, buf.text, S_ISLNK(link.st_mode), &birth) ? sys_files_posix_ticks(birth)
+	                                                                                     : SYS_TIME_UNSET;
 	out->volume = (uint64_t)link.st_dev;
 	out->index = (uint64_t)link.st_ino;
 	out->flags |= SYS_STATE_IDENTITY;
 	return DD_OK;
 }
 
-// The state of one entry of a folder being listed, by its full path.
-static void sys_files_posix_entry(const char* child, const char* name, sys_native_entry* entry, const struct stat* link,
+// The state of one entry of a folder being listed, relative to dfd.
+static void sys_files_posix_entry(int dfd, const char* name, sys_native_entry* entry, const struct stat* link,
                                   const struct stat* target)
 {
+	struct timespec birth;
 	entry->size = S_ISREG(target->st_mode) ? (uint64_t)target->st_size : 0;
-	entry->created = SYS_TIME_UNSET;
+	entry->created = sys_posix_birth_at(dfd, name, S_ISLNK(link->st_mode), &birth) ? sys_files_posix_ticks(birth)
+	                                                                               : SYS_TIME_UNSET;
 	entry->modified = sys_files_posix_ticks(sys_posix_mtime(target));
 	entry->volume = (uint64_t)link->st_dev;
 	entry->index = (uint64_t)link->st_ino;
-	entry->flags = sys_files_posix_flags(child, link, target, name, strlen(name)) | SYS_STATE_IDENTITY;
+	entry->flags = sys_files_posix_flags_at(dfd, name, link, target, name, strlen(name)) | SYS_STATE_IDENTITY;
 }
 
 // The refusal of a listing's memory, with the folder closed.
@@ -131,6 +141,7 @@ dd_status sys_native_list(dd_string folder, dd_arena* arena, sys_native_entries*
 {
 	sys_posix_path buf;
 	DIR* dir;
+	int dfd;
 	sys_native_entry* list = NULL;
 	size_t n = 0;
 	size_t cap = 0;
@@ -158,14 +169,13 @@ dd_status sys_native_list(dd_string folder, dd_arena* arena, sys_native_entries*
 		}
 		return sys_files_posix_fail(error, code);
 	}
+	dfd = dirfd(dir);
 	for (;;)
 	{
 		const struct dirent* item;
-		sys_posix_path child;
 		struct stat link;
 		struct stat target;
 		sys_native_entry entry;
-		int written;
 		errno = 0;
 		item = readdir(dir);
 		if (item == NULL)
@@ -176,17 +186,18 @@ dd_status sys_native_list(dd_string folder, dd_arena* arena, sys_native_entries*
 		{
 			continue;
 		}
-		// An entry whose name is too long to hold a path is passed over, as one that cannot be stat'd is.
-		written = snprintf(child.text, sizeof child.text, "%s/%s", buf.text, item->d_name);
-		if (written < 0 || (size_t)written >= sizeof child.text)
+		if (fstatat(dfd, item->d_name, &link, AT_SYMLINK_NOFOLLOW) != 0)
 		{
 			continue;
 		}
-		if (lstat(child.text, &link) != 0)
+		if (S_ISLNK(link.st_mode))
 		{
-			continue;
+			if (fstatat(dfd, item->d_name, &target, 0) != 0)
+			{
+				target = link;
+			}
 		}
-		if (stat(child.text, &target) != 0)
+		else
 		{
 			target = link;
 		}
@@ -195,7 +206,7 @@ dd_status sys_native_list(dd_string folder, dd_arena* arena, sys_native_entries*
 		{
 			return sys_files_posix_list_refused(dir, error);
 		}
-		sys_files_posix_entry(child.text, item->d_name, &entry, &link, &target);
+		sys_files_posix_entry(dfd, item->d_name, &entry, &link, &target);
 		list = (sys_native_entry*)sys_files_push(arena, list, &n, &cap, sizeof entry, &entry);
 		if (list == NULL)
 		{

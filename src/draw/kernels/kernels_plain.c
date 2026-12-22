@@ -145,7 +145,7 @@ static void plain_blend_image(dd_slice_u32 dst, dd_view_u32 src, uint32_t a, boo
 static void plain_filter_row(dd_slice_f32 out, dd_view_u8 row, dd_view_i32 offsets, dd_view_f32 weights, int32_t taps)
 {
 	const size_t count = out.len / 4;
-	draw_kernels_check_filter_row(out.len, offsets.len, weights.len, taps);
+	draw_kernels_check_filter_row(out.len, offsets, weights.len, row.len, taps);
 	for (size_t i = 0; i < count; ++i)
 	{
 		float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -153,7 +153,6 @@ static void plain_filter_row(dd_slice_f32 out, dd_view_u8 row, dd_view_i32 offse
 		{
 			const size_t k = i * (size_t)taps + (size_t)t;
 			const size_t at = (size_t)offsets.p[k];
-			LD_CHECK(offsets.p[k] >= 0 && at + 4 <= row.len);
 			for (size_t c = 0; c < 4; ++c)
 			{
 				acc[c] = acc[c] + (float)row.p[at + c] * weights.p[k];
@@ -289,6 +288,85 @@ static void plain_blend_constant(dd_slice_u32 pixels, uint32_t foreground)
 	}
 }
 
+// A straight source over a translucent pixel d at sa, as draw_blend_over works it. whole is what sa of one or more
+// writes. With bytes the source channels are from 0 to 255, an image's, and each sum is divided by 255 before it is
+// rounded; otherwise they are a colour's, from 0 to 1, and d's channels are divided by 255 to meet them.
+static uint32_t plain_over(const uint32_t d, const float sb, const float sg, const float sr, const float sa,
+                           const uint32_t whole, const bool bytes)
+{
+	if (!(sa > 0.0f))
+	{
+		return d;
+	}
+	if (sa >= 1.0f)
+	{
+		return whole;
+	}
+	const float da = (float)(d >> 24) / 255.0f;
+	const float inv = da * (1.0f - sa);
+	const float out_a = sa + inv;
+	if (out_a <= 0.0001f)
+	{
+		return 0;
+	}
+	float db = (float)(d & 0xffu);
+	float dg = (float)(d >> 8 & 0xffu);
+	float dr = (float)(d >> 16 & 0xffu);
+	if (!bytes)
+	{
+		db = db / 255.0f;
+		dg = dg / 255.0f;
+		dr = dr / 255.0f;
+	}
+	float b = (sb * sa + db * inv) / out_a;
+	float g = (sg * sa + dg * inv) / out_a;
+	float r = (sr * sa + dr * inv) / out_a;
+	if (bytes)
+	{
+		b = b / 255.0f;
+		g = g / 255.0f;
+		r = r / 255.0f;
+	}
+	return (uint32_t)draw_to_byte(b) | (uint32_t)draw_to_byte(g) << 8 | (uint32_t)draw_to_byte(r) << 16 |
+	       (uint32_t)draw_to_byte(out_a) << 24;
+}
+
+static void plain_over_colour(dd_slice_u32 dst, dd_view_u8 coverage, const draw_color* c)
+{
+	const uint32_t whole = (uint32_t)draw_to_byte(c->b) | (uint32_t)draw_to_byte(c->g) << 8 |
+	                       (uint32_t)draw_to_byte(c->r) << 16 | 0xff000000u;
+	LD_CHECK(coverage.p == NULL || coverage.len >= dst.len);
+	for (size_t i = 0; i < dst.len; ++i)
+	{
+		const float sa = coverage.p != NULL ? c->a * ((float)coverage.p[i] / 255.0f) : c->a;
+		dst.p[i] = plain_over(dst.p[i], c->b, c->g, c->r, sa, whole, false);
+	}
+}
+
+static void plain_over_image(dd_slice_u32 dst, dd_view_u32 src, float a, bool has_alpha)
+{
+	LD_CHECK(src.len >= dst.len);
+	for (size_t i = 0; i < dst.len; ++i)
+	{
+		const uint32_t s = src.p[i];
+		const float sa = has_alpha ? (float)(s >> 24) / 255.0f * a : a;
+		dst.p[i] = plain_over(dst.p[i], (float)(s & 0xffu), (float)(s >> 8 & 0xffu), (float)(s >> 16 & 0xffu), sa,
+		                      s | 0xff000000u, true);
+	}
+}
+
+static void plain_over_pixels(dd_slice_u32 dst, dd_view_u32 src, dd_view_u16 alpha)
+{
+	LD_CHECK(src.len >= dst.len && alpha.len >= dst.len);
+	for (size_t i = 0; i < dst.len; ++i)
+	{
+		const uint32_t s = src.p[i];
+		const float sa = (float)alpha.p[i] / (float)DRAW_ALPHA_ONE;
+		dst.p[i] = plain_over(dst.p[i], (float)(s & 0xffu), (float)(s >> 8 & 0xffu), (float)(s >> 16 & 0xffu), sa,
+		                      s | 0xff000000u, true);
+	}
+}
+
 static const draw_kernels plain_kernels = {
 	.name = "plain",
 	.blend_solid = plain_blend_solid,
@@ -303,6 +381,9 @@ static const draw_kernels plain_kernels = {
 	.p010_row = plain_p010_row,
 	.interpolate = plain_interpolate,
 	.blend_constant = plain_blend_constant,
+	.over_colour = plain_over_colour,
+	.over_image = plain_over_image,
+	.over_pixels = plain_over_pixels,
 };
 
 const draw_kernels* draw_kernels_plain(void)

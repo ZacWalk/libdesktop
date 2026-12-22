@@ -30,6 +30,9 @@ typedef struct window_layout
 	size_t at_choices;
 	size_t at_paths;
 	size_t at_nodes;
+	size_t at_deferred;
+	size_t at_deferred_text;
+	uint32_t deferred;
 	size_t size;
 } window_layout;
 
@@ -60,6 +63,9 @@ static bool plan_window(const ui_window_config* config, window_layout* out)
 	{
 		return false;
 	}
+	/* Room for every notice the rules keep, and for life events beyond it: a view shown and closed again while a
+	   callback runs keeps only its closed event, so a few for each view the window can show. */
+	out->deferred = UI_DEFERRED + UI_DEFERRED_LIFE * (out->slots + out->popups);
 	return carve(&used, out->slots, sizeof(ui_slot_rt), &out->at_slots) &&
 	       carve(&used, out->popups, sizeof(ui_popup_rt), &out->at_popups) &&
 	       carve(&used, (size_t)out->slots + out->popups, sizeof(ui_view*), &out->at_views) &&
@@ -68,7 +74,9 @@ static bool plan_window(const ui_window_config* config, window_layout* out)
 	       carve(&used, out->reply_bytes, 1, &out->at_reply) &&
 	       carve(&used, out->reply_rows, sizeof(ui_choice), &out->at_choices) &&
 	       carve(&used, out->reply_rows, sizeof(dd_string), &out->at_paths) &&
-	       carve(&used, out->reply_rows, sizeof(ui_access_node), &out->at_nodes) && dd_align_size(used, 8, &out->size);
+	       carve(&used, out->reply_rows, sizeof(ui_access_node), &out->at_nodes) &&
+	       carve(&used, out->deferred, sizeof(ui_deferred), &out->at_deferred) &&
+	       carve(&used, out->reply_bytes, 1, &out->at_deferred_text) && dd_align_size(used, 8, &out->size);
 }
 
 size_t ui_window_size(const ui_window_config* config)
@@ -120,6 +128,10 @@ dd_status ui_window_init(dd_slice_u8 block, const ui_window_config* config, ui_w
 	w->reply.paths = (dd_string*)(void*)(base + l.at_paths);
 	w->reply.nodes = (ui_access_node*)(void*)(base + l.at_nodes);
 	w->reply.rows = l.reply_rows;
+	w->deferred = (ui_deferred*)(void*)(base + l.at_deferred);
+	w->deferred_cap = l.deferred;
+	w->deferred_text = base + l.at_deferred_text;
+	w->deferred_text_cap = l.reply_bytes;
 	w->notice.text = dd_slice_u8_make(w->notice_text, sizeof w->notice_text);
 	for (i = 0; i < l.popups; ++i)
 	{
@@ -172,7 +184,7 @@ void ui_core_end(ui_window* w)
 	{
 		ui_core_popups_layout(w);
 		ui_core_popups_reap(w);
-		if (w->deferred_count == 0)
+		if (!ui_core_has_deferred(w) || w->draining_deferred != 0)
 		{
 			break;
 		}
@@ -182,6 +194,50 @@ void ui_core_end(ui_window* w)
 }
 
 void ui_core_dirty(ui_window* w, ui_view* view)
+{
+	view->flags |= (uint32_t)UI_VIEW_REPAINT;
+	ui_core_dirty_alone(w, view);
+}
+
+void ui_core_animate(ui_window* w, ui_view* view, uint32_t row, const uint8_t* base, uint32_t element)
+{
+	ui_animating_rt* a;
+	const uint32_t offset = (uint32_t)(base - (const uint8_t*)view);
+	if (w == NULL || view->window != w)
+	{
+		return;
+	}
+	for (uint32_t i = 0; i < w->animating_count; ++i)
+	{
+		a = &w->animating[i];
+		if (a->view == view && a->row == row && a->element == element && a->offset == offset)
+		{
+			return;
+		}
+	}
+	if (w->animating_count == UI_ANIMATING)
+	{
+		w->animating_over = true;
+		return;
+	}
+	a = &w->animating[w->animating_count];
+	memset(a, 0, sizeof *a);
+	a->view = view;
+	a->row = row;
+	a->element = element;
+	a->offset = offset;
+	w->animating_count += 1;
+}
+
+bool ui_core_draws_alone(const ui_view* view, uint32_t row)
+{
+	const ui_def* d = row < view->count ? &view->def[row] : NULL;
+	return d != NULL && d->children == 0 &&
+	       (d->kind == UI_PICTURE || d->kind == UI_VIDEO || d->kind == UI_FRAMEBUFFER || d->kind == UI_CANVAS ||
+	        d->kind == UI_VIEWER);
+}
+
+void ui_core_dirty_alone(ui_window* w, ui_view* view)
 {
 	bool was = (view->flags & UI_VIEW_DIRTY) != 0;
 	view->flags |= UI_VIEW_DIRTY;
@@ -194,6 +250,7 @@ void ui_core_dirty(ui_window* w, ui_view* view)
 void ui_core_relayout(ui_window* w, ui_view* view)
 {
 	view->flags |= UI_VIEW_LAYOUT;
+	ui_core_forget_extent(w, view);
 	ui_core_dirty(w, view);
 }
 
@@ -230,10 +287,10 @@ ui_view* ui_core_view(const ui_window* w, uint32_t index)
 
 static void release_layer(ui_window* w, uint32_t layer)
 {
-	if (layer != 0 && w->released_count < UI_RELEASED)
+	/* The host releases a layer once a frame no longer lists it: the frame says only that its list changed. */
+	if (layer != 0)
 	{
-		w->released[w->released_count] = layer;
-		w->released_count += 1;
+		w->layers_released = true;
 	}
 }
 
@@ -247,13 +304,18 @@ static uint32_t view_index(const ui_window* w, uint32_t surface, uint32_t slot)
 	return slot;
 }
 
-static void notify_structure(ui_window* w, const ui_view* view)
+void ui_core_access(ui_window* w, const ui_view* view, uint32_t change, uint32_t id)
 {
 	const ui_host* h = w->config.host;
 	if (h->access != NULL)
 	{
-		h->access(h->ctx, w, (uint32_t)UI_ACCESS_STRUCTURE, view != NULL ? view->index : 0, 0, 0);
+		h->access(h->ctx, w, change, view != NULL ? view->index : 0, id, 0);
 	}
+}
+
+static void notify_structure(ui_window* w, const ui_view* view)
+{
+	ui_core_access(w, view, (uint32_t)UI_ACCESS_STRUCTURE, 0);
 }
 
 /* A life event: heard at once, or after the callback running returns. */
@@ -265,10 +327,18 @@ static void deliver_life(ui_window* w, ui_view* view, uint16_t type)
 	(void)ui_core_call(w, view, &e, NULL);
 }
 
-/* Takes view out of wherever it is shown in w with no event: it is moving. */
+/* Takes view out of wherever it is shown in w with no event: it is moving or closing. */
 static void unplace(ui_window* w, ui_view* view)
 {
 	uint32_t i;
+	ui_core_forget_extent(w, view);
+	for (i = 0; i < (uint32_t)UI_REPEATS; ++i)
+	{
+		if (w->repeats[i].view == view)
+		{
+			w->repeats[i].view = NULL;
+		}
+	}
 	if (view->index < w->view_cap && w->views[view->index] == view)
 	{
 		w->views[view->index] = NULL;
@@ -282,6 +352,25 @@ static void unplace(ui_window* w, ui_view* view)
 		}
 	}
 	release_layer(w, view->layer);
+	for (i = 0; i < UI_MEASURES; ++i)
+	{
+		if (w->measures[i].view == view)
+		{
+			memset(&w->measures[i], 0, sizeof w->measures[i]);
+		}
+	}
+	for (i = 0; i < w->animating_count;)
+	{
+		if (w->animating[i].view == view)
+		{
+			w->animating_count -= 1;
+			w->animating[i] = w->animating[w->animating_count];
+		}
+		else
+		{
+			i += 1;
+		}
+	}
 	if (w->focus == view)
 	{
 		w->focus = NULL;
@@ -297,53 +386,65 @@ static void unplace(ui_window* w, ui_view* view)
 	if (w->capture == view)
 	{
 		w->capture = NULL;
+		w->capture_popup = 0;
+	}
+	if (w->drag_source == view)
+	{
+		w->drag_source = NULL;
+		w->drag_source_row = 0;
+		w->drag_source_element = 0;
+	}
+	if (w->drag_over == view)
+	{
+		w->drag_over = NULL;
+		w->drag_view = 0;
+		w->drag_row = 0;
+		w->drag_element = 0;
+	}
+	for (i = 0; i < w->config.popups; ++i)
+	{
+		ui_popup_rt* p = &w->popups[i];
+		if (p->used == 0)
+		{
+			continue;
+		}
+		if (p->prev_focus == view)
+		{
+			p->prev_focus = NULL;
+		}
+		if (p->owner_view == view)
+		{
+			p->owner_view = NULL;
+			ui_core_popup_close(w, p->number);
+		}
+		if (p->view == view)
+		{
+			p->view = NULL;
+			ui_core_popup_close(w, p->number);
+		}
 	}
 }
 
-void ui_core_show_view(ui_window* w, ui_view* view, ui_view_fn* fn, void* app, uint32_t surface, uint32_t slot)
+/* Resets transient layout, paint and interaction state when a shown view moves to another slot or window. */
+static void move_reset_control(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 block, uint32_t element)
 {
-	uint32_t index = view_index(w, surface, slot);
-	bool moving = view->window != NULL;
-	uint32_t number;
-	LD_CHECK(index < w->view_cap);
-	number = surface != 0 ? (uint32_t)UI_NO_SLOT : w->slots[slot].def->slot;
-	if (moving)
+	ui_control* control = ui_core_control(block.p, &view->def[row]);
+	(void)ctx;
+	(void)element;
+	if (control == NULL)
 	{
-		unplace(view->window, view);
+		return;
 	}
-	else
-	{
-		ui_core_check_view(view, number);
-		view->generation += 1;
-		view->depth = 0;
-	}
-	view->window = w;
-	view->fn = fn;
-	view->app = app;
-	view->surface = surface;
-	view->slot = number;
-	view->layer = w->next_layer;
-	w->next_layer += 1;
-	view->focus = 0;
-	view->hot = 0;
-	view->capture = 0;
-	view->reserved = 0;
-	view->flags = UI_VIEW_CHECKED | UI_VIEW_DIRTY | UI_VIEW_LAYOUT | UI_VIEW_NEW | (surface != 0 ? UI_VIEW_POPUP : 0u);
-	view->opacity = 1.0f;
-	view->scale = w->scale;
-	view->shown_at = w->now;
-	memset(&view->damage, 0, sizeof view->damage);
-	view->frame = 0;
-	view->index = index;
-	w->views[index] = view;
-	ui_core_init_view(w, view);
-	if (!moving)
-	{
-		deliver_life(w, view, (uint16_t)UI_EV_OPENED);
-	}
-	ui_core_default_focus(w, view);
-	notify_structure(w, view);
-	ui_core_dirty(w, view);
+	memset(&control->bounds, 0, sizeof control->bounds);
+	memset(&control->from, 0, sizeof control->from);
+	memset(&control->drawn, 0, sizeof control->drawn);
+	control->hash = 0;
+	control->start = 0.0;
+	control->opacity = 1.0f;
+	control->motion = 0;
+	control->live = (uint16_t)(control->live & ~((uint32_t)UI_HOT | (uint32_t)UI_PRESSED | (uint32_t)UI_FOCUSED |
+	                                             (uint32_t)UI_OPEN | (uint32_t)UI_MOVING | (uint32_t)UI_LIVE_PAINTED));
+	control->live |= (uint16_t)(UI_DIRTY | UI_RELAYOUT);
 }
 
 typedef struct close_walk
@@ -369,6 +470,104 @@ static void close_control(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 bl
 		ui_core_ctx(walk->w, view, row, block, element, &c);
 		ops->close(&c, d, ui_core_state(base, d));
 	}
+}
+
+/* view leaves old for another window: what its controls hold of old - its textures, its popups - is closed, and its
+   timers go with it, at the same time from now, where the new window has room. */
+static void leave_window(ui_window* old, ui_window* w, ui_view* view)
+{
+	close_walk walk;
+	uint32_t i;
+	uint32_t free_at = 0;
+	if (old->tooltip != 0 && old->tooltip_view == view->index + 1)
+	{
+		ui_core_tooltip_hide(old);
+	}
+	walk.w = old;
+	ui_core_each(view, close_control, &walk);
+	for (i = 0; i < old->config.timers; ++i)
+	{
+		ui_timer_rt t = old->timers[i];
+		if (t.view != view)
+		{
+			continue;
+		}
+		memset(&old->timers[i], 0, sizeof old->timers[i]);
+		while (free_at < w->config.timers && w->timers[free_at].view != NULL)
+		{
+			free_at += 1;
+		}
+		if (free_at < w->config.timers)
+		{
+			t.next = t.next - old->now + w->now;
+			w->timers[free_at] = t;
+			ui_core_wake(w, t.next);
+		}
+	}
+}
+
+void ui_core_show_view(ui_window* w, ui_view* view, ui_view_fn* fn, void* app, uint32_t surface, uint32_t slot)
+{
+	uint32_t index = view_index(w, surface, slot);
+	bool moving = view->window != NULL;
+	uint32_t number;
+	LD_CHECK(index < w->view_cap);
+	number = surface != 0 ? (uint32_t)UI_NO_SLOT : w->slots[slot].def->slot;
+	if (moving)
+	{
+		if (view->window != w)
+		{
+			leave_window(view->window, w, view);
+		}
+		unplace(view->window, view);
+	}
+	else
+	{
+		ui_core_check_view(view, number);
+		view->generation += 1;
+		view->depth = 0;
+	}
+	view->window = w;
+	view->fn = fn;
+	view->app = app;
+	view->surface = surface;
+	view->slot = number;
+	view->layer = w->next_layer;
+	w->next_layer += 1;
+	view->focus = 0;
+	view->hot = 0;
+	view->capture = 0;
+	view->focus_row = 0;
+	view->flags = UI_VIEW_CHECKED | UI_VIEW_DIRTY | UI_VIEW_LAYOUT | UI_VIEW_NEW | (surface != 0 ? UI_VIEW_POPUP : 0u);
+	view->opacity = 1.0f;
+	view->scale = w->scale;
+	view->shown_at = w->now;
+	memset(&view->damage, 0, sizeof view->damage);
+	view->frame = 0;
+	view->index = index;
+	w->views[index] = view;
+	if (moving)
+	{
+		ui_core_each(view, move_reset_control, NULL);
+	}
+	else
+	{
+		ui_core_init_view(w, view);
+		if (view->fn != NULL && view->fn != ui_core_popup_fn)
+		{
+			if (w->deferred_count != 0)
+			{
+				ui_core_defer(w, view, (uint16_t)UI_EV_OPENED);
+			}
+			else
+			{
+				deliver_life(w, view, (uint16_t)UI_EV_OPENED);
+			}
+		}
+	}
+	ui_core_default_focus(w, view);
+	notify_structure(w, view);
+	ui_core_dirty(w, view);
 }
 
 void ui_core_hide_view(ui_window* w, ui_view* view)
@@ -407,13 +606,17 @@ void ui_core_hide_view(ui_window* w, ui_view* view)
 	view->window = NULL;
 	view->flags &= ~(uint32_t)(UI_VIEW_CLOSING | UI_VIEW_FOCUS);
 	notify_structure(w, NULL);
-	if (w->call_depth == 0 && w->op_depth <= 1)
+	if (view->fn != NULL && view->fn != ui_core_popup_fn)
 	{
-		deliver_life(w, view, (uint16_t)UI_EV_CLOSED);
-	}
-	else
-	{
-		ui_core_defer(w, view, (uint16_t)UI_EV_CLOSED);
+		if (w->call_depth == 0 && w->op_depth == 0)
+		{
+			ui_core_popups_reap(w);
+			deliver_life(w, view, (uint16_t)UI_EV_CLOSED);
+		}
+		else
+		{
+			ui_core_defer(w, view, (uint16_t)UI_EV_CLOSED);
+		}
 	}
 }
 
@@ -453,39 +656,77 @@ void ui_window_set_slots(ui_window* w, ui_slot_list slots)
 	uint32_t k;
 	uint32_t old_count = w->slot_count;
 	dd_arena_mark mark;
+	ui_slot_rt stack_old[16];
 	ui_slot_rt* old = NULL;
 	LD_CHECK(slots.p != NULL || slots.len == 0);
 	LD_CHECK(slots.len <= w->config.slots);
 	count = (uint32_t)slots.len;
 	ui_core_begin(w);
+	w->slot_drag = 0;
 	/* The views whose slots are gone close first, while the old arrangement still numbers them. */
 	for (k = 0; k < old_count; ++k)
 	{
 		ui_slot_rt* s = &w->slots[k];
 		bool kept = false;
+		s->dragging = 0;
 		for (i = 0; i < count && s->def != NULL; ++i)
 		{
 			kept = kept || defs[i].slot == s->def->slot;
 		}
-		if (s->view != NULL && !kept)
+		if (!kept)
 		{
-			ui_view* gone = s->view;
-			s->view = NULL;
-			ui_core_hide_view(w, gone);
+			release_layer(w, s->old_layer);
+			release_layer(w, s->bar_layer);
+			s->old_layer = 0;
+			s->bar_layer = 0;
+			if (s->view != NULL)
+			{
+				ui_view* gone = s->view;
+				s->view = NULL;
+				ui_core_hide_view(w, gone);
+			}
 		}
 	}
 	mark = dd_arena_save(w->config.scratch);
 	if (old_count != 0)
 	{
-		old = (ui_slot_rt*)dd_arena_array(w->config.scratch, old_count, sizeof *old, 8);
-		LD_CHECK(old != NULL);
-		memcpy(old, w->slots, (size_t)old_count * sizeof *old);
-	}
-	for (k = 0; k < old_count; ++k)
-	{
-		if (old[k].view != NULL && k < w->view_cap && w->views[k] == old[k].view)
+		if (old_count <= sizeof stack_old / sizeof stack_old[0])
 		{
-			w->views[k] = NULL;
+			old = stack_old;
+		}
+		else
+		{
+			old = (ui_slot_rt*)dd_arena_array(w->config.scratch, old_count, sizeof *old, 8);
+		}
+		if (old != NULL)
+		{
+			memcpy(old, w->slots, (size_t)old_count * sizeof *old);
+			for (k = 0; k < old_count; ++k)
+			{
+				if (old[k].view != NULL && k < w->view_cap && w->views[k] == old[k].view)
+				{
+					w->views[k] = NULL;
+				}
+			}
+		}
+		else
+		{
+			/* Scratch exhausted for a large slot table: close remaining views gracefully instead of aborting. */
+			for (k = 0; k < old_count; ++k)
+			{
+				ui_slot_rt* s = &w->slots[k];
+				release_layer(w, s->old_layer);
+				release_layer(w, s->bar_layer);
+				s->old_layer = 0;
+				s->bar_layer = 0;
+				if (s->view != NULL)
+				{
+					ui_view* gone = s->view;
+					s->view = NULL;
+					ui_core_hide_view(w, gone);
+				}
+			}
+			old_count = 0;
 		}
 	}
 	memset(w->slots, 0, (size_t)w->config.slots * sizeof w->slots[0]);
@@ -504,6 +745,15 @@ void ui_window_set_slots(ui_window* w, ui_slot_list slots)
 				s->shown = old[k].shown;
 				s->size = old[k].size;
 				s->view = old[k].view;
+				s->changed_at = old[k].changed_at;
+				s->old_layer = old[k].old_layer;
+				s->old_bounds = old[k].old_bounds;
+				s->bar_layer = old[k].bar_layer;
+				s->bar_pixels = old[k].bar_pixels;
+				s->bar_line = old[k].bar_line;
+				s->bar_ink = old[k].bar_ink;
+				s->bar_hot = old[k].bar_hot;
+				s->hiding = old[k].hiding;
 				if (s->view != NULL)
 				{
 					/* Its number follows its slot's new place. */
@@ -695,22 +945,23 @@ void ui_window_resize(ui_window* w, ld_size size, float scale)
 	w->pixels = size;
 	w->scale = s;
 	w->flags |= UI_WIN_LAYOUT;
-	for (i = 0; i < w->view_cap; ++i)
-	{
-		ui_view* view = w->views[i];
-		if (view != NULL)
-		{
-			if (view->surface == 0)
-			{
-				view->scale = s;
-			}
-			view->flags |= UI_VIEW_NEW;
-			ui_core_relayout(w, view);
-		}
-	}
 	if (rescaled)
 	{
+		for (i = 0; i < w->view_cap; ++i)
+		{
+			ui_view* view = w->views[i];
+			if (view != NULL)
+			{
+				view->scale = s;
+				view->flags |= UI_VIEW_NEW;
+				ui_core_relayout(w, view);
+			}
+		}
 		life_to_all(w, (uint16_t)UI_EV_SCALE, (double)s);
+	}
+	else if (w->config.host->invalidate != NULL)
+	{
+		w->config.host->invalidate(w->config.host->ctx, w);
 	}
 	ui_core_end(w);
 }
@@ -757,7 +1008,7 @@ static void tick_control(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 blo
 		/* A transition of the control's own, or a time it asked to be drawn at: drawn again. */
 		control->live &= (uint16_t)~UI_LIVE_WANT;
 		control->live |= (uint16_t)UI_DIRTY;
-		ui_core_dirty(walk->w, view);
+		ui_core_dirty_alone(walk->w, view);
 		walk->moving = walk->moving || control->motion != 0;
 		if ((control->live & UI_OPEN) != 0)
 		{
@@ -783,6 +1034,7 @@ static void tick_control(void* ctx, ui_view* view, uint32_t row, dd_slice_u8 blo
 		{
 			control->live |= (uint16_t)UI_LIVE_TICK;
 			walk->moving = true;
+			ui_core_animate(walk->w, view, row, base, element);
 		}
 	}
 }
@@ -799,6 +1051,12 @@ void ui_window_tick(ui_window* w, double now)
 	for (i = 0; i < w->config.timers; ++i)
 	{
 		ui_timer_rt* t = &w->timers[i];
+		if (t->view != NULL && t->view->window != w)
+		{
+			/* Its view has left this window: the timer went with it, or is gone. */
+			memset(t, 0, sizeof *t);
+			continue;
+		}
 		if (t->view != NULL && t->next <= now)
 		{
 			ui_event e;
@@ -815,11 +1073,39 @@ void ui_window_tick(ui_window* w, double now)
 	walk.w = w;
 	walk.now = now;
 	walk.moving = false;
-	for (i = 0; i < w->view_cap; ++i)
+	if (w->animating_over)
 	{
-		if (w->views[i] != NULL)
+		w->animating_over = false;
+		w->animating_count = 0;
+		for (i = 0; i < w->view_cap; ++i)
 		{
-			ui_core_each(w->views[i], tick_control, &walk);
+			if (w->views[i] != NULL)
+			{
+				ui_core_each(w->views[i], tick_control, &walk);
+			}
+		}
+	}
+	else
+	{
+		/* Only the controls that animate; each is named again by whatever keeps it animating - its tick, its paint. */
+		ui_animating_rt animating[UI_ANIMATING];
+		uint32_t n = w->animating_count;
+		memcpy(animating, w->animating, (size_t)n * sizeof animating[0]);
+		w->animating_count = 0;
+		for (i = 0; i < n; ++i)
+		{
+			const ui_animating_rt* a = &animating[i];
+			dd_slice_u8 block;
+			if (a->view == NULL || a->view->window != w || a->row >= a->view->count || a->view->def[a->row].state == 0)
+			{
+				continue;
+			}
+			block = ui_core_block(a->view);
+			if (a->offset >= block.len)
+			{
+				continue;
+			}
+			tick_control(&walk, a->view, a->row, ui_core_block_at(a->view, block.p + a->offset), a->element);
 		}
 	}
 	for (i = 0; i < w->slot_count; ++i)
@@ -930,12 +1216,12 @@ static bool shown_in(const ui_window* w, const ui_view* view)
 	return false;
 }
 
-void ui_window_post(ui_window* w, ui_view* view, uint64_t token, dd_view_u8 payload, uint64_t generation)
+bool ui_window_post(ui_window* w, ui_view* view, uint64_t token, dd_view_u8 payload, uint64_t generation)
 {
 	ui_event e;
 	if (view == NULL || !shown_in(w, view))
 	{
-		return;
+		return false;
 	}
 	ui_core_begin(w);
 	memset(&e, 0, sizeof e);
@@ -945,6 +1231,7 @@ void ui_window_post(ui_window* w, ui_view* view, uint64_t token, dd_view_u8 payl
 	e.in.posted.payload = payload;
 	(void)ui_core_call(w, view, &e, NULL);
 	ui_core_end(w);
+	return true;
 }
 
 void ui_window_timer(ui_window* w, ui_view* view, uint64_t token, uint64_t count)
@@ -976,19 +1263,34 @@ bool ui_window_may_close(ui_window* w)
 		ui_view* view = w->views[i];
 		if (view != NULL)
 		{
-			ui_reply* r = ui_core_reply(w, e.type);
+			ui_reply* r;
+			if (!ui_core_may_ask(w, view))
+			{
+				/* A view that cannot be asked now - its callback runs - cannot agree: the window stays. */
+				may = view->fn == NULL;
+				continue;
+			}
+			r = ui_core_reply(w, e.type);
 			if (ui_core_call(w, view, &e, r) == UI_ANSWERED && !ui_answer_bool(r, true))
 			{
 				may = false;
 			}
 		}
 	}
-	if (may)
+	if (may && w->config.fn != NULL)
 	{
-		ui_reply* r = ui_core_reply(w, e.type);
-		if (ui_core_call_window(w, &e, r) == UI_ANSWERED && !ui_answer_bool(r, true))
+		ui_reply* r;
+		if (!ui_core_may_ask(w, NULL))
 		{
 			may = false;
+		}
+		else
+		{
+			r = ui_core_reply(w, e.type);
+			if (ui_core_call_window(w, &e, r) == UI_ANSWERED && !ui_answer_bool(r, true))
+			{
+				may = false;
+			}
 		}
 	}
 	ui_core_end(w);
@@ -1046,7 +1348,19 @@ void ui_update(ui_view* view, uint32_t id)
 	}
 	ui_core_begin(w);
 	ui_core_each(view, update_control, &walk);
-	ui_core_relayout(w, view);
+	if (walk.row == UINT32_MAX)
+	{
+		ui_core_relayout(w, view);
+	}
+	else
+	{
+		ui_core_relayout_control(w, view, walk.row);
+		/* Pixels - a video's frame, a canvas drawn again - are nothing a reader of the window is told of. */
+		if (!ui_core_draws_alone(view, walk.row))
+		{
+			ui_core_access(w, view, (uint32_t)UI_ACCESS_VALUE, id);
+		}
+	}
 	ui_core_end(w);
 }
 
@@ -1101,7 +1415,17 @@ static void start_motion(ui_view* view, const ui_def* d, ui_control* control, ui
 	control->motion = (uint16_t)(d->motion & props);
 	control->start = w->now;
 	control->from = control->bounds;
+	ui_core_animate(w, view, (uint32_t)(d - view->def), (const uint8_t*)view, 0);
 	ui_core_wake(w, w->now + 1.0 / 60.0);
+}
+
+static void blur_subtree_focus(ui_view* view, uint32_t row, uint32_t end)
+{
+	ui_window* w = view->window;
+	if (w != NULL && view->focus_row != 0 && view->focus_row - 1 >= row && view->focus_row - 1 < end)
+	{
+		ui_core_blur(w, view);
+	}
 }
 
 void ui_show(ui_view* view, uint32_t id, bool shown)
@@ -1115,11 +1439,17 @@ void ui_show(ui_view* view, uint32_t id, bool shown)
 	}
 	if (shown)
 	{
-		control->flags &= ~(uint32_t)UI_HIDDEN;
+		control->flags &= ~(uint64_t)UI_HIDDEN;
 	}
 	else
 	{
-		control->flags |= UI_HIDDEN;
+		const uint32_t end = ui_def_next(ui_def_list_make(view->def, view->count), row);
+		if (view->window != NULL)
+		{
+			ui_core_release_capture_in(view->window, view, row, end);
+		}
+		control->flags |= (uint64_t)UI_HIDDEN;
+		blur_subtree_focus(view, row, end);
 	}
 	start_motion(view, &view->def[row], control, (uint16_t)(UI_MOTION_FADE | UI_MOTION_SLIDE));
 	ui_update(view, id);
@@ -1131,26 +1461,17 @@ void ui_enable(ui_view* view, uint32_t id, bool enabled)
 	ui_control* control = control_of(view, id, &row);
 	if (enabled)
 	{
-		control->flags &= ~(uint32_t)UI_DISABLED;
+		control->flags &= ~(uint64_t)UI_DISABLED;
 	}
 	else
 	{
-		if (view->window != NULL && view->window->capture == view)
+		const uint32_t end = ui_def_next(ui_def_list_make(view->def, view->count), row);
+		if (view->window != NULL)
 		{
-			const uint32_t end = ui_def_next(ui_def_list_make(view->def, view->count), row);
-			if (view->window->capture_row >= row && view->window->capture_row < end)
-			{
-				ui_input lost;
-				memset(&lost, 0, sizeof lost);
-				lost.kind = (uint16_t)UI_IN_CAPTURE_LOST;
-				(void)ui_window_input(view->window, &lost);
-			}
+			ui_core_release_capture_in(view->window, view, row, end);
 		}
-		control->flags |= UI_DISABLED;
-		if ((control->live & UI_FOCUSED) != 0 && view->window != NULL)
-		{
-			ui_core_blur(view->window, view);
-		}
+		control->flags |= (uint64_t)UI_DISABLED;
+		blur_subtree_focus(view, row, end);
 	}
 	ui_update(view, id);
 }
@@ -1181,7 +1502,7 @@ bool ui_focus(ui_view* view, uint32_t id)
 		ui_core_focus(w, view, row, element);
 	}
 	ui_core_end(w);
-	return took && w->focus == view && view->reserved == row + 1;
+	return took && w->focus == view && view->focus_row == row + 1;
 }
 
 void ui_reveal(ui_view* view, uint32_t id, uint64_t key)

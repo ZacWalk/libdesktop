@@ -11,6 +11,7 @@
 // and keys, all read through checked accessors.
 
 #include "libdesktop/text/json.h"
+#include "txt_internal.h"
 
 #include <float.h>
 #include <stdio.h>
@@ -39,7 +40,13 @@ typedef struct txt_json_node_rec
 } txt_json_node_rec;
 _Static_assert(sizeof(txt_json_node_rec) == 24, "a node record is 24 bytes, with no padding");
 
-_Static_assert(sizeof(txt_json) == 40, "the document's struct is 40 bytes, with no padding");
+_Static_assert(sizeof(txt_json) == 48, "the document's struct is 48 bytes, with no padding");
+
+/* An object of this many members or more is given an index of its keys, so finding a member is a binary search. */
+enum
+{
+	TXT_JSON_INDEX_MIN = 8
+};
 
 /* A position in the input. Peeking at the end, or at a NUL byte, answers 0, as RapidJSON's memory stream does. */
 typedef struct txt_json_cursor
@@ -1109,6 +1116,14 @@ dd_status txt_json_token_text(const txt_json_token* token, const dd_slice_u8 out
 	{
 		return DD_TOO_SMALL;
 	}
+	if (token->text_len == token->raw.len)
+	{
+		if (token->text_len != 0)
+		{
+			memcpy(out.p, token->raw.p, token->text_len);
+		}
+		return DD_OK;
+	}
 	txt_json_out o = {out.p, out.len, 0};
 	txt_json_decode(token->raw, &o);
 	LD_CHECK(o.n == token->text_len);
@@ -1280,6 +1295,64 @@ static bool txt_json_draft_token(txt_json_build* b, const txt_json_token* t, txt
 	return true;
 }
 
+/* Reads the document once to count its values and depth, and makes the draft's arrays that size, so they are made once
+   rather than doubled through the scratch arena, which would abandon each smaller copy. A malformed document fails here
+   as it would while drafting. */
+static bool txt_json_size_draft(txt_json_build* b, const dd_string text, txt_json_fault* f)
+{
+	txt_json_reader r;
+	txt_json_reader_init(&r, text);
+	size_t values = 0;
+	size_t depth = 0;
+	size_t deepest = 0;
+	for (;;)
+	{
+		txt_json_token t;
+		if (!txt_json_next(&r, &t, f))
+		{
+			return false;
+		}
+		switch (t.kind)
+		{
+		case TXT_JSON_TOKEN_OBJECT:
+		case TXT_JSON_TOKEN_ARRAY:
+			++depth;
+			deepest = depth > deepest ? depth : deepest;
+			break;
+		case TXT_JSON_TOKEN_END_OBJECT:
+		case TXT_JSON_TOKEN_END_ARRAY:
+			--depth;
+			++values;
+			break;
+		case TXT_JSON_TOKEN_NULL:
+		case TXT_JSON_TOKEN_FALSE:
+		case TXT_JSON_TOKEN_TRUE:
+		case TXT_JSON_TOKEN_STRING:
+		case TXT_JSON_TOKEN_KEY:
+		case TXT_JSON_TOKEN_NUMBER: ++values; break;
+		case TXT_JSON_TOKEN_END: break;
+		}
+		if (t.kind == TXT_JSON_TOKEN_END)
+		{
+			break;
+		}
+	}
+	if (values > UINT32_MAX)
+	{
+		return true;
+	}
+	// Every value but the root is a child of one container, and pending of one at a time.
+	b->nodes = txt_json_grow(b->scratch, NULL, &b->node_cap, values, sizeof(txt_json_node_rec), 8);
+	b->children = txt_json_grow(b->scratch, NULL, &b->children_cap, values, sizeof(uint32_t), 4);
+	b->pending = txt_json_grow(b->scratch, NULL, &b->pending_cap, values, sizeof(uint32_t), 4);
+	b->frames = txt_json_grow(b->scratch, NULL, &b->frame_cap, deepest, sizeof(txt_json_frame), 8);
+	if (b->nodes == NULL || b->children == NULL || b->pending == NULL || (deepest != 0 && b->frames == NULL))
+	{
+		return txt_json_memory(b->scratch, f);
+	}
+	return true;
+}
+
 /* ---- Packing --------------------------------------------------------------------------------------------------- */
 
 /* Packs the decoded text of a string: its bytes, then the zero byte that the ref does not count. While measuring, only
@@ -1293,14 +1366,91 @@ static dd_ref txt_json_pack_text(dd_packer* p, const dd_string input, const uint
 	if (dst != NULL)
 	{
 		LD_CHECK(start <= input.len && raw_len <= input.len - (size_t)start);
-		txt_json_out out = {dst, len, 0};
-		txt_json_decode(ld_string_sub(input, (size_t)start, raw_len), &out);
-		LD_CHECK(out.n == len);
+		if (raw_len == len)
+		{
+			if (len != 0)
+			{
+				memcpy(dst, input.p + (size_t)start, len);
+			}
+		}
+		else
+		{
+			txt_json_out out = {dst, len, 0};
+			txt_json_decode(ld_string_sub(input, (size_t)start, raw_len), &out);
+			LD_CHECK(out.n == len);
+		}
 	}
 	return r;
 }
 
-/* Lays out a tree. Its struct comes first, as the packer requires; the nodes, the children and the text follow. */
+/* An object's index while it is written: its members' positions, and the text of their keys in the block. */
+typedef struct txt_json_index_sort
+{
+	uint32_t* members;
+	const uint8_t* base;
+	const txt_json_node_rec* nodes;
+	const uint32_t* keys; /* the object's children: key, value, key, value */
+} txt_json_index_sort;
+
+/* Whether member a's key sorts before member b's: by length, then bytes, then place. */
+static bool txt_json_index_before(const txt_json_index_sort* s, const uint32_t a, const uint32_t b)
+{
+	const txt_json_node_rec* ka = &s->nodes[s->keys[2 * (size_t)a]];
+	const txt_json_node_rec* kb = &s->nodes[s->keys[2 * (size_t)b]];
+	if (ka->count != kb->count)
+	{
+		return ka->count < kb->count;
+	}
+	const int c = ka->count != 0 ? memcmp(s->base + ka->first, s->base + kb->first, ka->count) : 0;
+	return c != 0 ? c < 0 : a < b;
+}
+
+static void txt_json_index_sift(const txt_json_index_sort* s, size_t root, const size_t n)
+{
+	for (;;)
+	{
+		size_t child = 2 * root + 1;
+		if (child >= n)
+		{
+			return;
+		}
+		if (child + 1 < n && txt_json_index_before(s, s->members[child], s->members[child + 1]))
+		{
+			++child;
+		}
+		if (!txt_json_index_before(s, s->members[root], s->members[child]))
+		{
+			return;
+		}
+		const uint32_t t = s->members[root];
+		s->members[root] = s->members[child];
+		s->members[child] = t;
+		root = child;
+	}
+}
+
+/* Sorts an object's index in place, with no scratch: a heap sort, whose order is total because place breaks ties. */
+static void txt_json_index_sort_members(const txt_json_index_sort* s, const size_t n)
+{
+	for (size_t i = 0; i < n; ++i)
+	{
+		s->members[i] = (uint32_t)i;
+	}
+	for (size_t i = n / 2; i-- > 0;)
+	{
+		txt_json_index_sift(s, i, n);
+	}
+	for (size_t end = n; end-- > 1;)
+	{
+		const uint32_t t = s->members[0];
+		s->members[0] = s->members[end];
+		s->members[end] = t;
+		txt_json_index_sift(s, 0, end);
+	}
+}
+
+/* Lays out a tree. Its struct comes first, as the packer requires; the nodes, the children, the text and the objects'
+   indexes follow. */
 static void txt_json_layout(dd_packer* p, const void* draft_ptr)
 {
 	const txt_json_draft* d = (const txt_json_draft*)draft_ptr;
@@ -1311,6 +1461,7 @@ static void txt_json_layout(dd_packer* p, const void* draft_ptr)
 	uint32_t* children = (uint32_t*)dd_packer_records(p, children_span);
 	txt_json* doc = (txt_json*)dd_packer_at(p, doc_ref);
 
+	size_t index_count = 0;
 	for (size_t i = 0; i < d->node_count; ++i)
 	{
 		txt_json_node_rec rec = d->nodes[i];
@@ -1321,14 +1472,33 @@ static void txt_json_layout(dd_packer* p, const void* draft_ptr)
 			rec.first = text.off;
 			rec.count = text.len;
 		}
+		else if (rec.kind == (uint32_t)TXT_JSON_OBJECT && rec.count >= TXT_JSON_INDEX_MIN)
+		{
+			rec.bits = index_count;
+			index_count += rec.count;
+		}
 		if (nodes != NULL)
 		{
 			nodes[i] = rec;
 		}
 	}
+	const dd_span index_span = dd_pack_array(p, index_count, sizeof(uint32_t), 4);
+	uint32_t* index = (uint32_t*)dd_packer_records(p, index_span);
 	if (children != NULL)
 	{
 		memcpy(children, d->children, d->children_count * sizeof(uint32_t));
+	}
+	if (index != NULL && nodes != NULL && children != NULL)
+	{
+		for (size_t i = 0; i < d->node_count; ++i)
+		{
+			const txt_json_node_rec* rec = &nodes[i];
+			if (rec->kind == (uint32_t)TXT_JSON_OBJECT && rec->count >= TXT_JSON_INDEX_MIN)
+			{
+				const txt_json_index_sort s = {index + rec->bits, p->base, nodes, children + rec->first};
+				txt_json_index_sort_members(&s, rec->count);
+			}
+		}
 	}
 	if (doc != NULL)
 	{
@@ -1336,6 +1506,7 @@ static void txt_json_layout(dd_packer* p, const void* draft_ptr)
 		doc->zero = 0;
 		doc->nodes = nodes_span;
 		doc->children = children_span;
+		doc->index = index_span;
 	}
 }
 
@@ -1373,7 +1544,7 @@ static void txt_json_pack_failed(const dd_status status, txt_json_fault* f)
 dd_status txt_json_parse(const dd_string text, dd_arena* scratch, dd_pack* pack, const txt_json** out, dd_error* error)
 {
 	LD_CHECK(scratch != NULL && pack != NULL && out != NULL);
-	const dd_arena_mark mark = dd_arena_save(scratch);
+	const txt_arena_guard guard = txt_arena_save(scratch);
 	txt_json_build b;
 	memset(&b, 0, sizeof b);
 	b.scratch = scratch;
@@ -1382,8 +1553,8 @@ dd_status txt_json_parse(const dd_string text, dd_arena* scratch, dd_pack* pack,
 	txt_json_reader_init(&r, text);
 	txt_json_fault f = {DD_OK, NULL, 0, false};
 
-	bool ok = true;
-	for (;;)
+	bool ok = txt_json_size_draft(&b, text, &f);
+	while (ok)
 	{
 		txt_json_token t;
 		if (!txt_json_next(&r, &t, &f) || !txt_json_draft_token(&b, &t, &f))
@@ -1413,7 +1584,7 @@ dd_status txt_json_parse(const dd_string text, dd_arena* scratch, dd_pack* pack,
 			txt_json_pack_failed(st, &f);
 		}
 	}
-	dd_arena_restore(scratch, mark);
+	txt_arena_restore(scratch, guard);
 	if (doc == NULL)
 	{
 		txt_json_set_error(error, &f);
@@ -1441,11 +1612,17 @@ static const txt_json_node_rec* txt_json_rec(const txt_json* doc, txt_json_node 
 	return &recs[node];
 }
 
+// The record of node when it is a value of kind; null for TXT_JSON_NONE or a value of another kind, which a document
+// the program does not trust decides, so neither is a caller's bug.
 static const txt_json_node_rec* txt_json_rec_of(const txt_json* doc, txt_json_node node, txt_json_kind kind)
 {
+	LD_CHECK(doc != NULL);
+	if (node == TXT_JSON_NONE)
+	{
+		return NULL;
+	}
 	const txt_json_node_rec* rec = txt_json_rec(doc, node);
-	LD_CHECK(rec->kind == (uint32_t)kind);
-	return rec;
+	return rec->kind == (uint32_t)kind ? rec : NULL;
 }
 
 static txt_json_node txt_json_child(const txt_json* doc, size_t pos)
@@ -1464,59 +1641,86 @@ txt_json_node txt_json_root(const txt_json* doc)
 
 txt_json_kind txt_json_kind_of(const txt_json* doc, txt_json_node node)
 {
-	return txt_json_kind_from(txt_json_rec(doc, node)->kind);
+	LD_CHECK(doc != NULL);
+	return node == TXT_JSON_NONE ? TXT_JSON_NULL : txt_json_kind_from(txt_json_rec(doc, node)->kind);
+}
+
+static const txt_json_node_rec* txt_json_number_rec(const txt_json* doc, txt_json_node node, uint32_t flag)
+{
+	const txt_json_node_rec* rec = txt_json_rec_of(doc, node, TXT_JSON_NUMBER);
+	return rec != NULL && (rec->flags & flag) != 0 ? rec : NULL;
 }
 
 dd_string txt_json_string(const txt_json* doc, txt_json_node node)
 {
+	dd_string s = {0};
+	(void)txt_json_get_string(doc, node, &s);
+	return s;
+}
+
+bool txt_json_get_string(const txt_json* doc, txt_json_node node, dd_string* out)
+{
+	LD_CHECK(out != NULL);
 	const txt_json_node_rec* rec = txt_json_rec_of(doc, node, TXT_JSON_STRING);
+	if (rec == NULL)
+	{
+		*out = ld_string_make((const uint8_t*)"", 0);
+		return false;
+	}
 	if (rec->count == 0)
 	{
-		return dd_string_make(NULL, 0);
+		const dd_ref nul = {rec->first, 1};
+		const dd_view_u8 b = dd_block_bytes(&doc->block, nul);
+		LD_CHECK(b.len == 1 && b.p[0] == 0);
+		*out = ld_string_make(b.p, 0);
+		return true;
 	}
 	const dd_ref text = {rec->first, rec->count};
 	const dd_string s = dd_block_string(&doc->block, text);
 	LD_CHECK(s.p != NULL);
-	return s;
+	*out = s;
+	return true;
 }
 
 bool txt_json_is_int(const txt_json* doc, txt_json_node node)
 {
-	return (txt_json_rec(doc, node)->flags & TXT_JSON_CLASS_INT) != 0;
+	return txt_json_number_rec(doc, node, TXT_JSON_CLASS_INT) != NULL;
 }
 
 bool txt_json_is_uint64(const txt_json* doc, txt_json_node node)
 {
-	return (txt_json_rec(doc, node)->flags & TXT_JSON_CLASS_UINT64) != 0;
+	return txt_json_number_rec(doc, node, TXT_JSON_CLASS_UINT64) != NULL;
 }
 
 bool txt_json_is_int64(const txt_json* doc, txt_json_node node)
 {
-	return (txt_json_rec(doc, node)->flags & TXT_JSON_CLASS_INT64) != 0;
+	return txt_json_number_rec(doc, node, TXT_JSON_CLASS_INT64) != NULL;
 }
 
 bool txt_json_is_double(const txt_json* doc, txt_json_node node)
 {
-	return (txt_json_rec(doc, node)->flags & TXT_JSON_CLASS_DOUBLE) != 0;
+	return txt_json_number_rec(doc, node, TXT_JSON_CLASS_DOUBLE) != NULL;
 }
 
 int64_t txt_json_get_int64(const txt_json* doc, txt_json_node node)
 {
-	const txt_json_node_rec* rec = txt_json_rec(doc, node);
-	LD_CHECK((rec->flags & TXT_JSON_CLASS_INT64) != 0);
-	return txt_json_bits_i64(rec->bits);
+	const txt_json_node_rec* rec = txt_json_number_rec(doc, node, TXT_JSON_CLASS_INT64);
+	return rec != NULL ? txt_json_bits_i64(rec->bits) : 0;
 }
 
 uint64_t txt_json_get_uint64(const txt_json* doc, txt_json_node node)
 {
-	const txt_json_node_rec* rec = txt_json_rec(doc, node);
-	LD_CHECK((rec->flags & TXT_JSON_CLASS_UINT64) != 0);
-	return rec->bits;
+	const txt_json_node_rec* rec = txt_json_number_rec(doc, node, TXT_JSON_CLASS_UINT64);
+	return rec != NULL ? rec->bits : 0;
 }
 
 double txt_json_get_double(const txt_json* doc, txt_json_node node)
 {
 	const txt_json_node_rec* rec = txt_json_rec_of(doc, node, TXT_JSON_NUMBER);
+	if (rec == NULL)
+	{
+		return 0.0;
+	}
 	if ((rec->flags & TXT_JSON_CLASS_DOUBLE) != 0)
 	{
 		return txt_json_bits_double(rec->bits);
@@ -1528,33 +1732,116 @@ double txt_json_get_double(const txt_json* doc, txt_json_node node)
 	return (double)rec->bits;
 }
 
+bool txt_json_get_bool(const txt_json* doc, txt_json_node node, bool* out)
+{
+	LD_CHECK(out != NULL);
+	const txt_json_kind kind = txt_json_kind_of(doc, node);
+	*out = kind == TXT_JSON_TRUE;
+	return kind == TXT_JSON_TRUE || kind == TXT_JSON_FALSE;
+}
+
 size_t txt_json_member_count(const txt_json* doc, txt_json_node object)
 {
-	return txt_json_rec_of(doc, object, TXT_JSON_OBJECT)->count;
+	const txt_json_node_rec* rec = txt_json_rec_of(doc, object, TXT_JSON_OBJECT);
+	return rec != NULL ? rec->count : 0;
 }
 
 dd_string txt_json_member_key(const txt_json* doc, txt_json_node object, size_t index)
 {
 	const txt_json_node_rec* rec = txt_json_rec_of(doc, object, TXT_JSON_OBJECT);
-	LD_CHECK(index < rec->count);
+	LD_CHECK(rec != NULL && index < rec->count);
 	return txt_json_string(doc, txt_json_child(doc, (size_t)rec->first + 2 * index));
 }
 
 txt_json_node txt_json_member_value(const txt_json* doc, txt_json_node object, size_t index)
 {
 	const txt_json_node_rec* rec = txt_json_rec_of(doc, object, TXT_JSON_OBJECT);
-	LD_CHECK(index < rec->count);
+	LD_CHECK(rec != NULL && index < rec->count);
 	return txt_json_child(doc, (size_t)rec->first + 2 * index + 1);
+}
+
+/* The text of key node k, which the packed tree holds with a zero byte after it. */
+static dd_string txt_json_key_text(const txt_json* doc, const txt_json_node_rec* recs, size_t node_count, uint32_t k)
+{
+	LD_CHECK(k < node_count && recs[k].kind == (uint32_t)TXT_JSON_STRING);
+	if (recs[k].count == 0)
+	{
+		return ld_string_make((const uint8_t*)"", 0);
+	}
+	const dd_ref text = {recs[k].first, recs[k].count};
+	const dd_string s = dd_block_string(&doc->block, text);
+	LD_CHECK(s.p != NULL);
+	return s;
+}
+
+/* Orders keys by length, then bytes: the order of an object's index. */
+static int txt_json_key_order(const dd_string a, const dd_string b)
+{
+	if (a.len != b.len)
+	{
+		return a.len < b.len ? -1 : 1;
+	}
+	return a.len != 0 ? memcmp(a.p, b.p, a.len) : 0;
 }
 
 txt_json_node txt_json_find(const txt_json* doc, txt_json_node object, dd_string key)
 {
-	const size_t count = txt_json_member_count(doc, object);
-	for (size_t i = 0; i < count; ++i)
+	const txt_json_node_rec* obj = txt_json_rec_of(doc, object, TXT_JSON_OBJECT);
+	if (obj == NULL || obj->count == 0)
 	{
-		if (dd_string_eq(txt_json_member_key(doc, object, i), key))
+		return TXT_JSON_NONE;
+	}
+	size_t node_count = 0;
+	const txt_json_node_rec* recs = (const txt_json_node_rec*)dd_block_array(&doc->block, doc->nodes,
+	                                                                         sizeof(txt_json_node_rec), 8, &node_count);
+	size_t child_count = 0;
+	const uint32_t* children = (const uint32_t*)dd_block_array(&doc->block, doc->children, sizeof(uint32_t), 4,
+	                                                           &child_count);
+	LD_CHECK(children != NULL && (size_t)obj->first <= child_count &&
+	         (size_t)obj->count <= (child_count - (size_t)obj->first) / 2);
+	const size_t base = obj->first;
+
+	if (obj->count >= TXT_JSON_INDEX_MIN)
+	{
+		// The index orders the members by key, and equal keys by their place, so the first of them is the document's.
+		size_t index_count = 0;
+		const uint32_t* index = (const uint32_t*)dd_block_array(&doc->block, doc->index, sizeof(uint32_t), 4,
+		                                                        &index_count);
+		LD_CHECK(index != NULL && obj->bits <= index_count && obj->count <= index_count - obj->bits);
+		const uint32_t* members = index + obj->bits;
+		size_t lo = 0;
+		size_t hi = obj->count;
+		while (lo < hi)
 		{
-			return txt_json_member_value(doc, object, i);
+			const size_t mid = lo + (hi - lo) / 2;
+			LD_CHECK(members[mid] < obj->count);
+			const dd_string k = txt_json_key_text(doc, recs, node_count, children[base + 2 * (size_t)members[mid]]);
+			if (txt_json_key_order(k, key) < 0)
+			{
+				lo = mid + 1;
+			}
+			else
+			{
+				hi = mid;
+			}
+		}
+		if (lo < obj->count)
+		{
+			LD_CHECK(members[lo] < obj->count);
+			const size_t m = members[lo];
+			if (txt_json_key_order(txt_json_key_text(doc, recs, node_count, children[base + 2 * m]), key) == 0)
+			{
+				return children[base + 2 * m + 1];
+			}
+		}
+		return TXT_JSON_NONE;
+	}
+
+	for (size_t i = 0; i < obj->count; ++i)
+	{
+		if (txt_json_key_order(txt_json_key_text(doc, recs, node_count, children[base + 2 * i]), key) == 0)
+		{
+			return children[base + 2 * i + 1];
 		}
 	}
 	return TXT_JSON_NONE;
@@ -1562,12 +1849,13 @@ txt_json_node txt_json_find(const txt_json* doc, txt_json_node object, dd_string
 
 size_t txt_json_element_count(const txt_json* doc, txt_json_node array)
 {
-	return txt_json_rec_of(doc, array, TXT_JSON_ARRAY)->count;
+	const txt_json_node_rec* rec = txt_json_rec_of(doc, array, TXT_JSON_ARRAY);
+	return rec != NULL ? rec->count : 0;
 }
 
 txt_json_node txt_json_element(const txt_json* doc, txt_json_node array, size_t index)
 {
 	const txt_json_node_rec* rec = txt_json_rec_of(doc, array, TXT_JSON_ARRAY);
-	LD_CHECK(index < rec->count);
+	LD_CHECK(rec != NULL && index < rec->count);
 	return txt_json_child(doc, (size_t)rec->first + index);
 }

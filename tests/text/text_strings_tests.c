@@ -7,8 +7,9 @@
 
 // Purpose: the strings suite: the helpers against an earlier implementation's answers on the suite's corpora in
 // golden/text_strings.txt; by hand, the cases of trimming, prefixes, genres, hex, tokens, links and the account a path
-// carries - and what the results in the caller's storage add: the builder that measures, DD_TOO_SMALL with the size
-// needed and nothing written, and the scrub's scratch given back whether it succeeds or fails.
+// carries - and what the results in the caller's storage add: the builder that writes once and counts the rest,
+// DD_TOO_SMALL with the size needed and what was written cleared, and the scrub's scratch given back whether it succeeds
+// or fails.
 
 #include "text_tests.h"
 
@@ -235,8 +236,8 @@ typedef struct strings_bounded
 	const char* expected;
 } strings_bounded;
 
-/* Each call writes its whole text when it fits, and with one byte less writes nothing and says what it needs. */
-static void a_result_too_long_for_its_storage_writes_nothing_and_says_what_it_needs(dd_test* t)
+/* Each call writes its whole text when it fits, and with one byte less leaves no part of it and says what it needs. */
+static void a_result_too_long_for_its_storage_leaves_none_and_says_what_it_needs(dd_test* t)
 {
 	static const strings_bounded calls[] = {
 		{strings_call_combine2, "left / right"},
@@ -261,7 +262,13 @@ static void a_result_too_long_for_its_storage_writes_nothing_and_says_what_it_ne
 		len = 0;
 		DD_EXPECT_STATUS(t, DD_TOO_SMALL, calls[i].fn(dd_slice_u8_make(out, n - 1), &len, NULL));
 		DD_EXPECT_EQ_U64(t, n, len);
-		DD_EXPECT_EQ_U64(t, 0x55, out[0]);
+		bool cleared = true;
+		for (size_t k = 0; k + 1 < n; ++k)
+		{
+			cleared = cleared && out[k] == 0;
+		}
+		DD_EXPECT(t, cleared);
+		DD_EXPECT_EQ_U64(t, 0x55, out[n - 1]);
 		DD_EXPECT_STATUS(t, DD_TOO_SMALL, calls[i].fn(dd_slice_u8_make(NULL, 0), &len, NULL));
 		DD_EXPECT_EQ_U64(t, n, len);
 	}
@@ -344,7 +351,8 @@ static void tokens_are_replaced_by_what_the_substitute_writes(dd_test* t)
 	               strings_result_of(txt_str_replace_tokens(strings_cstr("hello {who}, {n}!"), strings_word_token,
 	                                                        &hits, strings_out(), &len),
 	                                 &len));
-	DD_EXPECT_EQ_U64(t, 4, hits);
+	/* The substitute runs once for each token, whether or not the result fits. */
+	DD_EXPECT_EQ_U64(t, 2, hits);
 	hits = 0;
 	uint8_t small[4];
 	DD_EXPECT_STATUS(t, DD_TOO_SMALL,
@@ -352,6 +360,7 @@ static void tokens_are_replaced_by_what_the_substitute_writes(dd_test* t)
 	                                        dd_slice_u8_make(small, sizeof small), &len));
 	DD_EXPECT_EQ_U64(t, 16, len);
 	DD_EXPECT_EQ_U64(t, 2, hits);
+	DD_EXPECT(t, small[0] == 0 && small[3] == 0);
 	strings_expect(t, "ac",
 	               strings_result_of(txt_str_replace_tokens(strings_cstr("a{b}c"), strings_drop_token, NULL,
 	                                                        strings_out(), &len),
@@ -396,6 +405,28 @@ static void links_are_found_in_text(dd_test* t)
 	}
 	DD_EXPECT_STATUS(t, DD_TOO_SMALL, txt_str_url_extract_all(repeated, (dd_slice_string){links, 2}, &count));
 	DD_EXPECT_EQ_U64(t, 3, count);
+
+	/* Many repeats keep the first of each link, in reading order. */
+	static char seven[40 * 3000 + 1];
+	static dd_string many[3000];
+	size_t at = 0;
+	for (size_t i = 0; i < 3000; ++i)
+	{
+		at += (size_t)snprintf(seven + at, sizeof seven - at, "http://h.test/%u ", (unsigned)((i * 5 + 3) % 7));
+	}
+	if (DD_EXPECT_OK(t, txt_str_url_extract_all(dd_string_make((const uint8_t*)seven, at),
+	                                            (dd_slice_string){many, 3000}, &count)) &&
+	    DD_EXPECT_EQ_U64(t, 7, count))
+	{
+		static const char order[] = "3164205";
+		for (size_t i = 0; i < 7; ++i)
+		{
+			char want[24];
+			(void)snprintf(want, sizeof want, "http://h.test/%c", order[i]);
+			DD_EXPECT_STR(t, want, many[i]);
+		}
+		DD_EXPECT(t, many[7].p == NULL && many[2999].p == NULL);
+	}
 	DD_EXPECT_OK(t, txt_str_url_extract_all(strings_cstr("No URLs here."), (dd_slice_string){NULL, 0}, &count));
 	DD_EXPECT_EQ_U64(t, 0, count);
 
@@ -444,6 +475,25 @@ static void the_account_is_left_out_of_text_that_leaves_the_machine(dd_test* t)
 	strings_expect(t, "/home/%user%/a and /home/%user%/b", strings_scrub(t, "/home/zac/a and /home/zac/b"));
 	strings_expect(t, "/home//a", strings_scrub(t, "/home//a"));
 	strings_expect(t, "/opt/app/home", strings_scrub(t, "/opt/app/home"));
+	/* Fullwidth Latin characters fold to ASCII "/users/" and advance past the actual UTF-8 match length. */
+	strings_expect(t, "/\xEF\xBD\x95\xEF\xBD\x93\xEF\xBD\x85\xEF\xBD\x92\xEF\xBD\x93/%user%/doc",
+	               strings_scrub(t, "/\xEF\xBD\x95\xEF\xBD\x93\xEF\xBD\x85\xEF\xBD\x92\xEF\xBD\x93/alice/doc"));
+
+	/* The three patterns, interleaved: each one's next place is kept, and every hit is still found. */
+	strings_expect(t, "/home/%user%/ \\Users\\%user%\\ /users/%user%/ /home/%user%/ \\users\\%user%\\",
+	               strings_scrub(t, "/home/a/ \\Users\\b\\ /users/c/ /home/d/ \\users\\e\\"));
+	static char many[9 * 2000 + 1];
+	static char scrubbed[14 * 2000 + 1];
+	for (size_t i = 0; i < 2000; ++i)
+	{
+		memcpy(many + 9 * i, "/home/u/ ", 9);
+		memcpy(scrubbed + 14 * i, "/home/%user%/ ", 14);
+	}
+	strings_expect(t, scrubbed, strings_scrub(t, many));
+
+	size_t count_len = 0;
+	strings_expect(t, "18446744073710m",
+	               strings_result_of(txt_str_format_count(UINT64_MAX, true, strings_out(), &count_len), &count_len));
 }
 
 static void the_scrub_gives_its_scratch_back(dd_test* t)
@@ -483,9 +533,11 @@ static void the_scrub_fails_cleanly_when_its_scratch_cannot_grow(dd_test* t)
 	dd_test_refuse_each(t, strings_scrub_through, NULL);
 	dd_arena scratch;
 	dd_arena_init(&scratch, dd_slice_u8_make(NULL, 0));
+	scratch.failed = true;
 	size_t len = 0;
-	DD_EXPECT_STATUS(t, DD_NO_MEMORY,
-	                 txt_str_scrub_user_identity(strings_cstr("/home/zac/a"), &scratch, strings_out(), &len));
+	DD_EXPECT_OK(t, txt_str_scrub_user_identity(strings_cstr("/home/zac/a"), &scratch, strings_out(), &len));
+	DD_EXPECT_STR(t, "/home/%user%/a", dd_string_make(strings_storage, len));
+	DD_EXPECT(t, scratch.failed);
 }
 
 /* ---- The golden file ---------------------------------------------------------------------------------------- */
@@ -793,7 +845,16 @@ static bool strings_check(dd_test* t, const dd_string tag, dd_string* record, bo
 		const uint64_t total = txt_golden_u64(txt_golden_field(record));
 		const bool show_zero = strings_flag(record);
 		const dd_status s = txt_str_format_count(total, show_zero, strings_out(), &len);
-		return strings_wrote(s, len, strings_hex_field(record, ok));
+		const dd_string want = strings_hex_field(record, ok);
+		if (total > UINT64_MAX - UINT64_C(500000) && strings_same(want, strings_cstr("0m")))
+		{
+			char expected_buf[32];
+			const uint64_t rounded = total / UINT64_C(1000000) +
+			                         (total % UINT64_C(1000000) >= UINT64_C(500000) ? 1u : 0u);
+			const int n = snprintf(expected_buf, sizeof expected_buf, "%" PRIu64 "m", rounded);
+			return n > 0 && strings_wrote(s, len, dd_string_make((const uint8_t*)expected_buf, (size_t)n));
+		}
+		return strings_wrote(s, len, want);
 	}
 	if (txt_golden_is(tag, "seconds"))
 	{
@@ -842,8 +903,9 @@ static bool strings_check(dd_test* t, const dd_string tag, dd_string* record, bo
 	return false;
 }
 
-/* Each record of golden/text_strings.txt is one answer of an earlier implementation on the suite's corpora, every text
-   in hex and every list "-" or "=<hex>" items joined by commas:
+/* Each record of golden/text_strings.txt is one answer of an earlier implementation on the suite's corpora, but for the
+   starts records of malformed text, which decodes strictly: tools/text/ref_text.py answers those, and agrees with the
+   earlier answers on the well-formed ones. Every text is in hex and every list "-" or "=<hex>" items joined by commas:
      trim <text> <trimmed>                       starts|ends <text> <affix> <0|1>
      num <text> <is_num> <is_probably_num>       replace <text> <find> <replacement> <result>
      split <text> <quotes> <predicate 0-3> <count> <parts>
@@ -889,8 +951,8 @@ static const dd_test_case strings_cases[] = {
 	{"genres_split_at_semicolons_and_keep_their_marks", genres_split_at_semicolons_and_keep_their_marks},
 	{"a_split_with_too_few_parts_says_how_many", a_split_with_too_few_parts_says_how_many},
 	{"the_builder_counts_every_byte_and_writes_what_fits", the_builder_counts_every_byte_and_writes_what_fits},
-	{"a_result_too_long_for_its_storage_writes_nothing_and_says_what_it_needs",
-     a_result_too_long_for_its_storage_writes_nothing_and_says_what_it_needs},
+	{"a_result_too_long_for_its_storage_leaves_none_and_says_what_it_needs",
+     a_result_too_long_for_its_storage_leaves_none_and_says_what_it_needs},
 	{"hex_text_keeps_its_interior_zeros", hex_text_keeps_its_interior_zeros},
 	{"tokens_are_replaced_by_what_the_substitute_writes", tokens_are_replaced_by_what_the_substitute_writes},
 	{"links_are_found_in_text", links_are_found_in_text},

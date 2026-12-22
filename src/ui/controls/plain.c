@@ -10,11 +10,12 @@
 // link style pressed as a button is - icons, pictures (asked of the view where the application gives none), separators,
 // spacers, and progress as a bar or a ring, determinate or not.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include "libdesktop/text/strings.h"
 
 #include <math.h>
+#include <string.h>
 
 static const float plain_pi = 3.14159265f;
 
@@ -31,14 +32,6 @@ enum
 static dd_string plain_empty(void)
 {
 	return dd_string_make(NULL, 0);
-}
-
-/* c with its alpha scaled by f. */
-static ui_color plain_fade(ui_color c, float f)
-{
-	float a = (float)(c >> 24) * f;
-	uint32_t alpha = a <= 0.0f ? 0u : (a >= 255.0f ? 255u : (uint32_t)(a + 0.5f));
-	return (c & 0x00FFFFFFu) | (alpha << 24);
 }
 
 static void plain_live(ui_control* control, uint32_t bits, bool on)
@@ -217,8 +210,24 @@ static const draw_text_layout* label_layout(ui_ctx* c, const label_geometry* g)
 	return ui_text_layout(c, g->face, g->text, g->box.width, g->wrap ? 0.0f : g->box.height, g->justify, g->wrap);
 }
 
-/* The links of a label's text: none in a link-style label, a badge or a password. */
-static void label_find_links(const ui_def* d, dd_string text, label_links* out)
+/* Clamps offset to [0, text.len] and snaps back to a UTF-8 code-point start. */
+static uint32_t label_utf8_snap(dd_string text, uint32_t offset)
+{
+	const uint32_t len = (uint32_t)text.len;
+	if (offset > len)
+	{
+		offset = len;
+	}
+	while (offset > 0 && offset < len && (text.p[offset] & 0xC0u) == 0x80u)
+	{
+		--offset;
+	}
+	return offset;
+}
+
+/* The links of a label's text: none in a link-style label, a badge or a password.
+   s->links caches whether links were absent (1) or present (2) since the last init/update/bind. */
+static void label_find_links(const ui_def* d, ui_label_state* s, dd_string text, label_links* out)
 {
 	txt_str_range_slice slice;
 	slice.p = out->ranges;
@@ -226,11 +235,23 @@ static void label_find_links(const ui_def* d, dd_string text, label_links* out)
 	out->count = 0;
 	if (d->style == UI_TEXT_LINK || d->style == UI_TEXT_BADGE || (d->flags & UI_PASSWORD) != 0 || text.len == 0)
 	{
+		if (s != NULL)
+		{
+			s->links = 1;
+		}
+		return;
+	}
+	if (s != NULL && s->links == 1)
+	{
 		return;
 	}
 	if (txt_str_url_ranges(text, slice, &out->count) != DD_OK)
 	{
 		out->count = 0;
+	}
+	if (s != NULL)
+	{
+		s->links = out->count != 0 ? 2 : 1;
 	}
 }
 
@@ -291,6 +312,7 @@ static void label_init(ui_ctx* c, const ui_def* d, void* state)
 		s->caret = 0;
 		s->hot_link = 0;
 		s->selecting = 0;
+		s->links = 0;
 	}
 }
 
@@ -299,19 +321,86 @@ static void label_update(ui_ctx* c, const ui_def* d, void* state)
 	ui_label_state* s = (ui_label_state*)state;
 	if (s != NULL)
 	{
-		uint32_t len = (uint32_t)label_text(c, d, s).len;
-		if (s->anchor > len)
-		{
-			s->anchor = len;
-		}
-		if (s->caret > len)
-		{
-			s->caret = len;
-		}
+		const dd_string text = label_text(c, d, s);
+		s->anchor = label_utf8_snap(text, s->anchor);
+		s->caret = label_utf8_snap(text, s->caret);
 		s->hot_link = 0;
+		s->links = 0;
 	}
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
+}
+
+/* Plain lines span the tooltip. Tabbed lines share up to two right-aligned value columns. */
+static size_t tip_row(dd_string text, size_t* pos, dd_string cells[3])
+{
+	size_t n = 0;
+	for (;;)
+	{
+		const size_t start = *pos;
+		while (*pos < text.len && text.p[*pos] != '\n' && (n == 2 || text.p[*pos] != '\t'))
+		{
+			++*pos;
+		}
+		cells[n++] = dd_string_make(text.p + start, *pos - start);
+		if (*pos == text.len || text.p[(*pos)++] == '\n')
+		{
+			return n;
+		}
+	}
+}
+
+static ld_sizef tip_columns(ui_ctx* c, ui_paint* p, dd_string text, ld_rectf box)
+{
+	dd_string cells[3];
+	float widths[3] = {0};
+	float prose = 0.0f;
+	for (size_t pos = 0; pos < text.len;)
+	{
+		const size_t n = tip_row(text, &pos, cells);
+		for (size_t i = 0; i < n; ++i)
+		{
+			float* w = n == 1 ? &prose : &widths[i];
+			*w = ui_maxf(*w, ui_text_size(c, UI_FACE_SMALL, cells[i], INFINITY, false).width);
+		}
+	}
+	const float gap = ui_minf(12.0f, box.width / 8.0f);
+	const float gaps = widths[2] > 0.0f ? gap * 2.0f : gap;
+	const float width = ui_minf(box.width, ui_maxf(prose, widths[0] + widths[1] + widths[2] + gaps));
+	const float room = ui_maxf(0.0f, width - gaps);
+	if (widths[0] + widths[1] + widths[2] > room)
+	{
+		widths[2] = ui_minf(widths[2], room * 0.4f);
+		widths[1] = ui_minf(widths[1], (room - widths[2]) * 0.6f);
+	}
+	widths[0] = room - widths[1] - widths[2];
+	float y = 0.0f;
+	for (size_t pos = 0; pos < text.len;)
+	{
+		const size_t n = tip_row(text, &pos, cells);
+		float x = box.x;
+		float height = ui_text_line_height(c, UI_FACE_SMALL);
+		for (size_t i = 0; i < n; ++i)
+		{
+			const float w = n == 1 ? width : widths[i];
+			const float h = ui_text_size(c, UI_FACE_SMALL, cells[i], w, true).height;
+			height = ui_maxf(height, h);
+			if (p != NULL && w > 0.0f && h > 0.0f)
+			{
+				(void)ui_paint_text(p, ui_rectf(x, box.y + y, w, h), UI_FACE_SMALL, cells[i],
+				                    i == 0 ? c->theme->text_muted : c->theme->tooltip_text,
+				                    i == 0 ? UI_JUSTIFY_START : UI_JUSTIFY_END, true);
+			}
+			x += w + gap;
+		}
+		y += height + 2.0f;
+	}
+	return (ld_sizef){width, y};
+}
+
+static bool tip_has_columns(const ui_def* d, dd_string text)
+{
+	return ui_is_tooltip_detail(d) && text.len != 0 && memchr(text.p, '\t', text.len) != NULL;
 }
 
 static void label_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
@@ -321,7 +410,13 @@ static void label_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef a
 	ui_face face = ui_text_style_face(d->style);
 	bool wrap = (d->flags & UI_WRAP) != 0;
 	float limit = wrap && isfinite(avail.width) ? avail.width : INFINITY;
-	ld_sizef size = ui_text_size(c, face, label_text(c, d, s), limit, wrap);
+	const dd_string text = label_text(c, d, s);
+	if (tip_has_columns(d, text))
+	{
+		*out = tip_columns(c, NULL, text, ui_rectf(0, 0, limit, 0));
+		return;
+	}
+	ld_sizef size = ui_text_size(c, face, text, limit, wrap);
 	float line = ui_text_line_height(c, face);
 	if (size.height < line)
 	{
@@ -357,7 +452,8 @@ static void label_paint_badge(ui_paint* p, const ui_def* d, const ui_label_state
 		x = b.x + b.width - width;
 	}
 	badge = ui_rectf(x, b.y + (b.height - height) * 0.5f, width, height);
-	ui_paint_round(p, badge, height * 0.5f, ui_ctx_disabled(c) ? plain_fade(c->theme->badge, 0.5f) : c->theme->badge);
+	ui_paint_round(p, badge, height * 0.5f,
+	               ui_ctx_disabled(c) ? ui_ctrl_color_fade(c->theme->badge, 0.5f) : c->theme->badge);
 	(void)ui_paint_text(p, badge, face, text, ui_ctx_disabled(c) ? c->theme->text_disabled : c->theme->badge_text,
 	                    UI_JUSTIFY_CENTRE, false);
 }
@@ -383,11 +479,17 @@ static void label_paint(ui_paint* p, const ui_def* d, void* state)
 		label_paint_badge(p, d, s);
 		return;
 	}
+	const dd_string detail = label_text(c, d, s);
+	if (tip_has_columns(d, detail))
+	{
+		(void)tip_columns(c, p, detail, s->control.bounds);
+		return;
+	}
 	g = label_geometry_of(c, d, s);
 	color = ui_ctx_disabled(c) ? c->theme->text_disabled
 	        : s->color != 0    ? s->color
 	                           : ui_text_style_color(c->theme, d->style);
-	label_find_links(d, g.text, &links);
+	label_find_links(d, s, g.text, &links);
 	selection = (d->flags & UI_SELECTABLE) != 0 && s->anchor != s->caret;
 	if (links.count == 0 && !selection)
 	{
@@ -515,7 +617,7 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 			ui_input_cursor(ic, UI_CURSOR_LINK);
 			return true;
 		}
-		label_find_links(d, g.text, &links);
+		label_find_links(d, s, g.text, &links);
 		if (links.count == 0 && !selectable)
 		{
 			return false;
@@ -565,7 +667,7 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 			ui_ctx_dirty(c);
 			return true;
 		}
-		label_find_links(d, g.text, &links);
+		label_find_links(d, s, g.text, &links);
 		if (links.count == 0 && !selectable)
 		{
 			return false;
@@ -603,7 +705,7 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 	{
 		bool pressing = s->selecting == LABEL_PRESSING;
 		bool held = ui_input_captured(ic);
-		if (s->selecting == 0 && !held)
+		if (in->button != UI_POINTER_LEFT || (s->selecting == 0 && !held))
 		{
 			return false;
 		}
@@ -625,7 +727,7 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 		if (pressing)
 		{
 			uint32_t link;
-			label_find_links(d, g.text, &links);
+			label_find_links(d, s, g.text, &links);
 			layout = label_layout(c, &g);
 			link = label_link_at(c, &g, layout, &links, in->at);
 			if (link != 0 && link == s->hot_link)
@@ -642,7 +744,6 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 		return true;
 	case UI_IN_KEY_DOWN:
 	{
-		uint16_t chord = ui_key_chord(in);
 		if (link_style && ui_key_plain(in) && (in->key == UI_KEY_ENTER || in->key == UI_KEY_SPACE))
 		{
 			if ((in->mods & UI_MOD_REPEAT) == 0)
@@ -651,12 +752,12 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 			}
 			return true;
 		}
-		if (selectable && chord == (uint16_t)(UI_MOD_CTRL | 'C'))
+		if (selectable && ui_ctrl_chord(in, 'C', (uint16_t)UI_MOD_CTRL))
 		{
 			label_copy(ic, d, s);
 			return true;
 		}
-		if (selectable && chord == (uint16_t)(UI_MOD_CTRL | 'A'))
+		if (selectable && ui_ctrl_chord(in, 'A', (uint16_t)UI_MOD_CTRL))
 		{
 			s->anchor = 0;
 			s->caret = (uint32_t)g.text.len;
@@ -732,6 +833,7 @@ static dd_status label_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bo
 	s->caret = 0;
 	s->hot_link = 0;
 	s->selecting = 0;
+	s->links = 0;
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
 	return DD_OK;
@@ -765,7 +867,7 @@ static void label_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui
 	{
 		node->state |= UI_STATE_SELECTED;
 	}
-	label_find_links(d, text, &links);
+	label_find_links(d, NULL, text, &links);
 	for (size_t i = 0; i < links.count; ++i)
 	{
 		ui_snapshot_entry link;
@@ -796,7 +898,7 @@ static dd_status label_act(ui_input_ctx* ic, const ui_def* d, void* state, const
 		return DD_OK;
 	}
 	text = label_text(c, d, s);
-	label_find_links(d, text, &links);
+	label_find_links(d, NULL, text, &links);
 	if (action->key == 0 && links.count == 1)
 	{
 		label_emit_link(ic, text, &links, 1);
@@ -1019,7 +1121,7 @@ static bool picture_input(ui_input_ctx* ic, const ui_def* d, void* state, const 
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_picture_state* s = (ui_picture_state*)state;
-	if (s == NULL || ui_ctx_disabled(c))
+	if (s == NULL || (ui_ctx_disabled(c) && in->kind != UI_IN_CAPTURE_LOST))
 	{
 		return false;
 	}
@@ -1041,7 +1143,7 @@ static bool picture_input(ui_input_ctx* ic, const ui_def* d, void* state, const 
 	case UI_IN_POINTER_UP:
 	{
 		bool inside = ui_ctx_contains(c, in->at);
-		if (!ui_input_captured(ic))
+		if (in->button != UI_POINTER_LEFT || !ui_input_captured(ic))
 		{
 			return false;
 		}
@@ -1238,6 +1340,10 @@ static float progress_fraction(const ui_def* d, const ui_progress_state* s)
 {
 	double lo;
 	double hi;
+	if (!isfinite(s->value))
+	{
+		return 0.0f;
+	}
 	progress_range(d, &lo, &hi);
 	return (float)ui_clampd((s->value - lo) / (hi - lo), 0.0, 1.0);
 }
@@ -1259,7 +1365,7 @@ static ui_color progress_fill(const ui_ctx* c, const ui_progress_state* s)
 	{
 		fill = c->theme->warning;
 	}
-	return ui_ctx_disabled(c) ? plain_fade(fill, 0.5f) : fill;
+	return ui_ctx_disabled(c) ? ui_ctrl_color_fade(fill, 0.5f) : fill;
 }
 
 static const char* progress_check(const ui_check* k)
@@ -1269,7 +1375,7 @@ static const char* progress_check(const ui_check* k)
 	{
 		return "a progress's style is UI_PROGRESS_BAR or UI_PROGRESS_RING";
 	}
-	if ((d->min != 0.0 || d->max != 0.0) && !(d->max > d->min))
+	if (!isfinite(d->min) || !isfinite(d->max) || ((d->min != 0.0 || d->max != 0.0) && !(d->max > d->min)))
 	{
 		return "a progress's max is above its min";
 	}

@@ -23,6 +23,10 @@ endif()
 add_test(NAME libdesktop-ui COMMAND libdesktop_ui_tests --data "${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
     --out "${CMAKE_CURRENT_BINARY_DIR}/ui-test-output")
 set_tests_properties(libdesktop-ui PROPERTIES LABELS "libdesktop-ui;headless" TIMEOUT 600)
+# No control keeps state in a reserved or padding byte of its state (cmake/ui-reserved.cmake).
+add_test(NAME ui-reserved COMMAND "${CMAKE_COMMAND}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ui-reserved.cmake")
+set_tests_properties(ui-reserved PROPERTIES LABELS "libdesktop-ui;headless" TIMEOUT 60)
 
 # hello, in C over pf_run: one window of views. On Windows it carries the manifest an application on libdesktop does -
 # per-monitor DPI, UTF-8 - and its entry is main, as a program of the GUI subsystem on libdesktop has it. Its test opens

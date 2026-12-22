@@ -11,6 +11,7 @@
 // exact big-integer arithmetic, so the same text reads the same date on every platform and no locale is consulted.
 
 #include "libdesktop/text/date.h"
+#include "txt_internal.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -22,16 +23,12 @@ static const int64_t TXT_DATE_SECONDS_PER_DAY = INT64_C(86400);
 enum
 {
 	TXT_DATE_LAST_YEAR = 30827,
-	TXT_DATE_BIG_WORDS = 160,
-	TXT_DATE_DIGITS_KEPT = 800,
 	TXT_DATE_HEX_DIGITS_KEPT = 32,
 };
 static const int64_t TXT_DATE_EXPONENT_LIMIT = INT64_C(1000000000000000);
 static const uint64_t TXT_DATE_SIGN_BIT = UINT64_C(0x8000000000000000);
 static const uint64_t TXT_DATE_INF_BITS = UINT64_C(0x7FF0000000000000);
 static const uint64_t TXT_DATE_NAN_BITS = UINT64_C(0x7FF8000000000000);
-static const uint64_t TXT_DATE_ONE_52 = UINT64_C(0x0010000000000000);
-static const uint64_t TXT_DATE_ONE_53 = UINT64_C(0x0020000000000000);
 
 _Static_assert(sizeof(double) == sizeof(uint64_t), "a double is 64 bits");
 
@@ -103,26 +100,20 @@ txt_day txt_date_to_day(const txt_date date)
 txt_date txt_date_from_day(const txt_day day)
 {
 	static const uint8_t days_in_month[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-	const uint16_t year = (uint16_t)day.year;
-	uint16_t month = (uint16_t)day.month;
-	uint16_t dom = (uint16_t)day.day;
-	const uint16_t hour = (uint16_t)day.hour;
-	const uint16_t minute = (uint16_t)day.minute;
-	const uint16_t second = (uint16_t)day.second;
 	txt_date date = {0};
-
-	if (month == 0)
-	{
-		month = 1;
-	}
-	if (dom == 0)
-	{
-		dom = 1;
-	}
-	if (year < 1601 || year > TXT_DATE_LAST_YEAR || month > 12 || hour > 23 || minute > 59 || second > 59)
+	if (day.year < 1601 || day.year > TXT_DATE_LAST_YEAR || day.month < 0 || day.month > 12 || day.day < 0 ||
+	    day.day > 31 || day.hour < 0 || day.hour > 23 || day.minute < 0 || day.minute > 59 || day.second < 0 ||
+	    day.second > 59)
 	{
 		return date;
 	}
+
+	const int32_t year = day.year;
+	const int32_t month = day.month == 0 ? 1 : day.month;
+	const int32_t dom = day.day == 0 ? 1 : day.day;
+	const int32_t hour = day.hour;
+	const int32_t minute = day.minute;
+	const int32_t second = day.second;
 
 	const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
 	if (dom > days_in_month[month - 1] + (month == 2 && leap ? 1 : 0))
@@ -130,8 +121,8 @@ txt_date txt_date_from_day(const txt_day day)
 		return date;
 	}
 
-	const int64_t days = txt_date_days_from_civil(year, month, dom);
-	const int64_t seconds = days * TXT_DATE_SECONDS_PER_DAY + hour * 3600 + minute * 60 + second;
+	const int64_t days = txt_date_days_from_civil(year, (uint32_t)month, (uint32_t)dom);
+	const int64_t seconds = days * TXT_DATE_SECONDS_PER_DAY + (int64_t)hour * 3600 + (int64_t)minute * 60 + second;
 	date.intervals = (uint64_t)(seconds + TXT_DATE_SECONDS_1601_TO_1970) * TXT_DATE_INTERVALS_PER_SECOND;
 	return date;
 }
@@ -224,6 +215,8 @@ typedef struct txt_date_fields
 	int32_t minute;
 	int32_t whole_second;
 	double seconds;
+	/* Where the seconds of a numeric form end, for the time zone after them; 0 for the other forms. */
+	size_t seconds_end;
 	txt_date_word weekday;
 	txt_date_word month_word;
 } txt_date_fields;
@@ -302,14 +295,8 @@ static bool txt_date_read_word(txt_date_cursor* c, txt_date_word* out)
 	return out->len != 0;
 }
 
-/* A 32-bit two's complement word as the int it holds. */
-static int32_t txt_date_word_to_int32(const uint32_t low)
-{
-	return low <= (uint32_t)INT32_MAX ? (int32_t)low : -(int32_t)(UINT32_MAX - low) - 1;
-}
-
-/* %d, or %Nd for a width: after white space, a sign and digits within the width. The value is held in 64 bits, as
-   strtol holds it, and cut to 32 bits on assignment, so a very large field wraps. */
+/* %d, or %Nd for a width: after white space, a sign and digits within the width. A value past the range of int32 is
+   INT32_MAX or INT32_MIN, never wrapped, so that a field out of range stays out of range. */
 static bool txt_date_read_integer(txt_date_cursor* c, int32_t* out, const size_t width)
 {
 	txt_date_spaces(c);
@@ -345,17 +332,14 @@ static bool txt_date_read_integer(txt_date_cursor* c, int32_t* out, const size_t
 		return false;
 	}
 
-	const uint64_t long_max = (uint64_t)INT64_MAX;
-	uint32_t low;
 	if (negative)
 	{
-		low = past || magnitude > long_max + 1 ? 0 : 0u - (uint32_t)magnitude;
+		*out = past || magnitude > (uint64_t)INT32_MAX + 1 ? INT32_MIN : (int32_t)(0 - (int64_t)magnitude);
 	}
 	else
 	{
-		low = past || magnitude > long_max ? UINT32_MAX : (uint32_t)magnitude;
+		*out = past || magnitude > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)magnitude;
 	}
-	*out = txt_date_word_to_int32(low);
 	return true;
 }
 
@@ -391,327 +375,6 @@ static bool txt_date_starts_with(const dd_string s, const char* word)
 	return true;
 }
 
-/* ---- Big integers, for rounding a number from text exactly -------------------------------------------------- */
-
-/* An unsigned integer in 32-bit words, least significant first. n is the word count, and the top word is not zero. */
-typedef struct txt_date_big
-{
-	uint32_t w[TXT_DATE_BIG_WORDS];
-	size_t n;
-} txt_date_big;
-
-static void txt_date_big_set(txt_date_big* b, const uint32_t v)
-{
-	b->w[0] = v;
-	b->n = v != 0 ? 1 : 0;
-}
-
-static void txt_date_big_trim(txt_date_big* b)
-{
-	while (b->n != 0 && b->w[b->n - 1] == 0)
-	{
-		--b->n;
-	}
-}
-
-/* b = b * m + add, for m and add below 2^32. */
-static void txt_date_big_mul_add(txt_date_big* b, const uint32_t m, const uint32_t add)
-{
-	uint64_t carry = add;
-	for (size_t i = 0; i < b->n; ++i)
-	{
-		const uint64_t t = (uint64_t)b->w[i] * m + carry;
-		b->w[i] = (uint32_t)t;
-		carry = t >> 32;
-	}
-	if (carry != 0)
-	{
-		LD_CHECK(b->n < TXT_DATE_BIG_WORDS);
-		b->w[b->n++] = (uint32_t)carry;
-	}
-}
-
-/* b = b * 10^k. */
-static void txt_date_big_mul_pow10(txt_date_big* b, size_t k)
-{
-	for (; k >= 9; k -= 9)
-	{
-		txt_date_big_mul_add(b, 1000000000u, 0);
-	}
-	uint32_t p = 1;
-	for (size_t i = 0; i < k; ++i)
-	{
-		p *= 10u;
-	}
-	if (k != 0)
-	{
-		txt_date_big_mul_add(b, p, 0);
-	}
-}
-
-/* out = in << bits. out and in are distinct. */
-static void txt_date_big_shl(txt_date_big* out, const txt_date_big* in, const size_t bits)
-{
-	LD_CHECK(out != in);
-	if (in->n == 0)
-	{
-		out->n = 0;
-		return;
-	}
-	const size_t words = bits / 32;
-	const uint32_t shift = (uint32_t)(bits % 32);
-	const size_t n = in->n + words + 1;
-	LD_CHECK(n <= TXT_DATE_BIG_WORDS);
-	for (size_t i = 0; i < n; ++i)
-	{
-		out->w[i] = 0;
-	}
-	for (size_t i = 0; i < in->n; ++i)
-	{
-		const uint64_t v = (uint64_t)in->w[i] << shift;
-		out->w[i + words] |= (uint32_t)v;
-		out->w[i + words + 1] |= (uint32_t)(v >> 32);
-	}
-	out->n = n;
-	txt_date_big_trim(out);
-}
-
-static int32_t txt_date_big_cmp(const txt_date_big* a, const txt_date_big* b)
-{
-	if (a->n != b->n)
-	{
-		return a->n < b->n ? -1 : 1;
-	}
-	for (size_t i = a->n; i-- > 0;)
-	{
-		if (a->w[i] != b->w[i])
-		{
-			return a->w[i] < b->w[i] ? -1 : 1;
-		}
-	}
-	return 0;
-}
-
-/* a = a - b, where a is not below b. */
-static void txt_date_big_sub(txt_date_big* a, const txt_date_big* b)
-{
-	uint64_t borrow = 0;
-	for (size_t i = 0; i < a->n; ++i)
-	{
-		const uint64_t take = (i < b->n ? b->w[i] : 0) + borrow;
-		const uint64_t t = (uint64_t)a->w[i] - take;
-		a->w[i] = (uint32_t)t;
-		borrow = t >> 63;
-	}
-	LD_CHECK(borrow == 0);
-	txt_date_big_trim(a);
-}
-
-static int64_t txt_date_big_bits(const txt_date_big* b)
-{
-	if (b->n == 0)
-	{
-		return 0;
-	}
-	uint32_t top = b->w[b->n - 1];
-	int64_t bits = (int64_t)(b->n - 1) * 32;
-	while (top != 0)
-	{
-		++bits;
-		top >>= 1;
-	}
-	return bits;
-}
-
-/* The bits of the binary64 nearest to num / den, which is positive, rounded as an IEEE conversion rounds: to even, into
-   the subnormals where the exponent runs out, and to infinity past the largest finite value. */
-static uint64_t txt_date_round(const txt_date_big* num, const txt_date_big* den)
-{
-	int64_t b = txt_date_big_bits(num) - txt_date_big_bits(den);
-	txt_date_big t = {{0}, 0};
-	if (b >= 0)
-	{
-		txt_date_big_shl(&t, den, (size_t)b);
-		if (txt_date_big_cmp(num, &t) < 0)
-		{
-			--b;
-		}
-	}
-	else
-	{
-		txt_date_big_shl(&t, num, (size_t)-b);
-		if (txt_date_big_cmp(&t, den) < 0)
-		{
-			--b;
-		}
-	}
-
-	const bool subnormal = b < -1022;
-	const int64_t unit = subnormal ? -1074 : b - 52;
-	txt_date_big scaled_num = {{0}, 0};
-	txt_date_big scaled_den = {{0}, 0};
-	const txt_date_big* a = num;
-	const txt_date_big* d = den;
-	if (unit < 0)
-	{
-		txt_date_big_shl(&scaled_num, num, (size_t)-unit);
-		a = &scaled_num;
-	}
-	else if (unit > 0)
-	{
-		txt_date_big_shl(&scaled_den, den, (size_t)unit);
-		d = &scaled_den;
-	}
-
-	txt_date_big r = *a;
-	uint64_t q = 0;
-	for (int i = 53; i >= 0; --i)
-	{
-		txt_date_big_shl(&t, d, (size_t)i);
-		if (txt_date_big_cmp(&r, &t) >= 0)
-		{
-			txt_date_big_sub(&r, &t);
-			q |= UINT64_C(1) << i;
-		}
-	}
-
-	txt_date_big_shl(&t, &r, 1);
-	const int32_t half = txt_date_big_cmp(&t, d);
-	if (half > 0 || (half == 0 && (q & 1) != 0))
-	{
-		++q;
-	}
-
-	if (subnormal)
-	{
-		return q;
-	}
-	LD_CHECK(q >= TXT_DATE_ONE_52 && q <= TXT_DATE_ONE_53);
-	if (q == TXT_DATE_ONE_53)
-	{
-		q = TXT_DATE_ONE_52;
-		++b;
-	}
-	if (b > 1023)
-	{
-		return TXT_DATE_INF_BITS;
-	}
-	return ((uint64_t)(b + 1023) << 52) | (q - TXT_DATE_ONE_52);
-}
-
-/* The significant digits of a number, most significant first. A digit past the kept ones is counted, and a nonzero one
-   is remembered as sticky: the kept digits then stand for a value just above them, which rounds as the true value
-   does. */
-typedef struct txt_date_digits
-{
-	uint8_t d[TXT_DATE_DIGITS_KEPT + 1];
-	size_t n;
-	int64_t dropped;
-	bool sticky;
-} txt_date_digits;
-
-static void txt_date_digits_add(txt_date_digits* g, const uint8_t v, const size_t keep)
-{
-	if (g->n == 0 && v == 0)
-	{
-		return;
-	}
-	if (g->n < keep)
-	{
-		g->d[g->n++] = v;
-		return;
-	}
-	++g->dropped;
-	if (v != 0)
-	{
-		g->sticky = true;
-	}
-}
-
-/* The bits of digits * 10^e10, rounded. Eight hundred kept digits, and a one for a sticky tail, are enough for the
-   rounding of any binary64 to be the rounding of the whole number. */
-static uint64_t txt_date_decimal_bits(txt_date_digits* g, int64_t e10)
-{
-	if (g->n == 0)
-	{
-		return 0;
-	}
-	if (g->sticky)
-	{
-		g->d[g->n++] = 1;
-		--e10;
-	}
-	const int64_t digits = (int64_t)g->n;
-	if (digits + e10 >= 310)
-	{
-		return TXT_DATE_INF_BITS;
-	}
-	if (digits + e10 <= -330)
-	{
-		return 0;
-	}
-
-	txt_date_big num = {{0}, 0};
-	txt_date_big den = {{0}, 0};
-	txt_date_big_set(&num, 0);
-	for (size_t i = 0; i < g->n; ++i)
-	{
-		txt_date_big_mul_add(&num, 10, g->d[i]);
-	}
-	txt_date_big_set(&den, 1);
-	if (e10 >= 0)
-	{
-		txt_date_big_mul_pow10(&num, (size_t)e10);
-	}
-	else
-	{
-		txt_date_big_mul_pow10(&den, (size_t)-e10);
-	}
-	return txt_date_round(&num, &den);
-}
-
-/* The bits of digits * 2^e2, rounded: the hexadecimal form of txt_date_decimal_bits. */
-static uint64_t txt_date_binary_bits(txt_date_digits* g, int64_t e2)
-{
-	if (g->n == 0)
-	{
-		return 0;
-	}
-	txt_date_big num = {{0}, 0};
-	txt_date_big one = {{0}, 0};
-	txt_date_big scaled = {{0}, 0};
-	txt_date_big den = {{0}, 0};
-	txt_date_big_set(&num, 0);
-	for (size_t i = 0; i < g->n; ++i)
-	{
-		txt_date_big_mul_add(&num, 16, g->d[i]);
-	}
-	if (g->sticky)
-	{
-		txt_date_big_mul_add(&num, 2, 1);
-		--e2;
-	}
-
-	const int64_t bits = txt_date_big_bits(&num);
-	if (bits + e2 >= 1025)
-	{
-		return TXT_DATE_INF_BITS;
-	}
-	if (bits + e2 <= -1076)
-	{
-		return 0;
-	}
-
-	txt_date_big_set(&one, 1);
-	if (e2 >= 0)
-	{
-		txt_date_big_shl(&scaled, &num, (size_t)e2);
-		return txt_date_round(&scaled, &one);
-	}
-	txt_date_big_shl(&den, &one, (size_t)-e2);
-	return txt_date_round(&num, &den);
-}
-
 /* The magnitude of the number that begins text, as from_chars reads it: a run of digits with an optional point and
    exponent, in hexadecimal after 0x, or inf and nan. False when no digit begins it. The text after the number is
    ignored, as strtod ignores it. */
@@ -731,15 +394,18 @@ static bool txt_date_scan(const dd_string s, const bool hex, uint64_t* bits)
 		}
 	}
 
-	txt_date_digits g = {{0}, 0, 0, false};
-	const size_t keep = hex ? TXT_DATE_HEX_DIGITS_KEPT : TXT_DATE_DIGITS_KEPT;
+	txt_number_digits g;
+	g.n = 0;
+	g.dropped = 0;
+	g.sticky = false;
+	const size_t keep = hex ? TXT_DATE_HEX_DIGITS_KEPT : TXT_NUMBER_KEPT_DIGITS;
 	size_t i = 0;
 	size_t count = 0;
 	int64_t fraction = 0;
 
 	while (i < s.len && (hex ? txt_date_is_hex(s.p[i]) : txt_date_is_digit(s.p[i])))
 	{
-		txt_date_digits_add(&g, (uint8_t)(hex ? txt_date_hex_value(s.p[i]) : s.p[i] - '0'), keep);
+		txt_number_digits_add(&g, (uint8_t)(hex ? txt_date_hex_value(s.p[i]) : s.p[i] - '0'), keep);
 		++i;
 		++count;
 	}
@@ -747,7 +413,7 @@ static bool txt_date_scan(const dd_string s, const bool hex, uint64_t* bits)
 	{
 		for (++i; i < s.len && (hex ? txt_date_is_hex(s.p[i]) : txt_date_is_digit(s.p[i])); ++i)
 		{
-			txt_date_digits_add(&g, (uint8_t)(hex ? txt_date_hex_value(s.p[i]) : s.p[i] - '0'), keep);
+			txt_number_digits_add(&g, (uint8_t)(hex ? txt_date_hex_value(s.p[i]) : s.p[i] - '0'), keep);
 			++count;
 			++fraction;
 		}
@@ -782,11 +448,11 @@ static bool txt_date_scan(const dd_string s, const bool hex, uint64_t* bits)
 
 	if (hex)
 	{
-		*bits = txt_date_binary_bits(&g, exponent - 4 * fraction + 4 * g.dropped);
+		*bits = txt_number_binary_bits(&g, exponent - 4 * fraction + 4 * g.dropped);
 	}
 	else
 	{
-		*bits = txt_date_decimal_bits(&g, exponent - fraction + g.dropped);
+		*bits = txt_number_decimal_bits(&g, exponent - fraction + g.dropped);
 	}
 	return true;
 }
@@ -953,11 +619,61 @@ static bool txt_date_camera(const dd_string r, const bool colon, txt_date_fields
 static bool txt_date_numeric(const dd_string r, const int32_t a, const int32_t b, const int32_t c, txt_date_fields* f)
 {
 	txt_date_cursor t = txt_date_cursor_make(r);
-	return txt_date_read_integer(&t, &f->year, 4) && txt_date_separator(&t, a) &&
-	       txt_date_read_integer(&t, &f->month, 2) && txt_date_separator(&t, a) &&
-	       txt_date_read_integer(&t, &f->day, 2) && txt_date_separator(&t, b) &&
-	       txt_date_read_integer(&t, &f->hour, 2) && txt_date_separator(&t, c) &&
-	       txt_date_read_integer(&t, &f->minute, 2) && txt_date_separator(&t, c) && txt_date_read_real(&t, &f->seconds);
+	const bool read = txt_date_read_integer(&t, &f->year, 4) && txt_date_separator(&t, a) &&
+	                  txt_date_read_integer(&t, &f->month, 2) && txt_date_separator(&t, a) &&
+	                  txt_date_read_integer(&t, &f->day, 2) && txt_date_separator(&t, b) &&
+	                  txt_date_read_integer(&t, &f->hour, 2) && txt_date_separator(&t, c) &&
+	                  txt_date_read_integer(&t, &f->minute, 2) && txt_date_separator(&t, c) &&
+	                  txt_date_read_real(&t, &f->seconds);
+	f->seconds_end = read ? t.at : 0;
+	return read;
+}
+
+/* Two decimal digits at the cursor, at most max. */
+static bool txt_date_two_digits(txt_date_cursor* c, const int32_t max, int32_t* out)
+{
+	const int32_t a = txt_date_peek(c);
+	if (!txt_date_is_digit(a) || c->at + 1 >= c->s.len || !txt_date_is_digit(c->s.p[c->at + 1]))
+	{
+		return false;
+	}
+	const int32_t v = (a - '0') * 10 + (c->s.p[c->at + 1] - '0');
+	if (v > max)
+	{
+		return false;
+	}
+	c->at += 2;
+	*out = v;
+	return true;
+}
+
+/* The time zone at the start of the cursor, in minutes east of UTC: "Z", or a sign and hh, hh:mm or hhmm. */
+static bool txt_date_zone(txt_date_cursor* c, int32_t* minutes)
+{
+	const int32_t first = txt_date_peek(c);
+	if (first == 'Z' || first == 'z')
+	{
+		*minutes = 0;
+		return true;
+	}
+	if (first != '+' && first != '-')
+	{
+		return false;
+	}
+	++c->at;
+	int32_t hh = 0;
+	int32_t mm = 0;
+	if (!txt_date_two_digits(c, 23, &hh))
+	{
+		return false;
+	}
+	(void)txt_date_is(c, ':');
+	if (txt_date_is_digit(txt_date_peek(c)) && !txt_date_two_digits(c, 59, &mm))
+	{
+		return false;
+	}
+	*minutes = (first == '-' ? -1 : 1) * (hh * 60 + mm);
+	return true;
 }
 
 /* "%4d-%2d-%2d", or with the month's name: "%4d-%3s-%2d". */
@@ -976,7 +692,7 @@ static int32_t txt_date_month_of(const txt_words* words, const txt_date_word* na
 
 /* The fields of the date r reads, the first form that reads it taking it: the camera forms, the numeric forms, then a
    date alone. Each form reads from the start of r and ignores what follows. */
-static bool txt_date_parse_iso(const dd_string r, const txt_words* words, txt_day* out)
+static bool txt_date_parse_iso(const dd_string r, const txt_words* words, txt_day* out, int32_t* zone)
 {
 	txt_date_fields f;
 	memset(&f, 0, sizeof f);
@@ -1026,6 +742,17 @@ static bool txt_date_parse_iso(const dd_string r, const txt_words* words, txt_da
 	out->hour = f.hour;
 	out->minute = f.minute;
 	out->second = (int32_t)(f.seconds + 0.1);
+	*zone = TXT_DATE_NO_ZONE;
+	if (f.seconds_end != 0)
+	{
+		txt_date_cursor c = txt_date_cursor_make(r);
+		c.at = f.seconds_end;
+		int32_t minutes = 0;
+		if (txt_date_zone(&c, &minutes))
+		{
+			*zone = minutes;
+		}
+	}
 	return true;
 }
 
@@ -1033,7 +760,8 @@ bool txt_date_parse(txt_date* date, const dd_string text, const txt_words* words
 {
 	LD_CHECK(date != NULL && words != NULL);
 	txt_day day = {0, 0, 0, 0, 0, 0};
-	if (!txt_date_parse_iso(text, words, &day))
+	int32_t zone = 0;
+	if (!txt_date_parse_iso(text, words, &day, &zone))
 	{
 		return false;
 	}
@@ -1045,7 +773,8 @@ bool txt_date_parse_exif(txt_date* date, const dd_string text, const txt_words* 
 {
 	LD_CHECK(date != NULL && words != NULL);
 	txt_day day = {0, 0, 0, 0, 0, 0};
-	if (!txt_date_parse_iso(text, words, &day))
+	int32_t zone = 0;
+	if (!txt_date_parse_iso(text, words, &day, &zone))
 	{
 		return false;
 	}
@@ -1053,9 +782,22 @@ bool txt_date_parse_exif(txt_date* date, const dd_string text, const txt_words* 
 	return date->intervals != 0;
 }
 
-bool txt_date_parse_xml(txt_date* date, const dd_string text, const txt_words* words)
+bool txt_date_parse_xml(txt_date* date, int32_t* zone_minutes, const dd_string text, const txt_words* words)
 {
-	return txt_date_parse_exif(date, text, words);
+	LD_CHECK(date != NULL && zone_minutes != NULL && words != NULL);
+	txt_day day = {0, 0, 0, 0, 0, 0};
+	int32_t zone = TXT_DATE_NO_ZONE;
+	if (!txt_date_parse_iso(text, words, &day, &zone))
+	{
+		return false;
+	}
+	*date = txt_date_from_day(day);
+	if (date->intervals == 0)
+	{
+		return false;
+	}
+	*zone_minutes = zone;
+	return true;
 }
 
 txt_date txt_date_from_text(const dd_string text, const txt_words* words)

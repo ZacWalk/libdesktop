@@ -128,7 +128,7 @@ dd_status txt_json_token_text(const txt_json_token* token, dd_slice_u8 out, size
 enum
 {
 	TXT_JSON_MAGIC = 0x4E4F534A, /* "JSON" */
-	TXT_JSON_VERSION = 2
+	TXT_JSON_VERSION = 3
 };
 
 /* A value of a tree, by its index among the tree's values. TXT_JSON_NONE is no value. */
@@ -137,7 +137,8 @@ static const txt_json_node TXT_JSON_NONE = UINT32_MAX;
 
 /* A parsed document: one packed block, which begins with this struct. It holds no pointer, and is read through the
    accessors below, which check every index against it. nodes are its values, 24 bytes each; children the indices of
-   the values arrays and objects hold, an object's keys and values in pairs; strings follow, each with a zero byte. */
+   the values arrays and objects hold, an object's keys and values in pairs; strings follow, each with a zero byte;
+   index holds, for each object of eight members or more, its members' positions in the order of their keys. */
 typedef struct txt_json
 {
 	dd_block block;
@@ -145,6 +146,7 @@ typedef struct txt_json
 	uint32_t zero;
 	dd_span nodes;
 	dd_span children;
+	dd_span index;
 } txt_json;
 
 /* Parses text into a tree, as txt_json_read reads it, with the same failures and words. The draft is built in scratch,
@@ -154,59 +156,69 @@ typedef struct txt_json
    text. Writes *out only on success, and then pack->allocated says whether it goes back with dd_block_free. */
 dd_status txt_json_parse(dd_string text, dd_arena* scratch, dd_pack* pack, const txt_json** out, dd_error* error);
 
-/* The root value of doc. Reads doc. */
+/* The accessors below read doc, and take any node of it or TXT_JSON_NONE, which txt_json_find answers for a missing
+   member. A value of another kind than an accessor reads, or TXT_JSON_NONE, is a document's choice and not a caller's
+   bug: the accessor answers an empty string, 0, false or TXT_JSON_NONE, so a document the program does not trust never
+   stops it. What stops the program is a caller's bug: a node that is not doc's, or an index past a count. */
+
+/* The root value of doc. */
 txt_json_node txt_json_root(const txt_json* doc);
 
-/* The kind of value node is. Reads doc. */
+/* The kind of value node is; TXT_JSON_NULL for TXT_JSON_NONE. */
 txt_json_kind txt_json_kind_of(const txt_json* doc, txt_json_node node);
 
-/* The text of a string node, with its escapes decoded. It is valid as long as doc is, and a zero byte follows it. Node
-   must be a string: any other node is a caller's bug, and stops the program, as does every index that does not lie in
-   doc below. Reads doc. */
+/* The text of a string node, with its escapes decoded, or the empty string for any other node. It is valid as long as
+   doc is, and a zero byte follows it. */
 dd_string txt_json_string(const txt_json* doc, txt_json_node node);
 
-/* Whether a number node is an int: its value lies in int32_t's range. False for any other node. Reads doc. */
+/* Whether node is a string: then *out is its text, as txt_json_string gives it; otherwise *out is empty. */
+bool txt_json_get_string(const txt_json* doc, txt_json_node node, dd_string* out);
+
+/* Whether node is true or false: then *out is its value; otherwise *out is false. */
+bool txt_json_get_bool(const txt_json* doc, txt_json_node node, bool* out);
+
+/* Whether a number node is an int: its value lies in int32_t's range. False for any other node. */
 bool txt_json_is_int(const txt_json* doc, txt_json_node node);
 
-/* Whether a number node is an integer in uint64_t's range. False for any other node. Reads doc. */
+/* Whether a number node is an integer in uint64_t's range. False for any other node. */
 bool txt_json_is_uint64(const txt_json* doc, txt_json_node node);
 
-/* Whether a number node is an integer in int64_t's range. False for any other node. Reads doc. */
+/* Whether a number node is an integer in int64_t's range. False for any other node. */
 bool txt_json_is_int64(const txt_json* doc, txt_json_node node);
 
 /* Whether a number node is a double: it has a fraction or an exponent, or it is an integer beyond 64 bits, below
-   -2^63 or above 2^64 - 1. False for any other node. Reads doc. */
+   -2^63 or above 2^64 - 1. False for any other node. */
 bool txt_json_is_double(const txt_json* doc, txt_json_node node);
 
-/* The value of a number node that txt_json_is_int64 accepts, exactly. Any other node stops the program. Reads doc. */
+/* The value of a number node that txt_json_is_int64 accepts, exactly; 0 for any other node. */
 int64_t txt_json_get_int64(const txt_json* doc, txt_json_node node);
 
-/* The value of a number node that txt_json_is_uint64 accepts, exactly. Any other node stops the program. Reads doc. */
+/* The value of a number node that txt_json_is_uint64 accepts, exactly; 0 for any other node. */
 uint64_t txt_json_get_uint64(const txt_json* doc, txt_json_node node);
 
 /* The value of a number node as a double, as RapidJSON's GetDouble gives it: a double node's own value, bit for bit,
-   and an integer converted to the nearest double. Node must be a number. Reads doc. */
+   and an integer converted to the nearest double; 0 for any other node. */
 double txt_json_get_double(const txt_json* doc, txt_json_node node);
 
-/* The number of members of an object node, duplicate keys included. Node must be an object. Reads doc. */
+/* The number of members of an object node, duplicate keys included; 0 for any other node. */
 size_t txt_json_member_count(const txt_json* doc, txt_json_node object);
 
 /* The key of member index of an object node, in the order the document gives them. It is valid as long as doc is. Index
-   must be below txt_json_member_count, and node must be an object. Reads doc. */
+   must be below txt_json_member_count, which is 0 for any other node. */
 dd_string txt_json_member_key(const txt_json* doc, txt_json_node object, size_t index);
 
-/* The value of member index of an object node. Index must be below txt_json_member_count, and node must be an object.
-   Reads doc. */
+/* The value of member index of an object node. Index must be below txt_json_member_count. */
 txt_json_node txt_json_member_value(const txt_json* doc, txt_json_node object, size_t index);
 
 /* The value of the first member of an object node whose key is key, byte for byte, as RapidJSON's FindMember finds it;
-   TXT_JSON_NONE when no member has that key. Node must be an object. Reads doc and key. */
+   TXT_JSON_NONE when no member has that key or node is not an object. An object of eight members or more is searched
+   through its index, in time logarithmic in its members. Reads key. */
 txt_json_node txt_json_find(const txt_json* doc, txt_json_node object, dd_string key);
 
-/* The number of elements of an array node. Node must be an array. Reads doc. */
+/* The number of elements of an array node; 0 for any other node. */
 size_t txt_json_element_count(const txt_json* doc, txt_json_node array);
 
-/* Element index of an array node. Index must be below txt_json_element_count, and node must be an array. Reads doc. */
+/* Element index of an array node. Index must be below txt_json_element_count. */
 txt_json_node txt_json_element(const txt_json* doc, txt_json_node array, size_t index);
 
 #ifdef __cplusplus

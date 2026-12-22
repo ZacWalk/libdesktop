@@ -6,13 +6,16 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: the system's file dialogs on Windows: IFileOpenDialog and IFileSaveDialog, which the folder picker is an
-// open dialog of, shown on a thread of their own over the owner's window, so the loop never nests. The dialog's thread
+// open dialog of, shown on a thread of their own over the owner's window, so the loop never nests: one at a time over
+// each window. The owner's thread and the dialog's share their input while it shows, as the system joins an owned
+// window's queue to its owner's, so a loop that keeps a pass long slows the dialog's input too. The dialog's thread
 // writes what the user chose into its job and marks it answered, and the loop's next pass packs the answer - from the
 // run's allocator - and posts it whole to the view that asked. An answer the mailbox refuses for now is offered again
 // on the passes after; one refused for good, or JOB_TRIES times, is dropped, and the log says so. A job's own memory is
 // the process heap's, so a dialog answered after the run ends gives back nothing of the run's: the run abandons the job
-// to its thread, which gives it back. A test puts a stand-in in place of the dialog, which answers on the same thread
-// without showing one. It is fenced: it calls the system.
+// to its thread, which gives it back. The run's end closes each dialog still showing, as its Cancel would, and waits a
+// second for its thread before it abandons it. A test puts a stand-in in place of the dialog, which answers on the same
+// thread without showing one. It is fenced: it calls the system.
 
 #define COBJMACROS
 #include "win_internal.h"
@@ -21,6 +24,7 @@
 #include <shlobj.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 static void* heap_alloc(void* ctx, size_t size)
 {
@@ -42,10 +46,12 @@ static const dd_allocator job_heap = {heap_alloc, heap_free, NULL};
 
 enum
 {
-	JOB_SHOWING = 0, /* its thread's: the dialog shows */
-	JOB_ANSWERED,    /* the loop's: the answer waits to be handed over */
-	JOB_ABANDONED,   /* its thread's to give back: the run ended before the dialog answered */
-	JOB_TRIES = 16,  /* the passes that offer an answer the mailbox refuses, before it is dropped */
+	JOB_SHOWING = 0,    /* its thread's: the dialog shows */
+	JOB_ANSWERED,       /* the loop's: the answer waits to be handed over */
+	JOB_ABANDONED,      /* its thread's to give back: the run ended before the dialog answered */
+	JOB_TRIES = 16,     /* the passes that offer an answer the mailbox refuses, before it is dropped */
+	END_WAIT_MS = 1000, /* how long the run's end waits for the dialogs it closes */
+	END_SLICE_MS = 50,  /* how often it asks a dialog that has not closed again */
 	STAND_IN_PATHS = 16,
 	STAND_IN_BYTES = 4096
 };
@@ -54,6 +60,11 @@ enum
    chose, which its thread writes into answer before it marks the job answered. */
 typedef struct win_dialog_job
 {
+	/* The loop's: the next job shown, the window it is over, and its thread, whose handle the loop closes. */
+	struct win_dialog_job* next;
+	uint64_t window;
+	HANDLE thread;
+	DWORD thread_id;
 	dd_arena arena;
 	dd_arena answer;
 	HWND owner;
@@ -86,10 +97,8 @@ typedef struct win_dialog_job
 	size_t filter_count;
 } win_dialog_job;
 
-/* The job of the dialog shown, until its answer is handed over - the loop's - and its thread, whose handle is closed once
-   it has ended: one dialog at a time. */
-static win_dialog_job* showing_job = NULL;
-static HANDLE showing_thread = NULL;
+/* The jobs of the dialogs shown, one over each window, until each answer is handed over: the loop's. */
+static win_dialog_job* jobs = NULL;
 /* The test seams' hook and stand-in (win_internal.h). */
 static win_dialog_hook_fn test_hook = NULL;
 static void* test_context = NULL;
@@ -470,22 +479,31 @@ static bool hand_over(win_dialog_job* job)
 
 void win_dialogs_pass(void)
 {
-	win_dialog_job* job = showing_job;
-	if (job == NULL || sys_atomic_load_u32(&job->state) != JOB_ANSWERED)
+	win_dialog_job** link = &jobs;
+	while (*link != NULL)
 	{
-		return;
+		win_dialog_job* job = *link;
+		if (sys_atomic_load_u32(&job->state) != JOB_ANSWERED)
+		{
+			link = &job->next;
+			continue;
+		}
+		if (job->failed != NULL)
+		{
+			win_log_failure("pf_file_dialog_show", job->failed, job->failed_code);
+			job->failed = NULL;
+		}
+		if (!hand_over(job))
+		{
+			link = &job->next;
+			continue;
+		}
+		*link = job->next;
+		/* The answer was its thread's last touch of the job, so the thread is ending. */
+		(void)WaitForSingleObject(job->thread, INFINITE);
+		CloseHandle(job->thread);
+		job_free(job);
 	}
-	if (job->failed != NULL)
-	{
-		win_log_failure("pf_file_dialog_show", job->failed, job->failed_code);
-		job->failed = NULL;
-	}
-	if (!hand_over(job))
-	{
-		return;
-	}
-	showing_job = NULL;
-	job_free(job);
 }
 /* ---- The dialog's thread ----------------------------------------------------------------------------------------- */
 
@@ -619,16 +637,12 @@ dd_status pf_file_dialog_show(const pf_file_dialog* dialog)
 	{
 		return DD_UNSUPPORTED;
 	}
-	if (showing_job != NULL)
+	for (const win_dialog_job* shown = jobs; shown != NULL; shown = shown->next)
 	{
-		return DD_LIMIT;
-	}
-	if (showing_thread != NULL)
-	{
-		/* The last dialog's answer has been handed over, so its thread is past its last wait. */
-		(void)WaitForSingleObject(showing_thread, INFINITE);
-		CloseHandle(showing_thread);
-		showing_thread = NULL;
+		if (shown->window == dialog->window)
+		{
+			return DD_LIMIT;
+		}
 	}
 	win_dialog_job* job = (win_dialog_job*)dd_alloc(&job_heap, sizeof *job);
 	if (job == NULL)
@@ -638,6 +652,7 @@ dd_status pf_file_dialog_show(const pf_file_dialog* dialog)
 	memset(job, 0, sizeof *job);
 	dd_arena_init_growable(&job->arena, &job_heap, 4096);
 	dd_arena_init_growable(&job->answer, &job_heap, 4096);
+	job->window = dialog->window;
 	job->owner = dialog->window != PF_NO_WINDOW ? (HWND)pf_window_native(dialog->window) : NULL;
 	job->view = dialog->view;
 	job->token = dialog->token;
@@ -649,15 +664,18 @@ dd_status pf_file_dialog_show(const pf_file_dialog* dialog)
 		job_free(job);
 		return DD_NO_MEMORY;
 	}
-	HANDLE thread = CreateThread(NULL, 0, dialog_thread, job, 0, NULL);
+	DWORD thread_id = 0;
+	HANDLE thread = CreateThread(NULL, 0, dialog_thread, job, 0, &thread_id);
 	if (thread == NULL)
 	{
 		win_log_failure("pf_file_dialog_show", "CreateThread", GetLastError());
 		job_free(job);
 		return DD_IO;
 	}
-	showing_job = job;
-	showing_thread = thread;
+	job->thread = thread;
+	job->thread_id = thread_id;
+	job->next = jobs;
+	jobs = job;
 	if (job->stand_in)
 	{
 		/* A stand-in's thread answers at once, and is waited for: its answer waits on the loop's next pass. */
@@ -666,19 +684,49 @@ dd_status pf_file_dialog_show(const pf_file_dialog* dialog)
 	return DD_OK;
 }
 
+/* A dialog's window on its thread - the file dialog, or a prompt over it - closed as its Cancel would close it. */
+static BOOL CALLBACK close_dialog(HWND hwnd, LPARAM parameter)
+{
+	(void)parameter;
+	wchar_t name[16];
+	if (GetClassNameW(hwnd, name, (int)(sizeof name / sizeof name[0])) > 0 && wcscmp(name, L"#32770") == 0)
+	{
+		(void)PostMessageW(hwnd, WM_CLOSE, 0, 0);
+	}
+	return TRUE;
+}
+
 void win_dialogs_end(void)
 {
-	win_dialog_job* job = showing_job;
-	showing_job = NULL;
-	if (job != NULL)
+	win_dialog_job* job = jobs;
+	jobs = NULL;
+	const uint64_t deadline = (uint64_t)GetTickCount64() + END_WAIT_MS;
+	while (job != NULL)
 	{
-		/* Its owner has gone, so the dialog has closed or soon will. An answer given by then is dropped here; a dialog
-		   that has not answered is abandoned to its thread, which gives its job back when it does. */
-		(void)WaitForSingleObject(showing_thread, 5000);
+		win_dialog_job* next = job->next;
+		HANDLE thread = job->thread;
+		/* A dialog still showing is closed, and asked again while its thread has not ended, until the deadline. An
+		   answer given by then is dropped here; a dialog that has not answered is abandoned to its thread, which gives
+		   its job back when it does. */
+		for (;;)
+		{
+			if (sys_atomic_load_u32(&job->state) == JOB_SHOWING)
+			{
+				(void)EnumThreadWindows(job->thread_id, close_dialog, 0);
+			}
+			const uint64_t now = (uint64_t)GetTickCount64();
+			const DWORD slice = now >= deadline
+			                        ? 0
+			                        : (DWORD)(deadline - now < END_SLICE_MS ? deadline - now : END_SLICE_MS);
+			if (WaitForSingleObject(thread, slice) != WAIT_TIMEOUT || slice == 0)
+			{
+				break;
+			}
+		}
 		uint32_t showing = JOB_SHOWING;
 		if (!sys_atomic_compare_exchange_u32(&job->state, &showing, JOB_ABANDONED))
 		{
-			(void)WaitForSingleObject(showing_thread, INFINITE);
+			(void)WaitForSingleObject(thread, INFINITE);
 			if (job->failed != NULL)
 			{
 				win_log_failure("pf_file_dialog_show", job->failed, job->failed_code);
@@ -686,15 +734,8 @@ void win_dialogs_end(void)
 			log_dropped("The run ended before a file dialog's answer was handed over, so it is dropped");
 			job_free(job);
 		}
-	}
-	else if (showing_thread != NULL)
-	{
-		(void)WaitForSingleObject(showing_thread, INFINITE);
-	}
-	if (showing_thread != NULL)
-	{
-		CloseHandle(showing_thread);
-		showing_thread = NULL;
+		CloseHandle(thread);
+		job = next;
 	}
 }
 uint32_t win_dialogs_caps(void)

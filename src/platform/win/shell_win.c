@@ -86,17 +86,29 @@ static ITaskbarList3* taskbar_list(void)
 	ITaskbarList3* list = NULL;
 	const HRESULT made = CoCreateInstance(&CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskbarList3,
 	                                      (void**)&list);
-	if (SUCCEEDED(made) && list != NULL && SUCCEEDED(ITaskbarList3_HrInit(list)))
+	HRESULT inited = E_POINTER;
+	if (SUCCEEDED(made) && list != NULL)
 	{
-		shell.taskbar = list;
-		return list;
+		inited = ITaskbarList3_HrInit(list);
+		if (SUCCEEDED(inited))
+		{
+			shell.taskbar = list;
+			return list;
+		}
 	}
 	if (list != NULL)
 	{
 		ITaskbarList3_Release(list);
 	}
 	shell.taskbar_failed = true;
-	win_log_failure("pf_taskbar_progress", "CoCreateInstance(TaskbarList)", (DWORD)made);
+	if (FAILED(made))
+	{
+		win_log_failure("pf_taskbar_progress", "CoCreateInstance(TaskbarList)", (DWORD)made);
+	}
+	else
+	{
+		win_log_failure("pf_taskbar_progress", "ITaskbarList3::HrInit", (DWORD)inited);
+	}
 	return NULL;
 }
 
@@ -289,7 +301,7 @@ static HICON icon_from(const dd_image_view* image)
 	return icon;
 }
 
-static NOTIFYICONDATAW tray_data(const UINT flags)
+static NOTIFYICONDATAW tray_data(const win_tray* tray, const UINT flags)
 {
 	NOTIFYICONDATAW data;
 	memset(&data, 0, sizeof data);
@@ -298,16 +310,16 @@ static NOTIFYICONDATAW tray_data(const UINT flags)
 	data.uID = WIN_TRAY_ID;
 	data.uFlags = flags;
 	data.uCallbackMessage = WIN_TRAY_MESSAGE;
-	data.hIcon = shell.tray.icon;
-	wcsncpy_s(data.szTip, sizeof data.szTip / sizeof data.szTip[0], shell.tray.tooltip, _TRUNCATE);
+	data.hIcon = tray->icon;
+	wcsncpy_s(data.szTip, sizeof data.szTip / sizeof data.szTip[0], tray->tooltip, _TRUNCATE);
 	return data;
 }
 
 /* Adds the icon to the tray and asks for the version 4 callbacks, which carry the place of a keyboard's request; or
    replaces the one there. */
-static bool tray_publish(const bool add)
+static bool tray_publish(const win_tray* tray, const bool add)
 {
-	NOTIFYICONDATAW data = tray_data(NIF_MESSAGE | NIF_ICON | NIF_TIP);
+	NOTIFYICONDATAW data = tray_data(tray, NIF_MESSAGE | NIF_ICON | NIF_TIP);
 	if (!add)
 	{
 		return Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
@@ -413,34 +425,36 @@ dd_status pf_tray_set(const pf_tray_desc* desc)
 	{
 		return DD_INVALID_ARGUMENT;
 	}
+	win_tray next;
+	memset(&next, 0, sizeof next);
+	next.on = true;
+	next.icon = icon;
+	next.view = desc->view;
+	next.token = desc->token;
+	next.generation = desc->generation;
 	dd_arena temp;
 	win_arena(&temp, 512);
 	const wchar_t* tooltip = win_widen(&temp, desc->tooltip);
 	if (tooltip != NULL)
 	{
-		wcsncpy_s(shell.tray.tooltip, sizeof shell.tray.tooltip / sizeof shell.tray.tooltip[0], tooltip, _TRUNCATE);
+		wcsncpy_s(next.tooltip, sizeof next.tooltip / sizeof next.tooltip[0], tooltip, _TRUNCATE);
 	}
 	dd_arena_free(&temp);
 	const bool was_on = shell.tray.on;
-	HICON previous = shell.tray.icon;
-	shell.tray.icon = icon;
-	shell.tray.view = desc->view;
-	shell.tray.token = desc->token;
-	shell.tray.generation = desc->generation;
-	bool published = tray_publish(!was_on);
+	bool published = tray_publish(&next, !was_on);
 	/* An icon the shell has lost - Explorer restarted, say - is put back rather than reported as a failure. */
 	if (!published && was_on)
 	{
-		published = tray_publish(true);
+		published = tray_publish(&next, true);
 	}
 	if (!published)
 	{
 		win_log_failure("pf_tray_set", "Shell_NotifyIcon", GetLastError());
-		shell.tray.icon = previous;
 		DestroyIcon(icon);
 		return DD_IO;
 	}
-	shell.tray.on = true;
+	HICON previous = shell.tray.icon;
+	shell.tray = next;
 	if (previous != NULL)
 	{
 		DestroyIcon(previous);
@@ -454,7 +468,7 @@ dd_status pf_tray_remove(void)
 	{
 		return DD_OK;
 	}
-	NOTIFYICONDATAW data = tray_data(0);
+	NOTIFYICONDATAW data = tray_data(&shell.tray, 0);
 	const bool removed = Shell_NotifyIconW(NIM_DELETE, &data) != FALSE;
 	shell.tray.on = false;
 	if (!removed)
@@ -475,7 +489,7 @@ dd_status pf_tray_balloon(const dd_string title, const dd_string text, const pf_
 	win_arena(&temp, 1024);
 	const wchar_t* wide_title = win_widen(&temp, title);
 	const wchar_t* wide_text = win_widen(&temp, text);
-	NOTIFYICONDATAW data = tray_data(NIF_INFO);
+	NOTIFYICONDATAW data = tray_data(&shell.tray, NIF_INFO);
 	if (wide_title != NULL)
 	{
 		wcsncpy_s(data.szInfoTitle, sizeof data.szInfoTitle / sizeof data.szInfoTitle[0], wide_title, _TRUNCATE);
@@ -897,7 +911,7 @@ void win_shell_detach(HWND sink)
 	(void)sink;
 	if (shell.tray.on)
 	{
-		NOTIFYICONDATAW data = tray_data(0);
+		NOTIFYICONDATAW data = tray_data(&shell.tray, 0);
 		(void)Shell_NotifyIconW(NIM_DELETE, &data);
 	}
 	if (shell.tray.icon != NULL)
@@ -944,7 +958,7 @@ bool win_shell_message(const UINT message, const WPARAM wparam, const LPARAM lpa
 	}
 	if (shell.taskbar_created != 0 && message == shell.taskbar_created)
 	{
-		if (shell.tray.on && !tray_publish(true))
+		if (shell.tray.on && !tray_publish(&shell.tray, true))
 		{
 			win_log_failure("pf_tray_set", "TaskbarCreated: Shell_NotifyIcon", GetLastError());
 		}

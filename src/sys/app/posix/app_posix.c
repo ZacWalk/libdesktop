@@ -56,6 +56,18 @@ const sys_program_rules* sys_program_system_rules(void)
 	return &sys_app_posix_rules;
 }
 
+bool sys_program_is_file(dd_string path)
+{
+	uint8_t storage[SYS_APP_POSIX_PATH_MAX];
+	const char* c = NULL;
+	if (app_posix_cstring(path, (dd_slice_u8){storage, sizeof storage}, &c) != DD_OK)
+	{
+		return false;
+	}
+	struct stat info;
+	return stat(c, &info) == 0 && S_ISREG(info.st_mode) && access(c, X_OK) == 0;
+}
+
 dd_status app_posix_cstring(dd_string text, dd_slice_u8 storage, const char** out)
 {
 	if (text.len != 0 && memchr(text.p, 0, text.len) != NULL)

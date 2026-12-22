@@ -17,6 +17,8 @@
 #include "canvas.h"
 #include "libdesktop/draw/replay.h"
 #include "panorama.h"
+#include "text_place.h"
+#include "textures_internal.h"
 #include "yuv.h"
 
 #include <math.h>
@@ -93,6 +95,18 @@ enum
 	DRAW_RASTER_LAYER_MARGIN = 2 // the buffer's margin past what the composite samples: a bicubic filter's taps
 };
 
+// Stands between an arena and its allocator for the length of a frame or a group, counting the bytes of the chunks the
+// arena holds beyond the mark it was taken at, and the most it held at once. Inner marks give chunks back as their
+// calls end; the most tells how large a region would have held them all, which the arena reserves once the frame is
+// given back, so the next frame like it takes nothing from the allocator.
+typedef struct draw_raster_meter
+{
+	dd_allocator self;
+	const dd_allocator* inner; // the arena's own; null while not attached
+	size_t live;
+	size_t peak;
+} draw_raster_meter;
+
 // One worker's share of a group: the scratch its primitives take, the column tables of the frame's images, and the
 // counts its bands make. The arena is a copy of the caller's for this worker, copied back when the group ends, so its
 // allocations write only this record's lines, or the frame's scratch where the group runs on the calling thread
@@ -102,6 +116,7 @@ typedef struct draw_raster_worker
 	dd_arena store;
 	dd_arena* arena;
 	dd_arena_mark mark;
+	draw_raster_meter meter;
 	bool owns_mark;
 	draw_taps* slots; // one per image of the frame, filled by this worker as its bands draw the image
 	draw_stats stats;
@@ -124,7 +139,7 @@ typedef struct draw_raster_frame
 	uint64_t shared;    // the pixels a group needs before its bands are spread
 	uint32_t band_rows; // the rows a band takes when the caller sets them; zero chooses
 	draw_arena_slice worker_arenas;
-	bool all_text;    // the list has layers, so text is placed without the damage's culling
+	bool all_text;    // every text and panorama is placed, the damage culling none: the layers' plan
 	bool layers_only; // a GPU measures layer content without preparing the software replay
 	draw_raster_entry* entries;
 	draw_raster_planar* planar;
@@ -151,7 +166,16 @@ typedef struct draw_raster_frame
 	uint8_t* worker_bytes; // the group's workers, worker_stride bytes apart
 	size_t worker_stride;
 	uint32_t worker_count;
+	size_t* bin_offsets; // one more entry than bins when binned; null to scan directly
+	uint32_t* bin_cmds;  // command indices for every bin, packed in bin order
+	uint64_t bin_span;   // the bands a bin covers: bin b holds the commands that meet bands b * span up to the next
 } draw_raster_frame;
+
+enum
+{
+	DRAW_RASTER_MAX_BIN_BANDS = 4096,
+	DRAW_RASTER_MAX_BIN_ENTRIES = 262144
+};
 
 static dd_status draw_raster_group(draw_raster_frame* f, draw_canvas canvas, ld_point origin, ld_rect region,
                                    size_t begin, size_t end);
@@ -301,17 +325,12 @@ static dd_status draw_raster_polygon_reach(dd_arena* scratch, const draw_pointf_
 	return DD_OK;
 }
 
-// The texture a ref names, as the replay reads it: a planar one converted once a frame into packed pixels in scratch.
-static dd_status draw_raster_view(draw_raster_frame* f, draw_texture_ref ref, const dd_image_view** out)
+// Converts a planar source view once per frame into packed pixels in scratch.
+static dd_status draw_raster_convert_planar(draw_raster_frame* f, const dd_image_view* source,
+                                            const dd_image_view** out)
 {
-	const dd_image_view* source = f->textures != NULL ? draw_textures_get(f->textures, ref) : NULL;
 	draw_raster_planar* converted;
 	dd_status result;
-	*out = source;
-	if (f->layers_only || source == NULL || !dd_pixel_is_planar(source->format))
-	{
-		return DD_OK;
-	}
 	for (const draw_raster_planar* p = f->planar; p != NULL; p = p->next)
 	{
 		if (p->source == source)
@@ -372,32 +391,55 @@ static bool draw_raster_reserve(draw_raster_frame* f, const size_t need)
 	return true;
 }
 
-// Rounds half up, as draw_text_glyph_quads places a glyph's pen, so a box found here is the quad's box.
-static int32_t draw_raster_round(const float v)
+// Whether the damage culls an entry's text or panorama. A layer's content is drawn where its transform puts it, which
+// the damage does not bound, so only what lies on the frame is culled.
+static bool draw_raster_culls(const draw_raster_frame* f, const draw_raster_entry* e)
 {
-	int32_t i = (int32_t)(v + 0.5f);
-	if ((float)i > v + 0.5f)
-	{
-		--i;
-	}
-	return i;
+	return !f->all_text && e->owner < 0;
 }
 
-// The box a glyph's quad covers on the target, as draw_text_glyph_quads places it: its pen at origin, and the atlas
-// slot's bearings and box. False when the glyph's raster is empty, so it draws nothing.
-static bool draw_raster_glyph_box(const draw_glyph* g, const draw_atlas_slot* slot, const ld_point origin, ld_rect* out)
+// Whether a text lies clear of the frame's damage by its glyphs' pens and lines alone, before the atlas is asked: the
+// box from each pen to its advance and over each line's height, grown on every side by twice the tallest line, which a
+// glyph's ink is taken not to pass. A text whose bounds are not finite is not culled here.
+static bool draw_raster_text_far(const draw_raster_frame* f, const draw_text_layout* layout, const ld_point origin)
 {
-	const int32_t w = slot->rect.right - slot->rect.left;
-	const int32_t h = slot->rect.bottom - slot->rect.top;
-	if (w <= 0 || h <= 0)
+	double left = HUGE_VAL;
+	double right = -HUGE_VAL;
+	double top = HUGE_VAL;
+	double bottom = -HUGE_VAL;
+	double tallest = 0.0;
+	double margin;
+	if (layout->glyphs.len == 0)
+	{
+		return true;
+	}
+	for (size_t k = 0; k < layout->lines.len; ++k)
+	{
+		const draw_line* line = &layout->lines.p[k];
+		const double height = fabs((double)line->height);
+		top = fmin(top, (double)line->top);
+		bottom = fmax(bottom, (double)line->top + (double)line->height);
+		tallest = fmax(tallest, height);
+	}
+	for (size_t k = 0; k < layout->glyphs.len; ++k)
+	{
+		const draw_glyph* g = &layout->glyphs.p[k];
+		const double x = (double)g->x;
+		const double end = x + (double)g->advance;
+		left = fmin(left, fmin(x, end));
+		right = fmax(right, fmax(x, end));
+		top = fmin(top, (double)g->y);
+		bottom = fmax(bottom, (double)g->y);
+	}
+	margin = 2.0 * tallest;
+	if (!isfinite(left) || !isfinite(right) || !isfinite(top) || !isfinite(bottom) || !isfinite(margin))
 	{
 		return false;
 	}
-	out->left = origin.x + draw_raster_round(g->x + (float)slot->left);
-	out->top = origin.y + draw_raster_round(g->y) - slot->top;
-	out->right = out->left + w;
-	out->bottom = out->top + h;
-	return true;
+	return (double)origin.x + right + margin <= (double)f->damage.left ||
+	       (double)origin.x + left - margin >= (double)f->damage.right ||
+	       (double)origin.y + bottom + margin <= (double)f->damage.top ||
+	       (double)origin.y + top - margin >= (double)f->damage.bottom;
 }
 
 // Whether no glyph of a text reaches the frame's damage. It answers no unless every glyph is in the atlas, so every box
@@ -418,7 +460,7 @@ static bool draw_raster_text_clear(const draw_raster_frame* f, const draw_text_l
 		{
 			return false;
 		}
-		if (draw_raster_glyph_box(g, &slot, origin, &box) && ld_rect_intersects(box, f->damage))
+		if (draw_text_place_glyph(g, &slot, origin, &box) && ld_rect_intersects(box, f->damage))
 		{
 			return false;
 		}
@@ -427,9 +469,9 @@ static bool draw_raster_text_clear(const draw_raster_frame* f, const draw_text_l
 }
 
 // A text's quads, appended to the frame's, and its reach: the union of the boxes they draw into. A layout that is stale
-// draws nothing. A text the damage does not reach is neither resolved nor placed, so a damage repaint pays only for the
-// text it draws. A list with layers places every text: a layer's content is drawn where its transform puts it, which
-// the damage does not bound.
+// draws nothing. A text the damage does not reach - by its pens and lines, or by its resident glyphs' boxes - is neither
+// resolved nor placed, so a damage repaint pays only for the text it draws. A text in a layer is always placed: a
+// layer's content is drawn where its transform puts it, which the damage does not bound.
 static dd_status draw_raster_text_entry(draw_raster_frame* f, const draw_cmd* cmd, draw_raster_entry* e)
 {
 	const draw_list* list = f->list;
@@ -440,7 +482,9 @@ static dd_status draw_raster_text_entry(draw_raster_frame* f, const draw_cmd* cm
 	ld_rect reach = {0, 0, 0, 0};
 	e->reach = reach;
 	e->count = 0;
-	if (layout == NULL || (!f->all_text && draw_raster_text_clear(f, layout, cmd->p.text.origin)))
+	const bool culls = draw_raster_culls(f, e);
+	if (layout == NULL || (culls && (draw_raster_text_far(f, layout, cmd->p.text.origin) ||
+	                                 draw_raster_text_clear(f, layout, cmd->p.text.origin))))
 	{
 		return DD_OK;
 	}
@@ -478,7 +522,7 @@ static dd_status draw_raster_text_entry(draw_raster_frame* f, const draw_cmd* cm
 	{
 		reach = ld_rect_union(reach, f->quads[f->quad_len + k].dst);
 	}
-	if (got == 0 || (!f->all_text && !ld_rect_intersects(reach, f->damage)))
+	if (got == 0 || (culls && !ld_rect_intersects(reach, f->damage)))
 	{
 		return DD_OK;
 	}
@@ -496,17 +540,17 @@ static dd_status draw_raster_text_entry(draw_raster_frame* f, const draw_cmd* cm
 static dd_status draw_raster_quad_entry(draw_raster_frame* f, const draw_cmd* cmd, draw_raster_entry* e)
 {
 	const draw_quad* quad = draw_list_quad(f->list, cmd);
+	const dd_image_view* source = f->textures != NULL ? draw_textures_get(f->textures, cmd->p.quad.texture) : NULL;
 	ld_pointf pts[4];
 	draw_pointf_view corners;
-	dd_status status;
 	if ((draw_op)cmd->op == DRAW_OP_IMAGE_GRADED)
 	{
 		(void)draw_list_transform(f->list, cmd); // traps for a transform outside the list
 	}
-	status = draw_raster_view(f, cmd->p.quad.texture, &e->view);
-	if (status != DD_OK || e->view == NULL)
+	e->view = source;
+	if (source == NULL)
 	{
-		return status;
+		return DD_OK;
 	}
 	pts[0] = quad->a;
 	pts[1] = quad->b;
@@ -519,22 +563,31 @@ static dd_status draw_raster_quad_entry(draw_raster_frame* f, const draw_cmd* cm
 	return DD_OK;
 }
 
-// A panorama's reach, and the levels it samples, made once a frame for each picture.
+// A panorama's reach, and the levels it samples: those the table keeps with the texture, made the first frame it is
+// drawn; else, from a table with no allocator or whose allocator refuses, made in scratch once a frame for each
+// picture.
 static dd_status draw_raster_panorama_entry(draw_raster_frame* f, const draw_cmd* cmd, draw_raster_entry* e)
 {
 	const draw_panorama_op* pano = &cmd->p.panorama;
 	const dd_image_view* source = f->textures != NULL ? draw_textures_get(f->textures, pano->texture) : NULL;
+	const draw_panorama_levels* kept = NULL;
 	draw_raster_panorama* entry;
 	dd_status result;
 	if (source == NULL || !(pano->alpha > 0.0f) || !isfinite(pano->alpha) ||
-	    !draw_panorama_camera_valid(&pano->params) || draw_panorama_view_ok(*source) != DD_OK)
+	    !draw_panorama_camera_valid(draw_list_panorama_params(f->list, cmd)) || draw_panorama_view_ok(*source) != DD_OK)
 	{
 		return DD_OK;
 	}
 	e->reach = draw_raster_rect_reach(pano->dst, 0.0);
 	e->area = draw_raster_area(e->reach);
-	if (ld_rect_is_empty(e->reach) || f->layers_only || (!f->all_text && !ld_rect_intersects(e->reach, f->damage)))
+	if (ld_rect_is_empty(e->reach) || f->layers_only ||
+	    (draw_raster_culls(f, e) && !ld_rect_intersects(e->reach, f->damage)))
 	{
+		return DD_OK;
+	}
+	if (draw_textures_panorama_levels(f->textures, pano->texture, f->scratch, &kept) == DD_OK)
+	{
+		e->panorama = kept;
 		return DD_OK;
 	}
 	for (const draw_raster_panorama* p = f->panoramas; p != NULL; p = p->next)
@@ -613,25 +666,11 @@ static dd_status draw_raster_entry_make(draw_raster_frame* f, const size_t i)
 	case DRAW_OP_TEXT: return draw_raster_text_entry(f, cmd, e);
 	case DRAW_OP_IMAGE:
 	{
-		const dd_status status = draw_raster_view(f, cmd->p.image.texture, &e->view);
-		if (status != DD_OK)
-		{
-			return status;
-		}
+		e->view = f->textures != NULL ? draw_textures_get(f->textures, cmd->p.image.texture) : NULL;
 		if (e->view != NULL)
 		{
-			// The column table an image's bands share: one entry per column of its destination, per tap.
-			const int32_t width = cmd->p.image.dst.right - cmd->p.image.dst.left;
-			const size_t taps = cmd->sampler == DRAW_SAMPLER_POINT ? 1 : cmd->sampler == DRAW_SAMPLER_BILINEAR ? 2 : 4;
 			e->reach = draw_raster_rect_reach(cmd->p.image.dst, DRAW_RASTER_MARGIN);
 			e->area = draw_raster_area(cmd->p.image.dst);
-			if (width > 0 && !f->layers_only)
-			{
-				e->table = f->tables++;
-				e->table_base = f->table_total;
-				e->table_count = (size_t)width * taps;
-				f->table_total += e->table_count;
-			}
 		}
 		return DD_OK;
 	}
@@ -828,6 +867,18 @@ static void draw_raster_layers_bounds(draw_raster_frame* f)
 	}
 }
 
+static bool draw_raster_has_op(const draw_list* list, const draw_op op)
+{
+	for (size_t i = 0; i < list->commands.len; ++i)
+	{
+		if (list->commands.p[i].op == op)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 // Where each layer's group is rendered, outermost first: the part of its composite the frame needs - or, for a layer
 // in another, the part of that layer's buffer - and the part of its own coordinates that samples it. A layer none of
 // whose pixels is needed is not ready, and draws nothing.
@@ -837,7 +888,7 @@ static void draw_raster_layers_place(draw_raster_frame* f)
 	{
 		draw_raster_layer* layer = &f->layers[l];
 		ld_rect need = draw_raster_empty();
-		if (!ld_rect_is_empty(layer->dst) && (!f->layers_only || layer->opacity > 0.0f))
+		if (!ld_rect_is_empty(layer->dst) && layer->opacity > 0.0f)
 		{
 			need = layer->parent < 0 ? ld_rect_intersect(layer->dst, f->damage)
 			                         : ld_rect_intersect(layer->dst, f->layers[layer->parent].buffer);
@@ -852,12 +903,62 @@ static void draw_raster_layers_place(draw_raster_frame* f)
 	}
 }
 
+// Converts only the planar YUV textures whose command reaches its group's active region.
+static dd_status draw_raster_prepare_planar(draw_raster_frame* f)
+{
+	const size_t n = f->list->commands.len;
+	for (size_t i = 0; i < n; ++i)
+	{
+		draw_raster_entry* e = &f->entries[i];
+		ld_rect region;
+		dd_status status;
+		if (e->view == NULL || !dd_pixel_is_planar(e->view->format) || ld_rect_is_empty(e->reach))
+		{
+			continue;
+		}
+		if (e->owner < 0)
+		{
+			region = f->damage;
+		}
+		else if (f->layers[e->owner].ready)
+		{
+			region = f->layers[e->owner].buffer;
+		}
+		else
+		{
+			continue;
+		}
+		if (!ld_rect_intersects(e->reach, region))
+		{
+			continue;
+		}
+		status = draw_raster_convert_planar(f, e->view, &e->view);
+		if (status != DD_OK)
+		{
+			return status;
+		}
+	}
+	return DD_OK;
+}
+
 dd_status draw_layers_plan(const draw_list* list, const draw_textures* textures, draw_atlas* atlas, ld_rect damage,
                            dd_arena* scratch, draw_layer_placement_view* out)
 {
 	draw_raster_frame f;
 	draw_layer_placement* p;
 	dd_status result;
+	if (list == NULL || scratch == NULL || out == NULL)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	if (atlas == NULL && (list->texts.count != 0 || draw_raster_has_op(list, DRAW_OP_TEXT)))
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	if (list->failed)
+	{
+		return DD_NO_MEMORY;
+	}
 	memset(&f, 0, sizeof f);
 	f.list = list;
 	f.textures = textures;
@@ -994,6 +1095,101 @@ static draw_raster_worker* draw_raster_worker_at(const draw_raster_frame* f, uin
 	return (draw_raster_worker*)(void*)(f->worker_bytes + (size_t)index * f->worker_stride);
 }
 
+static void draw_raster_exec(const draw_raster_frame* f, draw_raster_worker* worker, draw_painter* p,
+                             const draw_cmd* cmd, const draw_raster_entry* e, const draw_op op)
+{
+	const draw_list* list = f->list;
+	switch (op)
+	{
+	case DRAW_OP_CLEAR: draw_paint_clear(p, cmd->p.rect.rect, cmd->p.rect.colour); break;
+	case DRAW_OP_FILL_RECT: draw_paint_fill_rect(p, cmd->p.rect.rect, cmd->p.rect.colour); break;
+	case DRAW_OP_FILL_ROUNDED_RECT:
+		draw_paint_fill_rounded_rect(p, cmd->p.rect.rect, cmd->p.rect.radius, cmd->p.rect.colour);
+		break;
+	case DRAW_OP_STROKE_ROUNDED_RECT:
+		draw_paint_stroke_rounded_rect(p, cmd->p.rounded.rect, cmd->p.rounded.radius, cmd->p.rounded.width,
+		                               cmd->p.rounded.colour);
+		break;
+	case DRAW_OP_FILL_RECT_GRADIENT:
+		draw_paint_fill_rect_gradient(p, cmd->p.gradient.rect, cmd->p.gradient.centre, cmd->p.gradient.corner);
+		break;
+	case DRAW_OP_FILL_BORDER:
+		draw_paint_fill_border(p, cmd->p.border.inside, cmd->p.border.outside, cmd->p.border.inner,
+		                       cmd->p.border.outer);
+		break;
+	case DRAW_OP_FILL_SHADOW:
+		draw_paint_fill_shadow(p, cmd->p.shadow.rect, cmd->p.shadow.width, cmd->p.shadow.alpha);
+		break;
+	case DRAW_OP_BAR_SHADOW:
+		draw_paint_fill_shadow(p, draw_bar_shadow_bounds(cmd->p.rect.rect, DRAW_BAR_SOFTWARE_SHADOW),
+		                       DRAW_BAR_SOFTWARE_SHADOW, cmd->p.rect.colour.a * 0.35f);
+		break;
+	case DRAW_OP_BAR_FACE:
+		draw_paint_fill_rect_gradient(p, cmd->p.rect.rect, draw_bar_emphasized(cmd->p.rect.colour), cmd->p.rect.colour);
+		break;
+	case DRAW_OP_FILL_ELLIPSE: draw_paint_fill_ellipse(p, cmd->p.rect.rect, cmd->p.rect.colour); break;
+	case DRAW_OP_ELLIPSE:
+		draw_paint_stroke_ellipse(p, cmd->p.stroke.rect, cmd->p.stroke.width, cmd->p.stroke.colour);
+		break;
+	case DRAW_OP_FILL_TRIANGLE:
+		draw_paint_fill_triangle(p, cmd->p.triangle.a, cmd->p.triangle.b, cmd->p.triangle.c, cmd->p.triangle.colour);
+		break;
+	case DRAW_OP_LINE: draw_paint_line(p, cmd->p.line.a, cmd->p.line.b, cmd->p.line.width, cmd->p.line.colour); break;
+	case DRAW_OP_POLYLINE:
+		draw_raster_note(worker, draw_paint_polyline(p, draw_list_points(list, cmd), cmd->p.polyline.width,
+		                                             cmd->p.polyline.colour));
+		break;
+	case DRAW_OP_POLYGON:
+		draw_raster_note(worker,
+		                 draw_paint_polygon(p, draw_list_points(list, cmd), draw_list_polygon_style(list, cmd)));
+		break;
+	case DRAW_OP_TEXT:
+		++worker->stats.text_draws;
+		worker->stats.glyphs += e->count;
+		draw_raster_glyphs(f, p, e);
+		break;
+	case DRAW_OP_IMAGE:
+		if (e->view != NULL)
+		{
+			++worker->stats.image_draws;
+			worker->stats.image_pixels += e->area;
+			draw_raster_note(worker,
+			                 draw_paint_image(p, e->view, cmd->p.image.src, cmd->p.image.dst, cmd->p.image.radius,
+			                                  cmd->p.image.alpha, (draw_sampler)cmd->sampler));
+		}
+		break;
+	case DRAW_OP_IMAGE_QUAD:
+	case DRAW_OP_IMAGE_GRADED:
+		if (e->view != NULL)
+		{
+			const draw_transform* transform = op == DRAW_OP_IMAGE_GRADED ? draw_list_transform(list, cmd) : NULL;
+			++worker->stats.image_draws;
+			worker->stats.image_pixels += e->area;
+			draw_raster_note(worker, draw_paint_image_quad(p, e->view, cmd->p.quad.src, draw_list_quad(list, cmd),
+			                                               cmd->p.quad.alpha, (draw_sampler)cmd->sampler, transform));
+		}
+		break;
+	case DRAW_OP_PANORAMA:
+		if (e->panorama != NULL)
+		{
+			++worker->stats.image_draws;
+			worker->stats.image_pixels += e->area;
+			draw_panorama_paint(p, e->panorama, &cmd->p.panorama, draw_list_panorama_params(list, cmd));
+		}
+		break;
+	case DRAW_OP_LAYER_PUSH:
+	{
+		const draw_raster_layer* layer = &f->layers[e->layer];
+		draw_raster_note(worker,
+		                 draw_paint_image(p, &layer->view, layer->src, layer->dst, 0, layer->opacity, layer->sampler));
+		break;
+	}
+	case DRAW_OP_CLIP_PUSH:
+	case DRAW_OP_CLIP_POP:
+	case DRAW_OP_LAYER_POP: break;
+	}
+}
+
 static void draw_raster_band(const draw_raster_frame* f, draw_raster_worker* worker, const ld_rect band)
 {
 	const draw_list* list = f->list;
@@ -1016,6 +1212,7 @@ static void draw_raster_band(const draw_raster_frame* f, draw_raster_worker* wor
 		const draw_raster_entry* e = &f->entries[i];
 		const draw_op op = (draw_op)cmd->op;
 		p.table = e->table_count != 0 ? &worker->slots[e->table] : NULL;
+		++worker->stats.commands_scanned;
 		if (op == DRAW_OP_CLIP_POP)
 		{
 			LD_CHECK(depth != 0);
@@ -1031,108 +1228,72 @@ static void draw_raster_band(const draw_raster_frame* f, draw_raster_worker* wor
 			continue;
 		}
 		++worker->stats.commands_replayed;
-		switch (op)
+		if (op == DRAW_OP_CLIP_PUSH)
 		{
-		case DRAW_OP_CLEAR: draw_paint_clear(&p, cmd->p.rect.rect, cmd->p.rect.colour); break;
-		case DRAW_OP_FILL_RECT: draw_paint_fill_rect(&p, cmd->p.rect.rect, cmd->p.rect.colour); break;
-		case DRAW_OP_FILL_ROUNDED_RECT:
-			draw_paint_fill_rounded_rect(&p, cmd->p.rect.rect, cmd->p.rect.radius, cmd->p.rect.colour);
-			break;
-		case DRAW_OP_STROKE_ROUNDED_RECT:
-			draw_paint_stroke_rounded_rect(&p, cmd->p.rounded.rect, cmd->p.rounded.radius, cmd->p.rounded.width,
-			                               cmd->p.rounded.colour);
-			break;
-		case DRAW_OP_FILL_RECT_GRADIENT:
-			draw_paint_fill_rect_gradient(&p, cmd->p.gradient.rect, cmd->p.gradient.centre, cmd->p.gradient.corner);
-			break;
-		case DRAW_OP_FILL_BORDER:
-			draw_paint_fill_border(&p, cmd->p.border.inside, cmd->p.border.outside, cmd->p.border.inner,
-			                       cmd->p.border.outer);
-			break;
-		case DRAW_OP_FILL_SHADOW:
-			draw_paint_fill_shadow(&p, cmd->p.shadow.rect, cmd->p.shadow.width, cmd->p.shadow.alpha);
-			break;
-		case DRAW_OP_BAR_SHADOW:
-			draw_paint_fill_shadow(&p, draw_bar_shadow_bounds(cmd->p.rect.rect, DRAW_BAR_SOFTWARE_SHADOW),
-			                       DRAW_BAR_SOFTWARE_SHADOW, cmd->p.rect.colour.a * 0.35f);
-			break;
-		case DRAW_OP_BAR_FACE:
-			draw_paint_fill_rect_gradient(&p, cmd->p.rect.rect, draw_bar_emphasized(cmd->p.rect.colour),
-			                              cmd->p.rect.colour);
-			break;
-		case DRAW_OP_FILL_ELLIPSE: draw_paint_fill_ellipse(&p, cmd->p.rect.rect, cmd->p.rect.colour); break;
-		case DRAW_OP_ELLIPSE:
-			draw_paint_stroke_ellipse(&p, cmd->p.stroke.rect, cmd->p.stroke.width, cmd->p.stroke.colour);
-			break;
-		case DRAW_OP_FILL_TRIANGLE:
-			draw_paint_fill_triangle(&p, cmd->p.triangle.a, cmd->p.triangle.b, cmd->p.triangle.c,
-			                         cmd->p.triangle.colour);
-			break;
-		case DRAW_OP_LINE:
-			draw_paint_line(&p, cmd->p.line.a, cmd->p.line.b, cmd->p.line.width, cmd->p.line.colour);
-			break;
-		case DRAW_OP_POLYLINE:
-			draw_raster_note(worker, draw_paint_polyline(&p, draw_list_points(list, cmd), cmd->p.polyline.width,
-			                                             cmd->p.polyline.colour));
-			break;
-		case DRAW_OP_POLYGON:
-			draw_raster_note(worker,
-			                 draw_paint_polygon(&p, draw_list_points(list, cmd), draw_list_polygon_style(list, cmd)));
-			break;
-		case DRAW_OP_TEXT:
-			++worker->stats.text_draws;
-			worker->stats.glyphs += e->count;
-			draw_raster_glyphs(f, &p, e);
-			break;
-		case DRAW_OP_IMAGE:
-			if (e->view != NULL)
-			{
-				++worker->stats.image_draws;
-				worker->stats.image_pixels += e->area;
-				draw_raster_note(worker,
-				                 draw_paint_image(&p, e->view, cmd->p.image.src, cmd->p.image.dst, cmd->p.image.radius,
-				                                  cmd->p.image.alpha, (draw_sampler)cmd->sampler));
-			}
-			break;
-		case DRAW_OP_IMAGE_QUAD:
-		case DRAW_OP_IMAGE_GRADED:
-			if (e->view != NULL)
-			{
-				const draw_transform* transform = op == DRAW_OP_IMAGE_GRADED ? draw_list_transform(list, cmd) : NULL;
-				++worker->stats.image_draws;
-				worker->stats.image_pixels += e->area;
-				draw_raster_note(worker,
-				                 draw_paint_image_quad(&p, e->view, cmd->p.quad.src, draw_list_quad(list, cmd),
-				                                       cmd->p.quad.alpha, (draw_sampler)cmd->sampler, transform));
-			}
-			break;
-		case DRAW_OP_PANORAMA:
-			if (e->panorama != NULL)
-			{
-				++worker->stats.image_draws;
-				worker->stats.image_pixels += e->area;
-				draw_panorama_paint(&p, e->panorama, &cmd->p.panorama);
-			}
-			break;
-		case DRAW_OP_CLIP_PUSH:
 			LD_CHECK(depth < DRAW_CLIP_DEPTH);
 			stack[depth++] = p.clip;
 			p.clip = ld_rect_intersect(p.clip, cmd->p.clip.rect);
-			break;
-		case DRAW_OP_LAYER_PUSH:
+		}
+		else if (op == DRAW_OP_LAYER_PUSH)
 		{
 			// The group is composited where the band meets it; the commands up to its pop are the group's, not the
 			// band's.
-			const draw_raster_layer* layer = &f->layers[e->layer];
-			draw_raster_note(worker, draw_paint_image(&p, &layer->view, layer->src, layer->dst, 0, layer->opacity,
-			                                          layer->sampler));
+			draw_raster_exec(f, worker, &p, cmd, e, op);
 			i = (size_t)cmd->count;
-			break;
 		}
-		case DRAW_OP_CLIP_POP:
-		case DRAW_OP_LAYER_POP: break;
+		else
+		{
+			draw_raster_exec(f, worker, &p, cmd, e, op);
 		}
 		++i;
+	}
+}
+
+static void draw_raster_band_binned(const draw_raster_frame* f, draw_raster_worker* worker, const ld_rect band,
+                                    const size_t band_index)
+{
+	const draw_list* list = f->list;
+	const size_t bin = (size_t)(band_index / f->bin_span);
+	const size_t start = f->bin_offsets[bin];
+	const size_t stop = f->bin_offsets[bin + 1];
+	ld_rect stack[DRAW_CLIP_DEPTH];
+	uint32_t depth = 0;
+	draw_painter p;
+
+	p.canvas = f->canvas;
+	p.origin = f->origin;
+	p.clip = band;
+	p.k = f->kernels;
+	p.scratch = worker->arena;
+	p.table = NULL;
+
+	for (size_t k = start; k < stop; ++k)
+	{
+		const size_t i = f->bin_cmds[k];
+		const draw_cmd* cmd = &list->commands.p[i];
+		const draw_raster_entry* e = &f->entries[i];
+		const draw_op op = (draw_op)cmd->op;
+		p.table = e->table_count != 0 ? &worker->slots[e->table] : NULL;
+		++worker->stats.commands_scanned;
+		if (op == DRAW_OP_CLIP_POP)
+		{
+			LD_CHECK(depth != 0);
+			p.clip = stack[--depth];
+			++worker->stats.commands_replayed;
+		}
+		else if (op == DRAW_OP_CLIP_PUSH)
+		{
+			// A bin covers several bands, so a push may miss this one; its clip then empties, and its group with it.
+			LD_CHECK(depth < DRAW_CLIP_DEPTH);
+			stack[depth++] = p.clip;
+			p.clip = ld_rect_intersect(p.clip, cmd->p.clip.rect);
+			++worker->stats.commands_replayed;
+		}
+		else if (ld_rect_intersects(e->reach, p.clip))
+		{
+			++worker->stats.commands_replayed;
+			draw_raster_exec(f, worker, &p, cmd, e, op);
+		}
 	}
 }
 
@@ -1158,10 +1319,247 @@ static ld_rect draw_raster_band_rect(const draw_raster_frame* f, const uint64_t 
 static void draw_raster_band_task(void* ctx, size_t index, uint32_t worker)
 {
 	const draw_raster_frame* f = (const draw_raster_frame*)ctx;
-	draw_raster_band(f, draw_raster_worker_at(f, worker), draw_raster_band_rect(f, (uint64_t)index));
+	const ld_rect band = draw_raster_band_rect(f, (uint64_t)index);
+	draw_raster_worker* w = draw_raster_worker_at(f, worker);
+	if (f->bin_offsets != NULL)
+	{
+		draw_raster_band_binned(f, w, band, index);
+	}
+	else
+	{
+		draw_raster_band(f, w, band);
+	}
 }
 
-// The worker's column tables: one slot per image of the frame, and the entries their tables fill, both taken from the
+// One lane of a group whose workers' arenas are fewer than the dispatch's width: the lane takes every lanes-th band
+// from its index, on the worker record of its index, so no two lanes running at once share a record or an arena.
+static void draw_raster_lane_task(void* ctx, size_t index, uint32_t worker)
+{
+	const draw_raster_frame* f = (const draw_raster_frame*)ctx;
+	(void)worker;
+	for (uint64_t b = index; b < f->bands; b += f->worker_count)
+	{
+		draw_raster_band_task(ctx, (size_t)b, (uint32_t)index);
+	}
+}
+
+// Walks the group's commands as its bands will, giving each command that reaches the group to the bins its reach,
+// within the clips around it, meets; a bin is bin_rows rows. Counting (cmds null), it adds one to each such bin's slot
+// and returns false once the total passes the cap; filling, it writes the command's index at each bin's slot cursor.
+static bool draw_raster_walk_bins(const draw_raster_frame* f, const int64_t bin_rows, size_t* slots, uint32_t* cmds,
+                                  size_t* total)
+{
+	ld_rect clip_stack[DRAW_CLIP_DEPTH];
+	size_t b0_stack[DRAW_CLIP_DEPTH];
+	size_t b1_stack[DRAW_CLIP_DEPTH];
+	uint32_t depth = 0;
+	ld_rect cur = f->region;
+	size_t i = f->begin;
+	while (i < f->end)
+	{
+		const draw_cmd* cmd = &f->list->commands.p[i];
+		const draw_raster_entry* e = &f->entries[i];
+		const draw_op op = (draw_op)cmd->op;
+		size_t b0;
+		size_t b1;
+		ld_rect hit = cur;
+		if (op == DRAW_OP_CLIP_POP)
+		{
+			LD_CHECK(depth != 0);
+			--depth;
+			cur = clip_stack[depth];
+			b0 = b0_stack[depth];
+			b1 = b1_stack[depth];
+		}
+		else
+		{
+			hit = ld_rect_intersect(e->reach, cur);
+			if (ld_rect_is_empty(hit))
+			{
+				i = op == DRAW_OP_CLIP_PUSH || op == DRAW_OP_LAYER_PUSH ? (size_t)cmd->count + 1 : i + 1;
+				continue;
+			}
+			b0 = (size_t)(((int64_t)hit.top - f->region.top) / bin_rows);
+			b1 = (size_t)(((int64_t)hit.bottom - 1 - f->region.top) / bin_rows);
+		}
+		if (cmds == NULL)
+		{
+			if (!dd_add_size(*total, b1 - b0 + 1, total) || *total > DRAW_RASTER_MAX_BIN_ENTRIES)
+			{
+				return false;
+			}
+			for (size_t b = b0; b <= b1; ++b)
+			{
+				++slots[b];
+			}
+		}
+		else
+		{
+			for (size_t b = b0; b <= b1; ++b)
+			{
+				cmds[slots[b]++] = (uint32_t)i;
+			}
+		}
+		if (op == DRAW_OP_CLIP_PUSH)
+		{
+			LD_CHECK(depth < DRAW_CLIP_DEPTH);
+			clip_stack[depth] = cur;
+			b0_stack[depth] = b0;
+			b1_stack[depth] = b1;
+			++depth;
+			cur = hit;
+			++i;
+		}
+		else if (op == DRAW_OP_LAYER_PUSH)
+		{
+			i = (size_t)cmd->count + 1;
+		}
+		else
+		{
+			++i;
+		}
+	}
+	return true;
+}
+
+// Bins the group's commands into one flat index array per bin when there are multiple bands, so each band visits only
+// the commands whose reach meets its bin. A bin covers one band, or, where the bands outnumber the bins allowed or the
+// binned indices pass their cap, a span of bands doubled until both fit; a band still passes over the commands of its
+// bin that miss it. One bin left scans directly.
+static dd_status draw_raster_build_bins(draw_raster_frame* f)
+{
+	const dd_arena_mark mark = dd_arena_save(f->scratch);
+	size_t* offsets = NULL;
+	size_t* cursor;
+	uint32_t* cmds;
+	size_t bins;
+	size_t total;
+	uint64_t span;
+
+	f->bin_offsets = NULL;
+	f->bin_cmds = NULL;
+	f->bin_span = 1;
+	if (f->bands <= 1 || f->begin >= f->end)
+	{
+		return DD_OK;
+	}
+
+	// Pass 1: count binned entries per bin, coarsening the bins until they fit.
+	span = (f->bands + DRAW_RASTER_MAX_BIN_BANDS - 1) / DRAW_RASTER_MAX_BIN_BANDS;
+	for (;;)
+	{
+		bins = (size_t)((f->bands + span - 1) / span);
+		if (bins <= 1)
+		{
+			dd_arena_restore(f->scratch, mark);
+			return DD_OK;
+		}
+		if (offsets == NULL)
+		{
+			offsets = (size_t*)dd_arena_array(f->scratch, bins + 1, sizeof *offsets, _Alignof(size_t));
+			if (offsets == NULL)
+			{
+				dd_arena_restore(f->scratch, mark);
+				return DD_NO_MEMORY;
+			}
+		}
+		else
+		{
+			memset(offsets, 0, (bins + 1) * sizeof *offsets);
+		}
+		total = 0;
+		if (draw_raster_walk_bins(f, (int64_t)span * f->rows, offsets, NULL, &total))
+		{
+			break;
+		}
+		span *= 2;
+	}
+
+	{
+		size_t running = 0;
+		for (size_t b = 0; b < bins; ++b)
+		{
+			const size_t count = offsets[b];
+			offsets[b] = running;
+			running += count;
+		}
+		offsets[bins] = running;
+	}
+
+	f->bin_span = span;
+	if (total == 0)
+	{
+		f->bin_offsets = offsets;
+		return DD_OK;
+	}
+
+	cmds = (uint32_t*)dd_arena_alloc_uninit(f->scratch, total * sizeof *cmds, _Alignof(uint32_t));
+	cursor = (size_t*)dd_arena_alloc_uninit(f->scratch, bins * sizeof *cursor, _Alignof(size_t));
+	if (cmds == NULL || cursor == NULL)
+	{
+		f->bin_span = 1;
+		dd_arena_restore(f->scratch, mark);
+		return DD_NO_MEMORY;
+	}
+	memcpy(cursor, offsets, bins * sizeof *cursor);
+
+	// Pass 2: fill command indices per bin.
+	(void)draw_raster_walk_bins(f, (int64_t)span * f->rows, cursor, cmds, &total);
+
+	f->bin_offsets = offsets;
+	f->bin_cmds = cmds;
+	return DD_OK;
+}
+
+// Sizes the column tap tables for the images in this group, clipped to region. Only populated when a group spans more
+// than one band so tables are reused across bands.
+static dd_status draw_raster_plan_tables(draw_raster_frame* f)
+{
+	f->tables = 0;
+	f->table_total = 0;
+	if (f->bands <= 1)
+	{
+		return DD_OK;
+	}
+	for (size_t i = f->begin; i < f->end;)
+	{
+		const draw_cmd* cmd = &f->list->commands.p[i];
+		draw_raster_entry* e = &f->entries[i];
+		if ((draw_op)cmd->op == DRAW_OP_LAYER_PUSH)
+		{
+			i = (size_t)cmd->count + 1;
+			continue;
+		}
+		if ((draw_op)cmd->op == DRAW_OP_IMAGE && e->view != NULL)
+		{
+			const ld_rect clipped = ld_rect_intersect(cmd->p.image.dst, f->region);
+			if (!ld_rect_is_empty(clipped))
+			{
+				const int64_t width = (int64_t)clipped.right - clipped.left;
+				const size_t taps = cmd->sampler == DRAW_SAMPLER_POINT      ? 1
+				                    : cmd->sampler == DRAW_SAMPLER_BILINEAR ? 2
+				                                                            : 4;
+				size_t count = 0;
+				size_t next_total = 0;
+				if (width > 0)
+				{
+					if (!dd_mul_size((size_t)width, taps, &count) || !dd_add_size(f->table_total, count, &next_total))
+					{
+						return DD_NO_MEMORY;
+					}
+					e->table = f->tables++;
+					e->table_base = f->table_total;
+					e->table_count = count;
+					f->table_total = next_total;
+				}
+			}
+		}
+		++i;
+	}
+	return DD_OK;
+}
+
+// The worker's column tables: one slot per image of this group, and the entries their tables fill, both taken from the
 // worker's arena for the group, so no primitive frees them. Each slot's table is worked out by the worker the first
 // time one of its bands draws the image.
 static dd_status draw_raster_reserve_tables(const draw_raster_frame* f, draw_raster_worker* worker)
@@ -1198,21 +1596,91 @@ static dd_status draw_raster_reserve_tables(const draw_raster_frame* f, draw_ras
 	{
 		return DD_NO_MEMORY;
 	}
-	for (size_t i = 0; i < f->list->commands.len; ++i)
+	for (size_t i = f->begin; i < f->end;)
 	{
+		const draw_cmd* cmd = &f->list->commands.p[i];
 		const draw_raster_entry* e = &f->entries[i];
 		draw_taps* slot;
-		if (e->table_count == 0)
+		if ((draw_op)cmd->op == DRAW_OP_LAYER_PUSH)
 		{
+			i = (size_t)cmd->count + 1;
 			continue;
 		}
-		slot = &worker->slots[e->table];
-		slot->offsets = offsets + e->table_base;
-		slot->weights = weights + e->table_base;
-		slot->cap = e->table_count;
-		slot->valid = false;
+		if (e->table_count != 0)
+		{
+			slot = &worker->slots[e->table];
+			slot->offsets = offsets + e->table_base;
+			slot->weights = weights + e->table_base;
+			slot->cap = e->table_count;
+			slot->valid = false;
+		}
+		++i;
 	}
 	return DD_OK;
+}
+
+static void* draw_raster_meter_alloc(void* ctx, const size_t size)
+{
+	draw_raster_meter* m = (draw_raster_meter*)ctx;
+	void* p = m->inner->alloc(m->inner->ctx, size);
+	if (p != NULL)
+	{
+		m->live += size;
+		if (m->live > m->peak)
+		{
+			m->peak = m->live;
+		}
+	}
+	return p;
+}
+
+static void draw_raster_meter_free(void* ctx, void* p, const size_t size)
+{
+	draw_raster_meter* m = (draw_raster_meter*)ctx;
+	if (p != NULL)
+	{
+		m->live = m->live >= size ? m->live - size : 0;
+	}
+	m->inner->free(m->inner->ctx, p, size);
+}
+
+// Puts the meter between a growable arena and its allocator; a fixed arena takes no chunks, and is left alone.
+static void draw_raster_meter_attach(draw_raster_meter* m, dd_arena* a)
+{
+	memset(m, 0, sizeof *m);
+	if (a->alloc == NULL)
+	{
+		return;
+	}
+	m->inner = a->alloc;
+	m->self.alloc = draw_raster_meter_alloc;
+	m->self.free = draw_raster_meter_free;
+	m->self.ctx = m;
+	a->alloc = &m->self;
+}
+
+// Gives the arena its allocator back once it is restored to mark, then, where the frame took chunks beyond the room the
+// mark left, reserves a region that holds all it took at once (an eighth more for the pieces' alignment), so a mark
+// taken after it keeps that region. A refused reservation leaves the arena as it was: the next frame takes chunks as
+// this one did.
+static void draw_raster_meter_settle(draw_raster_meter* m, dd_arena* a, const dd_arena_mark mark)
+{
+	size_t need;
+	if (m->inner == NULL)
+	{
+		return;
+	}
+	a->alloc = m->inner;
+	m->inner = NULL;
+	if (m->peak == 0 || !dd_add_size(mark.base != NULL ? mark.cap - mark.used : 0, m->peak, &need) ||
+	    !dd_add_size(need, need / 8, &need))
+	{
+		return;
+	}
+	if (!dd_arena_reserve(a, need))
+	{
+		dd_arena_restore(a, dd_arena_save(a));
+	}
 }
 
 // Restores the first count workers' arenas to the marks they stood at, and copies each back to the caller's.
@@ -1226,6 +1694,7 @@ static void draw_raster_release_workers(draw_raster_frame* f, const uint32_t cou
 			continue;
 		}
 		dd_arena_restore(&worker->store, worker->mark);
+		draw_raster_meter_settle(&worker->meter, &worker->store, worker->mark);
 		f->worker_arenas.p[spread ? w : 0] = worker->store;
 	}
 }
@@ -1237,9 +1706,11 @@ static dd_status draw_raster_group(draw_raster_frame* f, const draw_canvas canva
                                    const ld_rect region, const size_t begin, const size_t end)
 {
 	const int64_t height = (int64_t)region.bottom - region.top;
-	const bool wants = f->width > 1 && f->worker_arenas.len >= f->width && draw_raster_area(region) >= f->shared;
+	// The workers a group spreads over: the dispatch's width, or as many as the caller gave arenas for, when fewer.
+	const uint32_t lanes = f->worker_arenas.len < f->width ? (uint32_t)f->worker_arenas.len : f->width;
+	const bool wants = lanes > 1 && draw_raster_area(region) >= f->shared;
 	uint64_t cached = DRAW_RASTER_BAND_BYTES / (uint64_t)(canvas.stride > 0 ? canvas.stride : 1);
-	uint64_t rows = cached;
+	uint64_t rows;
 	const dd_arena_mark mark = dd_arena_save(f->scratch);
 	dd_status result = DD_OK;
 	bool spread;
@@ -1250,6 +1721,11 @@ static dd_status draw_raster_group(draw_raster_frame* f, const draw_canvas canva
 	f->region = region;
 	f->begin = begin;
 	f->end = end;
+	f->tables = 0;
+	f->table_total = 0;
+	f->bin_offsets = NULL;
+	f->bin_cmds = NULL;
+	f->bin_span = 1;
 	// One worker takes cache-sized bands. Several take about four a worker, so they finish together; no band is under
 	// the minimum, since each costs a pass over the commands.
 	if (cached < DRAW_RASTER_MIN_BAND_ROWS)
@@ -1262,13 +1738,28 @@ static dd_status draw_raster_group(draw_raster_frame* f, const draw_canvas canva
 	}
 	else if (wants)
 	{
-		const uint64_t share = ((uint64_t)height + (uint64_t)f->width * 4 - 1) / ((uint64_t)f->width * 4);
+		const uint64_t share = ((uint64_t)height + (uint64_t)lanes * 4 - 1) / ((uint64_t)lanes * 4);
 		rows = share < DRAW_RASTER_MIN_BAND_ROWS ? DRAW_RASTER_MIN_BAND_ROWS : share > cached ? cached : share;
+	}
+	else
+	{
+		rows = cached;
 	}
 	f->rows = rows > INT32_MAX ? INT32_MAX : (int32_t)rows;
 	f->bands = (uint64_t)((height + f->rows - 1) / f->rows);
 	spread = wants && f->bands > 1;
-	f->worker_count = spread ? f->width : 1;
+	f->worker_count = spread ? lanes : 1;
+
+	result = draw_raster_plan_tables(f);
+	if (result == DD_OK)
+	{
+		result = draw_raster_build_bins(f);
+	}
+	if (result != DD_OK)
+	{
+		dd_arena_restore(f->scratch, mark);
+		return result;
+	}
 
 	// Each worker's record starts a line of its own: its counts and its arena are written as its bands replay.
 	size_t bytes;
@@ -1298,6 +1789,7 @@ static dd_status draw_raster_group(draw_raster_frame* f, const draw_canvas canva
 			worker->arena = &worker->store;
 			(void)dd_arena_alloc_uninit(worker->arena, 0, 1);
 			worker->mark = dd_arena_save(worker->arena);
+			draw_raster_meter_attach(&worker->meter, worker->arena);
 		}
 		else
 		{
@@ -1312,9 +1804,13 @@ static dd_status draw_raster_group(draw_raster_frame* f, const draw_canvas canva
 		}
 	}
 
-	if (spread)
+	if (spread && lanes == f->width)
 	{
 		dd_dispatch_run(f->dispatch, (size_t)f->bands, draw_raster_band_task, f);
+	}
+	else if (spread)
+	{
+		dd_dispatch_run(f->dispatch, lanes, draw_raster_lane_task, f);
 	}
 	else
 	{
@@ -1332,6 +1828,7 @@ static dd_status draw_raster_group(draw_raster_frame* f, const draw_canvas canva
 			result = DD_NO_MEMORY;
 		}
 		f->totals.commands_replayed += worker->stats.commands_replayed;
+		f->totals.commands_scanned += worker->stats.commands_scanned;
 		f->totals.text_draws += worker->stats.text_draws;
 		f->totals.glyphs += worker->stats.glyphs;
 		f->totals.image_draws += worker->stats.image_draws;
@@ -1340,18 +1837,6 @@ static dd_status draw_raster_group(draw_raster_frame* f, const draw_canvas canva
 	draw_raster_release_workers(f, f->worker_count, spread);
 	dd_arena_restore(f->scratch, mark);
 	return result;
-}
-
-static bool draw_raster_has_op(const draw_list* list, const draw_op op)
-{
-	for (size_t i = 0; i < list->commands.len; ++i)
-	{
-		if (list->commands.p[i].op == op)
-		{
-			return true;
-		}
-	}
-	return false;
 }
 
 static dd_status draw_raster_run(const draw_frame* frame, dd_arena* scratch, const ld_rect damage, draw_stats* stats)
@@ -1370,7 +1855,6 @@ static dd_status draw_raster_run(const draw_frame* frame, dd_arena* scratch, con
 	f.shared = frame->shared_pixels != 0 ? frame->shared_pixels : DRAW_RASTER_SHARED_PIXELS;
 	f.band_rows = frame->band_rows;
 	f.worker_arenas = frame->workers;
-	f.all_text = draw_raster_has_op(frame->list, DRAW_OP_LAYER_PUSH);
 
 	result = draw_raster_entries(&f);
 	if (result == DD_OK)
@@ -1381,6 +1865,10 @@ static dd_status draw_raster_run(const draw_frame* frame, dd_arena* scratch, con
 		}
 		draw_raster_layers_bounds(&f);
 		draw_raster_layers_place(&f);
+		result = draw_raster_prepare_planar(&f);
+	}
+	if (result == DD_OK)
+	{
 		result = draw_raster_layers_render(&f);
 	}
 	if (result == DD_OK)
@@ -1397,6 +1885,7 @@ static dd_status draw_raster_run(const draw_frame* frame, dd_arena* scratch, con
 		stats->bands = f.bands;
 		stats->commands = frame->list->commands.len;
 		stats->commands_replayed = f.totals.commands_replayed;
+		stats->commands_scanned = f.totals.commands_scanned;
 		stats->text_draws = f.totals.text_draws;
 		stats->glyphs = f.totals.glyphs;
 		stats->image_draws = f.totals.image_draws;
@@ -1416,6 +1905,7 @@ static bool draw_raster_target_ok(const dd_image_slice* t)
 dd_status draw_raster(const draw_frame* frame, dd_arena* scratch, draw_stats* stats)
 {
 	dd_arena_mark mark;
+	draw_raster_meter meter;
 	ld_rect whole;
 	ld_rect damage;
 	dd_status status;
@@ -1444,9 +1934,11 @@ dd_status draw_raster(const draw_frame* frame, dd_arena* scratch, draw_stats* st
 	damage = ld_rect_intersect(frame->damage, whole);
 
 	// The scratch keeps the chunk it has: a zero-byte allocation takes the first chunk if there is none, so the mark is
-	// taken after it and the restore at the end frees only what the frame took beyond the mark.
+	// taken after it and the restore at the end frees only what the frame took beyond the mark. What it took is
+	// reserved once the frame is given back, so a frame like it takes no chunk at all.
 	(void)dd_arena_alloc_uninit(scratch, 0, 1);
 	mark = dd_arena_save(scratch);
+	draw_raster_meter_attach(&meter, scratch);
 	if (ld_rect_is_empty(damage))
 	{
 		if (stats != NULL)
@@ -1461,5 +1953,6 @@ dd_status draw_raster(const draw_frame* frame, dd_arena* scratch, draw_stats* st
 		status = draw_raster_run(frame, scratch, damage, stats);
 	}
 	dd_arena_restore(scratch, mark);
+	draw_raster_meter_settle(&meter, scratch, mark);
 	return status;
 }

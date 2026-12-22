@@ -12,11 +12,200 @@
 
 #include "libdesktop/sys/thread.h"
 
+enum
+{
+	SYS_WIN_THREAD_NAME_SLOTS = 128,
+	SYS_WIN_THREAD_NAME_CAP = 64
+};
+
+// Fixed-size lock-free table of thread names set via sys_thread_set_name, read by crash_win.c without heap calls.
+// seq bit 0 is set while a writer updates the slot; readers check that tid and even seq match before and after reading.
+typedef struct sys_win_thread_name_slot
+{
+	uint32_t tid;
+	uint32_t seq;
+	char name[SYS_WIN_THREAD_NAME_CAP];
+} sys_win_thread_name_slot;
+
+static sys_win_thread_name_slot sys_win_thread_names[SYS_WIN_THREAD_NAME_SLOTS];
+static uint32_t sys_win_thread_name_cursor;
+
+static void sys_win_thread_name_write(sys_win_thread_name_slot* slot, const uint32_t tid, const dd_string name)
+{
+	size_t keep = name.len < (SYS_WIN_THREAD_NAME_CAP - 1) ? name.len : (SYS_WIN_THREAD_NAME_CAP - 1);
+	while (keep > 0 && keep < name.len && (name.p[keep] & 0xC0) == 0x80)
+	{
+		--keep;
+	}
+	if (keep != 0)
+	{
+		memcpy(slot->name, name.p, keep);
+	}
+	slot->name[keep] = '\0';
+	sys_atomic_store_u32(&slot->tid, tid);
+}
+
+static void sys_win_thread_name_record(const uint32_t tid, const dd_string name)
+{
+	if (tid == 0)
+	{
+		return;
+	}
+	// First try updating an existing entry for this thread ID.
+	for (uint32_t i = 0; i < SYS_WIN_THREAD_NAME_SLOTS; ++i)
+	{
+		sys_win_thread_name_slot* slot = &sys_win_thread_names[i];
+		if (sys_atomic_load_u32(&slot->tid) != tid)
+		{
+			continue;
+		}
+		uint32_t seq = sys_atomic_load_u32(&slot->seq);
+		if ((seq & 1u) != 0)
+		{
+			continue;
+		}
+		if (!sys_atomic_compare_exchange_u32(&slot->seq, &seq, seq + 1))
+		{
+			continue;
+		}
+		if (sys_atomic_load_u32(&slot->tid) == tid)
+		{
+			sys_win_thread_name_write(slot, tid, name);
+			sys_atomic_store_u32(&slot->seq, seq + 2);
+			return;
+		}
+		sys_atomic_store_u32(&slot->seq, seq + 2);
+	}
+	// Otherwise claim an unused slot.
+	for (uint32_t i = 0; i < SYS_WIN_THREAD_NAME_SLOTS; ++i)
+	{
+		sys_win_thread_name_slot* slot = &sys_win_thread_names[i];
+		if (sys_atomic_load_u32(&slot->tid) != 0)
+		{
+			continue;
+		}
+		uint32_t seq = sys_atomic_load_u32(&slot->seq);
+		if ((seq & 1u) != 0)
+		{
+			continue;
+		}
+		if (!sys_atomic_compare_exchange_u32(&slot->seq, &seq, seq + 1))
+		{
+			continue;
+		}
+		if (sys_atomic_load_u32(&slot->tid) == 0)
+		{
+			sys_win_thread_name_write(slot, tid, name);
+			sys_atomic_store_u32(&slot->seq, seq + 2);
+			return;
+		}
+		sys_atomic_store_u32(&slot->seq, seq + 2);
+	}
+	// All slots occupied: evict round-robin.
+	for (uint32_t tries = 0; tries < SYS_WIN_THREAD_NAME_SLOTS; ++tries)
+	{
+		const uint32_t idx = sys_atomic_add_u32(&sys_win_thread_name_cursor, 1) % SYS_WIN_THREAD_NAME_SLOTS;
+		sys_win_thread_name_slot* slot = &sys_win_thread_names[idx];
+		uint32_t seq = sys_atomic_load_u32(&slot->seq);
+		if ((seq & 1u) != 0)
+		{
+			continue;
+		}
+		if (!sys_atomic_compare_exchange_u32(&slot->seq, &seq, seq + 1))
+		{
+			continue;
+		}
+		sys_win_thread_name_write(slot, tid, name);
+		sys_atomic_store_u32(&slot->seq, seq + 2);
+		return;
+	}
+}
+
+static void sys_win_thread_name_clear(const uint32_t tid)
+{
+	if (tid == 0)
+	{
+		return;
+	}
+	for (uint32_t i = 0; i < SYS_WIN_THREAD_NAME_SLOTS; ++i)
+	{
+		sys_win_thread_name_slot* slot = &sys_win_thread_names[i];
+		if (sys_atomic_load_u32(&slot->tid) != tid)
+		{
+			continue;
+		}
+		uint32_t seq = sys_atomic_load_u32(&slot->seq);
+		if ((seq & 1u) != 0)
+		{
+			continue;
+		}
+		if (!sys_atomic_compare_exchange_u32(&slot->seq, &seq, seq + 1))
+		{
+			continue;
+		}
+		if (sys_atomic_load_u32(&slot->tid) == tid)
+		{
+			sys_atomic_store_u32(&slot->tid, 0);
+			slot->name[0] = '\0';
+		}
+		sys_atomic_store_u32(&slot->seq, seq + 2);
+	}
+}
+
+size_t sys_win_thread_name(const uint32_t thread_id, char* out, const size_t cap)
+{
+	if (out == NULL || cap == 0)
+	{
+		return 0;
+	}
+	out[0] = '\0';
+	if (thread_id == 0)
+	{
+		return 0;
+	}
+	for (uint32_t i = 0; i < SYS_WIN_THREAD_NAME_SLOTS; ++i)
+	{
+		const sys_win_thread_name_slot* slot = &sys_win_thread_names[i];
+		if (sys_atomic_load_u32(&slot->tid) != thread_id)
+		{
+			continue;
+		}
+		for (uint32_t attempt = 0; attempt < 4; ++attempt)
+		{
+			const uint32_t seq1 = sys_atomic_load_u32(&slot->seq);
+			if ((seq1 & 1u) != 0)
+			{
+				sys_cpu_pause();
+				continue;
+			}
+			char copy[SYS_WIN_THREAD_NAME_CAP];
+			memcpy(copy, slot->name, sizeof copy);
+			if (sys_atomic_load_u32(&slot->tid) == thread_id && sys_atomic_load_u32(&slot->seq) == seq1)
+			{
+				size_t len = 0;
+				const size_t limit = (sizeof copy - 1) < (cap - 1) ? (sizeof copy - 1) : (cap - 1);
+				while (len < limit && copy[len] != '\0')
+				{
+					++len;
+				}
+				if (len != 0)
+				{
+					memcpy(out, copy, len);
+				}
+				out[len] = '\0';
+				return len;
+			}
+		}
+	}
+	return 0;
+}
+
 static DWORD WINAPI sys_win_thread_main(LPVOID context)
 {
 	const sys_thread* thread = context;
 	sys_win_keep_crash_stack();
 	thread->fn(thread->ctx);
+	sys_win_thread_name_clear((uint32_t)GetCurrentThreadId());
 	return 0;
 }
 
@@ -66,6 +255,8 @@ uint64_t sys_thread_id(void)
 
 void sys_thread_set_name(const dd_string name)
 {
+	sys_win_thread_name_record((uint32_t)GetCurrentThreadId(), name);
+
 	// The name is cut to 255 bytes at a character boundary, which is the most a thread's description may hold in UTF-8.
 	size_t keep = name.len < 255 ? name.len : 255;
 	while (keep > 0 && keep < name.len && (name.p[keep] & 0xC0) == 0x80)
@@ -92,7 +283,8 @@ void sys_thread_set_name(const dd_string name)
 	if (resolved == 0)
 	{
 		const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-		resolved = kernel32 != NULL ? (uintptr_t)(void*)GetProcAddress(kernel32, "SetThreadDescription") : 1;
+		const FARPROC proc = kernel32 != NULL ? GetProcAddress(kernel32, "SetThreadDescription") : NULL;
+		resolved = proc != NULL ? (uintptr_t)(void*)proc : 1;
 		sys_atomic_store_uptr(&set_description, resolved);
 	}
 	if (resolved != 1)
