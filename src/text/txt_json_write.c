@@ -10,16 +10,16 @@
 // spelled by txt_json_dtoa.c.
 
 #include "libdesktop/text/json_write.h"
+#include "libdesktop/text/number.h"
 
 #include "txt_internal.h"
 
 #include <math.h>
 
-/* The most bytes a finite double and an int64 are spelled in: RapidJSON's buffers for them. */
+/* The most bytes a finite double is spelled in: RapidJSON's buffer for it. */
 enum
 {
 	TXT_JSON_DOUBLE_BYTES = 25,
-	TXT_JSON_INTEGER_BYTES = 21,
 };
 
 /* What a byte is written as after a backslash, or 0 for a byte written as it is: RapidJSON's table, row by row. */
@@ -247,10 +247,11 @@ void txt_json_writer_integer(txt_json_writer* w, const int64_t value)
 	{
 		return;
 	}
-	uint8_t digits[TXT_JSON_INTEGER_BYTES];
-	const dd_slice_u8 out = dd_slice_of(digits, sizeof digits);
-	const size_t n = txt_json_format_i64(value, out);
-	txt_json_put(w, ld_view_u8_sub(ld_slice_u8_view(out), 0, n));
+	uint8_t digits[TXT_NUMBER_INTEGER_TEXT_MAX];
+	dd_string text;
+	const dd_status status = txt_number_int64_text(value, dd_slice_of(digits, sizeof digits), &text);
+	LD_CHECK(status == DD_OK);
+	txt_json_put(w, ld_view_u8_make(text.p, text.len));
 }
 
 void txt_json_writer_boolean(txt_json_writer* w, const bool value)

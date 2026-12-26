@@ -13,11 +13,14 @@
 // for the next start - a recovery session - and its failing clear is logged. A machine with no hardware adapter draws
 // on the CPU, which each test checks instead.
 
+#define COBJMACROS
 #include "platform_win.h"
 
 #include "pf_internal.h"
 #include "win_internal.h"
+#include "libdesktop/platform/image.h"
 
+#include <d3d11.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -837,7 +840,126 @@ static void test_a_clear_that_fails_is_logged(dd_test* t)
 	pt_app_files_remove(&files);
 }
 
+static void check_render_copy(dd_test* t, ID3D11Device* device, pf_video_surface* surface, bool red)
+{
+	ID3D11ShaderResourceView* srv = win_video_srv(surface, device);
+	if (!DD_EXPECT(t, srv != NULL))
+	{
+		return;
+	}
+	DD_EXPECT(t, srv == win_video_srv(surface, device));
+	ID3D11Resource* resource = NULL;
+	ID3D11ShaderResourceView_GetResource(srv, &resource);
+	const D3D11_TEXTURE2D_DESC desc = {.Width = 3,
+	                                   .Height = 2,
+	                                   .MipLevels = 1,
+	                                   .ArraySize = 1,
+	                                   .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+	                                   .SampleDesc = {1, 0},
+	                                   .Usage = D3D11_USAGE_STAGING,
+	                                   .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+	ID3D11Texture2D* staging = NULL;
+	if (DD_EXPECT(t, SUCCEEDED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &staging))))
+	{
+		ID3D11DeviceContext* ctx = NULL;
+		ID3D11Device_GetImmediateContext(device, &ctx);
+		ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource*)staging, resource);
+		D3D11_MAPPED_SUBRESOURCE read;
+		if (DD_EXPECT(t,
+		              SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource*)staging, 0, D3D11_MAP_READ, 0, &read))))
+		{
+			const uint8_t* bytes = read.pData;
+			DD_EXPECT(t, bytes[0] == 0 && bytes[8] == 255 && bytes[10] == (red ? 0 : 255) && bytes[11] == 255);
+			ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource*)staging, 0);
+		}
+		(void)ID3D11DeviceContext_Release(ctx);
+		(void)ID3D11Texture2D_Release(staging);
+	}
+	(void)ID3D11Resource_Release(resource);
+}
+
+static void check_decoder_slice(dd_test* t, ID3D11Device* decoder, ID3D11Device* render, bool wide)
+{
+	/* The second slice has studio black and white. Padding below the picture has non-neutral chroma. */
+	const uint8_t samples[] = {16, 16, 235, 16, 16,  16,  235, 16,  0, 0, 0, 0,
+	                           0,  0,  0,   0,  128, 128, 128, 128, 0, 0, 0, 0};
+	uint16_t words[24];
+	for (size_t i = 0; i < 24; ++i)
+	{
+		words[i] = (uint16_t)(samples[i] << 8);
+	}
+	const uint16_t blank[24] = {0};
+	const UINT pitch = wide ? 8 : 4;
+	const D3D11_SUBRESOURCE_DATA data[] = {{blank, pitch, 0}, {wide ? (const void*)words : samples, pitch, 0}};
+	const D3D11_TEXTURE2D_DESC desc = {.Width = 4,
+	                                   .Height = 4,
+	                                   .MipLevels = 1,
+	                                   .ArraySize = 2,
+	                                   .Format = wide ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12,
+	                                   .SampleDesc = {1, 0}};
+	ID3D11Texture2D* texture = NULL;
+	if (FAILED(ID3D11Device_CreateTexture2D(decoder, &desc, data, &texture)))
+	{
+		dd_test_skip(t, "no planar texture support");
+		return;
+	}
+	uint16_t cube[32] = {0};
+	for (size_t i = 1; i < 8; i += 2)
+	{
+		cube[i * 4] = UINT16_MAX;
+	}
+	const draw_tone_map map = {.size = 2, .samples = dd_view_u16_make(cube, 32)};
+	pf_video_surface* surface = NULL;
+	DD_EXPECT(t, pf_video_surface_create(t->alloc, texture, 2, 3, 1, DD_YUV_BT709, DD_CHROMA_LEFT, true, NULL,
+	                                     &surface) == DD_INVALID_ARGUMENT);
+	t->tally.refuse_at = t->tally.asked + 1;
+	DD_EXPECT(t, pf_video_surface_create(t->alloc, texture, 1, 3, 1, DD_YUV_BT709, DD_CHROMA_LEFT, true, NULL,
+	                                     &surface) == DD_NO_MEMORY);
+	t->tally.refuse_at = 0;
+	const dd_status status = pf_video_surface_create(t->alloc, texture, 1, 3, 2, DD_YUV_BT709, DD_CHROMA_LEFT, true,
+	                                                 wide ? &map : NULL, &surface);
+	(void)ID3D11Texture2D_Release(texture);
+	if (DD_EXPECT_OK(t, status))
+	{
+		check_render_copy(t, render, surface, wide);
+		t->tally.refuse_at = t->tally.asked + 1;
+		DD_EXPECT(t, pf_video_surface_read(surface) == NULL);
+		t->tally.refuse_at = 0;
+		const dd_image_view* image = pf_video_surface_read(surface);
+		if (DD_EXPECT(t, image != NULL))
+		{
+			DD_EXPECT(t, image == pf_video_surface_read(surface));
+			DD_EXPECT(t, image->format == DD_PIXEL_BGRX8 && image->width == 3 && image->height == 2);
+			DD_EXPECT(t, image->pixels[image->stride + 10] == 255);
+			DD_EXPECT(t, image->pixels[2] == 0 && image->pixels[8] == (wide ? 0 : 255) && image->pixels[10] == 255);
+		}
+	}
+	pf_video_surface_destroy(surface);
+}
+
+static void test_video_surface(dd_test* t)
+{
+	const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+	ID3D11Device* decoder = NULL;
+	ID3D11Device* render = NULL;
+	if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &level, 1, D3D11_SDK_VERSION, &decoder, NULL,
+	                             NULL)))
+	{
+		dd_test_skip(t, "no compute device");
+		return;
+	}
+	if (DD_EXPECT(t, SUCCEEDED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &level, 1, D3D11_SDK_VERSION,
+	                                             &render, NULL, NULL))))
+	{
+		check_decoder_slice(t, decoder, render, false);
+		check_decoder_slice(t, decoder, render, true);
+		(void)ID3D11Device_Release(render);
+	}
+	(void)ID3D11Device_Release(decoder);
+}
+
 static const dd_test_case cases[] = {
+	{"video_surface", test_video_surface},
 	{"picture", test_the_gpu_shows_the_cpus_picture},
 	{"partial_presents", test_partial_frames_add_up_in_both_buffers},
 	{"disjoint_partial_presents", test_disjoint_partial_frames_preserve_previous_region},

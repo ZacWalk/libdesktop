@@ -90,7 +90,7 @@ enum
 // Runs the program to its end and captures what it writes, as one packed block. input is written to its standard input,
 // which is then closed; options' in, out and err are ignored, since input is piped and both output streams are captured,
 // on the calling thread, into scratch, which is given back before the call returns. A process still running after
-// timeout_ms is killed, and the call answers DD_TIMEOUT. The block goes where pack says, as sys_dir_list's does. Writes
+// timeout_ms is killed, and the call answers DD_TIMEOUT. The block goes where pack says, as sys_listing_list's does. Writes
 // *out.
 dd_status sys_process_capture(sys_process_options options, dd_view_u8 input, uint32_t timeout_ms, dd_arena* scratch,
                               dd_pack* pack, const dd_block** out, dd_error* error);

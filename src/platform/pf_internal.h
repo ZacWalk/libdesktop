@@ -212,6 +212,10 @@ typedef struct pf_layer
 	uint8_t* pixels;  /* BGRA8, straight alpha, held.width * 4 bytes a row, from the run's allocator */
 	size_t bytes;
 	draw_texture_ref texture;
+	draw_image_op video;
+	ld_rect video_clip;
+	draw_sampler video_sampler;
+	uint64_t overlay_hash;
 	ld_rect
 		placed; /* where it was composited last, in its surface's pixels: its bounds through its transform, clipped */
 	ld_rect bounds; /* its bounds and how it is composited, as the last frame listed it */

@@ -12,6 +12,7 @@
 
 #include "textures_internal.h"
 
+#include "video.h"
 #include <string.h>
 
 enum
@@ -26,6 +27,10 @@ static const uint32_t draw_textures_no_free = UINT32_MAX;
 typedef struct draw_texture_slot
 {
 	dd_image_view view;
+	const void* owner;
+	void (*release)(const void*);
+	void* surface;
+	const dd_image_view* (*read)(void*);
 	uint8_t* copy;                  // the table's copy of the pixels, or null for a borrowed view
 	size_t copy_size;               // what the copy was allocated with
 	draw_panorama_source* panorama; // the levels of these pixels, once drawn as a panorama; null until then
@@ -249,9 +254,22 @@ static void draw_textures_drop_levels(const draw_textures* textures, draw_textur
 	slot->panorama = NULL;
 }
 
+static void draw_textures_drop_frame(draw_texture_slot* slot)
+{
+	if (slot->release != NULL)
+	{
+		slot->release(slot->owner);
+		slot->release = NULL;
+		slot->owner = NULL;
+		slot->surface = NULL;
+		slot->read = NULL;
+	}
+}
+
 static void draw_textures_release_slot(draw_textures* textures, draw_texture_slot* slot)
 {
 	draw_textures_drop_levels(textures, slot);
+	draw_textures_drop_frame(slot);
 	if (slot->copy != NULL)
 	{
 		dd_free(textures->alloc, slot->copy, slot->copy_size);
@@ -430,6 +448,7 @@ static dd_status draw_textures_replace_impl(draw_textures* textures, draw_textur
 	else
 	{
 		slot->view = draw_texture_named(&view, &rows);
+		draw_textures_drop_frame(slot);
 	}
 	++slot->version;
 	if (has_dirty)
@@ -449,6 +468,50 @@ static dd_status draw_textures_replace_impl(draw_textures* textures, draw_textur
 dd_status draw_textures_replace(draw_textures* textures, draw_texture_ref ref, dd_image_view view)
 {
 	return draw_textures_replace_impl(textures, ref, view, false, (ld_rect){0, 0, 0, 0});
+}
+
+dd_status draw_textures_set_frame(draw_textures* textures, dd_image_view view, const void* owner,
+                                  void (*release)(const void*), draw_texture_ref* ref)
+{
+	LD_CHECK(textures != NULL && ref != NULL);
+	if (owner == NULL || release == NULL)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	draw_texture_slot* slot = draw_textures_live(textures, *ref);
+	if (slot != NULL && slot->copy == NULL && slot->view.width == view.width && slot->view.height == view.height &&
+	    slot->view.format == view.format)
+	{
+		const dd_status status = draw_textures_replace(textures, *ref, view);
+		if (status != DD_OK)
+		{
+			return status;
+		}
+	}
+	else
+	{
+		draw_texture_rows rows;
+		uint32_t index = 0;
+		dd_status status = draw_texture_rows_of(&view, &rows);
+		if (status != DD_OK)
+		{
+			return status;
+		}
+		if (slot != NULL)
+		{
+			draw_textures_release(textures, slot);
+		}
+		status = draw_textures_free_slot(textures, &index);
+		if (status != DD_OK)
+		{
+			return status;
+		}
+		draw_textures_commit(textures, index, draw_texture_named(&view, &rows), NULL, 0, ref);
+		slot = &textures->slots[index];
+	}
+	slot->owner = owner;
+	slot->release = release;
+	return DD_OK;
 }
 
 dd_status draw_textures_replace_rect(draw_textures* textures, draw_texture_ref ref, dd_image_view view, ld_rect dirty)
@@ -485,7 +548,63 @@ void draw_textures_clear(draw_textures* textures)
 	}
 }
 
+dd_status draw_textures_set_video(draw_textures* textures, void* surface, int32_t width, int32_t height,
+                                  const dd_image_view* (*read)(void*), const void* owner, void (*release)(const void*),
+                                  draw_texture_ref* ref)
+{
+	if (textures == NULL || surface == NULL || width <= 0 || height <= 0 || read == NULL || owner == NULL ||
+	    release == NULL || ref == NULL)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	draw_texture_slot* slot = draw_textures_live(textures, *ref);
+	if (slot != NULL && slot->surface != NULL && slot->view.width == width && slot->view.height == height)
+	{
+		draw_textures_drop_levels(textures, slot);
+		draw_textures_drop_frame(slot);
+		++slot->version;
+		slot->dirty_version = slot->version - 1u;
+	}
+	else
+	{
+		if (slot != NULL)
+		{
+			draw_textures_release(textures, slot);
+		}
+		uint32_t index = 0;
+		const dd_status status = draw_textures_free_slot(textures, &index);
+		if (status != DD_OK)
+		{
+			return status;
+		}
+		const dd_image_view info = {.width = width, .height = height, .format = DD_PIXEL_BGRX8};
+		draw_textures_commit(textures, index, info, NULL, 0, ref);
+		slot = &textures->slots[index];
+	}
+	slot->owner = owner;
+	slot->release = release;
+	slot->surface = surface;
+	slot->read = read;
+	return DD_OK;
+}
+
+void* draw_textures_video(const draw_textures* textures, draw_texture_ref ref)
+{
+	const draw_texture_slot* slot = draw_textures_live(textures, ref);
+	return slot != NULL ? slot->surface : NULL;
+}
+
 const dd_image_view* draw_textures_get(const draw_textures* textures, draw_texture_ref ref)
+{
+	const draw_texture_slot* slot = draw_textures_live(textures, ref);
+	if (slot == NULL)
+	{
+		return NULL;
+	}
+	return slot->read != NULL ? slot->read(slot->surface) : &slot->view;
+}
+
+const dd_image_view* draw_textures_info(const draw_textures* textures, draw_texture_ref ref)
 {
 	const draw_texture_slot* slot = draw_textures_live(textures, ref);
 	return slot != NULL ? &slot->view : NULL;
@@ -529,7 +648,12 @@ dd_status draw_textures_panorama_levels(const draw_textures* textures, draw_text
 		{
 			return DD_UNSUPPORTED;
 		}
-		status = draw_panorama_source_create(slot->view, textures->alloc, scratch, &slot->panorama);
+		const dd_image_view* view = draw_textures_get(textures, ref);
+		if (view == NULL)
+		{
+			return DD_IO;
+		}
+		status = draw_panorama_source_create(*view, textures->alloc, scratch, &slot->panorama);
 		if (status != DD_OK)
 		{
 			slot->panorama = NULL;

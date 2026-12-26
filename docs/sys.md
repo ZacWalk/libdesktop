@@ -34,7 +34,7 @@ sys keeps [design.md's table](design.md#memory), in [memory.md's shapes](../../d
   environment variable (`sys_env_get`, `DD_NOT_FOUND` for one not set), and a path or a name.
 - **Streamed**: cursors fill the caller's arrays with a folder's entries (`sys_dir_open`, `sys_dir_next`) and the log's
   kept lines (`sys_log_read`, whose `sys_log_cursor` says how many lines a reader that fell behind missed).
-- **Packed**, through a `dd_pack`: a folder listed at once (`sys_dir_list`, `sys_listing_list`), the environment,
+- **Packed**, through a `dd_pack`: a folder listed at once (`sys_listing_list`), the environment,
   captured output (`sys_process_capture`), the drives (`sys_drives_scan`), shell metadata, a crash report
   (`sys_crash_read`) and a watch's changes (`sys_watch_take`), each with its `SYS_*_MAGIC` and `SYS_*_VERSION`.
 - **Scratch** is the caller's arena wherever a call needs working memory - a listing walked, a path converted, a

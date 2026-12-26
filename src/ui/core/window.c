@@ -232,9 +232,7 @@ void ui_core_animate(ui_window* w, ui_view* view, uint32_t row, const uint8_t* b
 bool ui_core_draws_alone(const ui_view* view, uint32_t row)
 {
 	const ui_def* d = row < view->count ? &view->def[row] : NULL;
-	return d != NULL && d->children == 0 &&
-	       (d->kind == UI_PICTURE || d->kind == UI_VIDEO || d->kind == UI_FRAMEBUFFER || d->kind == UI_CANVAS ||
-	        d->kind == UI_VIEWER);
+	return d != NULL && d->children == 0 && (d->kind == UI_PICTURE || d->kind == UI_CANVAS || d->kind == UI_VIEWER);
 }
 
 void ui_core_dirty_alone(ui_window* w, ui_view* view)

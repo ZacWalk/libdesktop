@@ -13,6 +13,7 @@
 #define LIBDESKTOP_UI_CORE_H
 
 #include "ui_internal.h"
+#include "../ui_frame.h"
 
 #include <math.h>
 
@@ -661,9 +662,6 @@ static inline uint64_t ui_core_mix(uint64_t h, uint64_t v)
 	h = (h ^ v) * UINT64_C(0x9E3779B97F4A7C15);
 	return h ^ (h >> 32);
 }
-
-/* The hash of a span's commands, field by field. */
-uint64_t ui_core_hash_span(uint64_t seed, const draw_list* list, draw_span span);
 
 /* ---- Input (input.c) ------------------------------------------------------------------------------------------ */
 

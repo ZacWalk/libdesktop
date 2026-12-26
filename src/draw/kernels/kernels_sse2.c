@@ -374,18 +374,20 @@ static __m128i sse2_yuv_channel(const __m128 y, const __m128 u, const __m128 v, 
 	return _mm_cvttps_epi32(_mm_min_ps(_mm_max_ps(scaled, _mm_setzero_ps()), _mm_set1_ps(255.0f)));
 }
 
-// Four pixels from their luma and the two chroma pairs they share, each already in floats.
-static __m128i sse2_convert_yuv4(const __m128 y, const __m128 chroma, const float* m)
+// Four pixels from their luma, in floats, and their four u and v pairs.
+static __m128i sse2_convert_yuv4(const __m128 y, const float* chroma, const float* m)
 {
-	const __m128 u = _mm_shuffle_ps(chroma, chroma, _MM_SHUFFLE(2, 2, 0, 0));
-	const __m128 v = _mm_shuffle_ps(chroma, chroma, _MM_SHUFFLE(3, 3, 1, 1));
+	const __m128 lo = _mm_loadu_ps(chroma);
+	const __m128 hi = _mm_loadu_ps(chroma + 4);
+	const __m128 u = _mm_shuffle_ps(lo, hi, _MM_SHUFFLE(2, 0, 2, 0));
+	const __m128 v = _mm_shuffle_ps(lo, hi, _MM_SHUFFLE(3, 1, 3, 1));
 	const __m128i b = sse2_yuv_channel(y, u, v, m + 8);
 	const __m128i g = sse2_yuv_channel(y, u, v, m + 4);
 	const __m128i r = sse2_yuv_channel(y, u, v, m + 0);
 	return sse2_pack_bgr(b, g, r);
 }
 
-static void sse2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma, const uint8_t* restrict chroma,
+static void sse2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma, const float* restrict chroma,
                             size_t count, const float* restrict m, float norm)
 {
 	const __m128i zero = _mm_setzero_si128();
@@ -398,10 +400,7 @@ static void sse2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma
 		const __m128 y = _mm_mul_ps(_mm_cvtepi32_ps(
 										_mm_unpacklo_epi16(_mm_unpacklo_epi8(sse2_load32(luma + x), zero), zero)),
 		                            n);
-		const __m128 c = _mm_mul_ps(_mm_cvtepi32_ps(
-										_mm_unpacklo_epi16(_mm_unpacklo_epi8(sse2_load32(chroma + x), zero), zero)),
-		                            n);
-		sse2_store(dst + x, sse2_convert_yuv4(y, c, m));
+		sse2_store(dst + x, sse2_convert_yuv4(y, chroma + x * 2, m));
 	}
 
 	const size_t done = quads * 4;
@@ -409,11 +408,11 @@ static void sse2_nv12_row_n(uint32_t* restrict dst, const uint8_t* restrict luma
 	{
 		draw_kernels_plain()->nv12_row(ld_slice_u32_make(dst + done, count - done),
 		                               ld_view_u8_make(luma + done, count - done),
-		                               ld_view_u8_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+		                               ld_view_f32_make(chroma + done * 2, (count - done) * 2), m, norm);
 	}
 }
 
-static void sse2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict luma, const uint16_t* restrict chroma,
+static void sse2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict luma, const float* restrict chroma,
                             size_t count, const float* restrict m, float norm)
 {
 	const __m128i zero = _mm_setzero_si128();
@@ -424,10 +423,8 @@ static void sse2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict lum
 	{
 		const size_t x = q * 4;
 		const __m128i y16 = _mm_loadl_epi64((const __m128i*)(const void*)(luma + x));
-		const __m128i c16 = _mm_loadl_epi64((const __m128i*)(const void*)(chroma + x));
 		const __m128 y = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(y16, zero)), n);
-		const __m128 c = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(c16, zero)), n);
-		sse2_store(dst + x, sse2_convert_yuv4(y, c, m));
+		sse2_store(dst + x, sse2_convert_yuv4(y, chroma + x * 2, m));
 	}
 
 	const size_t done = quads * 4;
@@ -435,7 +432,92 @@ static void sse2_p010_row_n(uint32_t* restrict dst, const uint16_t* restrict lum
 	{
 		draw_kernels_plain()->p010_row(ld_slice_u32_make(dst + done, count - done),
 		                               ld_view_u16_make(luma + done, count - done),
-		                               ld_view_u16_make(chroma + done, ((count - done) + 1) / 2 * 2), m, norm);
+		                               ld_view_f32_make(chroma + done * 2, (count - done) * 2), m, norm);
+	}
+}
+
+static __m128 sse2_lerp(const __m128 a, const __m128 c, const __m128 t)
+{
+	return _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(c, a), t));
+}
+
+// The four RGBA samples of one corner of a cube cell, as floats.
+static __m128 sse2_cube_sample(const uint16_t* p)
+{
+	return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i*)(const void*)p), _mm_setzero_si128()));
+}
+
+// One axis of four pixels located in the cube, as the plain set locates it: the sample below each signal, held below
+// the last, and how far the signal lies towards the next.
+static __m128 sse2_locate_in_cube(const uint16_t* s, const size_t step, const __m128 scale, const __m128i top,
+                                  int32_t* index)
+{
+	const __m128 x = _mm_mul_ps(_mm_cvtepi32_ps(_mm_setr_epi32(s[0], s[step], s[step * 2], s[step * 3])), scale);
+	const __m128i below = _mm_cvttps_epi32(x);
+	const __m128i held = sse2_select(_mm_cmpgt_epi32(below, top), top, below);
+	_mm_storeu_si128((__m128i*)(void*)index, held);
+	return _mm_sub_ps(x, _mm_cvtepi32_ps(held));
+}
+
+// Four pixels a step: the cell of each is located four at a time, then each pixel's three channels and its fourth are
+// blended together in one vector. The fourth is dropped, and the bytes come out as the plain set rounds them; a sum
+// is never negative, so the saturating packs hold it at 255 as the plain set does.
+static void sse2_tone_map_row_n(uint32_t* restrict dst, const uint16_t* restrict rgb, size_t step,
+                                const uint16_t* restrict cube, int32_t size, size_t count)
+{
+	const int32_t last = size - 1;
+	const __m128 scale = _mm_set1_ps((float)last / 65535.0f);
+	const __m128 to_byte = _mm_set1_ps(255.0f / 65535.0f);
+	const __m128 half = _mm_set1_ps(0.5f);
+	const __m128i top = _mm_set1_epi32(last - 1);
+	const size_t step_g = (size_t)size * 4;
+	const size_t step_b = step_g * (size_t)size;
+	const size_t quads = count / 4;
+
+	for (size_t q = 0; q < quads; ++q)
+	{
+		const uint16_t* const s = rgb + q * 4 * step;
+		int32_t ir[4];
+		int32_t ig[4];
+		int32_t ib[4];
+		float wr[4];
+		float wg[4];
+		float wb[4];
+		_mm_storeu_ps(wr, sse2_locate_in_cube(s, step, scale, top, ir));
+		_mm_storeu_ps(wg, sse2_locate_in_cube(s + 1, step, scale, top, ig));
+		_mm_storeu_ps(wb, sse2_locate_in_cube(s + 2, step, scale, top, ib));
+
+		__m128i channels[4];
+		for (size_t k = 0; k < 4; ++k)
+		{
+			const uint16_t* const c = cube + ((size_t)ib[k] * step_b + (size_t)ig[k] * step_g + (size_t)ir[k] * 4);
+			const __m128 r = _mm_set1_ps(wr[k]);
+			const __m128 g = _mm_set1_ps(wg[k]);
+			const __m128 x00 = sse2_lerp(sse2_cube_sample(c), sse2_cube_sample(c + 4), r);
+			const __m128 x10 = sse2_lerp(sse2_cube_sample(c + step_g), sse2_cube_sample(c + step_g + 4), r);
+			const __m128 x01 = sse2_lerp(sse2_cube_sample(c + step_b), sse2_cube_sample(c + step_b + 4), r);
+			const __m128 x11 = sse2_lerp(sse2_cube_sample(c + step_b + step_g),
+			                             sse2_cube_sample(c + step_b + step_g + 4), r);
+			const __m128 v = sse2_lerp(sse2_lerp(x00, x10, g), sse2_lerp(x01, x11, g), _mm_set1_ps(wb[k]));
+			channels[k] = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(v, to_byte), half));
+		}
+
+		// RGBA bytes a pixel, turned to BGR with an opaque fourth.
+		const __m128i bytes = _mm_packus_epi16(_mm_packs_epi32(channels[0], channels[1]),
+		                                       _mm_packs_epi32(channels[2], channels[3]));
+		const __m128i red_blue = _mm_and_si128(bytes, _mm_set1_epi32(0x00ff00ff));
+		const __m128i green = _mm_and_si128(bytes, _mm_set1_epi32(0x0000ff00));
+		const __m128i blue_red = _mm_shufflelo_epi16(_mm_shufflehi_epi16(red_blue, 0xb1), 0xb1);
+		sse2_store(dst + q * 4, _mm_or_si128(_mm_or_si128(blue_red, green), _mm_set1_epi32((int32_t)0xff000000u)));
+	}
+
+	const size_t done = quads * 4;
+	if (done < count)
+	{
+		draw_kernels_plain()->tone_map_row(ld_slice_u32_make(dst + done, count - done),
+		                                   ld_view_u16_make(rgb + done * step, (count - done) * step), step,
+		                                   ld_view_u16_make(cube, (size_t)size * (size_t)size * (size_t)size * 4),
+		                                   size);
 	}
 }
 
@@ -713,16 +795,22 @@ static void sse2_filter_column(dd_slice_u32 out, dd_slice_u16 alpha, draw_kernel
 	sse2_filter_column_n(out.p, alpha.p, rows.p, weights.p, (int32_t)rows.len, out.len, scale, has_alpha);
 }
 
-static void sse2_nv12_row(dd_slice_u32 dst, dd_view_u8 luma, dd_view_u8 chroma, const float* matrix, float norm)
+static void sse2_nv12_row(dd_slice_u32 dst, dd_view_u8 luma, dd_view_f32 chroma, const float* matrix, float norm)
 {
-	LD_CHECK(luma.len >= dst.len && chroma.len >= (dst.len + 1) / 2 * 2);
+	LD_CHECK(luma.len >= dst.len && chroma.len / 2 >= dst.len);
 	sse2_nv12_row_n(dst.p, luma.p, chroma.p, dst.len, matrix, norm);
 }
 
-static void sse2_p010_row(dd_slice_u32 dst, dd_view_u16 luma, dd_view_u16 chroma, const float* matrix, float norm)
+static void sse2_p010_row(dd_slice_u32 dst, dd_view_u16 luma, dd_view_f32 chroma, const float* matrix, float norm)
 {
-	LD_CHECK(luma.len >= dst.len && chroma.len >= (dst.len + 1) / 2 * 2);
+	LD_CHECK(luma.len >= dst.len && chroma.len / 2 >= dst.len);
 	sse2_p010_row_n(dst.p, luma.p, chroma.p, dst.len, matrix, norm);
+}
+
+static void sse2_tone_map_row(dd_slice_u32 dst, dd_view_u16 rgb, size_t step, dd_view_u16 cube, int32_t size)
+{
+	draw_kernels_check_tone_map(dst.len, rgb.len, step, cube.len, size);
+	sse2_tone_map_row_n(dst.p, rgb.p, step, cube.p, size, dst.len);
 }
 
 static void sse2_interpolate(dd_slice_u32 destination, dd_view_u32 first, dd_view_u32 second, uint32_t fraction)
@@ -766,6 +854,7 @@ static const draw_kernels sse2_kernels = {
 	.filter_column = sse2_filter_column,
 	.nv12_row = sse2_nv12_row,
 	.p010_row = sse2_p010_row,
+	.tone_map_row = sse2_tone_map_row,
 	.interpolate = sse2_interpolate,
 	.blend_constant = sse2_blend_constant,
 	.over_colour = sse2_over_colour,

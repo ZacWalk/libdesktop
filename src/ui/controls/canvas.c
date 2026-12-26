@@ -188,6 +188,21 @@ static bool canvas_input(ui_input_ctx* ic, const ui_def* d, void* state, const u
 	}
 }
 
+struct ui_canvas_parts
+{
+	ui_paint* paint;
+	bool tracked;
+};
+
+void ui_canvas_part(const ui_paint_event* paint, uint64_t part, ld_rect pixels)
+{
+	if (paint->parts != NULL)
+	{
+		paint->parts->tracked = true;
+		ui_paint_part_pixels(paint->parts->paint, part, ld_rect_intersect(pixels, paint->pixels));
+	}
+}
+
 /* The view records the canvas's commands, in the layer's pixels, inside the clip the core pushed to its bounds. */
 static void canvas_paint(ui_paint* p, const ui_def* d, void* state)
 {
@@ -196,10 +211,10 @@ static void canvas_paint(ui_paint* p, const ui_def* d, void* state)
 	const ui_reply* answer = NULL;
 	ui_event e;
 	(void)d;
-	/* What its commands do not show - a texture replaced in place - the application announces by ui_update. */
-	ui_paint_salt(p, s->updates);
+	struct ui_canvas_parts parts = {.paint = p};
 	memset(&e, 0, sizeof e);
 	e.type = (uint16_t)UI_EV_PAINT;
+	e.in.paint.parts = &parts;
 	e.in.paint.rec = ui_paint_recorder(p);
 	e.in.paint.pixels = ui_paint_bounds(p);
 	e.in.paint.scale = c->scale;
@@ -208,6 +223,11 @@ static void canvas_paint(ui_paint* p, const ui_def* d, void* state)
 	e.in.paint.scratch = c->scratch;
 	s->paints += 1;
 	(void)ui_query(c, &e, &answer);
+	if (!parts.tracked)
+	{
+		/* A texture replaced in place is not visible in the command hash. */
+		ui_paint_salt(p, s->updates);
+	}
 }
 
 static void canvas_init(ui_ctx* c, const ui_def* d, void* state)

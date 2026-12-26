@@ -47,6 +47,8 @@ typedef struct diff_geo
 	ld_rectf bounds;
 	ld_rectf text; /* both sides, the viewport the rows show in */
 	ld_rectf bars; /* with the scroll bars' room */
+	ld_rectf map;
+	float map_row;
 	float cw;
 	float rh;
 	float numbers; /* one side's line numbers' column */
@@ -313,12 +315,19 @@ static void diff_geometry(ui_ctx* c, ui_diff_state* st, ld_rectf bounds, bool se
 {
 	const float bar = (float)c->theme->metrics.scroll_bar;
 	memset(g, 0, sizeof *g);
-	g->bounds = bounds;
 	g->unified = st->unified != 0;
 	diff_metrics(c, &g->font, &g->cw, &g->rh);
 	g->pad = floorf(g->cw * 0.5f);
 	g->numbers = (float)(diff_digits(st) + 1) * g->cw;
 	g->rows = diff_total_rows(st, g->unified);
+	if (st->minimap != 0)
+	{
+		const float width = ui_minf((float)c->theme->metrics.minimap, bounds.width * 0.25f);
+		bounds.width -= width;
+		g->map = ui_rectf(bounds.x + bounds.width, bounds.y, width, bounds.height);
+		g->map_row = g->rows != 0 ? ui_minf(2.0f, bounds.height / (float)g->rows) : 0.0f;
+	}
+	g->bounds = bounds;
 	const float content_w = 2.0f * g->pad + (float)(st->columns + 1) * g->cw;
 	const double content_h = (double)g->rows * (double)g->rh;
 	const bool vbar = content_h > (double)bounds.height;
@@ -629,6 +638,67 @@ static bool diff_row_selected(const ui_diff_state* st, uint32_t row)
 	return a != z && row >= a && row <= z;
 }
 
+static void diff_paint_map(ui_paint* p, const ui_diff_state* st, const diff_geo* g)
+{
+	const ui_ctx* c = ui_paint_base(p);
+	const ui_theme* th = c->theme;
+	const ld_rectf map = g->map;
+	if (map.width <= 0.0f || !ui_paint_clip_push(p, map)) return;
+	ui_paint_part(p, UINT64_MAX - 2, map);
+	ui_paint_rect(p, map, th->minimap);
+	if (g->map_row > 0.0f && g->rh > 0.0f)
+	{
+		const float pixel = 1.0f / diff_scale(c);
+		const float step = ui_maxf(pixel, g->map_row);
+		const float width = g->unified ? map.width : map.width * 0.5f;
+		diff_cursor cur = {0};
+		/* Sample text at screen resolution, but keep even a single changed line between samples. */
+		for (float y = 0; y < (float)g->rows * g->map_row; y += step)
+		{
+			diff_row r;
+			if (!diff_cursor_next(st, g->unified, (uint32_t)(y / g->map_row), &cur, &r)) break;
+			for (uint32_t side = 0; side < 2; ++side)
+			{
+				if (g->unified && side != r.side) continue;
+				const dd_string line = diff_line(st, side, r.line[side]);
+				if (line.len == 0) continue;
+				const float x = map.x + (g->unified ? 0.0f : (float)side * width);
+				const float w = ui_minf(width, (float)line.len * width / 120.0f);
+				ui_paint_rect(p, ui_rectf(x, map.y + y, w, pixel), th->gutter_text);
+			}
+		}
+		uint64_t row = 0;
+		float last[2] = {-1.0f, -1.0f};
+		for (uint32_t i = 0; i < st->diff.hunk_count && row < g->rows; ++i)
+		{
+			const ui_hunk* h = &st->diff.hunks[i];
+			if (h->kind != UI_HUNK_SAME)
+			{
+				for (uint32_t side = 0; side < 2; ++side)
+				{
+					const uint32_t count = side == DIFF_LEFT ? h->left_count : h->right_count;
+					if (count == 0) continue;
+					const uint64_t start = row + (g->unified && side == DIFF_RIGHT ? h->left_count : 0);
+					const float y = floorf((float)start * g->map_row / pixel) * pixel;
+					const float end = ceilf((float)(start + count) * g->map_row / pixel) * pixel;
+					const float top = ui_maxf(y, last[side]);
+					if (end <= top) continue;
+					const float x = map.x + (g->unified ? 0.0f : (float)side * width);
+					ui_paint_rect(p, ui_rectf(x, map.y + top, width, end - top),
+					              side == DIFF_LEFT ? th->removed : th->added);
+					last[side] = end;
+				}
+			}
+			row += diff_hunk_rows(h, g->unified);
+		}
+		const float band = ui_minf(map.height, ui_maxf(2.0f, g->text.height / g->rh * g->map_row));
+		const float top = (float)(st->scroll.offset.y / (double)g->rh * (double)g->map_row);
+		ui_paint_part(p, UINT64_MAX - 3, map);
+		ui_paint_rect(p, ui_rectf(map.x, map.y + ui_minf(top, map.height - band), map.width, band), th->minimap_view);
+	}
+	ui_paint_clip_pop(p);
+}
+
 static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 {
 	ui_ctx* c = ui_paint_base(p);
@@ -658,6 +728,7 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 	if (g.rows == 0 || g.rh <= 0.0f || !diff_work_make(c, (uint32_t)(g.bounds.width / ui_maxf(g.cw, 1.0f)) + 4, &k))
 	{
 		ui_scroller_paint(p, &st->scroll, g.bars);
+		diff_paint_map(p, st, &g);
 		return;
 	}
 	diff_cursor cur;
@@ -798,6 +869,7 @@ static void diff_paint(ui_paint* p, const ui_def* d, void* state)
 	}
 	ui_paint_part(p, UINT64_MAX - 1, g.bars);
 	ui_scroller_paint(p, &st->scroll, g.bars);
+	diff_paint_map(p, st, &g);
 }
 
 /* ---- Moving and selecting ------------------------------------------------------------------------------------- */
@@ -978,6 +1050,20 @@ static void diff_open(ui_input_ctx* ic, const ui_diff_state* st, const diff_geo*
 	}
 }
 
+static void diff_map_scroll(ui_input_ctx* ic, ui_diff_state* st, const diff_geo* g, ld_pointf at)
+{
+	if (g->map_row <= 0.0f) return;
+	const double row = (double)(at.y - g->map.y) / (double)g->map_row;
+	const double target = row * (double)g->rh - (double)g->text.height * 0.5;
+	const uint32_t before = diff_top_row(st, g);
+	if (ui_scroller_to(&st->scroll, (ui_scroll_point){st->scroll.offset.x, target}))
+	{
+		st->first_row = diff_top_row(st, g);
+		if (before != st->first_row) (void)ui_emit(ic, (uint16_t)UI_EV_VIEW, (uint64_t)st->first_row + 1);
+		ui_ctx_dirty(ui_input_base(ic));
+	}
+}
+
 static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
 {
 	ui_ctx* c = ui_input_base(ic);
@@ -1007,6 +1093,15 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 	{
 		uint8_t side = 0;
 		uint32_t row;
+		if (ld_rectf_contains(g.map, in->at))
+		{
+			if (in->button != (uint16_t)UI_POINTER_LEFT) return false;
+			ui_input_focus(ic);
+			st->minimap_drag = 1;
+			ui_input_capture(ic);
+			diff_map_scroll(ic, st, &g, in->at);
+			return true;
+		}
 		if (in->button == (uint16_t)UI_POINTER_LEFT && diff_on_divider(&g, in->at))
 		{
 			st->split_drag = 1;
@@ -1054,6 +1149,11 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 	}
 	case UI_IN_POINTER_MOVE:
 	{
+		if (st->minimap_drag != 0)
+		{
+			diff_map_scroll(ic, st, &g, in->at);
+			return true;
+		}
 		if (st->split_drag != 0)
 		{
 			ui_input_cursor(ic, UI_CURSOR_SIZE_H);
@@ -1098,6 +1198,12 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		return true;
 	}
 	case UI_IN_POINTER_UP:
+		if (in->button == (uint16_t)UI_POINTER_LEFT && st->minimap_drag != 0)
+		{
+			st->minimap_drag = 0;
+			ui_input_release(ic);
+			return true;
+		}
 		if (in->button == (uint16_t)UI_POINTER_LEFT && st->split_drag != 0)
 		{
 			st->split_drag = 0;
@@ -1119,6 +1225,7 @@ static bool diff_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_
 		}
 		return false;
 	case UI_IN_CAPTURE_LOST:
+		st->minimap_drag = 0;
 		st->selecting = 0;
 		if (ui_scroller_input(ic, &st->scroll, g.bars, in) || st->split_drag != 0)
 		{
@@ -1248,6 +1355,7 @@ static void diff_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef av
 	(void)d;
 	diff_geometry(c, st, ui_rectf(0.0f, 0.0f, 1280.0f, 800.0f), false, &g);
 	width = 2.0f * (g.numbers + 80.0f * g.cw) + (float)DIFF_DIVIDER + (float)c->theme->metrics.scroll_bar;
+	width += g.map.width;
 	height = ui_minf((float)(g.rows != 0 ? g.rows : 1), 25.0f) * g.rh + (float)c->theme->metrics.scroll_bar;
 	*out = ui_sizef(isfinite(avail.width) ? ui_minf(width, avail.width) : width,
 	                isfinite(avail.height) ? ui_minf(height, avail.height) : height);

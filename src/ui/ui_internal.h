@@ -161,7 +161,6 @@ typedef enum ui_bound_kind
 	UI_BOUND_DOCUMENT,
 	UI_BOUND_DIFF,
 	UI_BOUND_BYTES,
-	UI_BOUND_CELLS,
 	UI_BOUND_PIXELS,
 	UI_BOUND_FORM
 } ui_bound_kind;
@@ -177,7 +176,6 @@ typedef struct ui_bound
 		ui_document document;
 		ui_diff diff;
 		ui_bytes bytes;
-		ui_cells cells;
 		ui_pixels pixels;
 		ui_form form;
 	} as;
@@ -335,7 +333,6 @@ const ui_kind_ops* ui_ops_progress(void);
 const ui_kind_ops* ui_ops_button(void);
 const ui_kind_ops* ui_ops_check(void);
 const ui_kind_ops* ui_ops_radio(void);
-const ui_kind_ops* ui_ops_onoff(void);
 const ui_kind_ops* ui_ops_slider(void);
 const ui_kind_ops* ui_ops_edit(void);
 const ui_kind_ops* ui_ops_number(void);
@@ -346,24 +343,18 @@ const ui_kind_ops* ui_ops_breadcrumb(void);
 const ui_kind_ops* ui_ops_commands(void);
 const ui_kind_ops* ui_ops_menu_bar(void);
 const ui_kind_ops* ui_ops_menu(void);
-/* Collections and bindings: src/ui/controls/items.c, list.c, tiles.c, transcript.c, templates.c */
+/* Collections and bindings: src/ui/controls/items.c, list.c, tiles.c, templates.c */
 const ui_kind_ops* ui_ops_list(void);
 const ui_kind_ops* ui_ops_table(void);
 const ui_kind_ops* ui_ops_tiles(void);
-const ui_kind_ops* ui_ops_tree(void);
 const ui_kind_ops* ui_ops_properties(void);
-const ui_kind_ops* ui_ops_transcript(void);
-/* Documents: src/ui/controls/markdown.c, text_area.c, code.c, diff.c, hex.c, cells.c */
+/* Documents: src/ui/controls/markdown.c, code.c, diff.c, hex.c */
 const ui_kind_ops* ui_ops_markdown(void);
-const ui_kind_ops* ui_ops_text_area(void);
 const ui_kind_ops* ui_ops_code(void);
 const ui_kind_ops* ui_ops_diff(void);
 const ui_kind_ops* ui_ops_hex(void);
-const ui_kind_ops* ui_ops_cells(void);
-/* Pictures, charts, forms and the canvas: src/ui/controls/viewer.c, video.c, chart.c, form.c, canvas.c */
+/* Pictures, charts, forms and the canvas: src/ui/controls/viewer.c, chart.c, form.c, canvas.c */
 const ui_kind_ops* ui_ops_viewer(void);
-const ui_kind_ops* ui_ops_video(void);
-const ui_kind_ops* ui_ops_framebuffer(void);
 const ui_kind_ops* ui_ops_chart(void);
 const ui_kind_ops* ui_ops_form(void);
 const ui_kind_ops* ui_ops_canvas(void);
@@ -569,6 +560,7 @@ void ui_paint_stars(ui_paint* p, ld_rectf box, uint32_t rating, ui_color color);
    bounds: its commands are compared with the last frame's for that part alone, so one record that changes is all that
    is drawn again. part is the kind's, unique in the control, never 0. */
 void ui_paint_part(ui_paint* p, uint64_t part, ld_rectf bounds);
+void ui_paint_part_pixels(ui_paint* p, uint64_t part, ld_rect pixels);
 
 /* The frame is to be drawn again at the clock's `at` though nothing is updated: a blink, an animation. */
 void ui_paint_want(ui_paint* p, double at);
@@ -881,6 +873,13 @@ uint32_t ui_line_command(ui_input_ctx* c, ui_line* line, dd_slice_u8 buffer, dd_
 void ui_line_paint(ui_paint* p, ui_line* line, dd_slice_u8 buffer, ld_rectf box, ui_face face, uint32_t flags,
                    ui_color color, dd_string cue);
 
+/* Like ui_line_paint, taking an explicit theme (e.g. UI_EDIT_LIGHT) without mutating c->theme. */
+void ui_line_paint_theme(ui_paint* p, const ui_theme* theme, ui_line* line, dd_slice_u8 buffer, ld_rectf box,
+                         ui_face face, uint32_t flags, ui_color color, dd_string cue);
+
+/* Writes one UTF-8 bullet (U+2022) per UTF-8 codepoint in text into room, stopping before room overflows. */
+dd_string ui_password_dots(dd_string text, dd_slice_u8 room);
+
 /* The size the text asks in a face, in dips: one line's height, and its lines' with UI_LINE_MULTILINE at width. */
 ld_sizef ui_line_measure(ui_ctx* c, const ui_line* line, dd_slice_u8 buffer, ui_face face, uint32_t flags, float width);
 
@@ -888,19 +887,6 @@ ld_sizef ui_line_measure(ui_ctx* c, const ui_line* line, dd_slice_u8 buffer, ui_
    itself, a rename in place. ui_line_input does it as the keyboard comes and after each input it takes; call this
    where the box moves, the edit begins, or the control takes its focus before the line sees it. */
 void ui_line_ime(ui_input_ctx* c, const ui_line* line, dd_slice_u8 buffer, ld_rectf box, ui_face face, uint32_t flags);
-
-/* ---- Markdown, drawn (src/ui/controls/markdown.c, for UI_MARKDOWN, UI_TRANSCRIPT and tooltips) ---------------- */
-
-/* The size Markdown source asks at width, in dips. */
-ld_sizef ui_md_measure(ui_ctx* c, dd_string source, float width);
-
-/* Draws source in box, its link hot_link (+ 1; 0: none) underlined and its selection [anchor, caret) - byte offsets
-   of the source - highlighted. */
-void ui_md_paint(ui_paint* p, dd_string source, ld_rectf box, uint32_t hot_link, uint32_t anchor, uint32_t caret);
-
-/* What lies at a point of source laid out in box: its byte offset, and the link there + 1 with its target, 0 where
-   none. */
-uint32_t ui_md_hit(ui_ctx* c, dd_string source, ld_rectf box, ld_pointf at, uint32_t* link, dd_string* target);
 
 /* ---- Templates (src/ui/controls/templates.c, for the collections) --------------------------------------------- */
 

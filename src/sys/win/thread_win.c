@@ -15,16 +15,18 @@
 enum
 {
 	SYS_WIN_THREAD_NAME_SLOTS = 128,
-	SYS_WIN_THREAD_NAME_CAP = 64
+	SYS_WIN_THREAD_NAME_CAP = 64,
+	SYS_WIN_THREAD_NAME_WORDS = SYS_WIN_THREAD_NAME_CAP / 4
 };
 
 // Fixed-size lock-free table of thread names set via sys_thread_set_name, read by crash_win.c without heap calls.
 // seq bit 0 is set while a writer updates the slot; readers check that tid and even seq match before and after reading.
+// The name is held in atomic words, so a reader that overlaps a writer copies a torn name it then discards, never races.
 typedef struct sys_win_thread_name_slot
 {
 	uint32_t tid;
 	uint32_t seq;
-	char name[SYS_WIN_THREAD_NAME_CAP];
+	uint32_t name[SYS_WIN_THREAD_NAME_WORDS];
 } sys_win_thread_name_slot;
 
 static sys_win_thread_name_slot sys_win_thread_names[SYS_WIN_THREAD_NAME_SLOTS];
@@ -37,11 +39,18 @@ static void sys_win_thread_name_write(sys_win_thread_name_slot* slot, const uint
 	{
 		--keep;
 	}
+	char text[SYS_WIN_THREAD_NAME_CAP];
+	memset(text, 0, sizeof text);
 	if (keep != 0)
 	{
-		memcpy(slot->name, name.p, keep);
+		memcpy(text, name.p, keep);
 	}
-	slot->name[keep] = '\0';
+	for (uint32_t i = 0; i < SYS_WIN_THREAD_NAME_WORDS; ++i)
+	{
+		uint32_t word;
+		memcpy(&word, text + i * 4, 4);
+		sys_atomic_store_u32(&slot->name[i], word);
+	}
 	sys_atomic_store_u32(&slot->tid, tid);
 }
 
@@ -146,7 +155,7 @@ static void sys_win_thread_name_clear(const uint32_t tid)
 		if (sys_atomic_load_u32(&slot->tid) == tid)
 		{
 			sys_atomic_store_u32(&slot->tid, 0);
-			slot->name[0] = '\0';
+			sys_atomic_store_u32(&slot->name[0], 0);
 		}
 		sys_atomic_store_u32(&slot->seq, seq + 2);
 	}
@@ -179,7 +188,11 @@ size_t sys_win_thread_name(const uint32_t thread_id, char* out, const size_t cap
 				continue;
 			}
 			char copy[SYS_WIN_THREAD_NAME_CAP];
-			memcpy(copy, slot->name, sizeof copy);
+			for (uint32_t w = 0; w < SYS_WIN_THREAD_NAME_WORDS; ++w)
+			{
+				const uint32_t word = sys_atomic_load_u32(&slot->name[w]);
+				memcpy(copy + w * 4, &word, 4);
+			}
 			if (sys_atomic_load_u32(&slot->tid) == thread_id && sys_atomic_load_u32(&slot->seq) == seq1)
 			{
 				size_t len = 0;

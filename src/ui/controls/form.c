@@ -118,7 +118,7 @@ static form_kind form_kind_of(const ui_form_field* field)
 /* Kinds whose value is typed into the definition's buffer. */
 static bool form_typed(form_kind kind)
 {
-	return kind == FORM_NUMBER || kind == FORM_TEXT_FIELD || kind == FORM_COLOR;
+	return kind == FORM_NUMBER || kind == FORM_SLIDER || kind == FORM_TEXT_FIELD || kind == FORM_COLOR;
 }
 
 static bool form_writable(const ui_form_field* field)
@@ -998,6 +998,7 @@ static bool form_write_value(ui_ctx* c, ui_form_state* f, uint32_t index, double
 /* The fields laid out, in the view's dips. */
 typedef struct form_layout
 {
+	ui_ctx* ctx;
 	ld_rectf bounds;   /* the control */
 	float x;           /* the rows' left */
 	float top;         /* the first row's top, scrolled */
@@ -1008,7 +1009,8 @@ typedef struct form_layout
 	float row;     /* a row's height */
 	float tall;    /* a text of lines' row */
 	float heading; /* a group's heading */
-	float gap;     /* between rows */
+	float gap;     /* between label and control */
+	float row_gap;
 	float content; /* every row's height, the pad round them included */
 	float natural; /* the width the rows ask */
 } form_layout;
@@ -1044,22 +1046,26 @@ static uint32_t form_font_tag(ui_ctx* c)
 	return (uint32_t)ui_font(c, UI_FACE_BODY) + 1u;
 }
 
-static form_layout form_lay_out_ex(ui_ctx* c, ui_form_state* f, bool need_natural)
+static form_row form_row_next(const form_layout* fl, const ui_form_field* field, float* y);
+
+static form_layout form_lay_out_ex(ui_ctx* c, ui_form_state* f, const ld_sizef* avail, bool arranging)
 {
+	const bool need_natural = avail != NULL;
 	const ui_metrics* m = &c->theme->metrics;
 	uint8_t storage[FORM_NAME];
 	form_layout fl;
 	float widest = 0.0f;
 	float checks = 0.0f;
-	float content = 0.0f;
 	const uint32_t tag = form_font_tag(c);
 	const bool have_cached = !need_natural && f->label_width <= 0.0f && tag != 0 && f->widest_font == tag;
 	const bool measure_widest = need_natural || (f->label_width <= 0.0f && !have_cached);
 	uint32_t i;
 	memset(&fl, 0, sizeof fl);
+	fl.ctx = c;
 	fl.bounds = ui_ctx_control(c)->bounds;
 	fl.row = (float)m->control;
 	fl.gap = (float)m->gap;
+	fl.row_gap = c->defs[c->row].gap != 0 ? (float)c->defs[c->row].gap : fl.gap;
 	fl.heading = ui_maxf((float)m->section, ui_text_line_height(c, UI_FACE_TITLE) + (float)m->gap);
 	fl.tall = ui_maxf(fl.row,
 	                  ui_text_line_height(c, UI_FACE_BODY) * (float)FORM_MULTILINE_ROWS + 2.0f * (float)m->pad_y);
@@ -1067,11 +1073,11 @@ static form_layout form_lay_out_ex(ui_ctx* c, ui_form_state* f, bool need_natura
 	{
 		widest = f->widest;
 	}
-	for (i = 0; i < f->form.field_count && f->form.fields != NULL; ++i)
+	for (i = 0; measure_widest && i < f->form.field_count && f->form.fields != NULL; ++i)
 	{
 		const ui_form_field* field = &f->form.fields[i];
 		const bool is_check = form_kind_of(field) == FORM_CHECK;
-		if ((is_check && need_natural) || (!is_check && measure_widest))
+		if (!is_check || need_natural)
 		{
 			const ui_mnemonic label = form_label(c, field, dd_slice_u8_make(storage, sizeof storage));
 			const float width = ui_text_size(c, UI_FACE_BODY, label.text, INFINITY, false).width;
@@ -1084,55 +1090,82 @@ static form_layout form_lay_out_ex(ui_ctx* c, ui_form_state* f, bool need_natura
 				widest = ui_maxf(widest, width);
 			}
 		}
-		content += (field->group != 0 ? fl.heading : 0.0f) + (form_multiline(field) ? fl.tall : fl.row);
-		content += i + 1 < f->form.field_count ? fl.gap : 0.0f;
 	}
 	if (measure_widest)
 	{
 		f->widest = widest;
 		f->widest_font = tag;
 	}
-	fl.content = content + 2.0f * form_pad;
-	fl.label_width = f->label_width > 0.0f ? f->label_width : (widest > 0.0f ? widest + fl.gap * 2.0f : 0.0f);
-	fl.natural = fl.label_width + ui_maxf(form_min_control, checks) + 2.0f * form_pad;
+	const float labels = f->label_width > 0.0f ? f->label_width : (widest > 0.0f ? widest + fl.gap * 2.0f : 0.0f);
+	fl.natural = ui_maxf(labels + form_min_control, checks) + 2.0f * form_pad;
+	if (avail != NULL)
+	{
+		fl.bounds.width = ui_minf(fl.natural, avail->width);
+		fl.bounds.height = avail->height;
+	}
 	fl.x = fl.bounds.x + form_pad;
 	fl.top = fl.bounds.y + form_pad - (float)f->scroll.offset.y;
 	fl.width = ui_maxf(0.0f, fl.bounds.width - 2.0f * form_pad);
-	if (fl.content > fl.bounds.height + 0.5f)
+	fl.content = (float)f->scroll.content.height;
+	if (!need_natural && !arranging && fl.content > fl.bounds.height + 0.5f)
 	{
-		/* The scroll bar takes its width from the right of the rows. */
 		fl.width = ui_maxf(0.0f, fl.width - (float)m->scroll_bar);
 	}
-	if (f->label_width <= 0.0f)
+	for (int pass = 0; pass < 2; ++pass)
 	{
-		fl.label_width = ui_minf(fl.label_width, fl.width * form_label_share);
+		fl.label_width = f->label_width > 0.0f ? labels : ui_minf(labels, fl.width * form_label_share);
+		fl.control_x = fl.x + fl.label_width;
+		fl.control_width = ui_maxf(0.0f, fl.width - fl.label_width);
+		if (!need_natural && !arranging)
+		{
+			break;
+		}
+		float y = 0.0f;
+		for (i = 0; i < f->form.field_count && f->form.fields != NULL; ++i)
+		{
+			(void)form_row_next(&fl, &f->form.fields[i], &y);
+		}
+		fl.content = 2.0f * form_pad + (i == 0 ? 0.0f : y - fl.row_gap);
+		if (pass != 0 || fl.content <= fl.bounds.height + 0.5f)
+		{
+			break;
+		}
+		/* A scrollbar narrows the labels and may wrap another line. */
+		fl.width = ui_maxf(0.0f, fl.width - (float)m->scroll_bar);
 	}
-	fl.control_x = fl.x + fl.label_width;
-	fl.control_width = ui_maxf(0.0f, fl.width - fl.label_width);
 	return fl;
 }
 
 static form_layout form_lay_out(ui_ctx* c, ui_form_state* f)
 {
-	return form_lay_out_ex(c, f, false);
+	return form_lay_out_ex(c, f, NULL, false);
 }
 
 /* The row of a field whose top is at *y, which moves on past it. */
 static form_row form_row_next(const form_layout* fl, const ui_form_field* field, float* y)
 {
 	form_row r;
-	float height;
+	ui_ctx* c = fl->ctx;
+	const bool check = form_kind_of(field) == FORM_CHECK;
+	const float indent = (float)c->theme->metrics.check + fl->gap;
+	const float width = ui_maxf(0.0f, check ? fl->width - indent : fl->label_width - fl->gap);
+	uint8_t storage[FORM_NAME];
+	const ui_mnemonic label = form_label(c, field, dd_slice_u8_make(storage, sizeof storage));
+	const float text = width > 0.0f && label.text.len != 0
+	                       ? ui_text_size(c, UI_FACE_BODY, label.text, width, true).height
+	                       : ui_text_line_height(c, UI_FACE_BODY);
+	const float height = ui_maxf(text, form_multiline(field) ? fl->tall : fl->row);
 	memset(&r, 0, sizeof r);
 	if (field->group != 0)
 	{
-		r.heading = ui_rectf(fl->x, *y, fl->width, fl->heading);
-		*y += fl->heading;
+		const float title = ui_text_size(c, UI_FACE_TITLE, ui_ctx_string(c, field->group), fl->width, true).height;
+		r.heading = ui_rectf(fl->x, *y, fl->width, ui_maxf(fl->heading, title + fl->gap));
+		*y += r.heading.height;
 	}
-	height = form_multiline(field) ? fl->tall : fl->row;
 	r.row = ui_rectf(fl->x, *y, fl->width, height);
-	r.label = ui_rectf(fl->x, *y, fl->label_width, height);
-	r.control = ui_rectf(fl->control_x, *y, fl->control_width, height);
-	*y += height + fl->gap;
+	r.label = ui_rectf(fl->x + (check ? indent : 0.0f), *y + (height - text) * 0.5f, width, text);
+	r.control = check ? r.row : ui_rectf(fl->control_x, *y, fl->control_width, height);
+	*y += height + fl->row_gap;
 	return r;
 }
 
@@ -1180,6 +1213,11 @@ static ld_rectf form_text_box(const ui_ctx* c, const ui_form_field* field, const
 	{
 		box.width = ui_maxf(0.0f, box.width - form_swatch - (float)m->gap);
 	}
+	else if (form_kind_of(field) == FORM_SLIDER)
+	{
+		box.x = r->control.x + ui_maxf(0.0f, r->control.width - form_slider_value);
+		box.width = ui_minf(form_slider_value, r->control.width);
+	}
 	box.x += (float)m->pad_x;
 	box.width = ui_maxf(0.0f, box.width - 2.0f * (float)m->pad_x);
 	box.y += (float)m->pad_y;
@@ -1193,6 +1231,12 @@ static ld_rectf form_track(const ui_ctx* c, const form_row* r)
 	const float tall = (float)c->theme->metrics.slider_track;
 	return ui_rectf(r->control.x, r->row.y + (r->row.height - tall) * 0.5f,
 	                ui_maxf(0.0f, r->control.width - form_slider_value), tall);
+}
+
+static ld_rectf form_slider_value_box(const form_row* r)
+{
+	return ui_rectf(r->control.x + ui_maxf(0.0f, r->control.width - form_slider_value), r->control.y,
+	                ui_minf(form_slider_value, r->control.width), r->control.height);
 }
 
 static uint32_t form_line_flags(const ui_form_field* field)
@@ -1219,23 +1263,8 @@ static uint32_t form_line_flags(const ui_form_field* field)
 
 /* ---- Drawing -------------------------------------------------------------------------------------------------- */
 
-/* A password's text as a dot for each character, into storage. */
-static dd_string form_dots(dd_string text, dd_slice_u8 storage)
-{
-	static const uint8_t dot[] = {0xE2, 0x80, 0xA2};
-	const size_t count = txt_utf8_count(text);
-	size_t used = 0;
-	size_t i;
-	for (i = 0; i < count && used + sizeof dot <= storage.len; ++i)
-	{
-		memcpy(storage.p + used, dot, sizeof dot);
-		used += sizeof dot;
-	}
-	return dd_string_make(storage.p, used);
-}
-
 static void form_paint_field(ui_paint* p, ui_ctx* c, ui_form_state* f, dd_slice_u8 buffer, uint32_t index,
-                             const form_layout* fl, const form_row* r, bool focused)
+                             const form_row* r, bool focused)
 {
 	const ui_theme* th = c->theme;
 	const ui_metrics* m = &th->metrics;
@@ -1251,35 +1280,21 @@ static void form_paint_field(ui_paint* p, ui_ctx* c, ui_form_state* f, dd_slice_
 	uint8_t name_storage[FORM_NAME];
 	uint8_t storage[FORM_TEXT];
 	const ui_mnemonic label = form_label(c, field, dd_slice_u8_make(name_storage, sizeof name_storage));
-	if (kind != FORM_CHECK)
+	if (r->label.width > 0.0f)
 	{
-		ui_paint_text(p, ui_rectf(r->label.x, text_y, ui_maxf(0.0f, r->label.width - fl->gap), line), UI_FACE_BODY,
-		              label.text, text_color, (uint32_t)UI_JUSTIFY_START, false);
+		ui_paint_text(p, r->label, UI_FACE_BODY, label.text, text_color, (uint32_t)UI_JUSTIFY_START, true);
 	}
 	switch (kind)
 	{
 	case FORM_CHECK:
 	{
 		const float side = (float)m->check;
-		const ld_rectf box = ui_rectf(r->control.x, r->row.y + (r->row.height - side) * 0.5f, side, side);
-		const bool checked = inside && f->form.data.p[field->at] != 0;
-		if (checked)
-		{
-			ui_paint_round(p, box, 3.0f, disabled ? th->text_disabled : th->accent);
-			ui_paint_tick(p, ui_rectf_inset(box, 2.0f), th->check);
-		}
-		else
-		{
-			ui_paint_round(p, box, 3.0f, th->edit);
-			ui_paint_border(p, box, 1.0f, 3.0f, th->border);
-		}
-		ui_paint_text(p,
-		              ui_rectf(box.x + side + (float)m->gap, text_y,
-		                       ui_maxf(0.0f, r->control.width - side - (float)m->gap), line),
-		              UI_FACE_BODY, label.text, text_color, (uint32_t)UI_JUSTIFY_START, false);
+		const ld_rectf box = ui_rectf(r->row.x, r->label.y + (line - side) * 0.5f, side, side);
+		const uint8_t checked = (inside && f->form.data.p[field->at] != 0) ? UI_CHECK_ON : UI_CHECK_OFF;
+		ui_ctrl_paint_check_box(p, box, checked, disabled, f->hot == index + 1 && !disabled);
 		if (has_focus)
 		{
-			ui_paint_focus_ring(p, box, 3.0f);
+			ui_paint_focus_ring(p, box, ui_minf(radius, box.width * 0.25f));
 		}
 		break;
 	}
@@ -1309,7 +1324,11 @@ static void form_paint_field(ui_paint* p, ui_ctx* c, ui_form_state* f, dd_slice_
 	case FORM_SLIDER:
 	{
 		const ld_rectf track = form_track(c, r);
+		const ld_rectf value_box = form_slider_value_box(r);
+		const ld_rectf value_text = form_text_box(c, field, r);
 		const float thumb = (float)m->slider_thumb;
+		const bool editing = f->editing == index + 1;
+		const bool invalid = f->invalid == index + 1;
 		double lo;
 		double hi;
 		float share = 0.0f;
@@ -1318,20 +1337,26 @@ static void form_paint_field(ui_paint* p, ui_ctx* c, ui_form_state* f, dd_slice_
 		{
 			share = ui_clampf((float)((form_value_number(f, index) - lo) / (hi - lo)), 0.0f, 1.0f);
 		}
-		ui_paint_round(p, track, track.height * 0.5f, th->track);
-		ui_paint_round(p, ui_rectf(track.x, track.y, track.width * share, track.height), track.height * 0.5f,
-		               disabled ? th->text_disabled : th->fill);
+		ui_ctrl_paint_bar(p, track, share, disabled ? th->text_disabled : th->fill);
 		ui_paint_ellipse(p,
 		                 ui_rectf(track.x + track.width * share - thumb * 0.5f,
 		                          track.y + track.height * 0.5f - thumb * 0.5f, thumb, thumb),
 		                 th->thumb);
-		ui_paint_text(p,
-		              ui_rectf(track.x + track.width + (float)m->gap, text_y, form_slider_value - (float)m->gap, line),
-		              UI_FACE_BODY, form_value_text(c, f, index, dd_slice_u8_make(storage, sizeof storage)), text_color,
-		              (uint32_t)UI_JUSTIFY_END, false);
+		ui_ctrl_paint_entry_frame(p, th, value_box, false, disabled, editing && has_focus, false, invalid, false);
+		if (editing)
+		{
+			ui_line_paint(p, &f->edit, buffer, value_text, UI_FACE_BODY, form_line_flags(field), th->edit_text,
+			              field->cue);
+		}
+		else
+		{
+			ui_paint_text(p, value_text, UI_FACE_BODY,
+			              form_value_text(c, f, index, dd_slice_u8_make(storage, sizeof storage)), text_color,
+			              (uint32_t)UI_JUSTIFY_END, false);
+		}
 		if (has_focus)
 		{
-			ui_paint_focus_ring(p, ui_rectf_inset(track, -4.0f), 4.0f);
+			ui_paint_focus_ring(p, ui_rectf_inset(editing ? value_box : track, -4.0f), 4.0f);
 		}
 		break;
 	}
@@ -1342,9 +1367,7 @@ static void form_paint_field(ui_paint* p, ui_ctx* c, ui_form_state* f, dd_slice_
 		const bool editing = f->editing == index + 1;
 		const bool invalid = f->invalid == index + 1;
 		const ld_rectf box = form_text_box(c, field, r);
-		const ui_color frame = invalid ? th->error : (has_focus ? th->accent : th->border);
-		ui_paint_round(p, r->control, radius, th->edit);
-		ui_paint_border(p, r->control, 1.0f, radius, frame);
+		ui_ctrl_paint_entry_frame(p, th, r->control, false, disabled, has_focus, false, invalid, false);
 		if (kind == FORM_COLOR && inside)
 		{
 			uint32_t color;
@@ -1370,7 +1393,7 @@ static void form_paint_field(ui_paint* p, ui_ctx* c, ui_form_state* f, dd_slice_
 			{
 				if ((field->flags & (uint16_t)UI_FORM_PASSWORD) != 0)
 				{
-					value = form_dots(value, dd_slice_u8_make(dots, sizeof dots));
+					value = ui_password_dots(value, dd_slice_u8_make(dots, sizeof dots));
 				}
 				ui_paint_text(p, box, UI_FACE_BODY, value, disabled ? th->text_disabled : th->edit_text,
 				              (uint32_t)UI_JUSTIFY_START, form_multiline(field));
@@ -1408,16 +1431,16 @@ static void form_paint(ui_paint* p, const ui_def* d, void* state)
 		if (!ld_rectf_is_empty(r.heading))
 		{
 			/* A group's heading is set in the title face, as a label's heading is, so it reads as a title. */
-			const float line = ui_text_line_height(c, UI_FACE_TITLE);
 			ui_paint_text(p,
-			              ui_rectf(r.heading.x, r.heading.y + (r.heading.height - line) * 0.5f, r.heading.width, line),
+			              ui_rectf(r.heading.x, r.heading.y + fl.gap * 0.5f, r.heading.width,
+			                       r.heading.height - fl.gap),
 			              UI_FACE_TITLE, ui_ctx_string(c, field->group), th->section_text, (uint32_t)UI_JUSTIFY_START,
-			              false);
+			              true);
 			ui_paint_line(p, ui_pointf(r.heading.x, r.heading.y + r.heading.height - 1.0f),
 			              ui_pointf(r.heading.x + r.heading.width, r.heading.y + r.heading.height - 1.0f), 1.0f,
 			              th->divider);
 		}
-		form_paint_field(p, c, f, buffer, i, &fl, &r, focused);
+		form_paint_field(p, c, f, buffer, i, &r, focused);
 	}
 }
 
@@ -1643,7 +1666,8 @@ static void form_focus_field(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_fo
 		form_end_edit(c, f);
 	}
 	f->focus = index + 1;
-	if (by_keyboard && form_typed(form_kind_of(field)) && (field->flags & (uint16_t)UI_FORM_DISABLED) == 0)
+	if (by_keyboard && form_typed(form_kind_of(field)) && form_kind_of(field) != FORM_SLIDER &&
+	    (field->flags & (uint16_t)UI_FORM_DISABLED) == 0)
 	{
 		(void)form_begin_edit(c, f, ui_def_buffer(c, d), index, true);
 	}
@@ -1946,9 +1970,29 @@ static bool form_press(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_sta
 	case FORM_SLIDER:
 		if (form_writable(field))
 		{
-			f->dragging = index + 1;
-			ui_input_capture(ic);
-			form_slide(ic, c, d, f, index, &r, in->at.x);
+			if (ld_rectf_contains(form_slider_value_box(&r), in->at))
+			{
+				if (f->editing != index + 1 && !form_begin_edit(c, f, buffer, index, false))
+				{
+					break;
+				}
+				(void)ui_line_input(ic, &f->edit, buffer, ui_def_extra(c, d), form_text_box(c, field, &r), UI_FACE_BODY,
+				                    form_line_flags(field), in);
+				if (f->edit.selecting != 0)
+				{
+					ui_input_capture(ic);
+				}
+			}
+			else
+			{
+				if (f->editing == index + 1)
+				{
+					form_end_edit(c, f);
+				}
+				f->dragging = index + 1;
+				ui_input_capture(ic);
+				form_slide(ic, c, d, f, index, &r, in->at.x);
+			}
 		}
 		break;
 	case FORM_NUMBER:
@@ -2005,7 +2049,10 @@ static bool form_move(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form_stat
 		f->hot = index == UINT32_MAX ? 0u : index + 1;
 		ui_ctx_dirty(c);
 	}
-	if (index != UINT32_MAX && form_typed(form_kind_of(&f->form.fields[index])) && ld_rectf_contains(r.control, in->at))
+	const bool over_text = index != UINT32_MAX && form_typed(form_kind_of(&f->form.fields[index])) &&
+	                       (form_kind_of(&f->form.fields[index]) != FORM_SLIDER ||
+	                        ld_rectf_contains(form_slider_value_box(&r), in->at));
+	if (over_text)
 	{
 		ui_input_cursor(ic, UI_CURSOR_TEXT);
 	}
@@ -2074,7 +2121,7 @@ static bool form_key_typing(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_for
 	{
 		return false;
 	}
-	if (form_kind_of(field) == FORM_NUMBER && ui_key_plain(in) &&
+	if ((form_kind_of(field) == FORM_NUMBER || form_kind_of(field) == FORM_SLIDER) && ui_key_plain(in) &&
 	    (in->key == (uint16_t)UI_KEY_UP || in->key == (uint16_t)UI_KEY_DOWN))
 	{
 		if (form_step_number(c, f, index, in->key == (uint16_t)UI_KEY_UP ? 1 : -1))
@@ -2193,7 +2240,7 @@ static bool form_key_field(ui_input_ctx* ic, ui_ctx* c, const ui_def* d, ui_form
 		}
 		else
 		{
-			return false;
+			break;
 		}
 		if (form_value_number(f, index) != value && form_write_value(c, f, index, value))
 		{
@@ -2712,7 +2759,7 @@ static void form_update(ui_ctx* c, const ui_def* d, void* state)
 
 static void form_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
 {
-	const form_layout fl = form_lay_out_ex(ui_layout_base(l), (ui_form_state*)state, true);
+	const form_layout fl = form_lay_out_ex(ui_layout_base(l), (ui_form_state*)state, &avail, false);
 	(void)d;
 	*out = ui_sizef(ui_minf(fl.natural, avail.width), ui_minf(fl.content, avail.height));
 }
@@ -2720,7 +2767,7 @@ static void form_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef av
 static void form_arrange(ui_layout* l, const ui_def* d, void* state, ld_rectf bounds)
 {
 	ui_form_state* f = state;
-	const form_layout fl = form_lay_out(ui_layout_base(l), f);
+	const form_layout fl = form_lay_out_ex(ui_layout_base(l), f, NULL, true);
 	(void)d;
 	ui_scroller_set(&f->scroll, ui_sizef(bounds.width, fl.content), ui_sizef(bounds.width, bounds.height),
 	                (uint8_t)UI_AXIS_Y);
@@ -2782,7 +2829,6 @@ static dd_status form_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bou
 	case UI_BOUND_DOCUMENT:
 	case UI_BOUND_DIFF:
 	case UI_BOUND_BYTES:
-	case UI_BOUND_CELLS:
 	case UI_BOUND_PIXELS: return DD_INVALID_ARGUMENT;
 	}
 	return DD_INVALID_ARGUMENT;

@@ -9,15 +9,27 @@
 // keeps between frames: a layer's pixels are drawn by the CPU rasteriser from the list ui gives when its view changed -
 // over its damage alone - and are borrowed by the run's texture table. Each surface - the window, and each of its
 // popups - is then a short list of those pictures over its ground, made again where something changed, which the
-// backend shows: Direct3D samples the pictures, the rasteriser blends them. Since every layer's pixels are here, the
-// screenshot every capture is made from is the same composite drawn on the CPU, whatever drew the window, and a lost
-// device loses nothing.
+// backend shows. A device picture sits below a transparent opening in its layer. A screenshot or software
+// presentation reads it back only when replaying the composite.
 
 #include "pf_internal.h"
 #include "../ui/ui_frame.h"
+#include "../draw/video.h"
+#include "libdesktop/platform/image.h"
 
 #include <math.h>
 #include <string.h>
+
+static const dd_image_view* read_video(void* surface)
+{
+	return pf_video_surface_read(surface);
+}
+
+dd_status pf_video_surface_set_frame(draw_textures* textures, pf_video_surface* surface, int32_t width, int32_t height,
+                                     const void* owner, void (*release)(const void*), draw_texture_ref* ref)
+{
+	return draw_textures_set_video(textures, surface, width, height, read_video, owner, release, ref);
+}
 
 /* ---- The rasteriser's threads ------------------------------------------------------------------------------------ */
 
@@ -208,6 +220,8 @@ static void layer_pixels_free(pf_layer* l)
 		draw_textures_remove(pf.textures, l->texture);
 	}
 	memset(&l->texture, 0, sizeof l->texture);
+	l->video = (draw_image_op){0};
+	l->overlay_hash = 0;
 	dd_free(pf_alloc(), l->pixels, l->bytes);
 	l->pixels = NULL;
 	l->bytes = 0;
@@ -372,8 +386,65 @@ static dd_status layer_size(pf_layer* l, ld_size size, bool* fresh)
 	return DD_OK;
 }
 
-/* The damage of a layer cleared to transparent, and drawn again from its list. */
-static dd_status layer_draw(pf_layer* l, const draw_list* list, ld_rect damage)
+/* Replace an opaque picture by a transparent clear at exactly its position in the command stream.
+   Later subtitles and controls remain above it. Nested opacity groups need ordinary rasterisation. */
+static uint64_t separate_video(pf_layer* l, draw_list* list, dd_arena* arena)
+{
+	l->video = (draw_image_op){0};
+	const draw_cmd_view cmds = list->commands;
+	for (size_t i = 0; i < cmds.len; ++i)
+	{
+		const draw_cmd* c = &cmds.p[i];
+		if (c->op != DRAW_OP_IMAGE || c->p.image.radius != 0 || c->p.image.alpha != 1.0f ||
+		    draw_textures_video(pf.textures, c->p.image.texture) == NULL)
+		{
+			continue;
+		}
+		ld_rect clip = pf_rect_of_size(l->size);
+		for (size_t j = 0; j < i; ++j)
+		{
+			const draw_cmd* push = &cmds.p[j];
+			if (push->count > i && push->op == DRAW_OP_LAYER_PUSH)
+			{
+				return 0;
+			}
+			if (push->count > i && push->op == DRAW_OP_CLIP_PUSH)
+			{
+				clip = ld_rect_intersect(clip, push->p.clip.rect);
+			}
+		}
+		draw_cmd* copy = dd_arena_array(arena, cmds.len, sizeof *copy, _Alignof(draw_cmd));
+		if (copy == NULL)
+		{
+			return 0;
+		}
+		memcpy(copy, cmds.p, cmds.len * sizeof *copy);
+		l->video = c->p.image;
+		l->video_clip = clip;
+		l->video_sampler = (draw_sampler)c->sampler;
+		copy[i] = (draw_cmd){.op = DRAW_OP_CLEAR, .p.rect.rect = c->p.image.dst};
+		list->commands.p = copy;
+		uint64_t hash = ui_core_hash_span(0, list, (draw_span){.count = (uint32_t)cmds.len});
+		for (size_t j = 0; j < cmds.len; ++j)
+		{
+			const draw_cmd* other = &copy[j];
+			draw_texture_ref ref;
+			switch (other->op)
+			{
+			case DRAW_OP_IMAGE: ref = other->p.image.texture; break;
+			case DRAW_OP_IMAGE_QUAD:
+			case DRAW_OP_IMAGE_GRADED: ref = other->p.quad.texture; break;
+			case DRAW_OP_PANORAMA: ref = other->p.panorama.texture; break;
+			default: continue;
+			}
+			hash = (hash ^ draw_textures_version(pf.textures, ref)) * UINT64_C(1099511628211);
+		}
+		return hash;
+	}
+	return 0;
+}
+
+static dd_status layer_draw(pf_layer* l, const draw_list* list, ld_rect damage, bool whole, dd_arena* arena)
 {
 	const dd_image_slice target = layer_slice(l);
 	const ld_rect r = ld_rect_intersect(damage, pf_rect_of_size(l->size));
@@ -381,11 +452,18 @@ static dd_status layer_draw(pf_layer* l, const draw_list* list, ld_rect damage)
 	{
 		return DD_OK;
 	}
+	draw_list overlay = *list;
+	const uint64_t hash = separate_video(l, &overlay, arena);
+	if (!whole && hash != 0 && hash == l->overlay_hash)
+	{
+		return DD_OK;
+	}
 	for (int32_t y = r.top; y < r.bottom; ++y)
 	{
 		memset(l->pixels + (size_t)y * (size_t)target.stride + (size_t)r.left * 4, 0, (size_t)(r.right - r.left) * 4);
 	}
-	const dd_status status = raster(list, target, r);
+	const dd_status status = raster(&overlay, target, r);
+	l->overlay_hash = status == DD_OK ? hash : 0;
 	/* The pixels changed in place: record the dirty sub-rectangle so a GPU backend can upload only what changed. */
 	(void)draw_textures_replace_rect(pf.textures, l->texture, dd_image_slice_view(target), r);
 	return status;
@@ -486,7 +564,7 @@ static bool frame_layer(pf_window* w, const ui_layer* in, uint32_t order)
 	if (drawn && l->pixels != NULL)
 	{
 		redrawn = whole ? pf_rect_of_size(l->size) : in->damage;
-		if (layer_draw(l, in->list, redrawn) != DD_OK)
+		if (layer_draw(l, in->list, redrawn, whole, &w->frame_arena) != DD_OK)
 		{
 			pf_note("present", "a layer's frame was refused: it will be drawn again whole");
 			redrawn = pf_rect_of_size(l->size);
@@ -684,6 +762,16 @@ static void compose_layers(draw_recorder* rec, const pf_window* owner, uint32_t 
 		dst.top += offset.y;
 		dst.bottom += offset.y;
 		draw_list_clip_push(rec, placed);
+		if (best->video.texture.generation != 0)
+		{
+			const ld_point at = {best->bounds.left, best->bounds.top};
+			const ld_rect clip = place(ld_rect_offset(best->video_clip, at), best->transform);
+			const ld_rect video = place(ld_rect_offset(best->video.dst, at), best->transform);
+			draw_list_clip_push(rec, ld_rect_offset(clip, offset));
+			draw_list_image(rec, best->video.texture, ld_rect_offset(video, offset), best->video.src, 0,
+			                best->opacity > 1.0f ? 1.0f : best->opacity, best->video_sampler);
+			draw_list_clip_pop(rec);
+		}
 		draw_list_image(rec, best->texture, dst, pf_rect_empty(), 0, best->opacity > 1.0f ? 1.0f : best->opacity,
 		                sampler_of(best->transform));
 		draw_list_clip_pop(rec);

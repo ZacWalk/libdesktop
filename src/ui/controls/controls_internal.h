@@ -175,6 +175,141 @@ static inline uint32_t ui_ctrl_u64_digits(uint64_t n)
 	return d;
 }
 
+/* ---- Common Control Helpers ----------------------------------------------------------------------------------- */
+
+static inline dd_string ui_ctrl_empty(void)
+{
+	return dd_string_make(NULL, 0);
+}
+
+static inline void ui_ctrl_live(ui_control* control, uint32_t bits, bool on)
+{
+	uint32_t live = control->live;
+	live = on ? (live | bits) : (live & ~bits);
+	control->live = (uint16_t)live;
+}
+
+static inline float ui_ctrl_text_width(ui_ctx* c, dd_string text)
+{
+	return text.len != 0 ? ui_text_size(c, UI_FACE_BODY, text, INFINITY, false).width : 0.0f;
+}
+
+static inline const draw_text_layout* ui_ctrl_paint_line_text(ui_paint* p, ld_rectf box, dd_string text, ui_color color,
+                                                              uint32_t justify)
+{
+	ui_ctx* c = ui_paint_base(p);
+	const float line = ui_text_line_height(c, UI_FACE_BODY);
+	if (text.len == 0 || box.width <= 0.0f)
+	{
+		return NULL;
+	}
+	return ui_paint_text(p, ui_rectf(box.x, box.y + (box.height - line) * 0.5f, box.width, line), UI_FACE_BODY, text,
+	                     color, justify, false);
+}
+
+/* Paints a checkbox square (unchecked, checked tick, or mixed dash) shared by UI_CHECK, UI_FORM, and templates. */
+static inline void ui_ctrl_paint_check_box(ui_paint* p, ld_rectf box, uint8_t value, bool disabled, bool hot)
+{
+	const ui_theme* t = ui_paint_base(p)->theme;
+	const float radius = ui_minf((float)t->metrics.radius, box.width * 0.25f);
+	const float stroke = (float)t->metrics.border;
+	if (value == UI_CHECK_OFF)
+	{
+		const ui_color border = disabled ? t->text_disabled : (hot ? t->border_hover : t->border);
+		ui_paint_round(p, box, radius, disabled ? ui_ctrl_color_fade(t->edit, 0.5f) : t->edit);
+		ui_paint_border(p, box, stroke, radius, border);
+		return;
+	}
+	const ui_color ground = disabled ? ui_ctrl_color_fade(t->accent, 0.4f) : (hot ? t->accent_hover : t->accent);
+	const ui_color mark = disabled ? t->text_disabled : t->check;
+	const ld_rectf inner = ui_rectf_inset(box, box.width * 0.2f);
+	ui_paint_round(p, box, radius, ground);
+	if (value == UI_CHECK_MIXED)
+	{
+		const float y = box.y + box.height * 0.5f;
+		ui_paint_line(p, ui_pointf(inner.x, y), ui_pointf(inner.x + inner.width, y), ui_maxf(1.5f, box.height / 8.0f),
+		              mark);
+	}
+	else
+	{
+		ui_paint_tick(p, inner, mark);
+	}
+}
+
+/* Paints a single-line entry or dropdown frame: ground, border, focus/invalid/hot accent, and optional bottom bar. */
+static inline void ui_ctrl_paint_entry_frame(ui_paint* p, const ui_theme* t, ld_rectf b, bool ground_of_button,
+                                             bool disabled, bool focused, bool hot, bool invalid, bool bottom_accent)
+{
+	const float radius = (float)t->metrics.radius;
+	const float stroke = (float)t->metrics.border;
+	const ui_color ground = ground_of_button ? (hot && !disabled ? t->button_hover : t->button) : t->edit;
+	ui_color border = t->border;
+	if (invalid)
+	{
+		border = t->error;
+	}
+	else if (focused)
+	{
+		border = t->accent;
+	}
+	else if (hot && !disabled)
+	{
+		border = t->border_hover;
+	}
+	ui_paint_round(p, b, radius, disabled ? ui_ctrl_color_fade(ground, 0.5f) : ground);
+	ui_paint_border(p, b, stroke, radius, disabled ? ui_ctrl_color_fade(border, 0.5f) : border);
+	if (bottom_accent && (focused || invalid) && !disabled)
+	{
+		const float line = 2.0f * stroke;
+		ui_paint_rect(p, ui_rectf(b.x + radius, b.y + b.height - line, ui_maxf(0.0f, b.width - 2.0f * radius), line),
+		              border);
+	}
+}
+
+/* Paints a horizontal pill track and filled portion [0, 1], shared by progress bars, sliders, and templates. */
+static inline void ui_ctrl_paint_bar(ui_paint* p, ld_rectf track, float share, ui_color fill)
+{
+	const ui_theme* t = ui_paint_base(p)->theme;
+	const float radius = track.height * 0.5f;
+	ui_paint_round(p, track, radius, t->track);
+	if (share > 0.0f)
+	{
+		const float w = track.width * ui_clampf(share, 0.0f, 1.0f);
+		if (w > 0.0f)
+		{
+			ui_paint_round(p, ui_rectf(track.x, track.y, w, track.height), radius, fill);
+		}
+	}
+}
+
+/* Paints a rounded badge pill fitted to text inside bounds, shared by UI_LABEL_BADGE and template badges. */
+static inline void ui_ctrl_paint_badge(ui_paint* p, ld_rectf bounds, ui_face face, dd_string text, uint32_t justify,
+                                       float pad_x, ui_color fill, ui_color border, ui_color ink)
+{
+	ui_ctx* c = ui_paint_base(p);
+	const float line = ui_text_line_height(c, face);
+	const float text_w = text.len != 0 ? ui_text_size(c, face, text, INFINITY, false).width : 0.0f;
+	const float pill_w = ui_minf(bounds.width, text_w + 2.0f * pad_x);
+	const float pill_h = ui_minf(bounds.height, line + 2.0f);
+	float pill_x = bounds.x;
+	if (justify == (uint32_t)UI_JUSTIFY_CENTRE)
+	{
+		pill_x += (bounds.width - pill_w) * 0.5f;
+	}
+	else if (justify == (uint32_t)UI_JUSTIFY_END)
+	{
+		pill_x += bounds.width - pill_w;
+	}
+	const ld_rectf pill = ui_rectf(pill_x, bounds.y + (bounds.height - pill_h) * 0.5f, pill_w, pill_h);
+	const float radius = pill.height * 0.5f;
+	ui_paint_round(p, pill, radius, fill);
+	if (border != 0)
+	{
+		ui_paint_border(p, pill, 1.0f, radius, border);
+	}
+	(void)ui_paint_text(p, pill, face, text, ink, UI_JUSTIFY_CENTRE, false);
+}
+
 /* ---- Pixels --------------------------------------------------------------------------------------------------- */
 
 /* True when p holds a non-empty pixel buffer. */
@@ -189,28 +324,30 @@ static inline bool ui_ctrl_pixels_valid(const ui_pixels* p)
 	return ui_ctrl_pixels_has(p) && !dd_pixel_is_planar(p->image.format);
 }
 
-/* Uploads pixels to the host when dirty, unuploaded, or generation moved, avoiding generation+1 collisions. */
-static inline void ui_ctrl_pixels_upload(ui_ctx* c, uint64_t key, const ui_pixels* pixels, draw_texture_ref* texture,
+/* Uploads pixels to the host when dirty, unuploaded, or generation moved, avoiding generation+1 collisions.
+   Returns true when a new texture was uploaded to the host. */
+static inline bool ui_ctrl_pixels_upload(ui_ctx* c, uint64_t key, const ui_pixels* pixels, draw_texture_ref* texture,
                                          uint32_t* uploaded, uint32_t* uploads, uint8_t* dirty)
 {
 	draw_texture_ref ref;
 	if (!ui_ctrl_pixels_has(pixels) || c->host == NULL || c->host->texture_put == NULL)
 	{
-		return;
+		return false;
 	}
 	if (texture->generation != 0 && *dirty == 0 && *uploaded == pixels->generation)
 	{
-		return;
+		return false;
 	}
 	memset(&ref, 0, sizeof ref);
 	if (c->host->texture_put(c->host->ctx, c->window, key, &pixels->image, &ref) != DD_OK)
 	{
-		return;
+		return false;
 	}
 	*texture = ref;
 	*uploaded = pixels->generation;
 	*uploads += 1u;
 	*dirty = 0;
+	return true;
 }
 
 #endif

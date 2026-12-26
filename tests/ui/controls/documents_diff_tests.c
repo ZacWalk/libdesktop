@@ -317,6 +317,34 @@ static void test_diff_pointer_opens_and_drags(dd_test* t)
 	diff_end(t, &run);
 }
 
+static void test_diff_minimap(dd_test* t)
+{
+	for (uint8_t mode = 0; mode < 2; ++mode)
+	{
+		diff_view v;
+		diff_run run;
+		if (!diff_begin(t, &v, mode != 0, &run)) return;
+		v.diff.minimap = 1;
+		ui_update(&v.view, ID_DIFF);
+		(void)ui_test_frame(&run.fx->window);
+		/* With every row visible, the replacement and unchanged rows still differ on the map. */
+		DD_EXPECT(t, ui_test_pixel(&run.fx->window, 0, 620, 2) != ui_test_pixel(&run.fx->window, 0, 620, 0));
+		ui_test_resize(&run.fx->window, (ld_size){640, (int32_t)(v.diff.row_height * 2.0f)}, 1.0f);
+		(void)ui_test_frame(&run.fx->window);
+		const ld_rectf r = ui_test_rect(&v.view, ID_DIFF);
+		const ld_pointf bottom = {r.x + r.width - 20.0f, r.y + r.height - 1.0f};
+		(void)ui_test_click(&run.fx->window, bottom.x, bottom.y);
+		DD_EXPECT_NEAR(t, v.diff.scroll.content.height - (double)v.diff.scroll.viewport.height, v.diff.scroll.offset.y,
+		               0.01);
+		DD_EXPECT_EQ_U64(t, mode != 0 ? 5 : 4, diff_last_item(&run.fx->heard, UI_EV_VIEW));
+		(void)ui_test_drag(&run.fx->window, bottom, (ld_pointf){r.x + 30.0f, r.y}, 4);
+		DD_EXPECT_NEAR(t, 0.0, v.diff.scroll.offset.y, 0.01);
+		DD_EXPECT_EQ_U64(t, 0, v.diff.caret_row);
+		DD_EXPECT_EQ_U64(t, UINT64_MAX, diff_last_item(&run.fx->heard, UI_EV_SELECT));
+		diff_end(t, &run);
+	}
+}
+
 static void test_diff_by_the_agent(dd_test* t)
 {
 	static const ui_hunk gap[] = {
@@ -427,6 +455,7 @@ static const dd_test_case diff_cases[] = {
 	{"diff_unified", test_diff_unified},
 	{"diff_selects_and_copies_a_side", test_diff_selects_and_copies_a_side},
 	{"diff_pointer_opens_and_drags", test_diff_pointer_opens_and_drags},
+	{"diff_minimap", test_diff_minimap},
 	{"diff_by_the_agent", test_diff_by_the_agent},
 	{"diff_horizontal_bar_reserves_vertical_gutter", test_diff_horizontal_bar_reserves_vertical_gutter},
 	{"diff_golden", test_diff_golden},

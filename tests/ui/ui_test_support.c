@@ -1139,8 +1139,7 @@ static bool event_has_text(const ui_view* view, const ui_event* e)
 	case UI_EV_COMMIT:
 	{
 		const ui_def* d = view != NULL ? ui_def_find(view, e->id) : NULL;
-		return d != NULL && (d->kind == (uint16_t)UI_EDIT || d->kind == (uint16_t)UI_TEXT_AREA ||
-		                     d->kind == (uint16_t)UI_BREADCRUMB);
+		return d != NULL && (d->kind == (uint16_t)UI_EDIT || d->kind == (uint16_t)UI_BREADCRUMB);
 	}
 	default: return false;
 	}

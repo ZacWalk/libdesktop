@@ -144,8 +144,9 @@ at once (1 to 1024). [threads.md](../../dd/docs/threads.md#callbacks) sets the r
   other transfer. A callback copies or posts what it is given and returns; code tested on Windows must not rely on
   either order. The worker's passes visit only the slots up to the highest in use, so their cost follows the requests
   in flight rather than `config.requests`.
-- **Cancelling.** `web_async_cancel` marks the request, tells the backend and returns: no callback that has not
-  started by then is made but `released`, and one already running may finish. An id that names nothing is ignored.
+- **Cancelling.** `web_async_cancel` marks the request, tells the backend and returns: after that no callback but
+  `released` starts, except one the session was already entering, and one running or being entered may finish. A
+  caller therefore treats a late callback as harmless and frees ctx in `released`. An id that names nothing is ignored.
   WinHTTP's handle-closing callback releases the request on Windows, and the worker elsewhere, freeing its copies and
   calling `released`.
 - **Stopping.** `web_async_stop` cancels every request in flight and, off the worker, returns once each is released

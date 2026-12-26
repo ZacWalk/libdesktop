@@ -22,10 +22,10 @@ clock and no locale, and allocates only through the allocator or arena its calle
 | `number.h` | Numbers as text and from text, rounding, sizes rounded for display, and CRC-32C |
 | `strings.h` | Trimming, prefixes and suffixes, splitting, joining, replacing, quoting, hexadecimal, counts, durations, month names, URLs in text, and percent-encoding |
 | `syntax.h` | The highlighters: a line into styled runs, the cookie the next line starts from, and the language a file extension names |
-| `markdown.h` | A source line analysed for display, a document parsed into a packed result, escaping, and HTML mail reduced to Markdown |
+| `markdown.h` | A source line analysed for display and inline Markdown spans |
 | `buffer.h` | The text buffer: a document's lines, caret and selection, movement, grouped undo and redo, and the log of what edits changed |
 | `measure.h` | The measuring host the layouts take widths from ([the host tables](design.md#the-host-tables)) |
-| `table.h` | Table layout: column widths and the drag that changes them, the cells of a pipe row or a CSV line, alignment, fitting and word breaks |
+| `table.h` | Cell splitting for pipe rows and CSV lines, and measured text fitting with ellipsis |
 
 ## Memory and results
 
@@ -34,7 +34,7 @@ text keeps to its row of [the memory table](design.md#memory), in the shapes of 
 - **Text into the caller's slice.** A call that makes text takes `(..., dd_slice_u8 out, size_t* len)`: an `out` too
   short answers `DD_TOO_SMALL`, writes nothing, and `*len` is the length it needs, so an empty `out` measures. The
   `txt_str_*` builders and `txt_natural_key` build in one pass instead of measuring first, so their callbacks run once:
-  after `DD_TOO_SMALL` the bytes of `out` they wrote are cleared to zeros. The case forms, the `txt_str_*` builders, `txt_date_to_xmp`, `txt_json_token_text`, `txt_md_escape`, `txt_html_to_markdown`
+  after `DD_TOO_SMALL` the bytes of `out` they wrote are cleared to zeros. The case forms, the `txt_str_*` builders, `txt_date_to_xmp`, `txt_json_token_text`,
   and the buffer's `txt_buffer_text`, `txt_buffer_copy` and `txt_buffer_document` are of this shape.
 - **Lists into the caller's slice.** `txt_str_split`, `txt_str_url_ranges`, `txt_fuzzy_score`'s positions and
   `txt_fuzzy_to_spans` answer `DD_TOO_SMALL`, writing nothing, with `*count` the number needed. Markdown spans and a
@@ -42,8 +42,8 @@ text keeps to its row of [the memory table](design.md#memory), in the shapes of 
   `DD_TOO_SMALL`. `txt_highlight_line` writes the runs that fit, and `txt_blocks_for_line` always suffices.
 - **Streamed.** `txt_json_reader` is a cursor the caller owns, a token a call, allocating nothing; the JSON writer
   writes into the caller's storage as the document is built.
-- **Packed.** `txt_json_parse` and `txt_md_parse` lay their result out as one [packed
-  block](../../dd/docs/memory.md#packed-blocks), checked when read back by `TXT_JSON_MAGIC` and `TXT_MD_MAGIC`.
+- **Packed.** `txt_json_parse` lays its result out as one [packed
+  block](../../dd/docs/memory.md#packed-blocks), checked when read back by `TXT_JSON_MAGIC`.
 - **An instance.** A `txt_buffer` is [one block](../../dd/docs/memory.md#instances-one-block) of `txt_buffer_size`
   bytes, the caller's (`txt_buffer_init`, `_fini`) or an allocator's (`txt_buffer_create`, `_destroy`). Its document
   grows through its `txt_buffer_config`'s allocator in a few large pieces - the line index and bytes in one block, an
@@ -51,14 +51,15 @@ text keeps to its row of [the memory table](design.md#memory), in the shapes of 
   `txt_buffer_line` answers a `dd_string`: an edit copies the line to the end of the block, except that the line
   already there grows and shrinks in place, so typing into one long line copies it once rather than at every
   keystroke. Undo and redo reserve what their steps append, not each step's window. `undo_limit` caps the history in
-  bytes: the oldest groups are dropped past it, never the newest; 0 keeps everything. `txt_buffer_events` answers the
+  bytes: the oldest groups are dropped past it, never the newest; 0 keeps everything. `txt_buffer_mark_saved`
+  records the saved undo position. Undo and redo only return to clean on that branch. `txt_buffer_events` answers the
   edits' log as a `txt_event_list` (`p`, `len`, `overflow`).
-- **Scratch.** A call that drafts - fuzzy scoring's matrix, a Markdown parse, the HTML reducer - takes a `dd_arena*`
-  and restores it before it returns. A prepared query (`txt_fuzzy_query_size`) and a table's columns
-  (`txt_columns_bytes`, `txt_table_bytes`) live in storage the caller passes, sized by the function beside them.
+- **Scratch.** A call that drafts - such as fuzzy scoring's matrix - takes a `dd_arena*`
+  and restores it before it returns. A prepared query (`txt_fuzzy_query_size`) lives in storage the caller passes, sized
+  by the function beside it.
 
-text starts no thread and keeps no state between calls. A buffer is used by one thread at a time, a parsed Markdown
-document may be read from any number, and a measuring host is called on the thread that holds its layout.
+text starts no thread and keeps no state between calls. A buffer is used by one thread at a time, a parsed JSON tree
+may be read from any number, and a measuring host is called on the thread that holds its layout.
 
 ## Conventions
 
@@ -105,12 +106,12 @@ document may be read from any number, and a measuring host is called on the thre
 
 `libdesktop_text_tests` (CTest `libdesktop-text`, labels `libdesktop-text` and `headless`) links `libdesktop::text`
 alone, which proves the layer stands on base by itself. Its suites are named for the headers they cover, `text.utf` to
-`text.table` (`text.case` covers `compare.h` too), and the buffer, fuzzy, JSON, Markdown and strings suites refuse
+`text.table` (`text.case` covers `compare.h` too), and the buffer, fuzzy, JSON and strings suites refuse
 each allocation in turn ([`dd_test_refuse_each`](../../dd/docs/testing.md#allocation)).
 
 The corpora too large to write by hand are [goldens](../../dd/docs/testing.md#a-test-that-can-fail), recorded from an
 earlier implementation, in `tests/data/golden/`: `text_*.txt`, `text_case.txt` (the mappings every host answers),
-and in `text_syntax/` the sources the highlighters and the Markdown model read. A test finds them under the folder
+and in `text_syntax/` the sources the highlighters read. A test finds them under the folder
 `--data` names, which CTest gives as `tests/data`. The date, fuzzy and UTF corpora are kept as digests (`*.digest`):
 the suite makes each corpus again and holds every hundred records of a section to their FNV-1a 64 hash, and when one
 differs and `--out` names a folder, it writes the corpus's records there as `<name>.txt` to compare. The answers on

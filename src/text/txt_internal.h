@@ -29,10 +29,9 @@ bool txt_md_line_is_fence(dd_string text);
 uint32_t txt_case_table_lower(uint32_t cp);
 uint32_t txt_case_table_upper(uint32_t cp);
 
-/* The spelling of numbers the JSON writer uses, in txt_json_dtoa.c. Each writes its spelling from the first byte of
+/* The spelling of a finite double the JSON writer uses, in txt_json_dtoa.c. Writes its spelling from the first byte of
    out, which must hold the most bytes such a number takes, and answers its length. */
 size_t txt_json_format_double(double value, dd_slice_u8 out);
-size_t txt_json_format_i64(int64_t value, dd_slice_u8 out);
 
 /* Saves an arena's mark together with its prior failure flag so a local scratch scope never clears a caller's failed
    state when restored. */

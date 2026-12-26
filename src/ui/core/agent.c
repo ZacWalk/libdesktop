@@ -1617,7 +1617,8 @@ static void answer_job(ui_agent* a, ui_agent_call* c, bool early)
 		if (j != NULL && j->fraction >= 0.0)
 		{
 			agent_said said;
-			say_said(r, &said, snprintf(said.text, sizeof said.text, ": %.0f%% done", j->fraction * 100.0));
+			const int len = snprintf(said.text, sizeof said.text, ": %.0f%% done", j->fraction * 100.0);
+			say_said(r, &said, len);
 		}
 		if (j != NULL && j->message[0] != 0)
 		{
@@ -2032,7 +2033,8 @@ static void list_snapshot(ui_agent* a, const ui_snapshot* s, const ui_view* only
 			if (n->max > n->min || n->value != 0.0)
 			{
 				agent_said said;
-				say_said(r, &said, snprintf(said.text, sizeof said.text, " value %g", n->value));
+				const int len = snprintf(said.text, sizeof said.text, " value %g", n->value);
+				say_said(r, &said, len);
 			}
 			state_words(r, n->state);
 			if (hint.len != 0)

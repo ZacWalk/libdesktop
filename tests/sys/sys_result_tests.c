@@ -43,12 +43,12 @@ static void result_dir_list_into_buffer(dd_test* t)
 	}
 	memset(&error, 0, sizeof error);
 	dd_arena_init_growable(&scratch, t->alloc, 0);
-	if (DD_EXPECT_OK(t, sys_dir_list(folder, &scratch, &pack, &listing, &error)))
+	if (DD_EXPECT_OK(t, sys_listing_list(folder, true, &scratch, &pack, &listing, &error)))
 	{
 		DD_EXPECT(t, !pack.allocated);
 		DD_EXPECT(t, (const void*)listing == (const void*)buffer);
 		DD_EXPECT_EQ_U64(t, pack.needed, listing->size);
-		DD_EXPECT(t, sys_dir_list_entries(listing, &count) != NULL);
+		DD_EXPECT(t, sys_listing_entries(listing, &count) != NULL);
 		DD_EXPECT_EQ_U64(t, 5, count);
 	}
 	dd_arena_free(&scratch);
@@ -72,7 +72,7 @@ static void result_dir_list_too_small(dd_test* t)
 	}
 	memset(&error, 0, sizeof error);
 	dd_arena_init_growable(&scratch, t->alloc, 0);
-	DD_EXPECT_STATUS(t, DD_TOO_SMALL, sys_dir_list(folder, &scratch, &pack, &listing, &error));
+	DD_EXPECT_STATUS(t, DD_TOO_SMALL, sys_listing_list(folder, true, &scratch, &pack, &listing, &error));
 	DD_EXPECT(t, listing == NULL);
 	needed = pack.needed;
 	DD_EXPECT(t, needed > sizeof tiny);
@@ -81,10 +81,10 @@ static void result_dir_list_too_small(dd_test* t)
 	if (DD_EXPECT(t, exact != NULL))
 	{
 		pack = dd_pack_into(dd_slice_u8_make(exact, needed));
-		if (DD_EXPECT_OK(t, sys_dir_list(folder, &scratch, &pack, &listing, &error)))
+		if (DD_EXPECT_OK(t, sys_listing_list(folder, true, &scratch, &pack, &listing, &error)))
 		{
 			DD_EXPECT(t, (const void*)listing == (const void*)exact);
-			DD_EXPECT(t, sys_dir_list_entries(listing, &count) != NULL && count == 5);
+			DD_EXPECT(t, sys_listing_entries(listing, &count) != NULL && count == 5);
 		}
 		dd_free(t->alloc, exact, needed);
 	}
@@ -98,7 +98,7 @@ static void result_dir_list_copy(dd_test* t)
 	dd_pack pack = dd_pack_alloc(t->alloc);
 	const dd_block* listing = NULL;
 	const dd_block* checked;
-	const sys_dir_record* records;
+	const sys_entry* records;
 	dd_arena scratch;
 	uint64_t* copy;
 	size_t words;
@@ -111,14 +111,14 @@ static void result_dir_list_copy(dd_test* t)
 	}
 	memset(&error, 0, sizeof error);
 	dd_arena_init_growable(&scratch, t->alloc, 0);
-	if (!DD_EXPECT_OK(t, sys_dir_list(folder, &scratch, &pack, &listing, &error)))
+	if (!DD_EXPECT_OK(t, sys_listing_list(folder, true, &scratch, &pack, &listing, &error)))
 	{
 		dd_arena_free(&scratch);
 		return;
 	}
 	dd_arena_free(&scratch);
 	DD_EXPECT(t, pack.allocated);
-	(void)sys_dir_list_entries(listing, &count);
+	(void)sys_listing_entries(listing, &count);
 	// The block holds refs and no pointers: a copy made at an 8-byte boundary, as one read back from a cache is, answers
 	// the same once it is checked.
 	words = (listing->size + 7) / 8;
@@ -126,14 +126,14 @@ static void result_dir_list_copy(dd_test* t)
 	if (DD_EXPECT(t, copy != NULL))
 	{
 		memcpy(copy, listing, listing->size);
-		checked = dd_block_check(dd_view_u8_make((const uint8_t*)copy, listing->size), SYS_DIR_LIST_MAGIC,
-		                         SYS_DIR_LIST_VERSION);
+		checked = dd_block_check(dd_view_u8_make((const uint8_t*)copy, listing->size), SYS_LISTING_MAGIC,
+		                         SYS_LISTING_VERSION);
 		DD_EXPECT(t, checked != NULL);
-		records = sys_dir_list_entries(checked, &copied);
+		records = sys_listing_entries(checked, &copied);
 		DD_EXPECT_EQ_U64(t, count, copied);
-		DD_EXPECT(t, records != NULL && dd_block_string(checked, records[0].name).len == 5);
-		DD_EXPECT(t, dd_block_check(dd_view_u8_make((const uint8_t*)copy, listing->size), SYS_DIR_LIST_MAGIC,
-		                            SYS_DIR_LIST_VERSION + 1) == NULL);
+		DD_EXPECT(t, records != NULL && sys_listing_name(checked, &records[0]).len == 5);
+		DD_EXPECT(t, dd_block_check(dd_view_u8_make((const uint8_t*)copy, listing->size), SYS_LISTING_MAGIC,
+		                            SYS_LISTING_VERSION + 1) == NULL);
 		dd_free(t->alloc, copy, words * 8);
 	}
 	// Another kind of block is no listing.
@@ -155,11 +155,11 @@ static dd_status result_list_once(dd_test* t, const dd_allocator* alloc, void* c
 	size_t count = 0;
 	dd_status status;
 	dd_arena_init_growable(&scratch, alloc, 256);
-	status = sys_dir_list(call->folder, &scratch, &pack, &listing, NULL);
+	status = sys_listing_list(call->folder, true, &scratch, &pack, &listing, NULL);
 	dd_arena_free(&scratch);
 	if (status == DD_OK)
 	{
-		(void)sys_dir_list_entries(listing, &count);
+		(void)sys_listing_entries(listing, &count);
 		DD_EXPECT_EQ_U64(t, 5, count);
 		dd_block_free(listing, alloc);
 	}

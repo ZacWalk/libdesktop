@@ -221,25 +221,74 @@ static uint32_t plain_yuv_pixel(const float y, const float u, const float v, con
 	return b | g << 8 | r << 16 | 0xff000000u;
 }
 
-static void plain_nv12_row(dd_slice_u32 dst, dd_view_u8 luma, dd_view_u8 chroma, const float* matrix, float norm)
+static void plain_nv12_row(dd_slice_u32 dst, dd_view_u8 luma, dd_view_f32 chroma, const float* matrix, float norm)
 {
-	LD_CHECK(luma.len >= dst.len && chroma.len >= (dst.len + 1) / 2 * 2);
+	LD_CHECK(luma.len >= dst.len && chroma.len / 2 >= dst.len);
 	for (size_t x = 0; x < dst.len; ++x)
 	{
-		const size_t cx = (x >> 1) * 2;
-		dst.p[x] = plain_yuv_pixel((float)luma.p[x] * norm, (float)chroma.p[cx] * norm, (float)chroma.p[cx + 1] * norm,
-		                           matrix);
+		dst.p[x] = plain_yuv_pixel((float)luma.p[x] * norm, chroma.p[x * 2], chroma.p[x * 2 + 1], matrix);
 	}
 }
 
-static void plain_p010_row(dd_slice_u32 dst, dd_view_u16 luma, dd_view_u16 chroma, const float* matrix, float norm)
+static void plain_p010_row(dd_slice_u32 dst, dd_view_u16 luma, dd_view_f32 chroma, const float* matrix, float norm)
 {
-	LD_CHECK(luma.len >= dst.len && chroma.len >= (dst.len + 1) / 2 * 2);
+	LD_CHECK(luma.len >= dst.len && chroma.len / 2 >= dst.len);
 	for (size_t x = 0; x < dst.len; ++x)
 	{
-		const size_t cx = (x >> 1) * 2;
-		dst.p[x] = plain_yuv_pixel((float)luma.p[x] * norm, (float)chroma.p[cx] * norm, (float)chroma.p[cx + 1] * norm,
-		                           matrix);
+		dst.p[x] = plain_yuv_pixel((float)luma.p[x] * norm, chroma.p[x * 2], chroma.p[x * 2 + 1], matrix);
+	}
+}
+
+// A signal located on one axis of the cube: the sample below it, and how far it lies towards the next.
+typedef struct plain_cube_axis
+{
+	int32_t index;
+	float weight;
+} plain_cube_axis;
+
+static plain_cube_axis plain_locate_in_cube(const uint16_t signal, const int32_t last, const float scale)
+{
+	const float x = (float)signal * scale;
+	const int32_t below = (int32_t)x;
+	plain_cube_axis axis;
+	axis.index = below < last - 1 ? below : last - 1;
+	axis.weight = x - (float)axis.index;
+	return axis;
+}
+
+static float plain_lerp(const float a, const float c, const float t)
+{
+	return a + (c - a) * t;
+}
+
+static void plain_tone_map_row(dd_slice_u32 dst, dd_view_u16 rgb, size_t step, dd_view_u16 cube, int32_t size)
+{
+	draw_kernels_check_tone_map(dst.len, rgb.len, step, cube.len, size);
+	const int32_t last = size - 1;
+	const float scale = (float)last / 65535.0f;
+	const float to_byte = 255.0f / 65535.0f;
+	const size_t step_g = (size_t)size * 4;
+	const size_t step_b = step_g * (size_t)size;
+	for (size_t i = 0; i < dst.len; ++i)
+	{
+		const uint16_t* const s = rgb.p + i * step;
+		const plain_cube_axis r = plain_locate_in_cube(s[0], last, scale);
+		const plain_cube_axis g = plain_locate_in_cube(s[1], last, scale);
+		const plain_cube_axis b = plain_locate_in_cube(s[2], last, scale);
+		const uint16_t* const c = cube.p + ((size_t)b.index * step_b + (size_t)g.index * step_g + (size_t)r.index * 4);
+		uint32_t pixel = 0xffu << 24;
+		for (size_t channel = 0; channel < 3; ++channel)
+		{
+			const float x00 = plain_lerp((float)c[channel], (float)c[4 + channel], r.weight);
+			const float x10 = plain_lerp((float)c[step_g + channel], (float)c[step_g + 4 + channel], r.weight);
+			const float x01 = plain_lerp((float)c[step_b + channel], (float)c[step_b + 4 + channel], r.weight);
+			const float x11 = plain_lerp((float)c[step_b + step_g + channel], (float)c[step_b + step_g + 4 + channel],
+			                             r.weight);
+			const float v = plain_lerp(plain_lerp(x00, x10, g.weight), plain_lerp(x01, x11, g.weight), b.weight);
+			const uint32_t rounded = (uint32_t)(v * to_byte + 0.5f);
+			pixel |= (rounded < 255u ? rounded : 255u) << (16 - 8 * channel);
+		}
+		dst.p[i] = pixel;
 	}
 }
 
@@ -379,6 +428,7 @@ static const draw_kernels plain_kernels = {
 	.filter_column = plain_filter_column,
 	.nv12_row = plain_nv12_row,
 	.p010_row = plain_p010_row,
+	.tone_map_row = plain_tone_map_row,
 	.interpolate = plain_interpolate,
 	.blend_constant = plain_blend_constant,
 	.over_colour = plain_over_colour,

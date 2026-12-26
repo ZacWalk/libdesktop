@@ -4369,6 +4369,43 @@ void ui_items_paint_line(ui_paint* p, ld_rectf box, ui_face face, dd_string text
 	}
 }
 
+dd_string ui_items_field_label(ui_ctx* c, const ui_field* f)
+{
+	return f->label != 0 ? ui_ctx_string(c, f->label) : f->text;
+}
+
+dd_string ui_items_field_text(ui_ctx* c, const ui_binding* b, const ui_field* f, const uint8_t* record, uint64_t key,
+                              ld_string_buf* room)
+{
+	if (f == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	switch (f->type)
+	{
+	case UI_TYPE_REF:
+	case UI_TYPE_STRING:
+	case UI_TYPE_CHARS:
+	case UI_TYPE_TEXT_ID: return ui_field_string(c, b, f, record);
+	default: ui_field_format(c, b, f, record, key, room); return ld_string_buf_text(room);
+	}
+}
+
+void ui_items_paint_column_header(ui_paint* p, ld_rectf cell, float pad, dd_string label, bool right, bool sorted,
+                                  bool descending)
+{
+	const ui_theme* t = ui_paint_base(p)->theme;
+	const float icon = (float)t->metrics.icon;
+	ld_rectf text = ui_rectf(cell.x + pad, cell.y, ui_maxf(0.0f, cell.width - 2.0f * pad), cell.height);
+	if (sorted && text.width >= icon)
+	{
+		text.width -= icon;
+		ui_paint_chevron(p, ui_rectf(text.x + text.width, cell.y + (cell.height - icon) * 0.5f, icon, icon),
+		                 descending ? UI_BOTTOM : UI_TOP, t->header_text);
+	}
+	ui_items_paint_line(p, text, UI_FACE_BODY, label, t->header_text, right ? UI_JUSTIFY_END : UI_JUSTIFY_START);
+}
+
 ui_items_heading ui_items_heading_at(const ui_items_call* k, const ui_items_spot* spot, ld_string_buf* text)
 {
 	const ui_binding* b = &k->items->binding;

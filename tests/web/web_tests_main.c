@@ -247,9 +247,9 @@ size_t web_t_entries(dd_test* t, const dd_string folder)
 	const dd_block* listing = NULL;
 	dd_error ignored;
 	size_t count = SIZE_MAX;
-	if (sys_dir_list(folder, &scratch, &pack, &listing, &ignored) == DD_OK)
+	if (sys_listing_list(folder, true, &scratch, &pack, &listing, &ignored) == DD_OK)
 	{
-		(void)sys_dir_list_entries(listing, &count);
+		(void)sys_listing_entries(listing, &count);
 		if (pack.allocated)
 		{
 			dd_block_free(listing, alloc);

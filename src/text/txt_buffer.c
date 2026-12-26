@@ -484,7 +484,7 @@ static bool split_next(split_state* s, dd_string* piece)
 		// Empty text is one empty piece, as an empty document is one empty line.
 		const size_t left = s->text.len - s->pos;
 		const size_t take = left < s->width ? left : s->width;
-		piece->p = s->text.p + s->pos;
+		piece->p = s->text.p != NULL ? s->text.p + s->pos : NULL;
 		piece->len = take;
 		s->pos += take;
 		if (s->pos == s->text.len)
@@ -505,7 +505,8 @@ static bool split_next(split_state* s, dd_string* piece)
 	{
 		kept--;
 	}
-	piece->p = s->text.p + start;
+	// Empty text may have no bytes at all, and C defines no arithmetic on a null pointer.
+	piece->p = s->text.p != NULL ? s->text.p + start : NULL;
 	piece->len = kept - start;
 	if (more)
 	{
@@ -1143,6 +1144,7 @@ dd_status txt_buffer_clear(txt_buffer* b)
 
 	undo_free(b);
 	b->undo_pos = 0;
+	b->saved_undo_pos = 0;
 	b->read_only = false;
 	txt_buffer_reset(b);
 	return DD_OK;
@@ -1292,6 +1294,7 @@ static void drop_redo(txt_buffer* b)
 		return;
 	}
 	const size_t keep = b->items[b->undo_pos].first;
+	if (b->saved_undo_pos > b->undo_pos) b->saved_undo_pos = SIZE_MAX;
 	for (size_t i = keep; i < b->step_count; ++i)
 	{
 		b->undo_live -= step_bytes(&b->steps[i]);
@@ -1350,7 +1353,8 @@ static void undo_trim(txt_buffer* b)
 		b->items[i].first -= first;
 	}
 	b->undo_pos -= drop;
-	b->saved_undo_pos = b->saved_undo_pos >= drop ? b->saved_undo_pos - drop : SIZE_MAX;
+	if (b->saved_undo_pos != SIZE_MAX)
+		b->saved_undo_pos = b->saved_undo_pos >= drop ? b->saved_undo_pos - drop : SIZE_MAX;
 	b->undo_live = live;
 }
 
@@ -1448,6 +1452,7 @@ void txt_group_end(txt_group* g)
 	}
 
 	// Edits after an undo drop the steps that were undone: the new steps move down over them.
+	if (b->saved_undo_pos > b->undo_pos) b->saved_undo_pos = SIZE_MAX;
 	const size_t keep = b->undo_pos < b->item_count ? b->items[b->undo_pos].first : g->first_step;
 	for (size_t i = keep; i < g->first_step; ++i)
 	{
@@ -3165,6 +3170,13 @@ bool txt_buffer_is_modified(const txt_buffer* b)
 void txt_buffer_set_modified(txt_buffer* b, const bool modified)
 {
 	b->modified = modified;
+}
+
+void txt_buffer_mark_saved(txt_buffer* b)
+{
+	LD_CHECK(!b->group_open);
+	b->saved_undo_pos = b->undo_pos;
+	b->modified = false;
 }
 
 bool txt_buffer_is_read_only(const txt_buffer* b)

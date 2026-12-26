@@ -13,7 +13,7 @@
 // UI_EV_CHANGE as the row the keyboard is on moves, and UI_EV_CANCEL for Escape. A submenu opens to the side of its row
 // as the pointer comes to it, and closes once the pointer has rested on another row for the theme's submenu delay.
 
-#include "ui_internal.h"
+#include "controls_internal.h"
 
 #include <math.h>
 
@@ -69,11 +69,6 @@ typedef struct menu_walk
 	menu_row held;
 	uint8_t keys[MENU_KEYS];
 } menu_walk;
-
-static dd_string menu_empty(void)
-{
-	return dd_string_make(NULL, 0);
-}
 
 /* Asks the menu's view for rows: a list's (section 0) or a dynamic section's. */
 static void menu_ask(menu_walk* w, uint32_t section)
@@ -150,7 +145,7 @@ static bool menu_row_of_entry(menu_walk* w, const ui_menu_entry* entry, menu_row
 		out->radio = command != NULL && (command->flags & UI_COMMAND_RADIO) == UI_COMMAND_RADIO;
 		out->disabled = !ui_ctx_command_enabled(c, entry->command);
 		out->detail = command != NULL ? ui_command_keys_text(command, dd_slice_u8_make(w->keys, sizeof w->keys))
-		                              : menu_empty();
+		                              : ui_ctrl_empty();
 		return true;
 	}
 	case UI_MENU_SEPARATOR: out->kind = MENU_ROW_SEPARATOR; return true;

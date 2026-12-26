@@ -26,16 +26,6 @@ enum
 
 /* ---- Shared ------------------------------------------------------------------------------------------------- */
 
-static dd_string nav_empty(void)
-{
-	return dd_string_make(NULL, 0);
-}
-
-static float nav_text_width(ui_ctx* c, dd_string text)
-{
-	return text.len != 0 ? ui_text_size(c, UI_FACE_BODY, text, INFINITY, false).width : 0.0f;
-}
-
 static void nav_more(ui_paint* p, ld_rectf r, bool open, bool hot, bool focus)
 {
 	ui_ctx* c = ui_paint_base(p);
@@ -58,19 +48,6 @@ static void nav_more(ui_paint* p, ld_rectf r, bool open, bool hot, bool focus)
 	{
 		ui_paint_focus_ring(p, r, (float)t->metrics.radius);
 	}
-}
-
-/* Text on one line of the body face, centred across box's height; the layout drawn, or null. */
-static const draw_text_layout* nav_text(ui_paint* p, ld_rectf box, dd_string text, ui_color color, uint32_t justify)
-{
-	ui_ctx* c = ui_paint_base(p);
-	float line = ui_text_line_height(c, UI_FACE_BODY);
-	if (text.len == 0 || box.width <= 0.0f)
-	{
-		return NULL;
-	}
-	return ui_paint_text(p, ui_rectf(box.x, box.y + (box.height - line) * 0.5f, box.width, line), UI_FACE_BODY, text,
-	                     color, justify, false);
 }
 
 /* The x of offset on the first line of a layout, in its pixels with the line's alignment. */
@@ -125,19 +102,6 @@ static dd_string nav_chars(dd_view_u8 chars)
 	const void* zero = chars.len != 0 ? memchr(chars.p, 0, chars.len) : NULL;
 	size_t len = zero != NULL ? (size_t)((const uint8_t*)zero - chars.p) : chars.len;
 	return dd_string_make(chars.p, len);
-}
-
-/* An entry's ground and border: the accent's where it has the keyboard. */
-static void nav_frame(ui_paint* p, ld_rectf b)
-{
-	ui_ctx* c = ui_paint_base(p);
-	const ui_theme* t = c->theme;
-	bool disabled = ui_ctx_disabled(c);
-	bool hot = ui_ctx_hot(c) && !disabled;
-	float radius = (float)t->metrics.radius;
-	ui_color border = ui_ctx_focused(c) ? t->accent : (hot ? t->border_hover : t->border);
-	ui_paint_round(p, b, radius, disabled ? ui_ctrl_color_fade(t->edit, 0.5f) : t->edit);
-	ui_paint_border(p, b, (float)t->metrics.border, radius, disabled ? ui_ctrl_color_fade(border, 0.5f) : border);
 }
 
 /* ---- UI_TABS ------------------------------------------------------------------------------------------------ */
@@ -268,7 +232,7 @@ static float tabs_height(const ui_ctx* c, const ui_def* d)
 static float tabs_natural(ui_ctx* c, const ui_def* d, const tab_info* tab)
 {
 	const ui_metrics* m = &c->theme->metrics;
-	float w = 2.0f * (float)m->pad_x + nav_text_width(c, tab->text);
+	float w = 2.0f * (float)m->pad_x + ui_ctrl_text_width(c, tab->text);
 	if (tab->icon != 0 || (tab->flags & UI_TAB_BUSY) != 0)
 	{
 		w += (float)m->icon + (tab->text.len != 0 ? (float)m->gap : 0.0f);
@@ -587,8 +551,8 @@ static void tabs_paint_tab(ui_paint* p, const ui_def* d, const ui_tabs_state* s,
 	}
 	if (ui_paint_clip_push(p, ui_rectf(x, r.y, ui_maxf(0.0f, right - x), r.height)))
 	{
-		(void)nav_text(p, ui_rectf(x, r.y, ui_maxf(0.0f, right - x), r.height), tab->text, ink,
-		               d->style == UI_TABS_DOCUMENT || closable ? UI_JUSTIFY_START : UI_JUSTIFY_CENTRE);
+		(void)ui_ctrl_paint_line_text(p, ui_rectf(x, r.y, ui_maxf(0.0f, right - x), r.height), tab->text, ink,
+		                              d->style == UI_TABS_DOCUMENT || closable ? UI_JUSTIFY_START : UI_JUSTIFY_CENTRE);
 		ui_paint_clip_pop(p);
 	}
 	if (selected)
@@ -1165,7 +1129,7 @@ static float crumbs_pad(const ui_ctx* c)
 static float crumbs_segment_width(ui_ctx* c, const ui_crumb_item* item)
 {
 	const ui_metrics* m = &c->theme->metrics;
-	float w = 2.0f * crumbs_pad(c) + nav_text_width(c, crumbs_text(item));
+	float w = 2.0f * crumbs_pad(c) + ui_ctrl_text_width(c, crumbs_text(item));
 	if (item->icon != 0)
 	{
 		w += (float)m->icon + (crumbs_text(item).len != 0 ? (float)m->gap : 0.0f);
@@ -1351,7 +1315,7 @@ static void crumbs_paint(ui_paint* p, const ui_def* d, void* state)
 	ui_color ink = disabled ? t->text_disabled : t->text;
 	ui_color muted = disabled ? t->text_disabled : t->text_muted;
 	crumb_layout lay;
-	nav_frame(p, b);
+	ui_ctrl_paint_entry_frame(p, t, b, false, disabled, ui_ctx_focused(c), hot, false, false);
 	if (s->editing != 0)
 	{
 		ui_line_paint(p, &s->line, ui_def_buffer(c, d), crumbs_box(c, b), UI_FACE_BODY, 0, ink, ui_def_label(c, d));
@@ -1386,8 +1350,8 @@ static void crumbs_paint(ui_paint* p, const ui_def* d, void* state)
 			ui_paint_icon(p, ui_rectf(x, r.y, (float)m->icon, r.height), item->icon, UI_FACE_ICONS, ink);
 			x += (float)m->icon + (float)m->gap;
 		}
-		(void)nav_text(p, ui_rectf(x, r.y, ui_maxf(0.0f, r.x + r.width - crumbs_pad(c) - x), r.height),
-		               crumbs_text(item), ink, UI_JUSTIFY_START);
+		(void)ui_ctrl_paint_line_text(p, ui_rectf(x, r.y, ui_maxf(0.0f, r.x + r.width - crumbs_pad(c) - x), r.height),
+		                              crumbs_text(item), ink, UI_JUSTIFY_START);
 		if (lay.chevron[i].width > 0.0f)
 		{
 			ld_rectf ch = lay.chevron[i];
@@ -1978,7 +1942,7 @@ static float commands_width(ui_ctx* c, const ui_def* d, const ui_command* comman
 		return (float)m->control;
 	}
 	text = commands_label(c, command->id, dd_slice_u8_make(storage, sizeof storage));
-	w = 2.0f * (float)m->pad_x + nav_text_width(c, text);
+	w = 2.0f * (float)m->pad_x + ui_ctrl_text_width(c, text);
 	if (command->icon != 0)
 	{
 		w += (float)m->icon + (text.len != 0 ? (float)m->gap : 0.0f);
@@ -2198,7 +2162,7 @@ static void commands_paint(ui_paint* p, const ui_def* d, void* state)
 			               t->accent);
 		}
 		text = commands_text_shown(d, command) ? commands_label(c, id, dd_slice_u8_make(storage, sizeof storage))
-		                                       : nav_empty();
+		                                       : ui_ctrl_empty();
 		if (text.len == 0)
 		{
 			ui_paint_icon(p, r, command->icon, UI_FACE_ICONS, ink);
@@ -2211,8 +2175,8 @@ static void commands_paint(ui_paint* p, const ui_def* d, void* state)
 				ui_paint_icon(p, ui_rectf(x, r.y, (float)m->icon, r.height), command->icon, UI_FACE_ICONS, ink);
 				x += (float)m->icon + (float)m->gap;
 			}
-			(void)nav_text(p, ui_rectf(x, r.y, ui_maxf(0.0f, r.x + r.width - x), r.height), text, ink,
-			               UI_JUSTIFY_START);
+			(void)ui_ctrl_paint_line_text(p, ui_rectf(x, r.y, ui_maxf(0.0f, r.x + r.width - x), r.height), text, ink,
+			                              UI_JUSTIFY_START);
 		}
 		if (s->focus == id)
 		{
@@ -2610,7 +2574,7 @@ static dd_string bar_words(const ui_ctx* c, const ui_menu_entry* entry)
 	sub = ui_ctx_menu(c, entry->menu);
 	if (sub == NULL)
 	{
-		return nav_empty();
+		return ui_ctrl_empty();
 	}
 	return sub->label != 0 ? ui_ctx_string(c, sub->label) : sub->text;
 }
@@ -2661,7 +2625,8 @@ static void bar_lay(ui_ctx* c, const ui_def* d, ld_rectf b, bar_layout* out)
 			continue;
 		}
 		w = 2.0f * pad +
-		    nav_text_width(c, ui_mnemonic_parse(bar_words(c, entry), dd_slice_u8_make(storage, sizeof storage)).text);
+		    ui_ctrl_text_width(c,
+		                       ui_mnemonic_parse(bar_words(c, entry), dd_slice_u8_make(storage, sizeof storage)).text);
 		out->menus[out->count] = entry->menu;
 		out->rects[out->count] = ui_rectf(x, b.y, w, b.height);
 		out->count += 1;
@@ -2812,7 +2777,7 @@ static void bar_paint(ui_paint* p, const ui_def* d, void* state)
 			ui_paint_round(p, ui_rectf_inset(r, 2.0f), (float)t->metrics.radius,
 			               open ? t->button_pressed : t->button_hover);
 		}
-		layout = nav_text(p, r, m.text, ink, UI_JUSTIFY_CENTRE);
+		layout = ui_ctrl_paint_line_text(p, r, m.text, ink, UI_JUSTIFY_CENTRE);
 		if (s->mnemonics != 0 && m.offset != UINT32_MAX)
 		{
 			float line = ui_text_line_height(c, UI_FACE_BODY);

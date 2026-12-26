@@ -1655,7 +1655,6 @@ static dd_status viewer_bind(ui_ctx* c, const ui_def* d, void* state, const ui_b
 	case UI_BOUND_DOCUMENT:
 	case UI_BOUND_DIFF:
 	case UI_BOUND_BYTES:
-	case UI_BOUND_CELLS:
 	case UI_BOUND_FORM: return DD_INVALID_ARGUMENT;
 	}
 	return DD_INVALID_ARGUMENT;

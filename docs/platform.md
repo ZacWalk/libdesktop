@@ -243,14 +243,25 @@ success it did not have.
 
 ## Drawing and presenting
 
+`pf_tone_mapper_apply` converts 8- or 10-bit 4:2:0 through a colour cube on a worker's own Direct3D 11 compute
+device. It reads back opaque pixels for the layer rasteriser, independent of window presentation. A worker reuses
+one mapper across frames. Without compute support (including SDL) the caller converts in software.
+
 A window's ui draws each frame as a layer for each view (`ui_window_frame`), which the platform keeps, draws again over
 their damage on draw's rasteriser and composes as [drawing](design.md#drawing) says. Each surface - the window and each
 popup - is a short list of its layers' pictures, which the backend shows ([the platforms](design.md#the-platforms))
 through one device for every window, refusing a software one - WARP, llvmpipe, SwiftShader - since the rasteriser is
-faster. On Windows, Direct3D 11 composites each surface's list - a clear of the ground and one picture for each layer,
-whose fills, text, pictures and video the rasteriser drew - uploading only what changed of each layer's picture; the
-shaders for fills, the glyph atlas's coverage, graded pictures, panoramas and planar video are there for lists that
-carry them, which the platform's composite does not yet make. A list the shaders cannot draw, or a picture past the
+faster. On Windows, Direct3D 11 composites the ground and the layers, uploading only changed pixels.
+
+`pf_video_surface_create` converts a progressive NV12 or P010 decoder slice on the decode device, optionally
+through an HDR cube. The renderer opens the shared RGBA picture, synchronises the GPU copy with a keyed mutex
+and scales it on the GPU. `pf_video_surface_set_frame` keeps the owner alive in the texture table. The first
+opaque, square-cornered video image outside a nested group is drawn through a clipped opening in the layer.
+Subtitles and controls stay above it. Unchanged overlay commands and texture versions need no new upload.
+Screenshots, software rendering, unsupported placements and failed imports request CPU pixels on demand.
+When creation fails or on SDL, the caller supplies ordinary frame pixels instead.
+
+A list the shaders cannot draw, or a picture past the
 device's largest texture (16384 pixels a side at feature level 11, 8192 below), is drawn by the rasteriser over the
 frame's damage into the window's surface, and only what the back buffer lacks is copied to it. A window whose GPU
 present failed draws on the CPU until it has another size or there is another device; one larger than the device's
@@ -504,7 +515,7 @@ library alone.
 
 ### What a build needs
 
-- **Windows**: the Windows SDK, whose newest `fxc` compiles the twelve shaders in `src/platform/win/shaders/` - without
+- **Windows**: the Windows SDK, whose newest `fxc` compiles the shaders in `src/platform/win/shaders/` - without
   it the configuration stops - and the cursors in `src/platform/win/res/`, which become C arrays (`pf_cursor_<name>`).
 - **macOS**: AppKit, Foundation, ImageIO and CoreGraphics; the Objective-C compiles with ARC.
 - **SDL3** 3.4.22, off Windows: a release archive pinned by SHA-256 in `cmake/dd-dependencies.json`, built static by

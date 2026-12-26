@@ -21,7 +21,6 @@
 extern const dd_test_suite ui_documents_code_suite;
 extern const dd_test_suite ui_documents_diff_suite;
 extern const dd_test_suite ui_documents_hex_suite;
-extern const dd_test_suite ui_documents_cells_suite;
 
 /* ---- Helpers -------------------------------------------------------------------------------------------------- */
 
@@ -346,8 +345,8 @@ static const dd_test_suite markdown_suite = {"documents_markdown", markdown_case
 typedef struct ta_view
 {
 	ui_view view;
-	ui_text_area_state ta;
-	ui_text_area_state ta2;
+	ui_edit_state ta;
+	ui_edit_state ta2;
 	char text[1024];
 	char text2[64];
 	uint8_t undo[1024];
@@ -355,8 +354,9 @@ typedef struct ta_view
 
 static const ui_def ta_defs[] = {
 	{.kind = UI_COLUMN, .children = 2, .gap = 8},
-	{.kind = UI_TEXT_AREA,
+	{.kind = UI_EDIT,
      .id = ID_TA,
+     .style = UI_EDIT_MULTILINE,
      .state = offsetof(ta_view, ta),
      .height = 120,
      .buffer = offsetof(ta_view, text),
@@ -364,8 +364,9 @@ static const ui_def ta_defs[] = {
      .extra = offsetof(ta_view, undo),
      .extra_capacity = sizeof(((ta_view*)0)->undo),
      .text = DD_STR("Notes")},
-	{.kind = UI_TEXT_AREA,
+	{.kind = UI_EDIT,
      .id = ID_TA2,
+     .style = UI_EDIT_MULTILINE,
      .state = offsetof(ta_view, ta2),
      .buffer = offsetof(ta_view, text2),
      .capacity = sizeof(((ta_view*)0)->text2)},
@@ -574,8 +575,7 @@ static const dd_test_suite text_area_suite = {"documents_text_area", text_area_c
 const dd_test_suite* const* ui_family_documents_suites(size_t* count)
 {
 	static const dd_test_suite* const suites[] = {
-		&markdown_suite,          &text_area_suite,        &ui_documents_code_suite,
-		&ui_documents_diff_suite, &ui_documents_hex_suite, &ui_documents_cells_suite,
+		&markdown_suite, &text_area_suite, &ui_documents_code_suite, &ui_documents_diff_suite, &ui_documents_hex_suite,
 	};
 	*count = sizeof suites / sizeof suites[0];
 	return suites;

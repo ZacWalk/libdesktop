@@ -88,9 +88,9 @@ void web_async_session_destroy(web_async_session* session, const dd_allocator* a
 dd_status web_async_get(web_async_session* session, dd_string url, const web_request* options,
                         const web_async_callbacks* callbacks, uint64_t* id, dd_error* error);
 
-// Cancels the request id names. No callback but released that has not started by the time this returns is made, and the
-// transfer is dropped; one already running may still be, so the request's ctx is freed in released. An id that no
-// longer names a request does nothing.
+// Cancels the request id names. No callback but released starts after this returns, except one the session was already
+// entering as it was called, and the transfer is dropped; one running or being entered may still finish, so the
+// request's ctx is freed in released. An id that no longer names a request does nothing.
 void web_async_cancel(web_async_session* session, uint64_t id);
 
 // Cancels every request in flight and returns once none of their callbacks is running or still to come. A callback must

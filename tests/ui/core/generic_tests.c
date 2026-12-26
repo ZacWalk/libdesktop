@@ -37,11 +37,9 @@ static size_t state_struct_size(ui_kind kind)
 	case UI_BUTTON: return sizeof(ui_button_state);
 	case UI_CHECK: return sizeof(ui_check_state);
 	case UI_RADIO: return sizeof(ui_radio_state);
-	case UI_ONOFF: return sizeof(ui_onoff_state);
 	case UI_SLIDER: return sizeof(ui_slider_state);
 	case UI_PROGRESS: return sizeof(ui_progress_state);
 	case UI_EDIT: return sizeof(ui_edit_state);
-	case UI_TEXT_AREA: return sizeof(ui_text_area_state);
 	case UI_NUMBER: return sizeof(ui_number_state);
 	case UI_DROPDOWN: return sizeof(ui_dropdown_state);
 	case UI_COLOR: return sizeof(ui_color_state);
@@ -53,16 +51,11 @@ static size_t state_struct_size(ui_kind kind)
 	case UI_LIST: return sizeof(ui_list_state);
 	case UI_TABLE: return sizeof(ui_table_state);
 	case UI_TILES: return sizeof(ui_tiles_state);
-	case UI_TREE: return sizeof(ui_tree_state);
 	case UI_PROPERTIES: return sizeof(ui_properties_state);
-	case UI_TRANSCRIPT: return sizeof(ui_transcript_state);
 	case UI_CODE: return sizeof(ui_code_state);
 	case UI_DIFF: return sizeof(ui_diff_state);
 	case UI_HEX: return sizeof(ui_hex_state);
-	case UI_CELLS: return sizeof(ui_cells_state);
 	case UI_VIEWER: return sizeof(ui_viewer_state);
-	case UI_VIDEO: return sizeof(ui_video_state);
-	case UI_FRAMEBUFFER: return sizeof(ui_framebuffer_state);
 	case UI_CHART: return sizeof(ui_chart_state);
 	case UI_FORM: return sizeof(ui_form_state);
 	case UI_CANVAS: return sizeof(ui_canvas_state);
@@ -175,7 +168,7 @@ typedef struct sink_view
 	ui_button_state flat;
 	ui_check_state check;
 	ui_radio_state radio;
-	ui_onoff_state onoff;
+	ui_check_state onoff;
 	ui_slider_state slider;
 	ui_progress_state progress;
 	ui_edit_state edit;
@@ -211,7 +204,11 @@ static const ui_def sink_def[] = {
 	{.kind = UI_RADIO, .children = 2, .id = SINK_RADIO, .state = offsetof(sink_view, radio)},
 	{.kind = UI_LABEL, .id = SINK_CHOICE_ONE, .text = DD_STR("One")},
 	{.kind = UI_LABEL, .id = SINK_CHOICE_TWO, .text = DD_STR("Two")},
-	{.kind = UI_ONOFF, .id = SINK_ONOFF, .state = offsetof(sink_view, onoff), .text = DD_STR("Switch")},
+	{.kind = UI_CHECK,
+     .id = SINK_ONOFF,
+     .style = UI_CHECK_SWITCH,
+     .state = offsetof(sink_view, onoff),
+     .text = DD_STR("Switch")},
 	{.kind = UI_SLIDER,
      .id = SINK_SLIDER,
      .width = 200,

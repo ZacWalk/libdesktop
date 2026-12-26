@@ -29,18 +29,6 @@ enum
 
 /* ---- Shared ------------------------------------------------------------------------------------------------- */
 
-static dd_string plain_empty(void)
-{
-	return dd_string_make(NULL, 0);
-}
-
-static void plain_live(ui_control* control, uint32_t bits, bool on)
-{
-	uint32_t live = control->live;
-	live = on ? (live | bits) : (live & ~bits);
-	control->live = (uint16_t)live;
-}
-
 /* Pixels of the layer as dips: a length. */
 static float plain_dips(const ui_ctx* c, float pixels)
 {
@@ -171,7 +159,7 @@ typedef struct label_geometry
 
 static dd_string label_text(const ui_ctx* c, const ui_def* d, const ui_label_state* s)
 {
-	return ui_def_shown_text(c, d, s != NULL ? s->bound : plain_empty());
+	return ui_def_shown_text(c, d, s != NULL ? s->bound : ui_ctrl_empty());
 }
 
 static uint32_t label_justify(const ui_def* d)
@@ -433,29 +421,10 @@ static void label_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef a
 static void label_paint_badge(ui_paint* p, const ui_def* d, const ui_label_state* s)
 {
 	ui_ctx* c = ui_paint_base(p);
-	ld_rectf b = s->control.bounds;
-	ui_face face = ui_text_style_face(d->style);
-	dd_string text = label_text(c, d, s);
-	float pad = label_badge_pad(c);
-	ld_sizef size = ui_text_size(c, face, text, INFINITY, false);
-	float width = ui_minf(b.width, size.width + 2.0f * pad);
-	float height = ui_minf(b.height, ui_text_line_height(c, face) + 2.0f);
-	uint32_t justify = label_justify(d);
-	float x = b.x;
-	ld_rectf badge;
-	if (justify == (uint32_t)UI_JUSTIFY_CENTRE)
-	{
-		x = b.x + (b.width - width) * 0.5f;
-	}
-	else if (justify == (uint32_t)UI_JUSTIFY_END)
-	{
-		x = b.x + b.width - width;
-	}
-	badge = ui_rectf(x, b.y + (b.height - height) * 0.5f, width, height);
-	ui_paint_round(p, badge, height * 0.5f,
-	               ui_ctx_disabled(c) ? ui_ctrl_color_fade(c->theme->badge, 0.5f) : c->theme->badge);
-	(void)ui_paint_text(p, badge, face, text, ui_ctx_disabled(c) ? c->theme->text_disabled : c->theme->badge_text,
-	                    UI_JUSTIFY_CENTRE, false);
+	const bool disabled = ui_ctx_disabled(c);
+	ui_ctrl_paint_badge(p, s->control.bounds, ui_text_style_face(d->style), label_text(c, d, s), label_justify(d),
+	                    label_badge_pad(c), disabled ? ui_ctrl_color_fade(c->theme->badge, 0.5f) : c->theme->badge, 0,
+	                    disabled ? c->theme->text_disabled : c->theme->badge_text);
 }
 
 static void label_paint(ui_paint* p, const ui_def* d, void* state)
@@ -662,7 +631,7 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 				ui_input_focus(ic);
 			}
 			s->selecting = LABEL_PRESSING;
-			plain_live(&s->control, UI_PRESSED, true);
+			ui_ctrl_live(&s->control, UI_PRESSED, true);
 			ui_input_capture(ic);
 			ui_ctx_dirty(c);
 			return true;
@@ -716,7 +685,7 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 		}
 		if (link_style)
 		{
-			plain_live(&s->control, UI_PRESSED, false);
+			ui_ctrl_live(&s->control, UI_PRESSED, false);
 			ui_ctx_dirty(c);
 			if (pressing && ui_ctx_contains(c, in->at))
 			{
@@ -739,7 +708,7 @@ static bool label_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui
 	}
 	case UI_IN_CAPTURE_LOST:
 		s->selecting = 0;
-		plain_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		return true;
 	case UI_IN_KEY_DOWN:
@@ -814,7 +783,7 @@ static dd_status label_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bo
 	switch (bound->kind)
 	{
 	case UI_BOUND_NONE:
-		s->bound = plain_empty();
+		s->bound = ui_ctrl_empty();
 		s->generation = 0;
 		break;
 	case UI_BOUND_TEXT:
@@ -825,7 +794,6 @@ static dd_status label_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bo
 	case UI_BOUND_DOCUMENT:
 	case UI_BOUND_DIFF:
 	case UI_BOUND_BYTES:
-	case UI_BOUND_CELLS:
 	case UI_BOUND_PIXELS:
 	case UI_BOUND_FORM: return DD_INVALID_ARGUMENT;
 	}
@@ -1014,37 +982,248 @@ const ui_kind_ops* ui_ops_icon(void)
 
 /* ---- UI_PICTURE --------------------------------------------------------------------------------------------- */
 
+static bool picture_is_video(const ui_def* d)
+{
+	return d->style == UI_PICTURE_VIDEO;
+}
+
+static bool picture_is_pixels(const ui_picture_state* s)
+{
+	return s != NULL && ui_ctrl_pixels_has(&s->pixels);
+}
+
+static uint64_t picture_key(const ui_picture_state* s)
+{
+	return (uint64_t)(uintptr_t)(const void*)s;
+}
+
+static ld_sizef picture_shown(const ui_picture_state* s)
+{
+	int32_t width;
+	int32_t height;
+	float aspect;
+	if (s == NULL)
+	{
+		return ui_sizef(0.0f, 0.0f);
+	}
+	if (picture_is_pixels(s))
+	{
+		width = s->pixels.image.width;
+		height = s->pixels.image.height;
+		aspect = s->pixels.aspect;
+	}
+	else
+	{
+		width = s->size.width;
+		height = s->size.height;
+		aspect = s->aspect;
+	}
+	if (width <= 0 || height <= 0)
+	{
+		return ui_sizef(0.0f, 0.0f);
+	}
+	return ui_sizef((float)width * (aspect > 0.0f ? aspect : 1.0f), (float)height);
+}
+
+static ld_rect picture_fit_pixels(ld_sizef shown, ld_rect box, uint32_t fit)
+{
+	const float box_width = (float)(box.right - box.left);
+	const float box_height = (float)(box.bottom - box.top);
+	float scale;
+	float width;
+	float height;
+	ld_rect r;
+	memset(&r, 0, sizeof r);
+	if (shown.width <= 0.0f || shown.height <= 0.0f || box_width <= 0.0f || box_height <= 0.0f)
+	{
+		return r;
+	}
+	scale = ui_minf(box_width / shown.width, box_height / shown.height);
+	switch (fit)
+	{
+	case UI_FIT_STRETCH: return box;
+	case UI_FIT_COVER: scale = ui_maxf(box_width / shown.width, box_height / shown.height); break;
+	case UI_FIT_INTEGER: scale = floorf(scale) >= 1.0f ? floorf(scale) : scale; break;
+	case UI_FIT_CONTAIN:
+	default: break;
+	}
+	width = shown.width * scale;
+	height = shown.height * scale;
+	r.left = box.left + (int32_t)floorf((box_width - width) * 0.5f);
+	r.top = box.top + (int32_t)floorf((box_height - height) * 0.5f);
+	r.right = r.left + (int32_t)floorf(width + 0.5f);
+	r.bottom = r.top + (int32_t)floorf(height + 0.5f);
+	return r;
+}
+
+static draw_sampler picture_sampler(ld_rect dst, ld_sizef shown, bool smooth)
+{
+	const float width = (float)(dst.right - dst.left);
+	const float height = (float)(dst.bottom - dst.top);
+	if (!smooth || (fabsf(width - shown.width) < 0.5f && fabsf(height - shown.height) < 0.5f))
+	{
+		return DRAW_SAMPLER_POINT;
+	}
+	return DRAW_SAMPLER_BILINEAR;
+}
+
+static void picture_drop_pixels(ui_ctx* c, ui_picture_state* s)
+{
+	if (s->own_texture != 0 && s->texture.generation != 0 && c->host != NULL && c->host->texture_drop != NULL)
+	{
+		c->host->texture_drop(c->host->ctx, c->window, picture_key(s));
+	}
+	if (s->own_texture != 0)
+	{
+		memset(&s->texture, 0, sizeof s->texture);
+	}
+	s->own_texture = 0;
+	s->uploaded = 0;
+	s->upload_due = 0;
+}
+
+static void picture_video_settle(ui_picture_state* s)
+{
+	const bool pending = s->texture.generation == 0 || s->size.width <= 0 || s->size.height <= 0;
+	s->pending = (uint8_t)(pending ? 1 : 0);
+}
+
+static void picture_video_keep(ui_picture_state* s)
+{
+	s->laid_size = s->size;
+	s->laid_aspect = s->aspect;
+	s->laid_fit = s->fit;
+}
+
 static const char* picture_check(const ui_check* k)
 {
+	if (k->defs[k->row].style > UI_PICTURE_VIDEO)
+	{
+		return "unknown picture style";
+	}
 	return plain_check_state(k, "a picture needs a state");
+}
+
+static void picture_init(ui_ctx* c, const ui_def* d, void* state)
+{
+	ui_picture_state* s = (ui_picture_state*)state;
+	(void)c;
+	if (s == NULL)
+	{
+		return;
+	}
+	if (picture_is_pixels(s))
+	{
+		memset(&s->texture, 0, sizeof s->texture);
+		s->own_texture = 0;
+		s->uploaded = 0;
+		s->upload_due = 0;
+	}
+	else if (picture_is_video(d))
+	{
+		picture_video_settle(s);
+		picture_video_keep(s);
+	}
 }
 
 static void picture_update(ui_ctx* c, const ui_def* d, void* state)
 {
 	ui_picture_state* s = (ui_picture_state*)state;
-	(void)d;
-	if (s != NULL)
+	if (s == NULL)
 	{
-		s->pending = 0;
-		s->asked = 0;
+		return;
 	}
+	if (picture_is_video(d))
+	{
+		const bool was_pending = s->pending != 0;
+		const bool reshaped = s->size.width != s->laid_size.width || s->size.height != s->laid_size.height ||
+		                      s->aspect != s->laid_aspect || s->fit != s->laid_fit;
+		s->frames += 1;
+		picture_video_settle(s);
+		picture_video_keep(s);
+		if (was_pending != (s->pending != 0) || reshaped)
+		{
+			ui_ctx_relayout(c);
+		}
+		ui_ctx_dirty(c);
+		return;
+	}
+	s->pending = 0;
+	s->asked = 0;
 	ui_ctx_relayout(c);
 	ui_ctx_dirty(c);
 }
 
-/* As large as its pixels, in dips, where the application has given them; else what its row says. */
+/* As large as its pixels, in dips, where the application has given them; video and bound pixels stay within avail. */
 static void picture_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
 {
 	ui_ctx* c = ui_layout_base(l);
 	const ui_picture_state* s = (const ui_picture_state*)state;
-	(void)d;
-	(void)avail;
-	if (s == NULL || s->size.width <= 0 || s->size.height <= 0)
+	const ld_sizef shown = picture_shown(s);
+	if (shown.width <= 0.0f || shown.height <= 0.0f)
 	{
 		*out = ui_sizef(0.0f, 0.0f);
 		return;
 	}
-	*out = ui_sizef(plain_dips(c, (float)s->size.width), plain_dips(c, (float)s->size.height));
+	if (picture_is_video(d) || picture_is_pixels(s))
+	{
+		const float scale = c->scale > 0.0f ? c->scale : 1.0f;
+		ld_sizef want = ui_sizef(shown.width / scale, shown.height / scale);
+		if (want.width > avail.width && want.width > 0.0f)
+		{
+			want.height *= avail.width / want.width;
+			want.width = avail.width;
+		}
+		if (want.height > avail.height && want.height > 0.0f)
+		{
+			want.width *= avail.height / want.height;
+			want.height = avail.height;
+		}
+		*out = want;
+		return;
+	}
+	*out = ui_sizef(plain_dips(c, shown.width), plain_dips(c, shown.height));
+}
+
+static void picture_paint_overlay(ui_paint* p, ld_rect dst)
+{
+	ui_ctx* c = ui_paint_base(p);
+	const ui_reply* answer = NULL;
+	ui_event e;
+	memset(&e, 0, sizeof e);
+	e.type = (uint16_t)UI_EV_PAINT;
+	e.in.paint = (ui_paint_event){.rec = ui_paint_recorder(p),
+	                              .pixels = dst,
+	                              .scale = c->scale,
+	                              .now = c->now,
+	                              .text = c->host != NULL ? c->host->text : NULL,
+	                              .scratch = c->scratch};
+	(void)ui_query(c, &e, &answer);
+}
+
+static void picture_paint_media(ui_paint* p, const ui_picture_state* s, bool smooth)
+{
+	ui_ctx* c = ui_paint_base(p);
+	const ld_sizef shown = picture_shown(s);
+	ld_rect whole;
+	ld_rect dst;
+	ui_paint_salt(p, s->frames);
+	if (s->texture.generation == 0 || shown.width <= 0.0f)
+	{
+		return;
+	}
+	dst = picture_fit_pixels(shown, ui_paint_bounds(p), s->fit);
+	if (ld_rect_is_empty(dst))
+	{
+		return;
+	}
+	memset(&whole, 0, sizeof whole);
+	draw_list_image(ui_paint_recorder(p), s->texture, dst, whole, (int32_t)ui_px(c, s->radius),
+	                ui_ctx_disabled(c) ? 0.5f : 1.0f, picture_sampler(dst, shown, smooth));
+	if (s->overlay)
+	{
+		picture_paint_overlay(p, dst);
+	}
 }
 
 static void picture_paint(ui_paint* p, const ui_def* d, void* state)
@@ -1056,11 +1235,25 @@ static void picture_paint(ui_paint* p, const ui_def* d, void* state)
 	ld_rectf b;
 	ld_rect whole;
 	float alpha;
-	(void)d;
 	if (s == NULL)
 	{
 		return;
 	}
+	if (picture_is_pixels(s))
+	{
+		if (ui_ctrl_pixels_upload(c, picture_key(s), &s->pixels, &s->texture, &s->uploaded, &s->frames, &s->upload_due))
+		{
+			s->own_texture = 1;
+		}
+		picture_paint_media(p, s, s->smooth != 0);
+		return;
+	}
+	if (picture_is_video(d))
+	{
+		picture_paint_media(p, s, true);
+		return;
+	}
+	memset(&whole, 0, sizeof whole);
 	b = s->control.bounds;
 	texture = s->texture;
 	size = s->size;
@@ -1093,10 +1286,6 @@ static void picture_paint(ui_paint* p, const ui_def* d, void* state)
 			return;
 		}
 	}
-	whole.left = 0;
-	whole.top = 0;
-	whole.right = 0;
-	whole.bottom = 0;
 	alpha = ui_ctx_disabled(c) ? 0.5f : 1.0f;
 	ui_paint_image(p, texture, ui_fit_rect(size, 0, b, s->fit), whole, s->radius, alpha, DRAW_SAMPLER_BILINEAR);
 	if ((s->control.flags & UI_FOCUSABLE) != 0)
@@ -1121,6 +1310,7 @@ static bool picture_input(ui_input_ctx* ic, const ui_def* d, void* state, const 
 {
 	ui_ctx* c = ui_input_base(ic);
 	ui_picture_state* s = (ui_picture_state*)state;
+	const bool media = picture_is_video(d) || picture_is_pixels(s);
 	if (s == NULL || (ui_ctx_disabled(c) && in->kind != UI_IN_CAPTURE_LOST))
 	{
 		return false;
@@ -1136,8 +1326,13 @@ static bool picture_input(ui_input_ctx* ic, const ui_def* d, void* state, const 
 		{
 			ui_input_focus(ic);
 		}
+		if (media && in->clicks >= 2)
+		{
+			(void)ui_emit(ic, (uint16_t)UI_EV_OPEN, 0);
+			return true;
+		}
 		ui_input_capture(ic);
-		plain_live(&s->control, UI_PRESSED, true);
+		ui_ctrl_live(&s->control, UI_PRESSED, true);
 		ui_ctx_dirty(c);
 		return true;
 	case UI_IN_POINTER_UP:
@@ -1148,7 +1343,7 @@ static bool picture_input(ui_input_ctx* ic, const ui_def* d, void* state, const 
 			return false;
 		}
 		ui_input_release(ic);
-		plain_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		if (inside)
 		{
@@ -1157,7 +1352,7 @@ static bool picture_input(ui_input_ctx* ic, const ui_def* d, void* state, const 
 		return true;
 	}
 	case UI_IN_CAPTURE_LOST:
-		plain_live(&s->control, UI_PRESSED, false);
+		ui_ctrl_live(&s->control, UI_PRESSED, false);
 		ui_ctx_dirty(c);
 		return true;
 	case UI_IN_KEY_DOWN:
@@ -1174,6 +1369,41 @@ static bool picture_input(ui_input_ctx* ic, const ui_def* d, void* state, const 
 	}
 }
 
+static dd_status picture_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bound* bound)
+{
+	ui_picture_state* s = (ui_picture_state*)state;
+	if (s == NULL)
+	{
+		return DD_INVALID_ARGUMENT;
+	}
+	switch (bound->kind)
+	{
+	case UI_BOUND_NONE:
+		picture_drop_pixels(c, s);
+		memset(&s->pixels, 0, sizeof s->pixels);
+		ui_ctx_relayout(c);
+		ui_ctx_dirty(c);
+		return DD_OK;
+	case UI_BOUND_PIXELS:
+		if (picture_is_video(d) || !ui_ctrl_pixels_valid(&bound->as.pixels))
+		{
+			return DD_INVALID_ARGUMENT;
+		}
+		s->pixels = bound->as.pixels;
+		s->upload_due = 1;
+		ui_ctx_relayout(c);
+		ui_ctx_dirty(c);
+		return DD_OK;
+	case UI_BOUND_RECORDS:
+	case UI_BOUND_TEXT:
+	case UI_BOUND_DOCUMENT:
+	case UI_BOUND_DIFF:
+	case UI_BOUND_BYTES:
+	case UI_BOUND_FORM: return DD_INVALID_ARGUMENT;
+	}
+	return DD_INVALID_ARGUMENT;
+}
+
 static void picture_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 {
 	ui_picture_state* s = (ui_picture_state*)state;
@@ -1181,8 +1411,15 @@ static void picture_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t ke
 	(void)key;
 	if (s != NULL)
 	{
-		s->pending = 0;
-		s->asked = 0;
+		if (picture_is_pixels(s))
+		{
+			s->upload_due = 1;
+		}
+		else
+		{
+			s->pending = 0;
+			s->asked = 0;
+		}
 	}
 	ui_ctx_dirty(c);
 }
@@ -1191,9 +1428,29 @@ static void picture_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, 
 {
 	const ui_picture_state* s = (const ui_picture_state*)state;
 	(void)sc;
-	(void)d;
 	node->actions |= UI_CAN_PRESS;
-	if (s != NULL && s->pending != 0)
+	if (s == NULL)
+	{
+		return;
+	}
+	if (picture_is_video(d))
+	{
+		node->role = UI_ROLE_VIDEO;
+		node->actions |= UI_CAN_OPEN;
+		node->value = (double)s->frames;
+		if (s->texture.generation == 0)
+		{
+			node->state |= UI_STATE_BUSY;
+		}
+		return;
+	}
+	if (picture_is_pixels(s))
+	{
+		node->actions |= UI_CAN_OPEN;
+		node->value = (double)s->pixels.generation;
+		return;
+	}
+	if (s->pending != 0)
 	{
 		node->state |= UI_STATE_BUSY;
 	}
@@ -1201,29 +1458,47 @@ static void picture_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, 
 
 static dd_status picture_act(ui_input_ctx* ic, const ui_def* d, void* state, const ui_action* action)
 {
-	(void)state;
-	if (action->kind != UI_DO_PRESS)
+	const ui_picture_state* s = (const ui_picture_state*)state;
+	if (action->kind == UI_DO_PRESS)
 	{
-		return DD_UNSUPPORTED;
+		picture_press(ic, d);
+		return DD_OK;
 	}
-	picture_press(ic, d);
-	return DD_OK;
+	if (action->kind == UI_DO_OPEN && (picture_is_video(d) || picture_is_pixels(s)))
+	{
+		(void)ui_emit(ic, (uint16_t)UI_EV_OPEN, 0);
+		return DD_OK;
+	}
+	return DD_UNSUPPORTED;
+}
+
+static void picture_close(ui_ctx* c, const ui_def* d, void* state)
+{
+	ui_picture_state* s = (ui_picture_state*)state;
+	(void)d;
+	if (s != NULL)
+	{
+		picture_drop_pixels(c, s);
+	}
 }
 
 static const ui_kind_ops picture_ops = {
 	.kind = UI_PICTURE,
 	.state_size = sizeof(ui_picture_state),
 	.state_align = _Alignof(ui_picture_state),
-	.flags = UI_KIND_TEMPLATE | UI_KIND_PRESS,
+	.flags = UI_KIND_TEMPLATE | UI_KIND_BINDS | UI_KIND_PRESS,
 	.role = UI_ROLE_IMAGE,
 	.check = picture_check,
+	.init = picture_init,
 	.update = picture_update,
 	.measure = picture_measure,
 	.paint = picture_paint,
 	.input = picture_input,
+	.bind = picture_bind,
 	.changed = picture_changed,
 	.snapshot = picture_snapshot,
 	.act = picture_act,
+	.close = picture_close,
 };
 
 const ui_kind_ops* ui_ops_picture(void)
@@ -1490,7 +1765,6 @@ static void progress_paint(ui_paint* p, const ui_def* d, void* state)
 	track = ui_rectf(b.x, b.y + (b.height - thick) * 0.5f, b.width, thick);
 	radius = thick * 0.5f;
 	fill = progress_fill(c, s);
-	ui_paint_round(p, track, radius, c->theme->track);
 	if (s->indeterminate != 0)
 	{
 		float t = progress_cycle(c);
@@ -1498,16 +1772,14 @@ static void progress_paint(ui_paint* p, const ui_def* d, void* state)
 		float x0 = ui_maxf(track.x, track.x - run + (track.width + run) * t);
 		float x1 = ui_minf(track.x + track.width, track.x - run + (track.width + run) * t + run);
 		s->phase = t;
+		ui_paint_round(p, track, radius, c->theme->track);
 		if (x1 > x0)
 		{
 			ui_paint_round(p, ui_rectf(x0, track.y, x1 - x0, thick), radius, fill);
 		}
 		return;
 	}
-	if (progress_fraction(d, s) > 0.0f)
-	{
-		ui_paint_round(p, ui_rectf(track.x, track.y, track.width * progress_fraction(d, s), thick), radius, fill);
-	}
+	ui_ctrl_paint_bar(p, track, progress_fraction(d, s), fill);
 }
 
 static bool progress_tick(ui_ctx* c, const ui_def* d, void* state, double now)

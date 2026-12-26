@@ -71,6 +71,7 @@ if(LIBDESKTOP_BACKEND STREQUAL "win")
         src/platform/win/win_internal.h
         src/platform/win/win_core.c
         src/platform/win/win_d3d.c
+        src/platform/win/win_tone_map.c
         src/platform/win/win_present.c
         src/platform/win/win_stdio.c
         src/platform/win/win_system.c
@@ -143,10 +144,12 @@ if(LIBDESKTOP_BACKEND STREQUAL "win")
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win/shaders/*.hlsli")
     set(libdesktop_platform_shader_outputs "")
     foreach(shader IN ITEMS vs solid_ps circle_ps font_ps rgb_ps rgb_plain_ps rgb_bicubic_ps layer_ps
-        audio_vis_ps pano_ps yuv_ps yuv_bicubic_ps)
+        audio_vis_ps pano_ps yuv_ps yuv_bicubic_ps tone_map_cs)
         set(shader_src "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win/shaders/${shader}.hlsl")
         if(shader STREQUAL "vs")
             set(profile vs_4_0)
+        elseif(shader STREQUAL "tone_map_cs")
+            set(profile cs_5_0)
         else()
             set(profile ps_4_0)
         endif()

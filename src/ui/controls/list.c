@@ -6,20 +6,26 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: the collections of rows. UI_LIST draws each record from a template - the built-in detail row, or the one
-// the record's template field chooses - one height a grid lays out arithmetically, several heights a flow walks.
-// UI_TABLE draws a column for its title and each of its UI_USE_COLUMN fields under headings that sort and are sized
-// by dragging their edges. UI_TREE draws records with parent, depth and has-children fields, opened and closed by a
-// bit of each record's state byte, a closed record's descendants walked past; a UI_TABLE bound with parent or depth
-// fields is a tree's table, its first column indented and opened the same way. UI_PROPERTIES draws names and values
-// in groups the user closes, bound straight onto packed properties. The selection, keys, band, rename and drops are
-// the engine's (items.c).
+// the record's template field chooses - one height a grid lays out arithmetically, several heights a flow walks; when
+// styled UI_LIST_TREE, UI_LIST runs in tree mode with indentation, chevrons, expand/collapse, and optional UI_WRAP
+// detail panes. UI_TABLE draws a column for its title and each of its
+// UI_USE_COLUMN fields under headings that sort and are sized by dragging their edges; a UI_TABLE bound with parent or
+// depth fields is a tree's table, its first column indented and opened the same way. UI_PROPERTIES draws names and
+// values in groups the user closes, or inline wrapping bullets, bound straight onto packed properties. The selection,
+// keys, band, rename and drops are the engine's (items.c).
 
 #include "items.h"
 
 #include "libdesktop/text/strings.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <string.h>
+
+_Static_assert(offsetof(ui_list_state, items) == offsetof(ui_table_state, items),
+               "ui_table_state.items must match ui_list_state.items");
+_Static_assert(offsetof(ui_list_state, items) == offsetof(ui_properties_state, items),
+               "ui_properties_state.items must match ui_list_state.items");
 
 enum
 {
@@ -112,116 +118,36 @@ static void paint_record_ground(ui_paint* p, ui_items_call* k, const ui_items_lo
 	ui_items_paint_ground(p, k, look, rect, 0.0f);
 }
 
-/* ---- UI_LIST -------------------------------------------------------------------------------------------------- */
-
-typedef struct list_lines
+static bool paint_heading_spot(ui_paint* p, ui_items_call* k, const ui_items_spot* spot)
 {
-	const ui_binding* binding;
-	const ui_template* builtin;
-	float row;     /* the built-in row's height, and a template's that names none */
-	float heading; /* a section heading's; 0: none */
-	bool links;
-} list_lines;
-
-typedef struct list_call
-{
-	ui_items_call k;
-	list_lines lines;
-} list_call;
-
-/* A template's row height: its own, or the list's. */
-static float template_row(const ui_template* t, float row)
-{
-	return t != NULL && t->height > 0 ? (float)t->height : row;
-}
-
-static float link_heading_height(const ui_section* s, float heading)
-{
-	return (s->flags & UI_SECTION_NO_HEADING) != 0 ? 0.0f : s->title.len != 0 ? heading : 8.0f;
-}
-
-static bool list_visit_link_headings(const ui_items_call* k, const ui_items_spot* spot, ui_items_visit_fn* fn,
-                                     void* ctx)
-{
-	const ui_binding* b = &k->items->binding;
-	uint32_t first = spot->section;
-	while (first > 0 && b->sections[first - 1].first == spot->position && b->sections[first - 1].count == 0)
-	{
-		--first;
-	}
-	ui_items_spot part = *spot;
-	for (uint32_t i = first; i <= spot->section; ++i)
-	{
-		part.section = i;
-		part.rect.height = link_heading_height(&b->sections[i], k->geo.heading);
-		if (part.rect.height > 0.0f && !fn(ctx, &part))
-		{
-			return false;
-		}
-		part.rect.y += part.rect.height;
-	}
+	uint8_t store[160];
+	ld_string_buf text = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
+	const ld_rectf rect = ui_items_to_view(&k->geo, spot->rect);
+	const ui_items_heading h = ui_items_heading_at(k, spot, &text);
+	ui_paint_part(p, ui_items_part(UI_ITEMS_PART_HEADING, ((uint64_t)spot->section << 32) | spot->position), rect);
+	ui_items_paint_heading(p, k, rect, &h);
 	return true;
 }
 
-static void list_line(void* ctx, uint32_t position, uint32_t* walk, ui_items_line* out)
+/* Every record changed: the keys indexed again, the selection counted again. */
+static void items_changed_all(ui_items* it)
 {
-	const list_lines* L = (const list_lines*)ctx;
-	const ui_binding* b = L->binding;
-	uint32_t section = *walk;
-	out->heading = 0.0f;
-	out->group = UINT32_MAX;
-	out->depth = 0;
-	const uint32_t count = b->order != NULL ? b->order_count : b->count;
-	out->height = position < count ? template_row(ui_template_choose(b, position, L->builtin), L->row) : 0.0f;
-	if (b->section_count != 0)
-	{
-		while (section + 1 < b->section_count && position >= b->sections[section].first + b->sections[section].count)
-		{
-			if (L->links && b->sections[section].first == position)
-			{
-				out->heading += link_heading_height(&b->sections[section], L->heading);
-			}
-			section += 1;
-		}
-		if (position == b->sections[section].first && L->heading > 0.0f)
-		{
-			out->heading += L->links ? link_heading_height(&b->sections[section], L->heading) : L->heading;
-		}
-		if ((b->sections[section].flags & UI_SECTION_COLLAPSED) != 0)
-		{
-			out->height = 0.0f;
-		}
-		out->group = section;
-	}
-	*walk = section;
+	ui_items_forget(it);
+	ui_items_sync_selection(it);
 }
 
-/* The default row height: the theme's, or what the primary template asks for the first record. */
-static float list_row(ui_ctx* c, const ui_list_state* s, float width)
+static void rows_selection(ui_ctx* c, const ui_def* d, void* state)
 {
-	const ui_binding* b = &s->items.binding;
-	const uint8_t* first = ui_binding_at(b, 0);
-	float row = (float)c->theme->metrics.row;
-	if (first != NULL)
-	{
-		const ui_template* tpl = b->templates != NULL && b->template_count != 0 ? &b->templates[0]
-		                                                                        : ui_template_detail();
-		const ld_sizef asked = ui_template_measure(c, tpl, b, first, width);
-		row = ui_maxf(row, ceilf(asked.height));
-	}
-	return row;
+	(void)d;
+	ui_items_sync_selection(&((ui_list_state*)state)->items);
+	ui_ctx_dirty(c);
 }
 
-static ld_rectf list_title(const ui_items_call* k, uint32_t position, ld_rectf cell)
+static void rows_close(ui_ctx* c, const ui_def* d, void* state)
 {
-	const ui_binding* b = &k->items->binding;
-	ld_rectf out;
-	if (ui_template_find(k->c, ui_template_choose(b, position, ui_template_detail()), b, ui_items_record(b, position),
-	                     cell, UI_USE_TITLE, &out))
-	{
-		return out;
-	}
-	return cell;
+	(void)c;
+	(void)d;
+	ui_items_close(&((ui_list_state*)state)->items);
 }
 
 static void rows_arrange_content(ui_items_call* k)
@@ -245,354 +171,9 @@ static void rows_reveal(ui_items_call* k, uint64_t key)
 	}
 }
 
-static void list_call_at(ui_ctx* c, ui_input_ctx* input, const ui_def* d, ui_list_state* s, ld_rectf area,
-                         list_call* lc)
-{
-	ui_items_call* k = &lc->k;
-	const ui_binding* b = &s->items.binding;
-	const float row = list_row(c, s, area.width);
-	bool uniform = true;
-	uint32_t i;
-	memset(lc, 0, sizeof *lc);
-	k->c = c;
-	k->input = input;
-	k->d = d;
-	k->control = &s->control;
-	k->items = &s->items;
-	k->kind = UI_LIST;
-	k->role = UI_ROLE_LIST_ITEM;
-	k->title = list_title;
-	k->self = s;
-	k->parent_scroll = (d->flags & UI_SCROLL_CONTENT) != 0;
-	k->no_bar = k->parent_scroll;
-	for (i = 0; b->templates != NULL && i < b->template_count; ++i)
-	{
-		if (template_row(&b->templates[i], row) != template_row(&b->templates[0], row))
-		{
-			uniform = false;
-		}
-	}
-	s->row = b->templates != NULL && b->template_count != 0 ? template_row(&b->templates[0], row) : row;
-	rows_grid(c, &s->items, area, s->row, &k->geo);
-	const bool links = (s->control.flags & UI_LIST_LINKS) != 0;
-	if (links)
-	{
-		k->link_headings = list_visit_link_headings;
-	}
-	if (!uniform || links)
-	{
-		lc->lines.binding = b;
-		lc->lines.builtin = ui_template_detail();
-		lc->lines.row = row;
-		lc->lines.heading = k->geo.heading;
-		lc->lines.links = links;
-		k->geo.mode = UI_ITEMS_FLOW;
-		k->geo.line = list_line;
-		k->geo.line_ctx = &lc->lines;
-		k->geo.walk = 0;
-		k->geo.trailing_heading = links && b->section_count != 0 && b->sections[b->section_count - 1].count == 0 &&
-		                          (b->order != NULL ? b->order_count : b->count) < UINT32_MAX;
-	}
-	if (k->parent_scroll)
-	{
-		k->geo.offset = (ld_pointf){0};
-	}
-	else if (s->split_rail.width > 0.0f)
-	{
-		k->track_inset = ui_clampf(ui_rail_seam(s->split_rail) - area.y, 0.0f, area.height);
-		k->geo.width = ui_maxf(0.0f, area.width - s->split_rail.width);
-		k->geo.cell_width = k->geo.width;
-	}
-	else
-	{
-		rows_bar(c, &s->items, &k->geo);
-	}
-}
-
-static void list_call_make(ui_ctx* c, ui_input_ctx* input, const ui_def* d, ui_list_state* s, list_call* lc)
-{
-	list_call_at(c, input, d, s, s->control.bounds, lc);
-}
-
-static void list_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
-{
-	rows_measure(l, d, state, avail, out);
-	if ((d->flags & UI_SCROLL_CONTENT) != 0)
-	{
-		ui_list_state* s = state;
-		list_call lc;
-		list_call_at(ui_layout_base(l), NULL, d, s, ui_rectf(0.0f, 0.0f, out->width, 0.0f), &lc);
-		const float row = lc.k.geo.mode == UI_ITEMS_FLOW ? lc.lines.row : lc.k.geo.cell_height;
-		const float heading = lc.k.geo.heading;
-		if (s->items.stale != 0 || s->measured_row != row || s->measured_heading != heading)
-		{
-			s->content_height = ui_items_extent(&lc.k.geo);
-			s->measured_row = row;
-			s->measured_heading = heading;
-		}
-		out->height = s->content_height;
-	}
-}
-
-static void list_init(ui_ctx* c, const ui_def* d, void* state)
-{
-	list_call lc;
-	list_call_make(c, NULL, d, (ui_list_state*)state, &lc);
-	ui_items_init(&lc.k);
-}
-
-static void list_arrange(ui_layout* l, const ui_def* d, void* state, ld_rectf bounds)
-{
-	list_call lc;
-	(void)bounds;
-	list_call_make(ui_layout_base(l), NULL, d, (ui_list_state*)state, &lc);
-	lc.k.layout = l;
-	if (lc.k.parent_scroll)
-	{
-		rows_arrange_content(&lc.k);
-		return;
-	}
-	rows_arrange(&lc.k);
-}
-
-typedef struct rows_walk
-{
-	ui_paint* p;
-	ui_items_call* k;
-	const ui_template* builtin;
-} rows_walk;
-
-static bool paint_heading_spot(ui_paint* p, ui_items_call* k, const ui_items_spot* spot)
-{
-	uint8_t store[160];
-	ld_string_buf text = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
-	const ld_rectf rect = ui_items_to_view(&k->geo, spot->rect);
-	const ui_items_heading h = ui_items_heading_at(k, spot, &text);
-	ui_paint_part(p, ui_items_part(UI_ITEMS_PART_HEADING, ((uint64_t)spot->section << 32) | spot->position), rect);
-	ui_items_paint_heading(p, k, rect, &h);
-	return true;
-}
-
-static bool paint_link_heading(void* ctx, const ui_items_spot* spot)
-{
-	const rows_walk* w = ctx;
-	const ui_items_call* k = w->k;
-	const ui_section* s = &k->items->binding.sections[spot->section];
-	const ld_rectf r = ui_items_to_view(&k->geo, spot->rect);
-	ui_paint_part(w->p, ui_items_part(UI_ITEMS_PART_HEADING, ((uint64_t)spot->section << 32) | spot->position), r);
-	ui_paint_rect(w->p, ui_rectf(r.x, r.y + 3.0f, r.width, 1.0f), k->c->theme->divider);
-	if (s->title.len != 0)
-	{
-		ui_items_paint_line(w->p, ui_rectf(r.x + 4.0f, r.y + 4.0f, ui_maxf(0.0f, r.width - 8.0f), r.height - 4.0f),
-		                    UI_FACE_BODY, s->title, k->c->theme->text_muted, UI_JUSTIFY_START);
-	}
-	return true;
-}
-
-static bool list_visit(void* ctx, const ui_items_spot* spot)
-{
-	rows_walk* w = (rows_walk*)ctx;
-	ui_items_call* k = w->k;
-	const ui_binding* b = &k->items->binding;
-	const ld_rectf rect = ui_items_to_view(&k->geo, spot->rect);
-	const uint8_t* record;
-	uint64_t key;
-	uint8_t state;
-	ui_items_look look;
-	if (spot->kind == UI_ITEMS_SPOT_HEADING)
-	{
-		if ((k->control->flags & UI_LIST_LINKS) != 0 && spot->section < b->section_count)
-		{
-			return list_visit_link_headings(k, spot, paint_link_heading, ctx);
-		}
-		return paint_heading_spot(w->p, k, spot);
-	}
-	record = ui_items_record(b, spot->position);
-	key = ui_record_key(b, record);
-	state = ui_record_state(b, record);
-	look = ui_items_look_of(k, state, key);
-	ui_paint_part(w->p, ui_items_part(UI_ITEMS_PART_RECORD, key), rect);
-	paint_record_ground(w->p, k, &look, rect);
-	ui_template_paint(w->p, ui_template_choose(b, spot->position, w->builtin), b, record, key, rect,
-	                  look.selected ? (uint8_t)(state | UI_ITEM_SELECTED) : state);
-	if (k->items->renaming == key)
-	{
-		ui_items_paint_rename(w->p, k, spot->position, rect);
-	}
-	return true;
-}
-
-/* Paints rows: what shows of them, clipped to their area, then the band and the bar. */
-static void rows_paint(ui_paint* p, ui_items_call* k, ui_items_visit_fn* visit, const ui_template* builtin)
-{
-	rows_walk w;
-	const bool clipped = ui_paint_clip_push(p, k->geo.area);
-	ui_items_check_base(&k->items->binding);
-	w.p = p;
-	w.k = k;
-	w.builtin = builtin;
-	ui_items_visit(&k->geo, ui_items_viewport(k), visit, &w);
-	ui_items_paint_band(p, k);
-	if (clipped)
-	{
-		ui_paint_clip_pop(p);
-	}
-	if (!k->parent_scroll)
-	{
-		ui_paint_part(p, ui_items_part(UI_ITEMS_PART_BAR, 0), k->geo.area);
-		ui_scroller_paint(p, &k->items->scroll, ui_items_scroll_bounds(k));
-	}
-}
-
-static void list_paint(ui_paint* p, const ui_def* d, void* state)
-{
-	list_call lc;
-	list_call_make(ui_paint_base(p), NULL, d, (ui_list_state*)state, &lc);
-	rows_paint(p, &lc.k, list_visit, ui_template_detail());
-}
-
-/* A press on a section's heading opens or closes it, through the view: the sections are the application's. */
-static bool heading_press(ui_items_call* k, const ui_input* in)
-{
-	ui_items_spot spot;
-	if (in->kind != UI_IN_POINTER_DOWN || in->button != UI_POINTER_LEFT || k->items->renaming != 0 ||
-	    !ld_rectf_contains(k->geo.area, in->at))
-	{
-		return false;
-	}
-	spot = ui_items_hit(&k->geo, ui_items_to_content(&k->geo, in->at));
-	if (spot.kind != UI_ITEMS_SPOT_HEADING)
-	{
-		return false;
-	}
-	ui_input_focus(k->input);
-	if ((k->control->flags & UI_LIST_LINKS) == 0 && k->heading == NULL &&
-	    spot.section < k->items->binding.section_count)
-	{
-		const ui_section* section = &k->items->binding.sections[spot.section];
-		if (section->key != 0)
-		{
-			const bool closed = (section->flags & UI_SECTION_COLLAPSED) != 0;
-			(void)ui_emit(k->input, (uint16_t)(closed ? UI_EV_EXPAND : UI_EV_COLLAPSE), section->key);
-		}
-	}
-	return true;
-}
-
-static bool list_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
-{
-	list_call lc;
-	list_call_make(ui_input_base(ic), ic, d, (ui_list_state*)state, &lc);
-	if (heading_press(&lc.k, in))
-	{
-		return true;
-	}
-	return ui_items_input(&lc.k, in);
-}
-
-static bool list_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t command, bool run)
-{
-	list_call lc;
-	list_call_make(ui_input_base(ic), ic, d, (ui_list_state*)state, &lc);
-	return ui_items_command(&lc.k, command, run);
-}
-
-static bool list_tick(ui_ctx* c, const ui_def* d, void* state, double now)
-{
-	list_call lc;
-	list_call_make(c, NULL, d, (ui_list_state*)state, &lc);
-	return ui_items_tick(&lc.k, now);
-}
-
-static dd_status list_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bound* bound)
-{
-	(void)d;
-	return ui_items_bind(c, &((ui_list_state*)state)->items, false, bound);
-}
-
-/* Every record changed: the keys indexed again, the selection counted again. */
-static void items_changed_all(ui_items* it)
-{
-	ui_items_forget(it);
-	ui_items_sync_selection(it);
-}
-
-static void rows_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
-{
-	(void)d;
-	if (key == 0)
-	{
-		items_changed_all(&((ui_list_state*)state)->items);
-	}
-	ui_ctx_dirty(c);
-}
-
-static void list_selection(ui_ctx* c, const ui_def* d, void* state)
-{
-	(void)d;
-	ui_items_sync_selection(&((ui_list_state*)state)->items);
-	ui_ctx_dirty(c);
-}
-
-static void list_close(ui_ctx* c, const ui_def* d, void* state)
-{
-	(void)c;
-	(void)d;
-	ui_items_close(&((ui_list_state*)state)->items);
-}
-
-static void list_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
-{
-	list_call lc;
-	list_call_make(c, NULL, d, (ui_list_state*)state, &lc);
-	rows_reveal(&lc.k, key);
-}
-
-static void list_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_snapshot_entry* node)
-{
-	list_call lc;
-	list_call_make(ui_snapshot_base(sc), NULL, d, (ui_list_state*)state, &lc);
-	ui_items_snapshot(&lc.k, sc, node);
-}
-
-static dd_status list_act(ui_input_ctx* ic, const ui_def* d, void* state, const ui_action* action)
-{
-	list_call lc;
-	list_call_make(ui_input_base(ic), ic, d, (ui_list_state*)state, &lc);
-	return ui_items_act(&lc.k, action);
-}
-
-const ui_kind_ops* ui_ops_list(void)
-{
-	static const ui_kind_ops ops = {
-		.kind = UI_LIST,
-		.state_size = sizeof(ui_list_state),
-		.state_align = _Alignof(ui_list_state),
-		.flags = UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_HOVER | UI_KIND_WHEEL | UI_KIND_BINDS | UI_KIND_TEXT_INPUT,
-		.role = UI_ROLE_LIST,
-		.check = rows_check,
-		.init = list_init,
-		.update = rows_update,
-		.measure = list_measure,
-		.arrange = list_arrange,
-		.paint = list_paint,
-		.input = list_input,
-		.command = list_command,
-		.tick = list_tick,
-		.bind = list_bind,
-		.changed = rows_changed,
-		.selection = list_selection,
-		.close = list_close,
-		.reveal = list_reveal,
-		.snapshot = list_snapshot,
-		.act = list_act,
-	};
-	return &ops;
-}
-
 /* ---- Trees ---------------------------------------------------------------------------------------------------- */
 
-/* What a tree's walk reads of its binding: a UI_TREE's, and a UI_TABLE's whose records have parents or depths. A
+/* What a tree's walk reads of its binding: a UI_LIST's or UI_TABLE's whose records have parents or depths. A
    record shows where every record above it is open: climbed by its parents, or - by depth alone - walked past while a
    closed record's descendants follow it. */
 typedef struct tree_lines
@@ -973,7 +554,10 @@ static dd_status tree_bind_items(ui_ctx* c, ui_items* items, const ui_bound* bou
 	{
 		tree_lines L;
 		tree_lines_make(&items->binding, 0.0f, &L);
-		tree_loaded(&L);
+		if (tree_bound(&L))
+		{
+			tree_loaded(&L);
+		}
 	}
 	return status;
 }
@@ -1080,6 +664,649 @@ static bool tree_do(ui_items_call* k, const tree_lines* L, const ui_action* acti
 	return true;
 }
 
+/* ---- UI_LIST (rows & trees) ----------------------------------------------------------------------------------- */
+
+typedef struct list_lines
+{
+	const ui_binding* binding;
+	const ui_template* builtin;
+	float row;     /* the built-in row's height, and a template's that names none */
+	float heading; /* a section heading's; 0: none */
+	bool links;
+} list_lines;
+
+typedef struct list_call
+{
+	ui_items_call k;
+	ui_list_state* state;
+	list_lines lines;
+	tree_lines tree_lines;
+	bool tree;
+} list_call;
+
+/* A template's row height: its own, or the list's. */
+static float template_row(const ui_template* t, float row)
+{
+	return t != NULL && t->height > 0 ? (float)t->height : row;
+}
+
+static float link_heading_height(const ui_section* s, float heading)
+{
+	return (s->flags & UI_SECTION_NO_HEADING) != 0 ? 0.0f : s->title.len != 0 ? heading : 8.0f;
+}
+
+static bool list_visit_link_headings(const ui_items_call* k, const ui_items_spot* spot, ui_items_visit_fn* fn,
+                                     void* ctx)
+{
+	const ui_binding* b = &k->items->binding;
+	uint32_t first = spot->section;
+	while (first > 0 && b->sections[first - 1].first == spot->position && b->sections[first - 1].count == 0)
+	{
+		--first;
+	}
+	ui_items_spot part = *spot;
+	for (uint32_t i = first; i <= spot->section; ++i)
+	{
+		part.section = i;
+		part.rect.height = link_heading_height(&b->sections[i], k->geo.heading);
+		if (part.rect.height > 0.0f && !fn(ctx, &part))
+		{
+			return false;
+		}
+		part.rect.y += part.rect.height;
+	}
+	return true;
+}
+
+static void list_line(void* ctx, uint32_t position, uint32_t* walk, ui_items_line* out)
+{
+	const list_lines* L = (const list_lines*)ctx;
+	const ui_binding* b = L->binding;
+	uint32_t section = *walk;
+	out->heading = 0.0f;
+	out->group = UINT32_MAX;
+	out->depth = 0;
+	const uint32_t count = b->order != NULL ? b->order_count : b->count;
+	out->height = position < count ? template_row(ui_template_choose(b, position, L->builtin), L->row) : 0.0f;
+	if (b->section_count != 0)
+	{
+		while (section + 1 < b->section_count && position >= b->sections[section].first + b->sections[section].count)
+		{
+			if (L->links && b->sections[section].first == position)
+			{
+				out->heading += link_heading_height(&b->sections[section], L->heading);
+			}
+			section += 1;
+		}
+		if (position == b->sections[section].first && L->heading > 0.0f)
+		{
+			out->heading += L->links ? link_heading_height(&b->sections[section], L->heading) : L->heading;
+		}
+		if ((b->sections[section].flags & UI_SECTION_COLLAPSED) != 0)
+		{
+			out->height = 0.0f;
+		}
+		out->group = section;
+	}
+	*walk = section;
+}
+
+/* The default row height: the theme's, or what the primary template asks for the first record. */
+static float list_row(ui_ctx* c, const ui_list_state* s, float width)
+{
+	const ui_binding* b = &s->items.binding;
+	const uint8_t* first = ui_binding_at(b, 0);
+	float row = (float)c->theme->metrics.row;
+	if (first != NULL)
+	{
+		const ui_template* tpl = b->templates != NULL && b->template_count != 0 ? &b->templates[0]
+		                                                                        : ui_template_detail();
+		const ld_sizef asked = ui_template_measure(c, tpl, b, first, width);
+		row = ui_maxf(row, ceilf(asked.height));
+	}
+	return row;
+}
+
+static ld_rectf list_title(const ui_items_call* k, uint32_t position, ld_rectf cell)
+{
+	const list_call* lc = (const list_call*)k->self;
+	const ui_binding* b = &k->items->binding;
+	const uint8_t* record = ui_items_record(b, position);
+	const ld_rectf area = lc->tree ? tree_content(k->c, cell, tree_depth(&lc->tree_lines, position)) : cell;
+	const ui_template* builtin = lc->tree ? ui_template_tree() : ui_template_detail();
+	ld_rectf out;
+	if (ui_template_find(k->c, ui_template_choose(b, position, builtin), b, record, area, UI_USE_TITLE, &out))
+	{
+		return out;
+	}
+	return area;
+}
+
+static void list_tree_entry(const ui_items_call* k, uint32_t position, ui_snapshot_entry* e)
+{
+	const tree_lines* L = &((const list_call*)k->self)->tree_lines;
+	tree_entry_of(k, L, position, e);
+	if (L->value != NULL)
+	{
+		e->text = ui_field_string(k->c, L->binding, L->value, ui_items_record(L->binding, position));
+	}
+}
+
+static void list_call_at(ui_ctx* c, ui_input_ctx* input, const ui_def* d, ui_list_state* s, ld_rectf area,
+                         list_call* lc)
+{
+	ui_items_call* k = &lc->k;
+	const ui_binding* b = &s->items.binding;
+	memset(lc, 0, sizeof *lc);
+	k->c = c;
+	k->input = input;
+	k->d = d;
+	k->control = &s->control;
+	k->items = &s->items;
+	k->kind = UI_LIST;
+	k->title = list_title;
+	k->self = lc;
+	k->parent_scroll = (d->flags & UI_SCROLL_CONTENT) != 0;
+	k->no_bar = k->parent_scroll;
+	lc->state = s;
+	tree_lines_make(b, (float)c->theme->metrics.row, &lc->tree_lines);
+	lc->tree = (d->style & UI_LIST_TREE) != 0;
+	if (lc->tree)
+	{
+		k->role = UI_ROLE_TREE_ITEM;
+		s->row = lc->tree_lines.row;
+		rows_grid(c, &s->items, area, lc->tree_lines.row, &k->geo);
+		k->geo.mode = UI_ITEMS_FLOW;
+		k->geo.heading = 0.0f;
+		k->geo.line = tree_line;
+		k->geo.line_ctx = &lc->tree_lines;
+		k->geo.walk = UINT32_MAX;
+		if (k->parent_scroll)
+		{
+			k->geo.offset = (ld_pointf){0};
+		}
+		else if (s->split_rail.width > 0.0f)
+		{
+			k->track_inset = ui_clampf(ui_rail_seam(s->split_rail) - k->geo.area.y, 0.0f, k->geo.area.height);
+			k->geo.width = ui_maxf(0.0f, k->geo.width - s->split_rail.width);
+			k->geo.cell_width = k->geo.width;
+		}
+		else if (s->items.scroll.content.height > (double)k->geo.area.height && k->geo.width > bar_room(c))
+		{
+			k->geo.width -= bar_room(c);
+			k->geo.cell_width = k->geo.width;
+		}
+		if ((d->flags & UI_WRAP) != 0)
+		{
+			lc->tree_lines.ctx = c;
+			lc->tree_lines.width = k->geo.width;
+			lc->tree_lines.value = ui_binding_field(b, UI_USE_COLUMN, 0);
+			lc->tree_lines.lines = ui_binding_field(b, UI_USE_BODY, 0);
+			lc->tree_lines.picture = ui_binding_field(b, UI_USE_ASPECT, 0);
+		}
+		tree_metrics(c, &lc->tree_lines, &k->geo);
+		return;
+	}
+	const float row = list_row(c, s, area.width);
+	bool uniform = true;
+	k->role = UI_ROLE_LIST_ITEM;
+	for (uint32_t i = 0; b->templates != NULL && i < b->template_count; ++i)
+	{
+		if (template_row(&b->templates[i], row) != template_row(&b->templates[0], row))
+		{
+			uniform = false;
+		}
+	}
+	s->row = b->templates != NULL && b->template_count != 0 ? template_row(&b->templates[0], row) : row;
+	rows_grid(c, &s->items, area, s->row, &k->geo);
+	const bool links = (s->control.flags & UI_LIST_LINKS) != 0;
+	if (links)
+	{
+		k->link_headings = list_visit_link_headings;
+	}
+	if (!uniform || links)
+	{
+		lc->lines.binding = b;
+		lc->lines.builtin = ui_template_detail();
+		lc->lines.row = row;
+		lc->lines.heading = k->geo.heading;
+		lc->lines.links = links;
+		k->geo.mode = UI_ITEMS_FLOW;
+		k->geo.line = list_line;
+		k->geo.line_ctx = &lc->lines;
+		k->geo.walk = 0;
+		k->geo.trailing_heading = links && b->section_count != 0 && b->sections[b->section_count - 1].count == 0 &&
+		                          (b->order != NULL ? b->order_count : b->count) < UINT32_MAX;
+	}
+	if (k->parent_scroll)
+	{
+		k->geo.offset = (ld_pointf){0};
+	}
+	else if (s->split_rail.width > 0.0f)
+	{
+		k->track_inset = ui_clampf(ui_rail_seam(s->split_rail) - area.y, 0.0f, area.height);
+		k->geo.width = ui_maxf(0.0f, area.width - s->split_rail.width);
+		k->geo.cell_width = k->geo.width;
+	}
+	else
+	{
+		rows_bar(c, &s->items, &k->geo);
+	}
+}
+
+static void list_call_make(ui_ctx* c, ui_input_ctx* input, const ui_def* d, ui_list_state* s, list_call* lc)
+{
+	list_call_at(c, input, d, s, s->control.bounds, lc);
+}
+
+static void list_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
+{
+	rows_measure(l, d, state, avail, out);
+	if ((d->flags & UI_SCROLL_CONTENT) != 0)
+	{
+		ui_list_state* s = state;
+		list_call lc;
+		list_call_at(ui_layout_base(l), NULL, d, s, ui_rectf(0.0f, 0.0f, out->width, 0.0f), &lc);
+		if (lc.tree)
+		{
+			lc.tree_lines.width = avail.width;
+			tree_metrics(lc.k.c, &lc.tree_lines, &lc.k.geo);
+			out->height = ui_items_extent(&lc.k.geo);
+			return;
+		}
+		const float row = lc.k.geo.mode == UI_ITEMS_FLOW ? lc.lines.row : lc.k.geo.cell_height;
+		const float heading = lc.k.geo.heading;
+		if (s->items.stale != 0 || s->measured_row != row || s->measured_heading != heading)
+		{
+			s->content_height = ui_items_extent(&lc.k.geo);
+			s->measured_row = row;
+			s->measured_heading = heading;
+		}
+		out->height = s->content_height;
+	}
+}
+
+static void list_init(ui_ctx* c, const ui_def* d, void* state)
+{
+	list_call lc;
+	list_call_make(c, NULL, d, (ui_list_state*)state, &lc);
+	ui_items_init(&lc.k);
+}
+
+static void list_arrange(ui_layout* l, const ui_def* d, void* state, ld_rectf bounds)
+{
+	ui_list_state* s = (ui_list_state*)state;
+	list_call lc;
+	(void)bounds;
+	list_call_make(ui_layout_base(l), NULL, d, s, &lc);
+	lc.k.layout = l;
+	if (lc.k.parent_scroll)
+	{
+		rows_arrange_content(&lc.k);
+		return;
+	}
+	if (lc.tree)
+	{
+		float extent = ui_items_extent(&lc.k.geo);
+		if (s->split_rail.width == 0.0f && extent > lc.k.geo.area.height && lc.k.geo.width == lc.k.geo.area.width &&
+		    lc.k.geo.width > bar_room(lc.k.c))
+		{
+			lc.k.geo.width -= bar_room(lc.k.c);
+			lc.k.geo.cell_width = lc.k.geo.width;
+			if (lc.tree_lines.value != NULL)
+			{
+				lc.tree_lines.width = lc.k.geo.width;
+				tree_metrics(lc.k.c, &lc.tree_lines, &lc.k.geo);
+				extent = ui_items_extent(&lc.k.geo);
+			}
+		}
+		rows_settle(&lc.k, extent);
+		return;
+	}
+	rows_arrange(&lc.k);
+}
+
+typedef struct rows_walk
+{
+	ui_paint* p;
+	list_call* lc;
+	uint32_t deepest;
+} rows_walk;
+
+static bool paint_link_heading(void* ctx, const ui_items_spot* spot)
+{
+	const rows_walk* w = ctx;
+	const ui_items_call* k = &w->lc->k;
+	const ui_section* s = &k->items->binding.sections[spot->section];
+	const ld_rectf r = ui_items_to_view(&k->geo, spot->rect);
+	ui_paint_part(w->p, ui_items_part(UI_ITEMS_PART_HEADING, ((uint64_t)spot->section << 32) | spot->position), r);
+	ui_paint_rect(w->p, ui_rectf(r.x, r.y + 3.0f, r.width, 1.0f), k->c->theme->divider);
+	if (s->title.len != 0)
+	{
+		ui_items_paint_line(w->p, ui_rectf(r.x + 4.0f, r.y + 4.0f, ui_maxf(0.0f, r.width - 8.0f), r.height - 4.0f),
+		                    UI_FACE_BODY, s->title, k->c->theme->text_muted, UI_JUSTIFY_START);
+	}
+	return true;
+}
+
+static void tree_paint_value(ui_paint* p, const tree_lines* L, const uint8_t* record, ld_rectf box, ui_color ink,
+                             bool open)
+{
+	ui_ctx* c = L->ctx;
+	const uint64_t key = ui_record_key(L->binding, record);
+	const uint32_t count = tree_detail_lines(L, record);
+	if (open && count != 0)
+	{
+		const ld_rectf port = ui_ctx_scrollport(c);
+		const float line = ui_text_line_height(c, UI_FACE_CODE);
+		if (line <= 0.0f)
+		{
+			return;
+		}
+		const float first = floorf(ui_maxf(0.0f, port.y - box.y) / line);
+		if (first >= (float)count)
+		{
+			return;
+		}
+		box.y += first * line;
+		box.height = line;
+		for (uint32_t i = (uint32_t)first; i < count && box.y < port.y + port.height; ++i)
+		{
+			dd_string text;
+			if (ui_query_text(c, UI_Q_LINE, i, (int64_t)key, &text))
+			{
+				(void)ui_paint_text(p, box, UI_FACE_CODE, text, ink, UI_JUSTIFY_START, false);
+			}
+			box.y += line;
+		}
+	}
+	else if (open && tree_picture(L, record))
+	{
+		draw_texture_ref texture;
+		ld_size size;
+		const ld_size wanted = {(int32_t)ceilf(box.width * c->scale), (int32_t)ceilf(box.height * c->scale)};
+		if (ui_query_picture(c, key, wanted, &texture, &size, NULL) == UI_PICTURE_SHOWN)
+		{
+			ui_paint_image(p, texture, ui_fit_rect(size, 0, box, UI_FIT_CONTAIN), (ld_rect){0}, 0.0f, 1.0f,
+			               DRAW_SAMPLER_BILINEAR);
+		}
+	}
+	else
+	{
+		const dd_string value = tree_value(L, record);
+		(void)ui_paint_text(p, box, UI_FACE_BODY, value, ink, UI_JUSTIFY_START, open);
+	}
+}
+
+static bool list_visit(void* ctx, const ui_items_spot* spot)
+{
+	rows_walk* w = (rows_walk*)ctx;
+	list_call* lc = w->lc;
+	ui_items_call* k = &lc->k;
+	const ui_binding* b = &k->items->binding;
+	const ld_rectf rect = ui_items_to_view(&k->geo, spot->rect);
+	const uint8_t* record;
+	uint64_t key;
+	uint8_t state;
+	ui_items_look look;
+	if (spot->kind == UI_ITEMS_SPOT_HEADING)
+	{
+		if (lc->tree)
+		{
+			return true;
+		}
+		if ((k->control->flags & UI_LIST_LINKS) != 0 && spot->section < b->section_count)
+		{
+			return list_visit_link_headings(k, spot, paint_link_heading, ctx);
+		}
+		return paint_heading_spot(w->p, k, spot);
+	}
+	record = ui_items_record(b, spot->position);
+	key = ui_record_key(b, record);
+	state = ui_record_state(b, record);
+	look = ui_items_look_of(k, state, key);
+	ui_paint_part(w->p, ui_items_part(UI_ITEMS_PART_RECORD, key), rect);
+	if (!lc->tree && (k->d->style & UI_LIST_ROUNDED) != 0)
+	{
+		ld_rectf ground = rect;
+		ground.y += 1.0f;
+		ground.height = ui_maxf(0.0f, ground.height - 2.0f);
+		ui_items_paint_ground(w->p, k, &look, ground, 6.0f);
+	}
+	else
+	{
+		paint_record_ground(w->p, k, &look, rect);
+	}
+	ld_rectf content = rect;
+	if (lc->tree)
+	{
+		const tree_lines* L = &lc->tree_lines;
+		w->deepest = spot->depth > w->deepest ? spot->depth : w->deepest;
+		if (tree_opens(L, spot->position))
+		{
+			ui_paint_chevron(w->p, tree_chevron(k->c, rect, spot->depth),
+			                 (state & UI_ITEM_EXPANDED) != 0 ? UI_BOTTOM : UI_RIGHT, look.muted);
+		}
+		content = tree_content(k->c, rect, spot->depth);
+		if (L->value != NULL && (ui_field_string(k->c, b, L->value, record).len != 0 || tree_picture(L, record) ||
+		                         tree_detail_lines(L, record) != 0))
+		{
+			const ld_rectf box = ui_rectf(rect.x + rect.width * 0.45f, rect.y + 2.0f, tree_value_width(L),
+			                              rect.height - 4.0f);
+			content.width = ui_maxf(0.0f, box.x - content.x - (float)k->c->theme->metrics.gap);
+			content.height = L->row;
+			if (ui_paint_clip_push(w->p, box))
+			{
+				tree_paint_value(w->p, L, record, box, look.text, (state & UI_ITEM_EXPANDED) != 0);
+				ui_paint_clip_pop(w->p);
+			}
+		}
+	}
+	const ui_template* builtin = lc->tree ? ui_template_tree() : ui_template_detail();
+	ui_template_paint(w->p, ui_template_choose(b, spot->position, builtin), b, record, key, content,
+	                  look.selected ? (uint8_t)(state | UI_ITEM_SELECTED) : state);
+	if (k->items->renaming == key)
+	{
+		ui_items_paint_rename(w->p, k, spot->position, rect);
+	}
+	return true;
+}
+
+static void list_paint(ui_paint* p, const ui_def* d, void* state)
+{
+	ui_list_state* s = (ui_list_state*)state;
+	list_call lc;
+	rows_walk w;
+	bool clipped;
+	list_call_make(ui_paint_base(p), NULL, d, s, &lc);
+	ui_items_check_base(&s->items.binding);
+	w.p = p;
+	w.lc = &lc;
+	w.deepest = 0;
+	clipped = ui_paint_clip_push(p, lc.k.geo.area);
+	ui_items_visit(&lc.k.geo, ui_items_viewport(&lc.k), list_visit, &w);
+	ui_items_paint_band(p, &lc.k);
+	if (clipped)
+	{
+		ui_paint_clip_pop(p);
+	}
+	if (lc.tree)
+	{
+		s->depth = w.deepest;
+	}
+	if (!lc.k.parent_scroll)
+	{
+		ui_paint_part(p, ui_items_part(UI_ITEMS_PART_BAR, 0), lc.k.geo.area);
+		ui_scroller_paint(p, &s->items.scroll, ui_items_scroll_bounds(&lc.k));
+	}
+}
+
+/* A press on a section's heading opens or closes it, through the view: the sections are the application's. */
+static bool heading_press(ui_items_call* k, const ui_input* in)
+{
+	ui_items_spot spot;
+	if (in->kind != UI_IN_POINTER_DOWN || in->button != UI_POINTER_LEFT || k->items->renaming != 0 ||
+	    !ld_rectf_contains(k->geo.area, in->at))
+	{
+		return false;
+	}
+	spot = ui_items_hit(&k->geo, ui_items_to_content(&k->geo, in->at));
+	if (k->kind == UI_LIST && (k->d->style & UI_LIST_DISCLOSURE) != 0 && spot.kind == UI_ITEMS_SPOT_RECORD)
+	{
+		const ui_binding* b = &k->items->binding;
+		const ui_field* children = ui_binding_field(b, UI_USE_HAS_CHILDREN, 0);
+		const uint8_t* record = ui_items_record(b, spot.position);
+		ld_rectf icon;
+		if (children != NULL && ui_field_u64(children, record) != 0 &&
+		    ui_template_find(k->c, ui_template_choose(b, spot.position, ui_template_detail()), b, record,
+		                     ui_items_to_view(&k->geo, spot.rect), UI_USE_ICON, &icon) &&
+		    ld_rectf_contains(icon, in->at))
+		{
+			const bool open = (ui_record_state(b, record) & UI_ITEM_EXPANDED) != 0;
+			const uint64_t key = ui_record_key(b, record);
+			ui_input_focus(k->input);
+			(void)ui_emit(k->input, (uint16_t)(open ? UI_EV_COLLAPSE : UI_EV_EXPAND), key);
+			return true;
+		}
+	}
+	if (spot.kind != UI_ITEMS_SPOT_HEADING)
+	{
+		return false;
+	}
+	ui_input_focus(k->input);
+	if ((k->control->flags & UI_LIST_LINKS) == 0 && k->heading == NULL &&
+	    spot.section < k->items->binding.section_count)
+	{
+		const ui_section* section = &k->items->binding.sections[spot.section];
+		if (section->key != 0)
+		{
+			const bool closed = (section->flags & UI_SECTION_COLLAPSED) != 0;
+			(void)ui_emit(k->input, (uint16_t)(closed ? UI_EV_EXPAND : UI_EV_COLLAPSE), section->key);
+		}
+	}
+	return true;
+}
+
+static bool list_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
+{
+	list_call lc;
+	list_call_make(ui_input_base(ic), ic, d, (ui_list_state*)state, &lc);
+	if (lc.tree)
+	{
+		if (in->kind == UI_IN_KEY_DOWN && tree_keys(&lc.k, &lc.tree_lines, in))
+		{
+			return true;
+		}
+		if (tree_press(&lc.k, &lc.tree_lines, in, INFINITY))
+		{
+			return true;
+		}
+	}
+	else if (heading_press(&lc.k, in))
+	{
+		return true;
+	}
+	return ui_items_input(&lc.k, in);
+}
+
+static bool list_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t command, bool run)
+{
+	list_call lc;
+	list_call_make(ui_input_base(ic), ic, d, (ui_list_state*)state, &lc);
+	return ui_items_command(&lc.k, command, run);
+}
+
+static bool list_tick(ui_ctx* c, const ui_def* d, void* state, double now)
+{
+	list_call lc;
+	list_call_make(c, NULL, d, (ui_list_state*)state, &lc);
+	return ui_items_tick(&lc.k, now);
+}
+
+static dd_status list_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bound* bound)
+{
+	ui_items* items = &((ui_list_state*)state)->items;
+	return (d->style & UI_LIST_TREE) != 0 ? tree_bind_items(c, items, bound) : ui_items_bind(c, items, false, bound);
+}
+
+static void list_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
+{
+	ui_list_state* s = (ui_list_state*)state;
+	if (key == 0)
+	{
+		items_changed_all(&s->items);
+	}
+	if ((d->style & UI_LIST_TREE) != 0)
+	{
+		list_call lc;
+		list_call_make(c, NULL, d, s, &lc);
+		if (ui_items_changed(&lc.k.geo, key))
+		{
+			ui_ctx_relayout(c);
+		}
+	}
+	ui_ctx_dirty(c);
+}
+
+static void list_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
+{
+	list_call lc;
+	list_call_make(c, NULL, d, (ui_list_state*)state, &lc);
+	rows_reveal(&lc.k, key);
+}
+
+static void list_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_snapshot_entry* node)
+{
+	list_call lc;
+	list_call_make(ui_snapshot_base(sc), NULL, d, (ui_list_state*)state, &lc);
+	if (lc.tree)
+	{
+		node->role = UI_ROLE_TREE;
+		lc.k.entry = list_tree_entry;
+	}
+	ui_items_snapshot(&lc.k, sc, node);
+}
+
+static dd_status list_act(ui_input_ctx* ic, const ui_def* d, void* state, const ui_action* action)
+{
+	list_call lc;
+	dd_status status;
+	list_call_make(ui_input_base(ic), ic, d, (ui_list_state*)state, &lc);
+	if (lc.tree && tree_do(&lc.k, &lc.tree_lines, action, &status))
+	{
+		return status;
+	}
+	return ui_items_act(&lc.k, action);
+}
+
+const ui_kind_ops* ui_ops_list(void)
+{
+	static const ui_kind_ops ops = {
+		.kind = UI_LIST,
+		.state_size = sizeof(ui_list_state),
+		.state_align = _Alignof(ui_list_state),
+		.flags = UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_HOVER | UI_KIND_WHEEL | UI_KIND_BINDS | UI_KIND_TEXT_INPUT,
+		.role = UI_ROLE_LIST,
+		.check = rows_check,
+		.init = list_init,
+		.update = rows_update,
+		.measure = list_measure,
+		.arrange = list_arrange,
+		.paint = list_paint,
+		.input = list_input,
+		.command = list_command,
+		.tick = list_tick,
+		.bind = list_bind,
+		.changed = list_changed,
+		.selection = rows_selection,
+		.close = rows_close,
+		.reveal = list_reveal,
+		.snapshot = list_snapshot,
+		.act = list_act,
+	};
+	return &ops;
+}
+
 /* ---- UI_TABLE ------------------------------------------------------------------------------------------------- */
 
 /* A column as laid out: the title's, then each UI_USE_COLUMN field's that is not hidden. */
@@ -1105,11 +1332,6 @@ typedef struct table_call
 	tree_lines lines;
 	bool tree;
 } table_call;
-
-static dd_string field_label(ui_ctx* c, const ui_field* f)
-{
-	return f->label != 0 ? ui_ctx_string(c, f->label) : f->text;
-}
 
 /* The columns at a width: each its width - the user's, its field's, or 100 - and the title the room left, but no
    narrower than three of the narrowest. The content's width, which is wider than width where they do not fit. */
@@ -1343,20 +1565,6 @@ static uint32_t table_column_at(const table_call* tc, float x)
 	return UINT32_MAX;
 }
 
-/* A cell's text: its field formatted, the view's answer for a field of UI_TYPE_QUERY. */
-static dd_string cell_text(ui_ctx* c, const ui_binding* b, const ui_field* f, const uint8_t* record, uint64_t key,
-                           ld_string_buf* room)
-{
-	switch (f->type)
-	{
-	case UI_TYPE_REF:
-	case UI_TYPE_STRING:
-	case UI_TYPE_CHARS:
-	case UI_TYPE_TEXT_ID: return ui_field_string(c, b, f, record);
-	default: ui_field_format(c, b, f, record, key, room); return ld_string_buf_text(room);
-	}
-}
-
 /* A row's cell of a column, its content pushed indent dips in: a tree's first column's. */
 static void paint_cell(ui_paint* p, ui_items_call* k, const table_column* col, ld_rectf row, const uint8_t* record,
                        uint64_t key, const ui_items_look* look, float indent)
@@ -1404,7 +1612,7 @@ static void paint_cell(ui_paint* p, ui_items_call* k, const table_column* col, l
 			color = sign > 0.0 ? c->theme->chart_up : (sign < 0.0 ? c->theme->chart_down : color);
 		}
 	}
-	ui_items_paint_line(p, cell, UI_FACE_BODY, cell_text(c, b, f, record, key, &room), color,
+	ui_items_paint_line(p, cell, UI_FACE_BODY, ui_items_field_text(c, b, f, record, key, &room), color,
 	                    (f->flags & UI_FIELD_RIGHT) != 0 ? UI_JUSTIFY_END : UI_JUSTIFY_START);
 }
 
@@ -1463,7 +1671,6 @@ static void table_paint_header(ui_paint* p, table_call* tc)
 	const ui_theme* t = k->c->theme;
 	const ui_table_state* s = tc->state;
 	const float pad = (float)t->metrics.pad_x;
-	const float icon = (float)t->metrics.icon;
 	const bool clipped = ui_paint_clip_push(p, tc->header);
 	uint32_t i;
 	ui_paint_part(p, ui_items_part(UI_ITEMS_PART_HEADER, 0), tc->header);
@@ -1472,18 +1679,10 @@ static void table_paint_header(ui_paint* p, table_call* tc)
 	{
 		const table_column* col = &tc->columns[i];
 		const float x = k->geo.area.x - k->geo.offset.x + col->x;
-		const bool sorted = s->sorted_by == col->field->at + 1u;
-		ld_rectf text = ui_rectf(x + pad, tc->header.y, ui_maxf(0.0f, col->width - 2.0f * pad), tc->header.height);
-		if (sorted)
-		{
-			text.width = ui_maxf(0.0f, text.width - icon);
-			ui_paint_chevron(p,
-			                 ui_rectf(x + col->width - pad - icon, tc->header.y + (tc->header.height - icon) * 0.5f,
-			                          icon, icon),
-			                 s->descending != 0 ? UI_BOTTOM : UI_TOP, t->header_text);
-		}
-		ui_items_paint_line(p, text, UI_FACE_BODY, field_label(k->c, col->field), t->header_text,
-		                    (col->field->flags & UI_FIELD_RIGHT) != 0 ? UI_JUSTIFY_END : UI_JUSTIFY_START);
+		const ld_rectf cell = ui_rectf(x, tc->header.y, col->width, tc->header.height);
+		ui_items_paint_column_header(p, cell, pad, ui_items_field_label(k->c, col->field),
+		                             (col->field->flags & UI_FIELD_RIGHT) != 0, s->sorted_by == col->field->at + 1u,
+		                             s->descending != 0);
 		{
 			const float h = ui_maxf(0.0f, tc->header.height - 8.0f);
 			ui_paint_rect(p, ui_rectf(x + col->width - 1.0f, tc->header.y + 4.0f, 1.0f, h), t->divider);
@@ -1567,7 +1766,7 @@ static bool fit_visit(void* ctx, const ui_items_spot* spot)
 		return true;
 	}
 	record = ui_items_record(b, spot->position);
-	text = cell_text(k->c, b, w->col->field, record, ui_record_key(b, record), &room);
+	text = ui_items_field_text(k->c, b, w->col->field, record, ui_record_key(b, record), &room);
 	w->widest = ui_maxf(w->widest, ui_text_size(k->c, UI_FACE_BODY, text, INFINITY, false).width +
 	                                   (w->col == &w->tc->columns[0] ? table_indent(w->tc, spot->depth) : 0.0f));
 	return true;
@@ -1580,7 +1779,7 @@ static void table_fit(table_call* tc, ui_table_state* s, uint32_t column)
 	fit_walk w;
 	w.tc = tc;
 	w.col = col;
-	w.widest = ui_text_size(k->c, UI_FACE_BODY, field_label(k->c, col->field), INFINITY, false).width +
+	w.widest = ui_text_size(k->c, UI_FACE_BODY, ui_items_field_label(k->c, col->field), INFINITY, false).width +
 	           (float)k->c->theme->metrics.icon;
 	ui_items_visit(&k->geo, ui_rectf(k->geo.offset.x, k->geo.offset.y, k->geo.area.width, k->geo.area.height),
 	               fit_visit, &w);
@@ -1733,20 +1932,6 @@ static void table_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 	ui_ctx_dirty(c);
 }
 
-static void table_selection(ui_ctx* c, const ui_def* d, void* state)
-{
-	(void)d;
-	ui_items_sync_selection(&((ui_table_state*)state)->items);
-	ui_ctx_dirty(c);
-}
-
-static void table_close(ui_ctx* c, const ui_def* d, void* state)
-{
-	(void)c;
-	(void)d;
-	ui_items_close(&((ui_table_state*)state)->items);
-}
-
 static void table_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 {
 	table_call tc;
@@ -1776,7 +1961,7 @@ static void table_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui
 		ui_snapshot_entry e;
 		memset(&e, 0, sizeof e);
 		e.role = UI_ROLE_COLUMN_HEADER;
-		e.name = field_label(c, col->field);
+		e.name = ui_items_field_label(c, col->field);
 		e.value = (double)(col->field_index + 1);
 		e.bounds = ui_rectf(tc.k.geo.area.x - tc.k.geo.offset.x + col->x, tc.header.y, col->width, tc.header.height);
 		if ((col->field->flags & UI_FIELD_SORT) != 0)
@@ -1841,396 +2026,11 @@ const ui_kind_ops* ui_ops_table(void)
 		.tick = table_tick,
 		.bind = table_bind,
 		.changed = table_changed,
-		.selection = table_selection,
-		.close = table_close,
+		.selection = rows_selection,
+		.close = rows_close,
 		.reveal = table_reveal,
 		.snapshot = table_snapshot,
 		.act = table_act,
-	};
-	return &ops;
-}
-
-/* ---- UI_TREE -------------------------------------------------------------------------------------------------- */
-
-typedef struct tree_call
-{
-	ui_items_call k;
-	tree_lines lines;
-	ui_tree_state* state;
-} tree_call;
-
-static ld_rectf tree_title(const ui_items_call* k, uint32_t position, ld_rectf cell)
-{
-	const tree_call* tc = (const tree_call*)k->self;
-	const ui_binding* b = &k->items->binding;
-	const uint8_t* record = ui_items_record(b, position);
-	const ld_rectf content = tree_content(k->c, cell, tree_depth(&tc->lines, position));
-	ld_rectf out;
-	if (ui_template_find(k->c, ui_template_choose(b, position, ui_template_tree()), b, record, content, UI_USE_TITLE,
-	                     &out))
-	{
-		return out;
-	}
-	return content;
-}
-
-static void tree_call_make(ui_ctx* c, ui_input_ctx* input, const ui_def* d, ui_tree_state* s, tree_call* tc)
-{
-	ui_items_call* k = &tc->k;
-	const ui_binding* b = &s->items.binding;
-	memset(tc, 0, sizeof *tc);
-	k->c = c;
-	k->input = input;
-	k->d = d;
-	k->control = &s->control;
-	k->items = &s->items;
-	k->kind = UI_TREE;
-	k->role = UI_ROLE_TREE_ITEM;
-	k->title = tree_title;
-	k->self = tc;
-	k->parent_scroll = (d->flags & UI_SCROLL_CONTENT) != 0;
-	k->no_bar = k->parent_scroll;
-	tc->state = s;
-	tree_lines_make(b, (float)c->theme->metrics.row, &tc->lines);
-	rows_grid(c, &s->items, s->control.bounds, tc->lines.row, &k->geo);
-	k->geo.mode = UI_ITEMS_FLOW;
-	k->geo.heading = 0.0f;
-	k->geo.line = tree_line;
-	k->geo.line_ctx = &tc->lines;
-	k->geo.walk = UINT32_MAX;
-	if (k->parent_scroll)
-	{
-		k->geo.offset = (ld_pointf){0};
-	}
-	else if (s->split_rail.width > 0.0f)
-	{
-		k->track_inset = ui_clampf(ui_rail_seam(s->split_rail) - k->geo.area.y, 0.0f, k->geo.area.height);
-		k->geo.width = ui_maxf(0.0f, k->geo.width - s->split_rail.width);
-		k->geo.cell_width = k->geo.width;
-	}
-	else if (s->items.scroll.content.height > (double)k->geo.area.height && k->geo.width > bar_room(c))
-	{
-		k->geo.width -= bar_room(c);
-		k->geo.cell_width = k->geo.width;
-	}
-	if ((d->flags & UI_WRAP) != 0)
-	{
-		tc->lines.ctx = c;
-		tc->lines.width = k->geo.width;
-		tc->lines.value = ui_binding_field(b, UI_USE_COLUMN, 0);
-		tc->lines.lines = ui_binding_field(b, UI_USE_BODY, 0);
-		tc->lines.picture = ui_binding_field(b, UI_USE_ASPECT, 0);
-	}
-	tree_metrics(c, &tc->lines, &k->geo);
-}
-
-static void tree_entry(const ui_items_call* k, uint32_t position, ui_snapshot_entry* e)
-{
-	const tree_lines* L = &((const tree_call*)k->self)->lines;
-	tree_entry_of(k, L, position, e);
-	if (L->value != NULL)
-	{
-		e->text = ui_field_string(k->c, L->binding, L->value, ui_items_record(L->binding, position));
-	}
-}
-
-static void tree_init(ui_ctx* c, const ui_def* d, void* state)
-{
-	tree_call tc;
-	tree_call_make(c, NULL, d, (ui_tree_state*)state, &tc);
-	ui_items_init(&tc.k);
-}
-
-static void tree_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
-{
-	rows_measure(l, d, state, avail, out);
-	if ((d->flags & UI_SCROLL_CONTENT) != 0)
-	{
-		tree_call tc;
-		tree_call_make(ui_layout_base(l), NULL, d, state, &tc);
-		tc.lines.width = avail.width;
-		tree_metrics(tc.k.c, &tc.lines, &tc.k.geo);
-		out->height = ui_items_extent(&tc.k.geo);
-	}
-}
-
-static void tree_arrange(ui_layout* l, const ui_def* d, void* state, ld_rectf bounds)
-{
-	ui_tree_state* s = (ui_tree_state*)state;
-	tree_call tc;
-	float extent;
-	(void)bounds;
-	tree_call_make(ui_layout_base(l), NULL, d, s, &tc);
-	tc.k.layout = l;
-	if (tc.k.parent_scroll)
-	{
-		rows_arrange_content(&tc.k);
-		return;
-	}
-	extent = ui_items_extent(&tc.k.geo);
-	if (s->split_rail.width == 0.0f && extent > tc.k.geo.area.height && tc.k.geo.width == tc.k.geo.area.width &&
-	    tc.k.geo.width > bar_room(tc.k.c))
-	{
-		tc.k.geo.width -= bar_room(tc.k.c);
-		tc.k.geo.cell_width = tc.k.geo.width;
-		if (tc.lines.value != NULL)
-		{
-			tc.lines.width = tc.k.geo.width;
-			tree_metrics(tc.k.c, &tc.lines, &tc.k.geo);
-			extent = ui_items_extent(&tc.k.geo);
-		}
-	}
-	rows_settle(&tc.k, extent);
-}
-
-typedef struct tree_walk
-{
-	ui_paint* p;
-	tree_call* tc;
-	uint32_t deepest;
-} tree_walk;
-
-static void tree_paint_value(tree_walk* w, const uint8_t* record, ld_rectf box, ui_color ink, bool open)
-{
-	const tree_lines* L = &w->tc->lines;
-	ui_ctx* c = L->ctx;
-	const uint64_t key = ui_record_key(L->binding, record);
-	const uint32_t count = tree_detail_lines(L, record);
-	if (open && count != 0)
-	{
-		const ld_rectf port = ui_ctx_scrollport(c);
-		const float line = ui_text_line_height(c, UI_FACE_CODE);
-		if (line <= 0.0f)
-		{
-			return;
-		}
-		const float first = floorf(ui_maxf(0.0f, port.y - box.y) / line);
-		if (first >= (float)count)
-		{
-			return;
-		}
-		box.y += first * line;
-		box.height = line;
-		for (uint32_t i = (uint32_t)first; i < count && box.y < port.y + port.height; ++i)
-		{
-			dd_string text;
-			if (ui_query_text(c, UI_Q_LINE, i, (int64_t)key, &text))
-			{
-				(void)ui_paint_text(w->p, box, UI_FACE_CODE, text, ink, UI_JUSTIFY_START, false);
-			}
-			box.y += line;
-		}
-	}
-	else if (open && tree_picture(L, record))
-	{
-		draw_texture_ref texture;
-		ld_size size;
-		const ld_size wanted = {(int32_t)ceilf(box.width * c->scale), (int32_t)ceilf(box.height * c->scale)};
-		if (ui_query_picture(c, key, wanted, &texture, &size, NULL) == UI_PICTURE_SHOWN)
-		{
-			ui_paint_image(w->p, texture, ui_fit_rect(size, 0, box, UI_FIT_CONTAIN), (ld_rect){0}, 0.0f, 1.0f,
-			               DRAW_SAMPLER_BILINEAR);
-		}
-	}
-	else
-	{
-		const dd_string value = tree_value(L, record);
-		(void)ui_paint_text(w->p, box, UI_FACE_BODY, value, ink, UI_JUSTIFY_START, open);
-	}
-}
-
-static bool tree_visit(void* ctx, const ui_items_spot* spot)
-{
-	tree_walk* w = (tree_walk*)ctx;
-	ui_items_call* k = &w->tc->k;
-	const ui_binding* b = &k->items->binding;
-	const ld_rectf rect = ui_items_to_view(&k->geo, spot->rect);
-	const uint8_t* record;
-	uint64_t key;
-	uint8_t state;
-	ui_items_look look;
-	if (spot->kind != UI_ITEMS_SPOT_RECORD)
-	{
-		return true;
-	}
-	record = ui_items_record(b, spot->position);
-	key = ui_record_key(b, record);
-	state = ui_record_state(b, record);
-	look = ui_items_look_of(k, state, key);
-	w->deepest = spot->depth > w->deepest ? spot->depth : w->deepest;
-	ui_paint_part(w->p, ui_items_part(UI_ITEMS_PART_RECORD, key), rect);
-	paint_record_ground(w->p, k, &look, rect);
-	if (tree_opens(&w->tc->lines, spot->position))
-	{
-		ui_paint_chevron(w->p, tree_chevron(k->c, rect, spot->depth),
-		                 (state & UI_ITEM_EXPANDED) != 0 ? UI_BOTTOM : UI_RIGHT, look.muted);
-	}
-	ld_rectf title = tree_content(k->c, rect, spot->depth);
-	const tree_lines* L = &w->tc->lines;
-	if (L->value != NULL && (ui_field_string(k->c, b, L->value, record).len != 0 || tree_picture(L, record) ||
-	                         tree_detail_lines(L, record) != 0))
-	{
-		const ld_rectf box = ui_rectf(rect.x + rect.width * 0.45f, rect.y + 2.0f, tree_value_width(L),
-		                              rect.height - 4.0f);
-		title.width = ui_maxf(0.0f, box.x - title.x - (float)k->c->theme->metrics.gap);
-		title.height = L->row;
-		if (ui_paint_clip_push(w->p, box))
-		{
-			tree_paint_value(w, record, box, look.text, (state & UI_ITEM_EXPANDED) != 0);
-			ui_paint_clip_pop(w->p);
-		}
-	}
-	ui_template_paint(w->p, ui_template_choose(b, spot->position, ui_template_tree()), b, record, key, title,
-	                  look.selected ? (uint8_t)(state | UI_ITEM_SELECTED) : state);
-	if (k->items->renaming == key)
-	{
-		ui_items_paint_rename(w->p, k, spot->position, rect);
-	}
-	return true;
-}
-
-static void tree_paint(ui_paint* p, const ui_def* d, void* state)
-{
-	ui_tree_state* s = (ui_tree_state*)state;
-	tree_call tc;
-	tree_walk w;
-	bool clipped;
-	tree_call_make(ui_paint_base(p), NULL, d, s, &tc);
-	ui_items_check_base(&s->items.binding);
-	w.p = p;
-	w.tc = &tc;
-	w.deepest = 0;
-	clipped = ui_paint_clip_push(p, tc.k.geo.area);
-	ui_items_visit(&tc.k.geo, ui_items_viewport(&tc.k), tree_visit, &w);
-	ui_items_paint_band(p, &tc.k);
-	if (clipped)
-	{
-		ui_paint_clip_pop(p);
-	}
-	s->depth = w.deepest;
-	if (!tc.k.parent_scroll)
-	{
-		ui_paint_part(p, ui_items_part(UI_ITEMS_PART_BAR, 0), tc.k.geo.area);
-		ui_scroller_paint(p, &s->items.scroll, ui_items_scroll_bounds(&tc.k));
-	}
-}
-
-static bool tree_input(ui_input_ctx* ic, const ui_def* d, void* state, const ui_input* in)
-{
-	tree_call tc;
-	tree_call_make(ui_input_base(ic), ic, d, (ui_tree_state*)state, &tc);
-	if (in->kind == UI_IN_KEY_DOWN && tree_keys(&tc.k, &tc.lines, in))
-	{
-		return true;
-	}
-	if (tree_press(&tc.k, &tc.lines, in, INFINITY))
-	{
-		return true;
-	}
-	return ui_items_input(&tc.k, in);
-}
-
-static bool tree_command(ui_input_ctx* ic, const ui_def* d, void* state, uint32_t command, bool run)
-{
-	tree_call tc;
-	tree_call_make(ui_input_base(ic), ic, d, (ui_tree_state*)state, &tc);
-	return ui_items_command(&tc.k, command, run);
-}
-
-static bool tree_tick(ui_ctx* c, const ui_def* d, void* state, double now)
-{
-	tree_call tc;
-	tree_call_make(c, NULL, d, (ui_tree_state*)state, &tc);
-	return ui_items_tick(&tc.k, now);
-}
-
-static dd_status tree_bind(ui_ctx* c, const ui_def* d, void* state, const ui_bound* bound)
-{
-	(void)d;
-	return tree_bind_items(c, &((ui_tree_state*)state)->items, bound);
-}
-
-static void tree_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
-{
-	ui_tree_state* s = (ui_tree_state*)state;
-	tree_call tc;
-	if (key == 0)
-	{
-		items_changed_all(&s->items);
-	}
-	tree_call_make(c, NULL, d, s, &tc);
-	if (ui_items_changed(&tc.k.geo, key))
-	{
-		ui_ctx_relayout(c);
-	}
-	ui_ctx_dirty(c);
-}
-
-static void tree_selection(ui_ctx* c, const ui_def* d, void* state)
-{
-	(void)d;
-	ui_items_sync_selection(&((ui_tree_state*)state)->items);
-	ui_ctx_dirty(c);
-}
-
-static void tree_close(ui_ctx* c, const ui_def* d, void* state)
-{
-	(void)c;
-	(void)d;
-	ui_items_close(&((ui_tree_state*)state)->items);
-}
-
-static void tree_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
-{
-	tree_call tc;
-	tree_call_make(c, NULL, d, (ui_tree_state*)state, &tc);
-	rows_reveal(&tc.k, key);
-}
-
-static void tree_snapshot(ui_snapshot_ctx* sc, const ui_def* d, void* state, ui_snapshot_entry* node)
-{
-	tree_call tc;
-	tree_call_make(ui_snapshot_base(sc), NULL, d, (ui_tree_state*)state, &tc);
-	tc.k.entry = tree_entry;
-	ui_items_snapshot(&tc.k, sc, node);
-}
-
-static dd_status tree_act(ui_input_ctx* ic, const ui_def* d, void* state, const ui_action* action)
-{
-	tree_call tc;
-	dd_status status;
-	tree_call_make(ui_input_base(ic), ic, d, (ui_tree_state*)state, &tc);
-	if (tree_do(&tc.k, &tc.lines, action, &status))
-	{
-		return status;
-	}
-	return ui_items_act(&tc.k, action);
-}
-
-const ui_kind_ops* ui_ops_tree(void)
-{
-	static const ui_kind_ops ops = {
-		.kind = UI_TREE,
-		.state_size = sizeof(ui_tree_state),
-		.state_align = _Alignof(ui_tree_state),
-		.flags = UI_KIND_FOCUSABLE | UI_KIND_STATE | UI_KIND_HOVER | UI_KIND_WHEEL | UI_KIND_BINDS | UI_KIND_TEXT_INPUT,
-		.role = UI_ROLE_TREE,
-		.check = rows_check,
-		.init = tree_init,
-		.update = rows_update,
-		.measure = tree_measure,
-		.arrange = tree_arrange,
-		.paint = tree_paint,
-		.input = tree_input,
-		.command = tree_command,
-		.tick = tree_tick,
-		.bind = tree_bind,
-		.changed = tree_changed,
-		.selection = tree_selection,
-		.close = tree_close,
-		.reveal = tree_reveal,
-		.snapshot = tree_snapshot,
-		.act = tree_act,
 	};
 	return &ops;
 }
@@ -2264,22 +2064,6 @@ static bool text_type(const ui_field* f)
 {
 	return f->type == UI_TYPE_REF || f->type == UI_TYPE_STRING || f->type == UI_TYPE_CHARS ||
 	       f->type == UI_TYPE_TEXT_ID;
-}
-
-/* A field's text: its own where it is text, else formatted into room. */
-static dd_string field_text(ui_ctx* c, const ui_binding* b, const ui_field* f, const uint8_t* record,
-                            ld_string_buf* room)
-{
-	if (f == NULL)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	if (text_type(f))
-	{
-		return ui_field_string(c, b, f, record);
-	}
-	ui_field_format(c, b, f, record, ui_record_key(b, record), room);
-	return ld_string_buf_text(room);
 }
 
 static bool same_group(const props_lines* L, uint32_t a, uint32_t b)
@@ -2377,8 +2161,9 @@ static void props_heading(const ui_items_call* k, const ui_items_spot* spot, ld_
 	}
 	if (pc->lines.group != NULL && spot->position < n)
 	{
+		const uint8_t* record = ui_items_record(b, spot->position);
 		uint32_t end = spot->position + 1;
-		out->title = field_text(k->c, b, pc->lines.group, ui_items_record(b, spot->position), text);
+		out->title = ui_items_field_text(k->c, b, pc->lines.group, record, ui_record_key(b, record), text);
 		while (end < n && same_group(&pc->lines, spot->position, end))
 		{
 			end += 1;
@@ -2412,7 +2197,7 @@ static float props_names(ui_ctx* c, const props_call* pc, float width)
 		}
 		uint8_t store[128];
 		ld_string_buf room = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
-		const dd_string name = field_text(c, b, pc->name, rec, &room);
+		const dd_string name = ui_items_field_text(c, b, pc->name, rec, ui_record_key(b, rec), &room);
 		widest = ui_maxf(widest, ui_text_size(c, UI_FACE_BODY, name, INFINITY, false).width);
 	}
 	return ui_clampf(ceilf(widest + 3.0f * pad), least, ui_maxf(least, width * 0.45f));
@@ -2442,14 +2227,11 @@ static void props_call_init(ui_ctx* c, ui_input_ctx* input, const ui_def* d, ui_
 	pc->lines.c = c;
 	pc->lines.binding = b;
 	pc->lines.group = ui_binding_field(b, UI_USE_GROUP, 0);
-	if (d->style != UI_PROPERTIES_TABLE)
+	if (d->style == UI_PROPERTIES_INLINE)
 	{
 		pc->icon = ui_binding_field(b, UI_USE_ICON, 0);
+		pc->link = ui_binding_field(b, UI_USE_LINK, 0);
 		pc->lines.row = ceilf(ui_maxf(ui_text_line_height(c, UI_FACE_BODY), (float)c->theme->metrics.icon)) + 4.0f;
-		if (d->style == UI_PROPERTIES_INLINE)
-		{
-			pc->link = ui_binding_field(b, UI_USE_LINK, 0);
-		}
 	}
 	else
 	{
@@ -2489,10 +2271,11 @@ static float props_inline_width(props_call* pc, const uint8_t* record, bool lead
 	const uint32_t icon = pc->icon != NULL ? (uint32_t)ui_field_u64(pc->icon, record) : 0;
 	uint8_t store[256];
 	ld_string_buf room = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
-	dd_string text = field_text(c, pc->k.geo.binding, pc->value, record, &room);
+	const uint64_t key = ui_record_key(pc->k.geo.binding, record);
+	dd_string text = ui_items_field_text(c, pc->k.geo.binding, pc->value, record, key, &room);
 	if (text.len == 0)
 	{
-		text = field_text(c, pc->k.geo.binding, pc->name, record, &room);
+		text = ui_items_field_text(c, pc->k.geo.binding, pc->name, record, key, &room);
 	}
 	return 2.0f * pad + (lead && icon != 0 ? (float)c->theme->metrics.icon + pad : 0.0f) +
 	       ceilf(ui_text_size(c, UI_FACE_BODY, text, INFINITY, false).width);
@@ -2669,7 +2452,7 @@ static void props_call_make(ui_ctx* c, ui_input_ctx* input, const ui_def* d, ui_
 static void props_measure(ui_layout* l, const ui_def* d, void* state, ld_sizef avail, ld_sizef* out)
 {
 	rows_measure(l, d, state, avail, out);
-	if (d->style != UI_PROPERTIES_TABLE)
+	if (d->style == UI_PROPERTIES_INLINE)
 	{
 		props_call pc;
 		props_call_init(ui_layout_base(l), NULL, d, (ui_properties_state*)state, &pc);
@@ -2753,11 +2536,11 @@ static bool props_visit(void* ctx, const ui_items_spot* spot)
 			ui_paint_icon(w->p, ui_rectf(x, rect.y, width, rect.height), icon, UI_FACE_SMALL_ICONS, look.muted);
 			x += width + inset;
 		}
-		dd_string text = field_text(k->c, b, pc->value, record, &room);
+		dd_string text = ui_items_field_text(k->c, b, pc->value, record, key, &room);
 		const bool caption = text.len == 0;
 		if (caption)
 		{
-			text = field_text(k->c, b, pc->name, record, &room);
+			text = ui_items_field_text(k->c, b, pc->name, record, key, &room);
 		}
 		const bool link = pc->link != NULL && ui_field_u64(pc->link, record) != 0;
 		const ui_color color = look.selected ? look.text : link ? t->link : caption ? look.muted : look.text;
@@ -2765,42 +2548,15 @@ static bool props_visit(void* ctx, const ui_items_spot* spot)
 		                    UI_FACE_BODY, text, color, UI_JUSTIFY_START);
 		return true;
 	}
-	if (k->d->style != UI_PROPERTIES_TABLE)
-	{
-		const float icon_width = (float)t->metrics.icon;
-		const float end = rect.x + rect.width - pad;
-		const dd_string name = field_text(k->c, b, pc->name, record, &room);
-		float x = rect.x + pad;
-		if (pc->icon != NULL)
-		{
-			const uint32_t icon = (uint32_t)ui_field_u64(pc->icon, record);
-			if (icon != 0)
-			{
-				ui_paint_icon(w->p, ui_rectf(x, rect.y, icon_width, rect.height), icon, UI_FACE_SMALL_ICONS,
-				              look.muted);
-			}
-			x += icon_width + pad;
-		}
-		if (name.len != 0)
-		{
-			const float width = ui_minf(ceilf(ui_text_size(k->c, UI_FACE_BODY, name, INFINITY, false).width),
-			                            ui_maxf(0.0f, (end - x) * 0.4f));
-			ui_items_paint_line(w->p, ui_rectf(x, rect.y, width, rect.height), UI_FACE_BODY, name, look.muted,
-			                    UI_JUSTIFY_START);
-			x += width + pad;
-		}
-		room = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
-		ui_items_paint_line(w->p, ui_rectf(x, rect.y, ui_maxf(0.0f, end - x), rect.height), UI_FACE_BODY,
-		                    field_text(k->c, b, pc->value, record, &room), look.text, UI_JUSTIFY_START);
-		return true;
-	}
 	ui_items_paint_line(w->p, ui_rectf(rect.x + pad * 1.5f, rect.y, ui_maxf(0.0f, pc->names - pad * 2.5f), rect.height),
-	                    UI_FACE_BODY, field_text(k->c, b, pc->name, record, &room), look.muted, UI_JUSTIFY_START);
+	                    UI_FACE_BODY, ui_items_field_text(k->c, b, pc->name, record, key, &room), look.muted,
+	                    UI_JUSTIFY_START);
 	room = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
 	ui_items_paint_line(w->p,
 	                    ui_rectf(rect.x + pc->names + pad, rect.y, ui_maxf(0.0f, rect.width - pc->names - 2.0f * pad),
 	                             rect.height),
-	                    UI_FACE_BODY, field_text(k->c, b, pc->value, record, &room), look.text, UI_JUSTIFY_START);
+	                    UI_FACE_BODY, ui_items_field_text(k->c, b, pc->value, record, key, &room), look.text,
+	                    UI_JUSTIFY_START);
 	ui_paint_rect(w->p, ui_rectf(rect.x + pc->names, rect.y + 3.0f, 1.0f, ui_maxf(0.0f, rect.height - 6.0f)),
 	              ui_items_fade(t->divider, 0.6f));
 	return true;
@@ -2842,8 +2598,8 @@ static bool copy_visit(void* ctx, const ui_items_spot* spot)
 	const uint8_t* record = ui_items_record(b, spot->position);
 	uint8_t store[256];
 	ld_string_buf room = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
-	const bool wanted = it->selected != 0 ? ui_items_selected(it, b, spot->position)
-	                                      : ui_record_key(b, record) == it->focus;
+	const uint64_t key = ui_record_key(b, record);
+	const bool wanted = it->selected != 0 ? ui_items_selected(it, b, spot->position) : key == it->focus;
 	if (!wanted)
 	{
 		return true;
@@ -2852,10 +2608,10 @@ static bool copy_visit(void* ctx, const ui_items_spot* spot)
 	{
 		ld_string_buf_add(w->out, dd_string_cstr("\n"));
 	}
-	ld_string_buf_add(w->out, field_text(pc->k.c, b, pc->name, record, &room));
+	ld_string_buf_add(w->out, ui_items_field_text(pc->k.c, b, pc->name, record, key, &room));
 	ld_string_buf_add(w->out, dd_string_cstr(": "));
 	room = ld_string_buf_make(dd_slice_u8_make(store, sizeof store));
-	ld_string_buf_add(w->out, field_text(pc->k.c, b, pc->value, record, &room));
+	ld_string_buf_add(w->out, ui_items_field_text(pc->k.c, b, pc->value, record, key, &room));
 	return !w->out->truncated;
 }
 
@@ -3021,20 +2777,6 @@ static void props_changed(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 	ui_ctx_dirty(c);
 }
 
-static void props_selection(ui_ctx* c, const ui_def* d, void* state)
-{
-	(void)d;
-	ui_items_sync_selection(&((ui_properties_state*)state)->items);
-	ui_ctx_dirty(c);
-}
-
-static void props_close(ui_ctx* c, const ui_def* d, void* state)
-{
-	(void)c;
-	(void)d;
-	ui_items_close(&((ui_properties_state*)state)->items);
-}
-
 static void props_reveal(ui_ctx* c, const ui_def* d, void* state, uint64_t key)
 {
 	props_call pc;
@@ -3076,8 +2818,8 @@ const ui_kind_ops* ui_ops_properties(void)
 		.tick = props_tick,
 		.bind = props_bind,
 		.changed = props_changed,
-		.selection = props_selection,
-		.close = props_close,
+		.selection = rows_selection,
+		.close = rows_close,
 		.reveal = props_reveal,
 		.snapshot = props_snapshot,
 		.act = props_act,

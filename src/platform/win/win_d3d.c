@@ -23,6 +23,7 @@
 
 #define COBJMACROS
 #include "win_internal.h"
+#include "../../draw/video.h"
 #include "libdesktop/draw/panorama.h"
 #include "libdesktop/draw/replay.h"
 
@@ -2001,7 +2002,7 @@ static void sweep_textures(struct win_gpu* g, const draw_textures* textures)
 		draw_texture_ref ref;
 		ref.index = e->index;
 		ref.generation = e->generation;
-		if (textures != NULL && draw_textures_get(textures, ref) != NULL)
+		if (textures != NULL && draw_textures_info(textures, ref) != NULL)
 		{
 			g->tex[kept++] = *e;
 			continue;
@@ -2240,14 +2241,20 @@ static void add_image(const frame_state* fs, struct win_gpu* g, const pf_frame* 
 			}
 		}
 	}
-	const dd_image_view* view = frame->textures != NULL ? draw_textures_get(frame->textures, ref) : NULL;
-	if (!texture_drawable(view))
-	{
-		return;
-	}
+	void* surface = draw_textures_video(frame->textures, ref);
+	ID3D11ShaderResourceView* srv = surface != NULL ? win_video_srv(surface, dev.device) : NULL;
+	const dd_image_view* view = draw_textures_info(frame->textures, ref);
 	ID3D11ShaderResourceView* chroma = NULL;
-	ID3D11ShaderResourceView* srv = texture_srv(g, frame->textures, ref, draw_textures_version(frame->textures, ref),
-	                                            view, false, &chroma);
+	if (srv == NULL)
+	{
+		view = draw_textures_get(frame->textures, ref);
+		if (!texture_drawable(view))
+		{
+			dev.failed = true;
+			return;
+		}
+		srv = texture_srv(g, frame->textures, ref, draw_textures_version(frame->textures, ref), view, false, &chroma);
+	}
 	if (srv == NULL)
 	{
 		dev.failed = true;
@@ -2385,7 +2392,11 @@ static bool list_drawable(const pf_frame* frame, bool* has_layers, bool* has_tex
 			{
 				return false;
 			}
-			const dd_image_view* view = frame->textures != NULL ? draw_textures_get(frame->textures, ref) : NULL;
+			if (draw_textures_video(frame->textures, ref) != NULL)
+			{
+				break;
+			}
+			const dd_image_view* view = draw_textures_info(frame->textures, ref);
 			if (!texture_drawable(view))
 			{
 				return false;

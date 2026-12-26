@@ -254,6 +254,10 @@ void win_surface_free(pf_native* n);
 /* Copies the surface's damage to the window again, as WM_PAINT asks. False where there is no surface. */
 bool win_paint_from_surface(pf_native* n, HDC dc, const RECT* clip);
 
+/* The render thread borrows the frame's shader view until destroy. Null if the device cannot open it. */
+struct pf_video_surface;
+void* win_video_srv(struct pf_video_surface* surface, void* device);
+
 /* ---- win_d3d.c --------------------------------------------------------------------------------------------------- */
 
 /* Whether this machine has a hardware Direct3D 11 device the renderer can use. Probed once; false for a software

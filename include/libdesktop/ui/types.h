@@ -66,21 +66,19 @@ typedef enum ui_kind
 	UI_LABEL,     /* text: a literal, a string id, its buffer, or a bound text */
 	UI_MARKDOWN,  /* Markdown, drawn: headings, emphasis, code, lists, quotes, links */
 	UI_ICON,      /* one glyph of the icon font */
-	UI_PICTURE,   /* a texture, fitted to its bounds */
+	UI_PICTURE,   /* a texture, video frame, or bound pixels, fitted to its bounds */
 	UI_SEPARATOR, /* a line across its parent's main axis */
 	UI_SPACER,    /* room and nothing else */
 	UI_BUTTON,    /* a press: push, icon, toggle, split, menu, flat, link (controls.h) */
-	UI_CHECK,     /* a box that is checked, unchecked or mixed */
+	UI_CHECK,     /* a box (checked, unchecked or mixed) or an on/off switch (UI_CHECK_SWITCH) */
 	UI_RADIO,     /* one choice of its children, each a UI_LABEL whose id is the choice */
-	UI_ONOFF,     /* a switch that is on or off */
 	UI_SLIDER,    /* a value between min and max, in steps */
 	UI_PROGRESS,  /* a value between min and max, or work of unknown length */
 	/* Entry */
-	UI_EDIT,      /* one line of text, with completion and validation */
-	UI_TEXT_AREA, /* lines of text the user types: a message, a note */
-	UI_NUMBER,    /* a number typed or stepped, held to min, max and step */
-	UI_DROPDOWN,  /* one choice of a list that drops down: its children, or a binding's records */
-	UI_COLOR,     /* a colour, picked in a popup */
+	UI_EDIT,     /* one or more lines of text, with completion, validation, or scrolling (UI_EDIT_MULTILINE) */
+	UI_NUMBER,   /* a number typed or stepped, held to min, max and step */
+	UI_DROPDOWN, /* one choice of a list that drops down: its children, or a binding's records */
+	UI_COLOR,    /* a colour, picked in a popup */
 	/* Navigation and commands */
 	UI_TABS,       /* a strip of tabs: its children, or a bounded array of ui_tab_item */
 	UI_BREADCRUMB, /* a path of segments, each with its children's menu, typed into as a path */
@@ -88,21 +86,16 @@ typedef enum ui_kind
 	UI_MENU_BAR,   /* the titles of a menu bar, each opening its menu */
 	UI_MENU,       /* the rows of a menu or a list in a popup: ui's own popups show it */
 	/* Collections, bound (bind.h) */
-	UI_LIST,       /* records in rows, with a title, a subtitle, an icon */
+	UI_LIST,       /* records in rows, or in a tree that opens and closes (UI_LIST_TREE) */
 	UI_TABLE,      /* records in rows of columns, sorted and sized by the user */
 	UI_TILES,      /* records in tiles, in sections, with a minimap */
-	UI_TREE,       /* records in a tree that opens and closes */
 	UI_PROPERTIES, /* records as names and values, in groups */
-	UI_TRANSCRIPT, /* records as a conversation's turns, Markdown each */
 	/* Documents, bound */
-	UI_CODE,  /* a text buffer, edited: gutters, decorations, a minimap, find, completion */
-	UI_DIFF,  /* two text buffers and the hunks between them */
-	UI_HEX,   /* bytes as hexadecimal and text */
-	UI_CELLS, /* a grid of character cells: a text screen */
+	UI_CODE, /* a text buffer, edited: gutters, decorations, a minimap, find, completion */
+	UI_DIFF, /* two text buffers and the hunks between them */
+	UI_HEX,  /* bytes as hexadecimal and text */
 	/* Pictures */
-	UI_VIEWER,      /* a picture that zooms, pans, compares and projects panoramas */
-	UI_VIDEO,       /* a video's frames, as a texture */
-	UI_FRAMEBUFFER, /* pixels the application writes, uploaded when they change */
+	UI_VIEWER, /* a picture that zooms, pans, compares and projects panoramas */
 	/* Charts, forms and the canvas */
 	UI_CHART, /* bound records as a line, area, bar, candle, pie, histogram, timeline or spectrum chart */
 	UI_FORM,  /* the fields of a bound struct, each checked against its range and capacity */
@@ -392,7 +385,16 @@ enum
 
 enum
 {
-	UI_PICTURE_ICON_FALLBACK = 1 /* template UI_PICTURE: use the icon supplied in its picture reply when needed */
+	UI_PICTURE_ICON_FALLBACK = 1, /* template UI_PICTURE: use the icon supplied in its picture reply when needed */
+	UI_PICTURE_STACK = 2,         /* template UI_PICTURE: field is a count (up to three), height is the square side */
+	UI_PICTURE_VIDEO = 3          /* UI_PICTURE: video surface with UI_ROLE_VIDEO, no UI_Q_PICTURE query */
+};
+
+enum
+{
+	UI_LIST_ROUNDED = 1,    /* UI_LIST style: inset, rounded row selection, hover and focus */
+	UI_LIST_DISCLOSURE = 2, /* UI_USE_HAS_CHILDREN rows: the template icon expands or collapses the row */
+	UI_LIST_TREE = 4        /* UI_LIST style: tree mode (with UI_USE_PARENT / UI_USE_DEPTH) */
 };
 
 /* ---- Colour --------------------------------------------------------------------------------------------------- */

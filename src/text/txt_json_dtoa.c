@@ -5,9 +5,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: the spelling of numbers as RapidJSON's Writer spells them. A finite double is written by Grisu2 and laid out
-// as RapidJSON lays it out, and an int64 by its digits in pairs. Both are ported from RapidJSON's internal dtoa.h,
-// diyfp.h, ieee754.h and itoa.h; the cached powers and the digit pairs are those files' tables, copied as they are.
+// Purpose: the spelling of finite doubles as RapidJSON's Writer spells them. Written by Grisu2 and laid out as
+// RapidJSON lays them out (ported from RapidJSON's internal dtoa.h, diyfp.h and ieee754.h).
 
 #include "txt_internal.h"
 
@@ -19,7 +18,6 @@
 enum
 {
 	TXT_JSON_DOUBLE_BYTES = 25,
-	TXT_JSON_INTEGER_BYTES = 21,
 };
 
 /* RapidJSON's Writer passes 324 for maxDecimalPlaces by default, so a double is never truncated. */
@@ -103,20 +101,6 @@ static const uint64_t txt_json_pow10[TXT_JSON_POW10_COUNT] = {
 	UINT64_C(1000000000000), UINT64_C(10000000000000), UINT64_C(100000000000000),
 	UINT64_C(1000000000000000), UINT64_C(10000000000000000), UINT64_C(100000000000000000),
 	UINT64_C(1000000000000000000), UINT64_C(10000000000000000000),
-};
-
-/* The decimal digits 00 to 99, two bytes each, in the order RapidJSON's GetDigitsLut lays them out. */
-static const uint8_t txt_json_digit_pairs[200] = {
-	'0', '0', '0', '1', '0', '2', '0', '3', '0', '4', '0', '5', '0', '6', '0', '7', '0', '8', '0', '9',
-	'1', '0', '1', '1', '1', '2', '1', '3', '1', '4', '1', '5', '1', '6', '1', '7', '1', '8', '1', '9',
-	'2', '0', '2', '1', '2', '2', '2', '3', '2', '4', '2', '5', '2', '6', '2', '7', '2', '8', '2', '9',
-	'3', '0', '3', '1', '3', '2', '3', '3', '3', '4', '3', '5', '3', '6', '3', '7', '3', '8', '3', '9',
-	'4', '0', '4', '1', '4', '2', '4', '3', '4', '4', '4', '5', '4', '6', '4', '7', '4', '8', '4', '9',
-	'5', '0', '5', '1', '5', '2', '5', '3', '5', '4', '5', '5', '5', '6', '5', '7', '5', '8', '5', '9',
-	'6', '0', '6', '1', '6', '2', '6', '3', '6', '4', '6', '5', '6', '6', '6', '7', '6', '8', '6', '9',
-	'7', '0', '7', '1', '7', '2', '7', '3', '7', '4', '7', '5', '7', '6', '7', '7', '7', '8', '7', '9',
-	'8', '0', '8', '1', '8', '2', '8', '3', '8', '4', '8', '5', '8', '6', '8', '7', '8', '8', '8', '9',
-	'9', '0', '9', '1', '9', '2', '9', '3', '9', '4', '9', '5', '9', '6', '9', '7', '9', '8', '9', '9',
 };
 // clang-format on
 
@@ -454,15 +438,13 @@ static size_t txt_json_write_exponent(int32_t k, const dd_slice_u8 buffer, size_
 	{
 		txt_json_set(buffer, pos++, (uint8_t)('0' + k / 100));
 		k %= 100;
-		const size_t d = (size_t)k * 2;
-		txt_json_set(buffer, pos++, txt_json_digit_pairs[d]);
-		txt_json_set(buffer, pos++, txt_json_digit_pairs[d + 1]);
+		txt_json_set(buffer, pos++, (uint8_t)('0' + k / 10));
+		txt_json_set(buffer, pos++, (uint8_t)('0' + k % 10));
 	}
 	else if (k >= 10)
 	{
-		const size_t d = (size_t)k * 2;
-		txt_json_set(buffer, pos++, txt_json_digit_pairs[d]);
-		txt_json_set(buffer, pos++, txt_json_digit_pairs[d + 1]);
+		txt_json_set(buffer, pos++, (uint8_t)('0' + k / 10));
+		txt_json_set(buffer, pos++, (uint8_t)('0' + k % 10));
 	}
 	else
 	{
@@ -586,224 +568,4 @@ size_t txt_json_format_double(const double value, const dd_slice_u8 out)
 	LD_CHECK(out.len >= TXT_JSON_DOUBLE_BYTES);
 	LD_CHECK(isfinite(value));
 	return txt_json_dtoa(value, out, TXT_JSON_MAX_DECIMAL_PLACES);
-}
-
-/* RapidJSON's u64toa: the decimal digits of value, written from out's first byte, two at a time from the table. */
-static size_t txt_json_u64_digits(uint64_t value, const dd_slice_u8 out)
-{
-	const uint64_t ten8 = UINT64_C(100000000);
-	const uint64_t ten9 = ten8 * 10;
-	const uint64_t ten10 = ten8 * 100;
-	const uint64_t ten11 = ten8 * 1000;
-	const uint64_t ten12 = ten8 * 10000;
-	const uint64_t ten13 = ten8 * 100000;
-	const uint64_t ten14 = ten8 * 1000000;
-	const uint64_t ten15 = ten8 * 10000000;
-	const uint64_t ten16 = ten8 * ten8;
-	size_t pos = 0;
-
-	if (value < ten8)
-	{
-		const uint32_t v = (uint32_t)value;
-		if (v < 10000)
-		{
-			const uint32_t d1 = (v / 100) << 1;
-			const uint32_t d2 = (v % 100) << 1;
-
-			if (v >= 1000)
-			{
-				txt_json_set(out, pos++, txt_json_digit_pairs[d1]);
-			}
-			if (v >= 100)
-			{
-				txt_json_set(out, pos++, txt_json_digit_pairs[d1 + 1]);
-			}
-			if (v >= 10)
-			{
-				txt_json_set(out, pos++, txt_json_digit_pairs[d2]);
-			}
-			txt_json_set(out, pos++, txt_json_digit_pairs[d2 + 1]);
-		}
-		else
-		{
-			/* value = bbbbcccc */
-			const uint32_t b = v / 10000;
-			const uint32_t c = v % 10000;
-
-			const uint32_t d1 = (b / 100) << 1;
-			const uint32_t d2 = (b % 100) << 1;
-
-			const uint32_t d3 = (c / 100) << 1;
-			const uint32_t d4 = (c % 100) << 1;
-
-			if (value >= 10000000)
-			{
-				txt_json_set(out, pos++, txt_json_digit_pairs[d1]);
-			}
-			if (value >= 1000000)
-			{
-				txt_json_set(out, pos++, txt_json_digit_pairs[d1 + 1]);
-			}
-			if (value >= 100000)
-			{
-				txt_json_set(out, pos++, txt_json_digit_pairs[d2]);
-			}
-			txt_json_set(out, pos++, txt_json_digit_pairs[d2 + 1]);
-
-			txt_json_set(out, pos++, txt_json_digit_pairs[d3]);
-			txt_json_set(out, pos++, txt_json_digit_pairs[d3 + 1]);
-			txt_json_set(out, pos++, txt_json_digit_pairs[d4]);
-			txt_json_set(out, pos++, txt_json_digit_pairs[d4 + 1]);
-		}
-	}
-	else if (value < ten16)
-	{
-		const uint32_t v0 = (uint32_t)(value / ten8);
-		const uint32_t v1 = (uint32_t)(value % ten8);
-
-		const uint32_t b0 = v0 / 10000;
-		const uint32_t c0 = v0 % 10000;
-
-		const uint32_t d1 = (b0 / 100) << 1;
-		const uint32_t d2 = (b0 % 100) << 1;
-
-		const uint32_t d3 = (c0 / 100) << 1;
-		const uint32_t d4 = (c0 % 100) << 1;
-
-		const uint32_t b1 = v1 / 10000;
-		const uint32_t c1 = v1 % 10000;
-
-		const uint32_t d5 = (b1 / 100) << 1;
-		const uint32_t d6 = (b1 % 100) << 1;
-
-		const uint32_t d7 = (c1 / 100) << 1;
-		const uint32_t d8 = (c1 % 100) << 1;
-
-		if (value >= ten15)
-		{
-			txt_json_set(out, pos++, txt_json_digit_pairs[d1]);
-		}
-		if (value >= ten14)
-		{
-			txt_json_set(out, pos++, txt_json_digit_pairs[d1 + 1]);
-		}
-		if (value >= ten13)
-		{
-			txt_json_set(out, pos++, txt_json_digit_pairs[d2]);
-		}
-		if (value >= ten12)
-		{
-			txt_json_set(out, pos++, txt_json_digit_pairs[d2 + 1]);
-		}
-		if (value >= ten11)
-		{
-			txt_json_set(out, pos++, txt_json_digit_pairs[d3]);
-		}
-		if (value >= ten10)
-		{
-			txt_json_set(out, pos++, txt_json_digit_pairs[d3 + 1]);
-		}
-		if (value >= ten9)
-		{
-			txt_json_set(out, pos++, txt_json_digit_pairs[d4]);
-		}
-
-		txt_json_set(out, pos++, txt_json_digit_pairs[d4 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d5]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d5 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d6]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d6 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d7]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d7 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d8]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d8 + 1]);
-	}
-	else
-	{
-		const uint32_t a = (uint32_t)(value / ten16); /* 1 to 1844 */
-		value %= ten16;
-
-		if (a < 10)
-		{
-			txt_json_set(out, pos++, (uint8_t)('0' + a));
-		}
-		else if (a < 100)
-		{
-			const uint32_t i = a << 1;
-			txt_json_set(out, pos++, txt_json_digit_pairs[i]);
-			txt_json_set(out, pos++, txt_json_digit_pairs[i + 1]);
-		}
-		else if (a < 1000)
-		{
-			txt_json_set(out, pos++, (uint8_t)('0' + a / 100));
-
-			const uint32_t i = (a % 100) << 1;
-			txt_json_set(out, pos++, txt_json_digit_pairs[i]);
-			txt_json_set(out, pos++, txt_json_digit_pairs[i + 1]);
-		}
-		else
-		{
-			const uint32_t i = (a / 100) << 1;
-			const uint32_t j = (a % 100) << 1;
-			txt_json_set(out, pos++, txt_json_digit_pairs[i]);
-			txt_json_set(out, pos++, txt_json_digit_pairs[i + 1]);
-			txt_json_set(out, pos++, txt_json_digit_pairs[j]);
-			txt_json_set(out, pos++, txt_json_digit_pairs[j + 1]);
-		}
-
-		const uint32_t v0 = (uint32_t)(value / ten8);
-		const uint32_t v1 = (uint32_t)(value % ten8);
-
-		const uint32_t b0 = v0 / 10000;
-		const uint32_t c0 = v0 % 10000;
-
-		const uint32_t d1 = (b0 / 100) << 1;
-		const uint32_t d2 = (b0 % 100) << 1;
-
-		const uint32_t d3 = (c0 / 100) << 1;
-		const uint32_t d4 = (c0 % 100) << 1;
-
-		const uint32_t b1 = v1 / 10000;
-		const uint32_t c1 = v1 % 10000;
-
-		const uint32_t d5 = (b1 / 100) << 1;
-		const uint32_t d6 = (b1 % 100) << 1;
-
-		const uint32_t d7 = (c1 / 100) << 1;
-		const uint32_t d8 = (c1 % 100) << 1;
-
-		txt_json_set(out, pos++, txt_json_digit_pairs[d1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d1 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d2]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d2 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d3]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d3 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d4]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d4 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d5]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d5 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d6]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d6 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d7]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d7 + 1]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d8]);
-		txt_json_set(out, pos++, txt_json_digit_pairs[d8 + 1]);
-	}
-
-	return pos;
-}
-
-/* The spelling of an int64 in decimal, written from out's first byte: RapidJSON's i64toa, a minus sign then the
-   magnitude's digits. out holds at least TXT_JSON_INTEGER_BYTES, and the answer is the length. */
-size_t txt_json_format_i64(const int64_t value, const dd_slice_u8 out)
-{
-	LD_CHECK(out.len >= TXT_JSON_INTEGER_BYTES);
-	uint64_t u = (uint64_t)value;
-	size_t pos = 0;
-	if (value < 0)
-	{
-		txt_json_set(out, pos++, '-');
-		u = ~u + 1;
-	}
-	return pos + txt_json_u64_digits(u, ld_slice_u8_sub(out, pos, out.len - pos));
 }

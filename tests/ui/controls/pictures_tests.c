@@ -1349,16 +1349,16 @@ enum
 typedef struct media_view
 {
 	ui_view view;
-	ui_video_state video;
-	ui_framebuffer_state framebuffer;
+	ui_picture_state video;
+	ui_picture_state framebuffer;
 } media_view;
 
 static const ui_def video_def[] = {
-	{.kind = UI_VIDEO, .id = ID_VIDEO, .state = offsetof(media_view, video)},
+	{.kind = UI_PICTURE, .id = ID_VIDEO, .style = UI_PICTURE_VIDEO, .state = offsetof(media_view, video)},
 };
 
 static const ui_def framebuffer_def[] = {
-	{.kind = UI_FRAMEBUFFER, .id = ID_FRAMEBUFFER, .state = offsetof(media_view, framebuffer)},
+	{.kind = UI_PICTURE, .id = ID_FRAMEBUFFER, .state = offsetof(media_view, framebuffer)},
 };
 
 static void media_view_init(media_view* v, const ui_def* def)
@@ -1394,7 +1394,7 @@ static void video_frames(dd_test* t)
 	DD_EXPECT(t, (node.node.state & UI_STATE_BUSY) != 0);
 	DD_EXPECT_EQ_U64(t, UI_ROLE_VIDEO, node.node.role);
 
-	v.video.frame = ui_test_texture(&fx->host, 320, 240, pic_red);
+	v.video.texture = ui_test_texture(&fx->host, 320, 240, pic_red);
 	v.video.size.width = 320;
 	v.video.size.height = 240;
 	ui_update(&v.view, ID_VIDEO);
@@ -1404,7 +1404,7 @@ static void video_frames(dd_test* t)
 	DD_EXPECT_EQ_U64(t, pic_red, ui_test_pixel(&fx->window, 0, 630, 470));
 
 	/* The decoder's next frame, in place under the same texture. */
-	DD_EXPECT_OK(t, draw_textures_replace(fx->host.textures, v.video.frame, next.image));
+	DD_EXPECT_OK(t, draw_textures_replace(fx->host.textures, v.video.texture, next.image));
 	ui_update(&v.view, ID_VIDEO);
 	(void)ui_test_frame(&fx->window);
 	DD_EXPECT_EQ_U64(t, pic_blue, ui_test_pixel(&fx->window, 0, 320, 240));
@@ -1432,7 +1432,7 @@ static void video_reshapes(dd_test* t)
 {
 	static const ui_def def[] = {
 		{.kind = UI_COLUMN, .children = 1},
-		{.kind = UI_VIDEO, .id = ID_VIDEO, .state = offsetof(media_view, video)},
+		{.kind = UI_PICTURE, .id = ID_VIDEO, .style = UI_PICTURE_VIDEO, .state = offsetof(media_view, video)},
 	};
 	media_view v;
 	ui_test_fixture* fx;
@@ -1443,7 +1443,7 @@ static void video_reshapes(dd_test* t)
 	{
 		return;
 	}
-	v.video.frame = ui_test_texture(&fx->host, 200, 100, pic_red);
+	v.video.texture = ui_test_texture(&fx->host, 200, 100, pic_red);
 	v.video.size.width = 200;
 	v.video.size.height = 100;
 	ui_update(&v.view, ID_VIDEO);
@@ -1486,7 +1486,7 @@ static void framebuffer_uploads(dd_test* t)
 	bound.generation = 1;
 	DD_EXPECT_OK(t, ui_bind_pixels(&v.view, ID_FRAMEBUFFER, bound));
 	(void)ui_test_frame(&fx->window);
-	DD_EXPECT_EQ_U64(t, 1, v.framebuffer.uploads);
+	DD_EXPECT_EQ_U64(t, 1, v.framebuffer.frames);
 	DD_EXPECT_EQ_U64(t, 1, v.framebuffer.uploaded);
 	DD_EXPECT(t, pic_host_holds(fx, key));
 	/* Six times: 600 by 450 from (20, 15). */
@@ -1495,19 +1495,19 @@ static void framebuffer_uploads(dd_test* t)
 	DD_EXPECT_EQ_U64(t, pic_red, ui_test_pixel(&fx->window, 0, 617, 240));
 	DD_EXPECT_EQ_U64(t, ground, ui_test_pixel(&fx->window, 0, 622, 240));
 	(void)ui_test_frame(&fx->window);
-	DD_EXPECT_EQ_U64(t, 1, v.framebuffer.uploads);
+	DD_EXPECT_EQ_U64(t, 1, v.framebuffer.frames);
 
 	pic_pixels_fill(&px, pic_green);
 	bound.generation = 2;
 	DD_EXPECT_OK(t, ui_bind_pixels(&v.view, ID_FRAMEBUFFER, bound));
 	(void)ui_test_frame(&fx->window);
-	DD_EXPECT_EQ_U64(t, 2, v.framebuffer.uploads);
+	DD_EXPECT_EQ_U64(t, 2, v.framebuffer.frames);
 	DD_EXPECT_EQ_U64(t, pic_green, ui_test_pixel(&fx->window, 0, 320, 240));
 
 	pic_pixels_fill(&px, pic_blue);
 	ui_changed(&v.view, ID_FRAMEBUFFER, 0);
 	(void)ui_test_frame(&fx->window);
-	DD_EXPECT_EQ_U64(t, 3, v.framebuffer.uploads);
+	DD_EXPECT_EQ_U64(t, 3, v.framebuffer.frames);
 	DD_EXPECT_EQ_U64(t, pic_blue, ui_test_pixel(&fx->window, 0, 320, 240));
 
 	/* Pixels twice as wide as tall: three times, 600 by 225. */
@@ -1524,10 +1524,49 @@ static void framebuffer_uploads(dd_test* t)
 	pic_pixels_free(t, &px);
 }
 
+static void framebuffer_zero_generation_drops(dd_test* t)
+{
+	media_view v;
+	ui_test_fixture* fx;
+	pic_pixels px = pic_pixels_make(t, 32, 24, pic_red);
+	const uint64_t key = (uint64_t)(uintptr_t)&v.framebuffer;
+	ui_pixels bound;
+	media_view_init(&v, framebuffer_def);
+	if (px.bytes.p == NULL)
+	{
+		return;
+	}
+	fx = pic_begin(t, &v.view);
+	if (fx == NULL)
+	{
+		pic_pixels_free(t, &px);
+		return;
+	}
+	memset(&bound, 0, sizeof bound);
+	bound.image = px.image;
+	bound.generation = 0;
+	DD_EXPECT_OK(t, ui_bind_pixels(&v.view, ID_FRAMEBUFFER, bound));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT_EQ_U64(t, 1, v.framebuffer.frames);
+	DD_EXPECT(t, v.framebuffer.texture.generation != 0);
+	DD_EXPECT(t, pic_host_holds(fx, key));
+	ui_unbind(&v.view, ID_FRAMEBUFFER);
+	DD_EXPECT(t, !pic_host_holds(fx, key));
+	DD_EXPECT_EQ_U64(t, 0, v.framebuffer.texture.generation);
+	DD_EXPECT_OK(t, ui_bind_pixels(&v.view, ID_FRAMEBUFFER, bound));
+	(void)ui_test_frame(&fx->window);
+	DD_EXPECT(t, pic_host_holds(fx, key));
+	DD_EXPECT_OK(t, ui_window_set_view(fx->window.w, 0, NULL, NULL, NULL));
+	DD_EXPECT(t, !pic_host_holds(fx, key));
+	ui_test_end(fx);
+	pic_pixels_free(t, &px);
+}
+
 static const dd_test_case media_cases[] = {
 	{"video_frames", video_frames},
 	{"video_reshapes", video_reshapes},
 	{"framebuffer_uploads", framebuffer_uploads},
+	{"framebuffer_zero_generation_drops", framebuffer_zero_generation_drops},
 };
 
 const dd_test_suite ui_pictures_media_suite = {"pictures_media", media_cases,

@@ -13,7 +13,9 @@
 #include "platform_tests.h"
 
 #include "libdesktop/draw/test_host.h"
+#include "libdesktop/platform/image.h"
 #include "pf_internal.h"
+#include "../../src/draw/video.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -728,7 +730,147 @@ static void test_the_textures_are_the_runs(dd_test* t)
 	DD_EXPECT(t, pf_textures() == NULL);
 }
 
+typedef struct test_picture
+{
+	dd_image_view view;
+	draw_texture_ref texture;
+	int reads;
+	int* releases;
+} test_picture;
+
+static const dd_image_view* read_picture(void* ctx)
+{
+	test_picture* picture = ctx;
+	++picture->reads;
+	return &picture->view;
+}
+
+static void release_picture(const void* owner)
+{
+	const test_picture* picture = owner;
+	++*picture->releases;
+}
+
+static uint32_t video_canvas(void* app, ui_view* view, const ui_event* e, ui_reply* reply)
+{
+	(void)view;
+	(void)reply;
+	if (e->type == UI_EV_PAINT)
+	{
+		const test_picture* picture = app;
+		draw_recorder* rec = e->in.paint.rec;
+		draw_list_fill_rect(rec, e->in.paint.pixels, colour(0xBB3211u));
+		draw_list_clip_push(rec, (ld_rect){20, 20, 100, 100});
+		draw_list_image(rec, picture->texture, e->in.paint.pixels, (ld_rect){0}, 0, 1.0f, DRAW_SAMPLER_POINT);
+		draw_list_clip_pop(rec);
+		draw_list_fill_rect(rec, (ld_rect){40, 40, 60, 60}, colour(0x1469B3u));
+	}
+	return UI_DEFAULT;
+}
+
+static void test_video_overlay(dd_test* t)
+{
+	pt_fixture f;
+	pt_init(&f, t);
+	pf_config config = pt_config(&f);
+	config.render = PF_RENDER_SOFTWARE;
+	if (!DD_EXPECT_OK(t, pt_begin(&f, &config)))
+	{
+		return;
+	}
+	static const ui_slot slot = {.dock = UI_FILL};
+	const pf_window_desc desc = {.size = {320, 240}, .flags = PF_WINDOW_OFFSCREEN};
+	DD_EXPECT_OK(t, pf_window_open(PT_MAIN, &desc));
+	ui_window* w = pf_window_ui(PT_MAIN);
+	slot_view body;
+	slot_view_init(&body, "video");
+	const uint8_t pixel[4] = {0, 255, 0, 255};
+	int releases = 0;
+	test_picture picture = {.view = {.pixels = pixel, .stride = 4, .width = 1, .height = 1, .format = DD_PIXEL_BGRX8},
+	                        .releases = &releases};
+	DD_EXPECT_OK(t, draw_textures_set_video(pf_textures(), &picture, 1, 1, read_picture, &picture, release_picture,
+	                                        &picture.texture));
+	DD_EXPECT(t, draw_textures_info(pf_textures(), picture.texture)->pixels == NULL && picture.reads == 0);
+	ui_window_set_slots(w, (ui_slot_list){&slot, 1});
+	DD_EXPECT_OK(t, ui_window_set_view(w, 0, &body.view, video_canvas, &picture));
+	DD_EXPECT(t, pt_wait_frames(&f, PT_MAIN, 1));
+	const ld_size size = screenshot(t, PT_MAIN);
+	DD_EXPECT_EQ_U64(t, 0xBB3211u, rgb_at(size, 10, 10));
+	DD_EXPECT_EQ_U64(t, 0x00FF00u, rgb_at(size, 30, 30));
+	DD_EXPECT_EQ_U64(t, 0x1469B3u, rgb_at(size, 50, 50));
+	DD_EXPECT(t, picture.reads > 0);
+	DD_EXPECT_OK(t, pf_window_close(PT_MAIN));
+	(void)pt_end(&f);
+	DD_EXPECT(t, releases == 1);
+}
+
+static void test_gpu_cube(dd_test* t)
+{
+	pf_tone_mapper* mapper = NULL;
+	const dd_status status = pf_tone_mapper_create(t->alloc, &mapper);
+	if (status == DD_UNSUPPORTED)
+	{
+		dd_test_skip(t, "no compute device");
+		return;
+	}
+	if (!DD_EXPECT_OK(t, status))
+	{
+		return;
+	}
+	/* The cube maps grey to red and its inverse to blue. The input spans studio black to white. */
+	uint16_t cube[32] = {0};
+	for (size_t i = 0; i < 8; ++i)
+	{
+		cube[i * 4] = (i & 1) != 0 ? UINT16_MAX : 0;
+		cube[i * 4 + 2] = (i & 4) != 0 ? 0 : UINT16_MAX;
+	}
+	draw_tone_map map = {.size = 2, .samples = dd_view_u16_make(cube, 32)};
+	uint16_t y[] = {64, 502, 940};
+	uint16_t uv[] = {512, 512, 512, 512};
+	pf_video_planes src = {.y = (const uint8_t*)y,
+	                       .u = (const uint8_t*)uv,
+	                       .v = (const uint8_t*)uv,
+	                       .y_stride = 6,
+	                       .u_stride = 4,
+	                       .v_stride = 4,
+	                       .matrix = DD_YUV_BT2020,
+	                       .limited_range = true,
+	                       .ten_bit = true};
+	uint32_t pixels[4] = {0};
+	dd_image_slice dst = {.pixels = (uint8_t*)pixels, .stride = 16, .width = 3, .height = 1, .format = DD_PIXEL_BGRX8};
+	for (int32_t pass = 0; pass < 2; ++pass)
+	{
+		DD_EXPECT_OK(t, pf_tone_mapper_apply(mapper, &src, &map, dst));
+		/* GPU normalization may land one byte either side of an endpoint after the cube's floating interpolation. */
+		DD_EXPECT(t, abs((int)(pixels[0] & 255) - 255) <= 1 && abs((int)((pixels[0] >> 8) & 255)) <= 1 &&
+		                 abs((int)((pixels[0] >> 16) & 255)) <= 1 && (pixels[0] & 0xff000000u) == 0xff000000u);
+		DD_EXPECT(t, abs((int)(pixels[2] & 255)) <= 1 && abs((int)((pixels[2] >> 8) & 255)) <= 1 &&
+		                 abs((int)((pixels[2] >> 16) & 255) - 255) <= 1 && (pixels[2] & 0xff000000u) == 0xff000000u);
+		DD_EXPECT_EQ_U64(t, 0, pixels[3]);
+		DD_EXPECT(t, (pixels[1] & 0xff00ff00u) == 0xff000000u && abs((int)(pixels[1] & 255) - 128) <= 1 &&
+		                 abs((int)((pixels[1] >> 16) & 255) - 128) <= 1);
+		if (pass == 0)
+		{
+			for (size_t i = 0; i < 3; ++i)
+			{
+				y[i] = (uint16_t)(y[i] << 6);
+				pixels[i] = 0;
+			}
+			for (size_t i = 0; i < 4; ++i)
+			{
+				uv[i] = 32768;
+			}
+			src.v = NULL;
+			src.u_stride = 8;
+		}
+	}
+	src.u_stride = 4;
+	DD_EXPECT(t, pf_tone_mapper_apply(mapper, &src, &map, dst) == DD_INVALID_ARGUMENT);
+	pf_tone_mapper_destroy(mapper);
+}
+
 static const dd_test_case cases[] = {
+	{"gpu_cube", test_gpu_cube},
 	{"canvas_pixels", test_the_screenshot_is_what_the_canvas_drew},
 	{"blends", test_the_screenshot_blends_as_the_rasteriser},
 	{"test_view", test_the_test_view_is_drawn},
@@ -741,6 +883,7 @@ static const dd_test_case cases[] = {
 	{"two_slots", test_two_slots_are_composited_in_place},
 	{"retained_layer_recovers", test_retained_layer_recovers},
 	{"textures", test_the_textures_are_the_runs},
+	{"video_overlay", test_video_overlay},
 };
 
 const dd_test_suite pt_present_suite = {"platform_present", cases, sizeof cases / sizeof cases[0]};
